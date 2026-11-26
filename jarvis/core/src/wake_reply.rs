@@ -1,4 +1,4 @@
-use super::{Engine, INTERRUPTED, Mode, Profile, Settings, voice_preview};
+use super::{Engine, INTERRUPTED, Mode, Profile, Session, Settings, voice_preview};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,21 +11,21 @@ use std::{
 };
 
 pub(super) const PHRASES: &[&str] = &[
-    "М?",
     "Слушаю.",
-    "Тут.",
-    "Ну?",
     "Да?",
     "Я тут.",
-    "Угу.",
+    "Тут.",
     "Ага.",
+    "Угу.",
     "Говори.",
     "На связи.",
     "Да, слушаю.",
+    "Ну?",
     "Хм?",
+    "М?",
 ];
 pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(70);
-const MAX_REPLY: Duration = Duration::from_millis(900);
+const MAX_REPLY: Duration = Duration::from_millis(1400);
 const CACHE_BUDGET: u64 = 2 << 20;
 
 #[derive(Default)]
@@ -267,6 +267,38 @@ impl Engine {
         removed
     }
 
+    fn open_wake_reply_session(
+        &self,
+        settings: &Settings,
+        profile: &Profile,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(Arc<dyn Session>, std::sync::mpsc::Receiver<Vec<i16>>), (String, String)> {
+        if cancelled() {
+            return Err(("cancelled".into(), INTERRUPTED.into()));
+        }
+        let session = self.wake_reply_session(settings.clone(), profile.clone());
+        let ready = session.ready(Duration::from_secs(12));
+        if cancelled() {
+            session.close();
+            return Err(("cancelled".into(), INTERRUPTED.into()));
+        }
+        if let Err(err) = ready {
+            let code = session
+                .last_failure()
+                .map(|f| f.code().to_string())
+                .unwrap_or_else(|| "connect".into());
+            session.close();
+            return Err((code, err));
+        }
+        match session.take_audio() {
+            Some(output) => Ok((session, output)),
+            None => {
+                session.close();
+                Err(("audio".into(), "Голосовой движок не открыл аудио".into()))
+            }
+        }
+    }
+
     fn record_wake_replies(
         &self,
         settings: Settings,
@@ -277,31 +309,18 @@ impl Engine {
         cancelled: &impl Fn() -> bool,
     ) -> Result<usize, (String, String)> {
         fs::create_dir_all(directory).map_err(|error| ("io".into(), error.to_string()))?;
-        if cancelled() {
-            return Err(("cancelled".into(), INTERRUPTED.into()));
-        }
-        let session = self.preview_session_no_failover(settings, profile.clone());
+        let (mut session, mut output) =
+            self.open_wake_reply_session(&settings, profile, cancelled)?;
+        let mut recorded = 0usize;
+        let mut skipped = 0usize;
+        let mut consecutive_timeouts = 0usize;
+        let mut last_skip_err = String::new();
+        let pacing = if profile.engine == "gemini" {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_millis(150)
+        };
         let result = (|| {
-            let ready = session.ready(Duration::from_secs(12));
-            if cancelled() {
-                return Err(("cancelled".into(), INTERRUPTED.into()));
-            }
-            if let Err(err) = ready {
-                let code = session
-                    .last_failure()
-                    .map(|f| f.code().to_string())
-                    .unwrap_or_else(|| "connect".into());
-                return Err((code, err));
-            }
-            let output = session
-                .take_audio()
-                .ok_or_else(|| ("audio".into(), "Голосовой движок не открыл аудио".into()))?;
-            let mut recorded = 0usize;
-            let pacing = if profile.engine == "gemini" {
-                Duration::from_millis(750)
-            } else {
-                Duration::from_millis(150)
-            };
             for (idx, (phrase, path)) in pending.iter().enumerate() {
                 if idx > 0 {
                     let wait_until = Instant::now() + pacing;
@@ -322,19 +341,30 @@ impl Engine {
                 ) {
                     Ok(s) => s,
                     Err(err) => {
-                        let code = session
-                            .last_failure()
-                            .map(|f| f.code().to_string())
-                            .unwrap_or_else(|| {
-                                if err == INTERRUPTED { "cancelled" } else { "generate" }.into()
-                            });
-                        let detail = session
-                            .last_failure()
-                            .map(|f| f.detail)
-                            .unwrap_or(err);
-                        return Err((code, detail));
+                        if err == INTERRUPTED || cancelled() {
+                            return Err(("cancelled".into(), INTERRUPTED.into()));
+                        }
+                        if let Some(failure) = session.last_failure() {
+                            return Err((failure.code().to_string(), failure.detail));
+                        }
+                        consecutive_timeouts += 1;
+                        skipped += 1;
+                        last_skip_err = err.clone();
+                        log::warn!(
+                            "Отклики на активацию: фраза «{phrase}» не озвучена ({err}), пропускаю"
+                        );
+                        session.close();
+                        if consecutive_timeouts >= 3 {
+                            return Err(("generate".into(), err));
+                        }
+                        if idx + 1 < pending.len() {
+                            (session, output) =
+                                self.open_wake_reply_session(&settings, profile, cancelled)?;
+                        }
+                        continue;
                     }
                 };
+                consecutive_timeouts = 0;
                 if short_enough(&sample) {
                     recorded += 1;
                     crate::settings::write_atomic(path, &sample.encode(), 0o600)
@@ -342,7 +372,16 @@ impl Engine {
                     voice_preview::prune(directory, path, CACHE_BUDGET);
                     let mut st = self.wake_replies.state.lock().unwrap();
                     st.done = initial_ready + recorded;
+                } else {
+                    let duration_ms = sample.pcm.len() as u128 * 1000 / sample.rate as u128;
+                    log::warn!(
+                        "Отклики на активацию: фраза «{phrase}» длиннее порога ({duration_ms} мс > {} мс), пропускаю",
+                        MAX_REPLY.as_millis()
+                    );
                 }
+            }
+            if recorded == 0 && skipped > 0 {
+                return Err(("generate".into(), last_skip_err));
             }
             Ok(recorded)
         })();
@@ -404,5 +443,26 @@ mod tests {
         // Для Gemini отклики переиспользуются при переключении на запасную модель.
         profile.live_model = "gemini-2.5-flash-native-audio-preview-12-2025".into();
         assert_eq!(reply_name(&profile, PHRASES[0]), original);
+    }
+
+    #[test]
+    fn phrases_order_and_short_enough_bounds() {
+        assert_eq!(PHRASES.len(), 12);
+        assert_eq!(PHRASES[0], "Слушаю.");
+        assert_eq!(PHRASES[PHRASES.len() - 1], "М?");
+
+        let ok_sample = voice_preview::Sample {
+            rate: 16_000,
+            boost: 1.0,
+            pcm: vec![0; 16_000 * 11 / 10], // 1100 ms
+        };
+        assert!(short_enough(&ok_sample));
+
+        let too_long = voice_preview::Sample {
+            rate: 16_000,
+            boost: 1.0,
+            pcm: vec![0; 16_000 * 16 / 10], // 1600 ms
+        };
+        assert!(!short_enough(&too_long));
     }
 }

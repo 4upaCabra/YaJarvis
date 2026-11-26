@@ -19,6 +19,8 @@ use std::{
 const PHRASE: &str = "Привет! Я Джарвис. Так звучит мой голос.";
 const INSTRUCTIONS: &str =
     "Ты озвучиваешь пробную фразу. Произнеси её дословно, ничего не добавляй.";
+pub(super) const WAKE_REPLY_INSTRUCTIONS: &str =
+    "Ты записываешь короткие голосовые отклики на обращение. На каждый пришедший текст сразу коротко, живо и дословно произнеси вслух ровно эту фразу (даже если это одно слово или междометие вроде «Да?», «М?», «Хм?»). Ничего не добавляй, не комментируй и не задавай вопросов.";
 const MAGIC: &[u8; 4] = b"YVP1";
 const HEADER: usize = 12;
 const MAX_SECONDS: usize = 10;
@@ -427,14 +429,24 @@ impl Engine {
     }
 
     pub(super) fn preview_session(&self, settings: Settings, profile: Profile) -> Arc<dyn Session> {
-        self.preview_session_with(settings, profile, true)
+        self.preview_session_with(settings, profile, true, INSTRUCTIONS)
     }
 
     pub(super) fn preview_session_no_failover(&self, settings: Settings, profile: Profile) -> Arc<dyn Session> {
-        self.preview_session_with(settings, profile, false)
+        self.preview_session_with(settings, profile, false, INSTRUCTIONS)
     }
 
-    fn preview_session_with(&self, settings: Settings, profile: Profile, allow_failover: bool) -> Arc<dyn Session> {
+    pub(super) fn wake_reply_session(&self, settings: Settings, profile: Profile) -> Arc<dyn Session> {
+        self.preview_session_with(settings, profile, false, WAKE_REPLY_INSTRUCTIONS)
+    }
+
+    fn preview_session_with(
+        &self,
+        settings: Settings,
+        profile: Profile,
+        allow_failover: bool,
+        instructions: &str,
+    ) -> Arc<dyn Session> {
         let journal = Arc::new(Journal::default());
         if profile.is_classic() {
             return crate::classic_voice::Classic::open_with(
@@ -444,7 +456,7 @@ impl Engine {
                 journal,
                 settings,
                 profile,
-                INSTRUCTIONS.into(),
+                instructions.into(),
                 "Джарвис".into(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
@@ -457,7 +469,7 @@ impl Engine {
                     host: self.host.clone(),
                     voice: profile.voice,
                     thread: serde_json::Value::Null,
-                    instructions: INSTRUCTIONS.into(),
+                    instructions: instructions.into(),
                     brain: None,
                     journal,
                     memory: None,
@@ -472,7 +484,7 @@ impl Engine {
                 journal,
                 settings,
                 profile,
-                INSTRUCTIONS.into(),
+                instructions.into(),
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: if allow_failover { Some(self.store.clone()) } else { None },
@@ -578,16 +590,15 @@ pub(super) fn capture_phrase(
             return Err(INTERRUPTED.into());
         }
         if started.elapsed() > limit {
-            if trace_preview {
-                log::warn!(
-                    "Проба голоса: тайм-аут генерации, {} мс, кадров={}, звуковых_кадров={}, максимум_PCM={}, ненулевых_кадров={}",
-                    started.elapsed().as_millis(),
-                    received_frames,
-                    last_audio.is_some(),
-                    max_frame_peak,
-                    nonzero_frames
-                );
-            }
+            let label = if trace_preview { "Проба голоса" } else { "Синтез отклика" };
+            log::warn!(
+                "{label}: тайм-аут генерации, {} мс, кадров={}, звуковых_кадров={}, максимум_PCM={}, ненулевых_кадров={}",
+                started.elapsed().as_millis(),
+                received_frames,
+                last_audio.is_some(),
+                max_frame_peak,
+                nonzero_frames
+            );
             return Err("Голосовой движок не успел произнести образец".into());
         }
         if last_audio.is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(900)) {
@@ -600,11 +611,9 @@ pub(super) fn capture_phrase(
         };
         received_frames += 1;
         let frame_peak = peak(&pcm);
-        if trace_preview {
-            max_frame_peak = max_frame_peak.max(frame_peak);
-            if frame_peak > 0.0 {
-                nonzero_frames += 1;
-            }
+        max_frame_peak = max_frame_peak.max(frame_peak);
+        if frame_peak > 0.0 {
+            nonzero_frames += 1;
         }
         // Ignore initial silence. Keep internal pauses and a short tail.
         if frame_peak > 100.0 {
@@ -625,7 +634,7 @@ pub(super) fn capture_phrase(
         }
     }
     let (_, end) = last_audio.ok_or("Образец голоса не прозвучал")?;
-    sample.pcm.truncate(end + sample.rate / 8);
+    sample.pcm.truncate((end + sample.rate / 8).min(sample.pcm.len()));
     if trace_preview {
         log::info!(
             "Проба голоса: синтез завершён за {} мс, длительность={} мс, частота={} Гц",

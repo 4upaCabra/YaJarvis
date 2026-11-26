@@ -298,8 +298,14 @@ async fn voice_say_waits_for_data_channel_open_after_dtls_connect() {
 
         provider.request("voice.open", json!({"id":"say-race","profile":{"voice":"cove"},"instructions":"hi"})).await.unwrap();
         server.await.unwrap();
-        provider.request("voice.say", json!({"id":"say-race","text":"сразу после dtls"})).await.unwrap();
         let channel = channel_rx.recv().await.unwrap();
+        let say_fut = provider.request("voice.say", json!({"id":"say-race","text":"сразу после dtls"}));
+        let send_started = async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            channel.send_text(&json!({"type":"session.started","session":{"model":"gpt-live-1.1-codex"}}).to_string()).await.unwrap();
+        };
+        let (say_res, ()) = tokio::join!(say_fut, send_started);
+        say_res.unwrap();
         loop {
             if let Some(DataChannelEvent::OnMessage(message)) = channel.poll().await {
                 let event: Value = serde_json::from_slice(&message.data).unwrap();

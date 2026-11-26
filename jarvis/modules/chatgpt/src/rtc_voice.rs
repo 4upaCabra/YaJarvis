@@ -19,7 +19,7 @@ const CHATGPT_VOICES: &[&str] = &[
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
 ];
-pub struct RtcVoice {pub id:String,pub requested_model:&'static str,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,pending:Arc<Mutex<Vec<i16>>>,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
+pub struct RtcVoice {pub id:String,pub requested_model:&'static str,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
 struct Guard(Option<Arc<dyn PeerConnection>>);
 impl Drop for Guard{fn drop(&mut self){if let Some(pc)=self.0.take() && let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 struct StandbyInner{
@@ -792,6 +792,7 @@ impl RtcVoice {
         let receiver = conn.receiver;
         let ssrc = AUDIO_SSRC;
         let (dc_tx,dc_state)=tokio::sync::watch::channel(0u8);
+        let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
         let feeder=tokio::spawn(async move{
             let mut encoder=match opus::Encoder::with_bitrate(bitrate){Ok(e)=>e,Err(e)=>{emit(&services,&feed_id,"error",e.into()).await;return;}};
@@ -807,6 +808,7 @@ impl RtcVoice {
         let reader=tokio::spawn(async move{
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
             let mut dc_opened=false;
+            let mut logged_ready=false;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
             loop{tokio::select!{
@@ -826,9 +828,13 @@ impl RtcVoice {
                             dc_opened=true;
                             let _=dc_tx.send_replace(1);
                         }
-                        if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
                         match kind {
                             "session.started"|"session.created"|"session.updated"=>{
+                                if !logged_ready && matches!(kind, "session.started" | "session.created") {
+                                    logged_ready = true;
+                                    eprintln!("ChatGPT: сессия готова ({kind}) через {}ms", t0.elapsed().as_millis());
+                                }
                                 if let Some(model)=event["session"]["model"].as_str().filter(|model|model.starts_with("gpt-live-") && model.len()<=80 && model.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'.'|b'_'))){
                                     emit(&services,&event_id,"model",model.into()).await;
                                 }
@@ -853,9 +859,9 @@ impl RtcVoice {
                         }
                     },Some(DataChannelEvent::OnClose)|None=>break,_=>{},
                 }
-            }}let _=dc_tx.send_replace(2);emit(&services,&event_id,"closed",Value::Null).await;
+            }}let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
         });
-        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,pc,dc,dc_state,pending,stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
+        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,pc,dc,dc_state,session_ready,pending,stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
     }
     pub fn feed(&self,data:&str)->Result<(),String>{
         if data.len()>256*1024{return Err("Слишком большой кадр микрофона".into());}let bytes=B64.decode(data).map_err(|_|"Неверный PCM")?;if bytes.len()%2!=0{return Err("Неверный PCM".into());}
@@ -870,6 +876,11 @@ impl RtcVoice {
             *state
         };
         if ready!=1{return Err("Канал ChatGPT закрылся".into());}
+        let mut session_ready = self.session_ready.clone();
+        let _ = tokio::time::timeout(Duration::from_millis(800), session_ready.wait_for(|&r| r)).await;
+        if *self.dc_state.borrow() != 1 {
+            return Err("Канал ChatGPT закрылся".into());
+        }
         for part in chunks(text,500){self.dc.send_text(&json!({"type":"session.context.append","channel":"speakable","content":[{"type":"input_text","text":part}]}).to_string()).await.map_err(|e|e.to_string())?;}
         Ok(())
     }
