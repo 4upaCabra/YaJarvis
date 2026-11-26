@@ -7,12 +7,12 @@
   "homepage": "https://github.com/newfpv/YaJarvis/tree/main/plugins/telegram",
   "kind": "lua",
   "main": "main.lua",
-  "permissions": ["tools", "commands", "network", "storage", "timers", "ask", "transcribe"],
+  "permissions": ["tools", "network", "storage", "timers", "ask", "transcribe"],
   "network_allow": ["api.telegram.org"],
   "api": 1,
   "category": "assistant",
   "icon": "voice",
-  "provides": ["tools", "commands"],
+  "provides": ["tools"],
   "min_core": "0.10.25",
   "settings": [
     {
@@ -20,7 +20,7 @@
       "label": "Bot Token от @BotFather",
       "type": "password",
       "required": true,
-      "hint": "Создайте бота у @BotFather командой /newbot и вставьте сюда токен"
+      "hint": "Создайте бота у @BotFather командой /newbot и вставьте токен сюда. Если Telegram не открывается напрямую — включите «Плагины» в Сервисы → VPN"
     },
     {
       "key": "allowed_users",

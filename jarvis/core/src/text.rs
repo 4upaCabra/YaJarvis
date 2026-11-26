@@ -91,7 +91,7 @@ impl Engine {
             if let Some(answer) = self.tools.fast(command).await {
                 return Ok(answer);
             }
-            let (context, defs) = self.tools.prepare().await;
+            let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
             let instructions = format!(
                 "{}{}{}\n{context}",
                 self.instructions(&s, &p),

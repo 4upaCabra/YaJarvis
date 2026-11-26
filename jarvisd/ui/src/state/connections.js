@@ -124,6 +124,7 @@ export function bindConnections(modal, render, renderDialog, setPhase, openKey) 
     clearTimeout(view.focus);
     clearTimeout(view.move);
     clearTimeout(view.hide);
+    clearTimeout(view.pluginRefresh);
     if (connectionView === view) {
       connectionView = undefined;
       CONN.open = "";
@@ -322,6 +323,14 @@ export function saveConnectionPlugin(id, values, button, saved) {
   return plSave(button, id, values, async () => {
     saved();
     await refreshConnectionState(view);
+    if (view && connectionView === view) {
+      clearTimeout(view.pluginRefresh);
+      view.pluginRefresh = setTimeout(async () => {
+        if (connectionView !== view) return;
+        await plLoad();
+        if (connectionView === view) drawConns();
+      }, 1500);
+    }
   });
 }
 

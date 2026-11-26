@@ -851,9 +851,20 @@ impl Host {
     }
 
     pub fn tools(&self) -> Vec<Value> {
+        self.tools_except(None)
+    }
+
+    pub fn tools_except(&self, skip_id: Option<&str>) -> Vec<Value> {
+        let running: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .collect()
+        };
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
-        for rt in self.running() {
+        for rt in running {
             for t in rt.tools() {
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
@@ -967,7 +978,15 @@ impl Host {
             let st = g.state_mut(id);
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
-                if s.kind == "password" && v.as_str().is_some_and(str::is_empty) {
+                if s.kind == "password" {
+                    if let Some(text) = v.as_str() {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        st.settings.insert(s.key.clone(), Value::String(trimmed.to_string()));
+                        continue;
+                    }
                     continue;
                 }
                 if s.kind == "select" && !s.options.is_empty() && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str()) {
@@ -1103,7 +1122,12 @@ impl Host {
                 let p = &g.plugins[&id];
                 for s in p.manifest.settings.iter().filter(|s| s.kind == "password") {
                     if let Some(v) = vals.get(&s.key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
-                        let tail = if v.len() <= 8 { String::new() } else { v[v.len() - 4..].to_string() };
+                        let chars: Vec<char> = v.chars().collect();
+                        let tail: String = if chars.len() <= 8 {
+                            String::new()
+                        } else {
+                            chars[chars.len() - 4..].iter().collect()
+                        };
                         vals.insert(s.key.clone(), format!("•••{tail}").into());
                     }
                 }

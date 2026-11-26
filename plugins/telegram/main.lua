@@ -267,10 +267,7 @@ local function poll_once(my_gen)
   end
 
   local saved_offset = tonumber(jarvis.store.get("offset"))
-  local poll_timeout = tonumber(jarvis.telegram_poll_timeout)
-  if poll_timeout == nil then
-    poll_timeout = 4
-  end
+  local poll_timeout = tonumber(jarvis.telegram_poll_timeout) or 0
   local q = "limit=10&timeout=" .. tostring(poll_timeout)
   if saved_offset ~= nil then
     q = q .. "&offset=" .. tostring(saved_offset)
@@ -283,8 +280,16 @@ local function poll_once(my_gen)
 
   if not updates then
     fail_streak = fail_streak + 1
-    jarvis.status("Ошибка Telegram: " .. string.sub(tostring(err or ""), 1, 140))
-    jarvis.log("ошибка getUpdates: " .. tostring(err))
+    local err_s = tostring(err or "")
+    local err_low = string.lower(err_s)
+    if string.find(err_low, "unauthorized", 1, true) or string.find(err_low, "401", 1, true) then
+      jarvis.status("Неверный Bot Token (401 Unauthorized)")
+    elseif string.find(err_low, "conflict", 1, true) or string.find(err_low, "409", 1, true) then
+      jarvis.status("Конфликт 409: токен уже запущен в другом месте")
+    else
+      jarvis.status("Нет связи с Telegram: " .. string.sub(err_s, 1, 110) .. " (проверьте VPN → Плагины)")
+    end
+    jarvis.log("ошибка getUpdates: " .. err_s)
     local backoff = math.min(15, fail_streak * 3) * 1000
     schedule_poll(backoff, my_gen)
     return
@@ -363,21 +368,6 @@ return {
 
   configure = function(_settings)
     restart()
-  end,
-
-  command = function(text)
-    if text == "статус телеграма" or text == "статус телеграм бота" or text == "статус телеграм" then
-      local token = trim(jarvis.settings.bot_token)
-      if token == "" then
-        return "Telegram-бот не настроен: вставьте токен в веб-панели."
-      end
-      local _, order = parse_allowed()
-      if #order == 0 then
-        return "Telegram-бот запущен, но ещё не заданы разрешённые ID."
-      end
-      return "Telegram-бот на связи."
-    end
-    return nil
   end,
 
   tools = {

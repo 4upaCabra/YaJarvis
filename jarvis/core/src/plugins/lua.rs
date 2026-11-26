@@ -1341,7 +1341,7 @@ mod tests {
         host.load().await;
         host.set_settings(
             "telegram",
-            json!({"bot_token":"TEST_TOKEN","allowed_users":"","speak_on_speaker":true,"poll_interval_s":1})
+            json!({"bot_token":"  TEST_TOKEN \n","allowed_users":"","speak_on_speaker":true,"poll_interval_s":1})
                 .as_object()
                 .unwrap(),
         )
@@ -1366,10 +1366,10 @@ mod tests {
         }
         tg_state.sent.lock().unwrap().clear();
 
-        // Enable allowlist 777 and enqueue unauthorized message + allowed text + allowed voice (OGG).
+        // Enable allowlist 777 with blank/whitespace password (must keep stored TEST_TOKEN) and enqueue unauthorized + allowed messages.
         host.set_settings(
             "telegram",
-            json!({"bot_token":"TEST_TOKEN","allowed_users":"777","speak_on_speaker":true,"poll_interval_s":1})
+            json!({"bot_token":"   ","allowed_users":"777","speak_on_speaker":true,"poll_interval_s":1})
                 .as_object()
                 .unwrap(),
         )
@@ -1419,9 +1419,9 @@ mod tests {
             assert!(sent[1].1.contains("включи свет") && sent[1].1.contains("Выполнено: включи свет"), "{}", sent[1].1);
         }
 
-        // Speaker-to-Telegram tool & fast command.
-        assert_eq!(host.command("статус телеграма").await.as_deref(), Some("Telegram-бот на связи."));
-        assert_eq!(host.command("что-то левое").await, None);
+        // Speaker-to-Telegram tool & self-exclusion when asking from Telegram.
+        assert!(host.tools().iter().any(|t| t["name"] == "telegram_send"));
+        assert!(!host.tools_except(Some("telegram")).iter().any(|t| t["name"] == "telegram_send"));
         let tool_res = host
             .call_tool("telegram_send", r#"{"text":"Привет с колонки"}"#)
             .await
@@ -1430,6 +1430,18 @@ mod tests {
         assert_eq!(tg_state.sent.lock().unwrap().last().unwrap(), &("777".into(), "Привет с колонки".into()));
 
         host.stop_all().await;
+        // Non-ASCII password > 8 bytes must mask safely by chars, not bytes.
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"секрет_абвг"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let listed = host.list();
+        let tg_item = listed.iter().find(|p| p["id"] == "telegram").unwrap();
+        assert_eq!(tg_item["values"]["bot_token"], json!("•••абвг"));
+
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
