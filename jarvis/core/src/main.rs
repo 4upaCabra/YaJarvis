@@ -222,6 +222,26 @@ async fn run(f: Flags, store: settings::Store) {
                 })
             },
             info: Box::new(move || info(&st)),
+            ask: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin_id, text, speak| {
+                    let cell = cell.clone();
+                    Box::pin(async move {
+                        let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
+                        e.text_turn_reply(text, speak, Some(plugin_id)).await
+                    })
+                })
+            },
+            transcribe: {
+                let cell = engine_cell.clone();
+                Box::new(move |audio_b64, format, language| {
+                    let cell = cell.clone();
+                    Box::pin(async move {
+                        let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
+                        e.transcribe_audio(&audio_b64, &format, language.as_deref()).await
+                    })
+                })
+            },
             event: {
                 let music = music.clone();
                 let engine = engine_cell.clone();

@@ -255,6 +255,8 @@ pub struct Hooks {
     pub say: Box<dyn Fn(String) + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
+    pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
+    pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -266,6 +268,8 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
+            ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
+            transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
         }
     }
 }
@@ -871,7 +875,18 @@ impl Host {
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.
     pub async fn command(&self, text: &str) -> Option<String> {
-        for rt in self.running() {
+        self.command_except(text, None).await
+    }
+
+    pub async fn command_except(&self, text: &str, skip_id: Option<&str>) -> Option<String> {
+        let running: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .collect()
+        };
+        for rt in running {
             if let Some(a) = rt.command(text).await {
                 return Some(a);
             }

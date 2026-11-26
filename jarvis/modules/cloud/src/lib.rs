@@ -139,7 +139,14 @@ impl Provider {
                 let path=if self.id=="openai" {"v1/audio/transcriptions"}else{"v1/speech-to-text"};
                 let field=if self.id=="openai" {"model"}else{"model_id"};
                 if !segment(model){return Err("Неверная модель STT".into());}
-                let mut form=reqwest::multipart::Form::new().text(field,model.to_string()).part("file",reqwest::multipart::Part::bytes(data).file_name("speech.wav").mime_str("audio/wav").unwrap());
+                let (file_name, mime) = match params["format"].as_str().unwrap_or("wav").to_ascii_lowercase().as_str() {
+                    "ogg" => ("speech.ogg", "audio/ogg"),
+                    "mp3" => ("speech.mp3", "audio/mpeg"),
+                    "m4a" => ("speech.m4a", "audio/mp4"),
+                    "webm" => ("speech.webm", "audio/webm"),
+                    _ => ("speech.wav", "audio/wav"),
+                };
+                let mut form=reqwest::multipart::Form::new().text(field,model.to_string()).part("file",reqwest::multipart::Part::bytes(data).file_name(file_name).mime_str(mime).unwrap());
                 if let Some(language)=params["language"].as_str().filter(|s|!s.is_empty()) {form=form.text(if self.id=="openai"{"language"}else{"language_code"},language.to_string());}
                 client.post(self.base.join(path).unwrap()).multipart(form)
             },
@@ -381,6 +388,33 @@ mod tests {
             for key in ["first-key","second-key"]{provider.request(json!({"key":key,"op":"models"}),json!({})).await.unwrap();}
             server.await.unwrap();provider.close();assert!(provider.client.lock().unwrap().is_none());
         }).await.unwrap();
+    }
+    #[tokio::test]
+    async fn stt_forwards_ogg_filename_and_mime_when_requested(){
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let mut provider=Provider::new("openai").unwrap();provider.base=format!("http://{addr}/").parse().unwrap();
+        let server=tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut req=Vec::new();
+            let mut buf=[0u8;4096];
+            loop {
+                let n=socket.read(&mut buf).await.unwrap();
+                if n==0 { break; }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w|w==b"\r\n\r\n") && req.windows(6).any(|w|w==b"OGGBYT") { break; }
+            }
+            let text=String::from_utf8_lossy(&req);
+            assert!(text.contains("filename=\"speech.ogg\""), "{text}");
+            assert!(text.contains("Content-Type: audio/ogg"), "{text}");
+            let resp = "{\"text\":\"привет\"}";
+            let http = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
+            socket.write_all(http.as_bytes()).await.unwrap();
+        });
+        let b64 = STANDARD.encode(b"OGGBYT");
+        let res=provider.request(json!({"key":"test-key","op":"stt","model":"gpt-4o-mini-transcribe","format":"ogg","audio":b64}),json!({})).await.unwrap();
+        assert_eq!(res["text"],"привет");
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn authenticates_and_preserves_response_and_never_bypasses_blocked_vpn(){

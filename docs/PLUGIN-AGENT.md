@@ -100,7 +100,7 @@
 - `icon`: строго одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
 - `provides`: массив из `tools`, `commands`, `llm`, `stt`, `tts`. (НЕ указывай `vpn`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `say`, `network`, `storage`, `timers`.
+- `permissions` (для Lua): массив из `tools`, `commands`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
 - `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
 - `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`.
 
@@ -128,6 +128,8 @@
   - `jarvis.random(min, max)` - криптографически стойкое целое в `[min, max]`.
 - По правам в `permissions`:
   - `"say"`: `jarvis.say(text)` (до 600 символов).
+  - `"ask"`: `jarvis.ask(text, { speak = false })` -> `{ ok = true, answer = "..." }` или `{ ok = false, error = "..." }` (отправить текстовый или распознанный запрос в ассистента/команды/умный дом/плагины колонки и получить ответ; также включает `"transcribe"`).
+  - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (расшифровка голосового сообщения через подключённый на колонке провайдер Gemini / OpenAI / ElevenLabs / STT-плагин).
   - `"storage"`: `jarvis.store.get(key)` / `jarvis.store.set(key, val)` (`nil` удаляет; ключ 1..256 байт; всего <= 256 КБ; файл `plugins-data/<id>.json` переживает обновление).
   - `"timers"`: `jarvis.timers.after(ms, fn)`, `jarvis.timers.every(ms, fn)` (от 100 мс до 7 суток, до 64 таймеров), `jarvis.timers.cancel(id)`.
   - `"network"` + `network_allow`: `jarvis.fetch(url, opts)`:
