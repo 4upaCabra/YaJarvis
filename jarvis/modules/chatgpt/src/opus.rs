@@ -38,7 +38,24 @@ impl Encoder {
     }
 }
 impl Decoder {
-    pub fn new()->Result<Self,String>{let mut error=0;let pointer=unsafe{opus::opus_decoder_create(48000,1,&mut error)};let pointer=NonNull::new(pointer).ok_or("Не создать декодер Opus")?;let result=Self(pointer);if error!=0{return Err(format!("Ошибка Opus {error}"));}Ok(result)}
+    pub fn new() -> Result<Self, String> {
+        Self::with_rate(48000, "Не создать декодер Opus")
+    }
+
+    pub fn new_16k() -> Result<Self, String> {
+        Self::with_rate(16000, "Не создать декодер Opus 16 кГц")
+    }
+
+    fn with_rate(sample_rate: i32, alloc_err: &str) -> Result<Self, String> {
+        let mut error = 0;
+        let pointer = unsafe { opus::opus_decoder_create(sample_rate, 1, &mut error) };
+        let pointer = NonNull::new(pointer).ok_or(alloc_err)?;
+        let result = Self(pointer);
+        if error != 0 {
+            return Err(format!("Ошибка Opus {error}"));
+        }
+        Ok(result)
+    }
     pub fn decode(&mut self,packet:Option<&[u8]>,fec:bool,frame_size:usize)->Result<Vec<i16>,String>{
         let packet=packet.unwrap_or(&[]);if packet.len()>65535{return Err("Слишком большой пакет Opus".into());}
         let mut pcm=vec![0;frame_size.clamp(120,5760)];let pointer=if packet.is_empty(){std::ptr::null()}else{packet.as_ptr()};

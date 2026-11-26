@@ -5,6 +5,7 @@ local MAX_MSG_BYTES = 3900
 local poll_timer = nil
 local poll_gen = 0
 local fail_streak = 0
+local last_chat_id_cache = nil
 
 local function trim(s)
   return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -90,6 +91,7 @@ local function send_text(token, chat_id, text)
       text = chunk,
     }, 10000)
     if err then
+      jarvis.log("ошибка sendMessage: " .. tostring(err))
       last_err = err
     end
     pos = pos + cut
@@ -192,7 +194,13 @@ local function process_message(token, msg)
     return
   end
 
-  jarvis.store.set("last_chat_id", chat_id)
+  if last_chat_id_cache == nil then
+    last_chat_id_cache = trim(jarvis.store.get("last_chat_id"))
+  end
+  if chat_id ~= last_chat_id_cache then
+    jarvis.store.set("last_chat_id", chat_id)
+    last_chat_id_cache = chat_id
+  end
 
   if text:match("^/start") or text:match("^/help") then
     local name = tostring(jarvis.info and jarvis.info.assistant or "Джарвис")
@@ -224,16 +232,20 @@ local function process_message(token, msg)
   end
 
   if msg.voice ~= nil or msg.audio ~= nil then
+    jarvis.log("получено ГС от " .. from_id)
     tg_call(token, "sendChatAction", { chat_id = chat_id, action = "typing" }, 5000)
     local heard, err = handle_voice(token, msg)
     if not heard then
+      jarvis.log("ошибка ГС: " .. tostring(err))
       send_text(token, chat_id, err or "Ошибка распознавания голосового.")
       return
     end
+    tg_call(token, "sendChatAction", { chat_id = chat_id, action = "typing" }, 5000)
     local reply = jarvis.ask(heard, { speak = speak_enabled() })
     if type(reply) == "table" and reply.ok then
       send_text(token, chat_id, "🎙 «" .. heard .. "»\n\n" .. tostring(reply.answer or "Готово."))
     else
+      jarvis.log("ошибка ask (ГС): " .. tostring(type(reply) == "table" and reply.error or "сбой"))
       send_text(token, chat_id, "🎙 «" .. heard .. "»\n\nОшибка: " .. tostring(type(reply) == "table" and reply.error or "сбой"))
     end
     return
@@ -245,11 +257,13 @@ local function process_message(token, msg)
 
   -- Убираем @username_bot из /команды@bot в групповом/личном чате.
   text = trim(text:gsub("^(/%w+)@[%w_]+", "%1"))
+  jarvis.log("получено сообщение от " .. from_id)
   tg_call(token, "sendChatAction", { chat_id = chat_id, action = "typing" }, 5000)
   local reply = jarvis.ask(text, { speak = speak_enabled() })
   if type(reply) == "table" and reply.ok then
     send_text(token, chat_id, tostring(reply.answer or "Готово."))
   else
+    jarvis.log("ошибка ask: " .. tostring(type(reply) == "table" and reply.error or "сбой"))
     send_text(token, chat_id, "Ошибка: " .. tostring(type(reply) == "table" and reply.error or "ассистент не ответил"))
   end
 end
@@ -268,7 +282,7 @@ local function poll_once(my_gen)
 
   local saved_offset = tonumber(jarvis.store.get("offset"))
   local poll_timeout = tonumber(jarvis.telegram_poll_timeout) or 0
-  local q = "limit=10&timeout=" .. tostring(poll_timeout)
+  local q = "limit=1&timeout=" .. tostring(poll_timeout)
   if saved_offset ~= nil then
     q = q .. "&offset=" .. tostring(saved_offset)
   end
@@ -299,16 +313,13 @@ local function poll_once(my_gen)
   local allow, _ = parse_allowed()
   jarvis.status(next(allow) == nil and "На связи (укажите Разрешённые ID через /start)" or "На связи")
 
-  local max_id = saved_offset and (saved_offset - 1) or nil
   local count = type(updates) == "table" and #updates or 0
   local now_s = math.floor(jarvis.now() / 1000)
 
   for i = 1, count do
     local upd = updates[i]
     if type(upd) == "table" and type(upd.update_id) == "number" then
-      if not max_id or upd.update_id > max_id then
-        max_id = upd.update_id
-      end
+      jarvis.store.set("offset", upd.update_id + 1)
       local msg = upd.message or upd.edited_message
       -- На самом первом запуске пропускаем старые накопившиеся сообщения, кроме свежих за последние 5 минут.
       local too_old = saved_offset == nil and count > 3 and i < count and type(msg) == "table" and type(msg.date) == "number" and (now_s - msg.date > 300)
@@ -319,10 +330,6 @@ local function poll_once(my_gen)
         end
       end
     end
-  end
-
-  if max_id then
-    jarvis.store.set("offset", max_id + 1)
   end
 
   local sec = tonumber(jarvis.settings.poll_interval_s) or 2

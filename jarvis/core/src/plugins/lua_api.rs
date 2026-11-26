@@ -497,7 +497,7 @@ pub fn install(
                 let started = Instant::now();
                 let res = runtime.block_on(async {
                     let op = tokio::time::timeout(
-                        Duration::from_secs(50),
+                        Duration::from_secs(90),
                         (host_arc.hooks.transcribe)(audio_b64, format, language),
                     );
                     let wait_stop = async {

@@ -5,6 +5,7 @@ use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
 pub type Callback=Arc<dyn Fn(String,Value)->Pin<Box<dyn Future<Output=Result<Value,String>>+Send>>+Send+Sync>;
 const ISSUER:&str="https://auth.openai.com";
 const CLIENT:&str="app_EMoamEEZ73f0CkXaXp7hrann";
+mod ogg;
 mod opus;
 mod mic;
 mod rtc_runtime;
@@ -71,6 +72,7 @@ impl ChatGpt {
             "login.start"=>Box::pin(self.start()).await,
             "auth.logout"=>{self.stop();let before=(self.services)("auth.get".into(),Value::Null).await?;(self.services)("auth.set".into(),json!({"before":before,"after":{}})).await?;Ok(json!({}))},
             "codex.request"=>Box::pin(self.codex(params)).await,
+            "voice.transcribe"=>Box::pin(rtc_voice::RtcVoice::transcribe(self, &params)).await,
             "voice.warm"=>Box::pin(async move {
                 let auth=(self.services)("auth.get".into(),Value::Null).await?;
                 if auth["refresh"].as_str().is_some_and(|value| !value.is_empty()) {
@@ -149,7 +151,27 @@ impl ChatGpt {
         let auth=self.token().await?;let access=auth["access"].as_str().ok_or("Нет токена ChatGPT")?;let account=auth["account"].as_str().ok_or("Нет аккаунта ChatGPT")?;
         let session=params["session"].as_str().unwrap_or("");if session.len()>128{return Err("Неверный ID сессии".into());}
         let client=self.client().await?;let response=client.post(&self.codex).bearer_auth(access).header("chatgpt-account-id",account).header("Accept","text/event-stream").header("OpenAI-Beta","responses=experimental").header("originator","codex_cli_rs").header("session_id",session).json(&params["body"]).send().await.map_err(|e|net_error("Нет соединения с ChatGPT",&e))?;
-        if !response.status().is_success(){return Err(format!("ChatGPT ответил {}",response.status().as_u16()));}
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let mut bytes = Vec::new();
+            let mut response = response;
+            while let Ok(Some(chunk)) = response.chunk().await {
+                if bytes.len() + chunk.len() > 4096 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let detail = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().or(v["detail"].as_str()).map(str::to_owned))
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(160).collect());
+            let detail = detail.trim();
+            return Err(if detail.is_empty() {
+                format!("ChatGPT ответил {status}")
+            } else {
+                format!("ChatGPT ответил {status}: {detail}")
+            });
+        }
         sse(response).await
     }
 }

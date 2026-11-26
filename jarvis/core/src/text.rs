@@ -13,6 +13,8 @@ impl Engine {
         speak: bool,
         skip_plugin: Option<String>,
     ) -> Result<String, String> {
+        let started = std::time::Instant::now();
+        let source = skip_plugin.as_deref().unwrap_or("панель").to_string();
         let text = text.trim();
         if text.is_empty() {
             return Err("Пустой запрос".into());
@@ -130,6 +132,17 @@ impl Engine {
             }
         });
         self.journal.remember(id);
+        match &result {
+            Ok(answer) => log::info!(
+                "текст ({source}): ответ за {:.2} с ({} симв.)",
+                started.elapsed().as_secs_f64(),
+                answer.chars().count()
+            ),
+            Err(error) => log::warn!(
+                "текст ({source}): ошибка за {:.2} с: {error}",
+                started.elapsed().as_secs_f64()
+            ),
+        }
         if speak
             && self.speech_epoch.load(Ordering::SeqCst) == epoch
             && let Ok(answer) = &result
@@ -147,6 +160,7 @@ impl Engine {
         format: &str,
         language: Option<&str>,
     ) -> Result<String, String> {
+        let started = std::time::Instant::now();
         let fmt = format.trim().to_ascii_lowercase();
         let fmt = if fmt.is_empty() { "ogg" } else { fmt.as_str() };
         let mime = match fmt {
@@ -172,65 +186,166 @@ impl Engine {
             .filter(|v| !v.is_empty())
             .or_else(|| (!s.language.trim().is_empty()).then_some(s.language.trim()));
 
-        let classic_stt = p.effective_stt_engine();
-        if classic_stt == "openai" && !s.openai_key.trim().is_empty() {
-            return stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, &p.stt_model, lang).await;
-        }
-        if classic_stt == "elevenlabs" && !s.elevenlabs_key.trim().is_empty() {
-            return stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, &p.stt_model, lang).await;
+        #[derive(Clone, PartialEq, Eq)]
+        enum SttProvider {
+            ChatGpt,
+            OpenAi,
+            ElevenLabs,
+            Gemini,
+            CustomPlugin(String),
         }
 
+        let classic_stt = p.effective_stt_engine();
+        let has_chatgpt = matches!(fmt, "ogg" | "wav")
+            && crate::chatgpt::signed_in(&s.chatgpt)
+            && self.host.provider("chatgpt").is_ok();
+        let has_openai = !s.openai_key.trim().is_empty() && self.host.provider("openai").is_ok();
+        let has_eleven = !s.elevenlabs_key.trim().is_empty() && self.host.provider("elevenlabs").is_ok();
         let gemini_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);
-        if !gemini_keys.is_empty() && self.host.provider("gemini").is_ok() {
-            match stt_gemini(
-                &self.host,
-                &self.gemini_pool,
-                &s,
-                &gemini_keys,
-                clean_b64,
-                mime,
-                lang,
-            )
-            .await
-            {
-                Ok(text) => return Ok(text),
-                Err(err) if s.openai_key.trim().is_empty() && s.elevenlabs_key.trim().is_empty() => {
-                    return Err(err);
+        let has_gemini = !gemini_keys.is_empty() && self.host.provider("gemini").is_ok();
+        let custom_stt = (!matches!(classic_stt, "" | "openai" | "elevenlabs")
+            && fmt == "wav"
+            && self.host.supports_stt(classic_stt))
+        .then(|| SttProvider::CustomPlugin(classic_stt.to_string()));
+
+        let mut candidates = Vec::new();
+        let mut push_unique = |cand: SttProvider| {
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        };
+
+        if p.is_classic() {
+            match classic_stt {
+                "openai" if has_openai => push_unique(SttProvider::OpenAi),
+                "elevenlabs" if has_eleven => push_unique(SttProvider::ElevenLabs),
+                _ => {
+                    if let Some(custom) = &custom_stt {
+                        push_unique(custom.clone());
+                    }
+                }
+            }
+        } else {
+            match p.engine.as_str() {
+                "chatgpt" if has_chatgpt => push_unique(SttProvider::ChatGpt),
+                "openai" | "live" | "" if has_openai => push_unique(SttProvider::OpenAi),
+                "eleven_realtime" | "elevenlabs" if has_eleven => push_unique(SttProvider::ElevenLabs),
+                "gemini" if has_gemini => push_unique(SttProvider::Gemini),
+                _ => {}
+            }
+        }
+
+        if has_chatgpt {
+            push_unique(SttProvider::ChatGpt);
+        }
+        if has_openai {
+            push_unique(SttProvider::OpenAi);
+        }
+        if has_eleven {
+            push_unique(SttProvider::ElevenLabs);
+        }
+        if has_gemini {
+            push_unique(SttProvider::Gemini);
+        }
+        if let Some(custom) = custom_stt {
+            push_unique(custom);
+        }
+
+        if candidates.is_empty() {
+            return Err("Для расшифровки голосовых подключите ChatGPT по подписке, OpenAI, ElevenLabs или Gemini в «Подключениях».".into());
+        }
+
+        let mut primary_err: Option<String> = None;
+        for (idx, cand) in candidates.iter().enumerate() {
+            let is_primary = idx == 0;
+            let (name, res): (&str, Result<String, String>) = match cand {
+                SttProvider::ChatGpt => {
+                    let model_res = match self.host.provider("chatgpt") {
+                        Ok(provider) => {
+                            let res = provider
+                                .request(
+                                    "voice.transcribe",
+                                    json!({
+                                        "audio": clean_b64,
+                                        "format": fmt,
+                                        "language": lang.unwrap_or(""),
+                                        "voice": p.voice
+                                    }),
+                                    Duration::from_secs(85),
+                                )
+                                .await;
+                            let warm = provider.clone();
+                            tokio::spawn(async move {
+                                let _ = warm.request("voice.warm", json!({}), Duration::from_secs(5)).await;
+                            });
+                            res.and_then(|v| {
+                                let t = v.as_str().or_else(|| v["text"].as_str()).unwrap_or("").trim();
+                                if t.is_empty() {
+                                    Err("Речь не распознана".into())
+                                } else {
+                                    Ok(t.to_string())
+                                }
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    ("chatgpt", model_res)
+                }
+                SttProvider::OpenAi => {
+                    let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
+                    ("openai", stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, m, lang).await)
+                }
+                SttProvider::ElevenLabs => {
+                    let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
+                    ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang).await)
+                }
+                SttProvider::Gemini => (
+                    "gemini",
+                    stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang).await,
+                ),
+                SttProvider::CustomPlugin(id) => {
+                    let r = self
+                        .host
+                        .plugin_stt(
+                            id,
+                            json!({
+                                "audio_b64": clean_b64,
+                                "format": "wav",
+                                "rate": 16000,
+                                "model": p.stt_model,
+                                "language": lang.unwrap_or("")
+                            }),
+                        )
+                        .await
+                        .and_then(|v| {
+                            let text = v.as_str().or_else(|| v["text"].as_str()).unwrap_or("").trim();
+                            if text.is_empty() {
+                                Err("Речь не распознана".into())
+                            } else {
+                                Ok(text.to_string())
+                            }
+                        });
+                    (id.as_str(), r)
+                }
+            };
+
+            match res {
+                Ok(text) => {
+                    log::info!("STT ({name}): распознано за {:.2} с", started.elapsed().as_secs_f64());
+                    return Ok(text);
                 }
                 Err(err) => {
-                    log::warn!("STT через Gemini не удался ({err}), пробую запасной провайдер");
+                    log::warn!("STT ({name}): ошибка: {err}");
+                    if primary_err.is_none() {
+                        primary_err = Some(err);
+                    }
                 }
             }
         }
 
-        if !s.openai_key.trim().is_empty() && self.host.provider("openai").is_ok() {
-            return stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, "", lang).await;
-        }
-        if !s.elevenlabs_key.trim().is_empty() && self.host.provider("elevenlabs").is_ok() {
-            return stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, "", lang).await;
-        }
-        if fmt == "wav" && !matches!(classic_stt, "" | "openai" | "elevenlabs") {
-            let v = self
-                .host
-                .plugin_stt(
-                    classic_stt,
-                    json!({
-                        "audio_b64": clean_b64,
-                        "format": "wav",
-                        "rate": 16000,
-                        "model": p.stt_model,
-                        "language": lang.unwrap_or("")
-                    }),
-                )
-                .await?;
-            let text = v.as_str().or_else(|| v["text"].as_str()).unwrap_or("").trim();
-            if !text.is_empty() {
-                return Ok(text.to_string());
-            }
-            return Err("Речь не распознана".into());
-        }
-
-        Err("Для расшифровки голосовых подключите Gemini, OpenAI или ElevenLabs в «Подключениях».".into())
+        Err(primary_err.unwrap_or_else(|| {
+            "Для расшифровки голосовых подключите ChatGPT по подписке, OpenAI, ElevenLabs или Gemini в «Подключениях».".into()
+        }))
     }
 }
 
@@ -284,7 +399,11 @@ async fn stt_gemini(
     mime: &str,
     language: Option<&str>,
 ) -> Result<String, String> {
-    let model = crate::llm::GEMINI_TEXT_MODEL;
+    let models = [
+        "gemini-2.5-flash".to_string(),
+        crate::llm::GEMINI_TEXT_MODEL.to_string(),
+        "gemini-2.5-flash-lite".to_string(),
+    ];
     let prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."
@@ -301,23 +420,28 @@ async fn stt_gemini(
         }]
     });
     let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-    let cands = pool.candidates(all_keys, &s.gemini_key, &[model.to_string()], crate::gemini_pool::now_unix());
+    let cands = pool.candidates(all_keys, &s.gemini_key, &models, crate::gemini_pool::now_unix());
     if cands.is_empty() {
-        let f = pool.all_exhausted_failure(all_keys, &[model.to_string()], crate::gemini_pool::now_unix(), &tz);
+        let f = pool.all_exhausted_failure(all_keys, &models, crate::gemini_pool::now_unix(), &tz);
         return Err(f.detail);
     }
     let provider = host.provider("gemini")?;
+    let mut overloaded_models = std::collections::HashSet::new();
+    let mut last_err: Option<String> = None;
     for (i, cand) in cands.iter().enumerate() {
+        if overloaded_models.contains(&cand.model) {
+            continue;
+        }
         match provider
             .request(
                 "gemini",
-                json!({"op": "text", "key": &cand.key, "model": model, "body": body}),
-                Duration::from_secs(45),
+                json!({"op": "text", "key": &cand.key, "model": &cand.model, "body": body}),
+                Duration::from_secs(25),
             )
             .await
         {
             Ok(val) => {
-                pool.record_success(&cand.key, model);
+                pool.record_success(&cand.key, &cand.model);
                 let mut answer = String::new();
                 if let Some(parts) = val["candidates"][0]["content"]["parts"].as_array() {
                     for part in parts {
@@ -334,6 +458,15 @@ async fn stt_gemini(
                 };
             }
             Err(err) => {
+                last_err = Some(err.clone());
+                let overloaded = err.contains("503")
+                    || err.contains("UNAVAILABLE")
+                    || err.contains("overloaded")
+                    || err.contains("не ответил вовремя");
+                if overloaded {
+                    overloaded_models.insert(cand.model.clone());
+                    continue;
+                }
                 let failure = crate::voice_error::classify(
                     "gemini",
                     crate::voice_error::Stage::Connect,
@@ -341,20 +474,23 @@ async fn stt_gemini(
                     None,
                     false,
                 );
-                if let Some(_) = pool.record_failure(
-                    &cand.key,
-                    cand.key_index,
-                    model,
-                    &failure,
-                    crate::gemini_pool::now_unix(),
-                    &tz,
-                ) {
+                if pool
+                    .record_failure(
+                        &cand.key,
+                        cand.key_index,
+                        &cand.model,
+                        &failure,
+                        crate::gemini_pool::now_unix(),
+                        &tz,
+                    )
+                    .is_some()
+                {
                     if i + 1 < cands.len() {
                         continue;
                     }
                     let final_f = pool.all_exhausted_failure(
                         all_keys,
-                        &[model.to_string()],
+                        &models,
                         crate::gemini_pool::now_unix(),
                         &tz,
                     );
@@ -364,5 +500,5 @@ async fn stt_gemini(
             }
         }
     }
-    Err("Все ключи Gemini в лимите".into())
+    Err(last_err.unwrap_or_else(|| "Все ключи Gemini в лимите".into()))
 }

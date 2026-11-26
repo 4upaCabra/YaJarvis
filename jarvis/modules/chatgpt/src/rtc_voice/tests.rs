@@ -435,3 +435,91 @@ async fn rtp_playout_recovers_from_150ms_stall_without_dropping_packets() {
         remote.close().await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let services: Callback = Arc::new(|method, _params| {
+            Box::pin(async move {
+                match method.as_str() {
+                    "network" => Ok(json!({})),
+                    "auth.get" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    _ => Err("unexpected service".into()),
+                }
+            })
+        });
+        let mut provider = ChatGpt::new(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.call_url = format!("http://{}/call", listener.local_addr().unwrap());
+
+        let (channels, mut channel_rx) = tokio::sync::mpsc::channel(1);
+        let (audio, mut audio_rx) = tokio::sync::mpsc::channel(32);
+        let gathered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(PeerHandler { gathered: gathered.clone(), channel: channels, audio });
+        let mut media = MediaEngine::default();
+        media.register_codec(RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec { mime_type: "audio/opus".into(), clock_rate: 48000, channels: 2, sdp_fmtp_line: "minptime=10;useinbandfec=1".into(), rtcp_feedback: vec![] },
+            payload_type: 111,
+            ..Default::default()
+        }, RtpCodecKind::Audio).unwrap();
+        let remote: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(handler)
+                .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
+                .with_udp_addrs(vec!["0.0.0.0:0".into()])
+                .with_tcp_addrs(Vec::<String>::new())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _guard = Guard(Some(remote.clone()));
+        let pc = remote.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+                if let Some(at) = request.windows(4).position(|v| v == b"\r\n\r\n") { break at + 4; }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();
+            while request.len() < header_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();
+            let answer = pc.create_answer(None).await.unwrap();
+            pc.set_local_description(answer).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), gathered.notified()).await;
+            let answer = pc.local_description().await.unwrap().sdp;
+            socket.write_all(format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer).as_bytes()).await.unwrap();
+        });
+
+        let ogg = crate::ogg::tests::make_test_ogg(15);
+        let peer_responder = tokio::spawn(async move {
+            let channel = channel_rx.recv().await.unwrap();
+            for _ in 0..20 {
+                assert!(audio_rx.recv().await.is_some());
+            }
+            channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"включи свет в спальне"}}).to_string()).await.unwrap();
+            channel.send_text(&json!({"type":"session.output_transcript.delta","delta":"ок"}).to_string()).await.unwrap();
+            channel
+        });
+
+        let res = provider
+            .request("voice.transcribe", json!({"audio": B64.encode(ogg), "format": "ogg", "language": "ru", "voice": "cove"}))
+            .await
+            .unwrap();
+        assert_eq!(res["text"], "включи свет в спальне");
+        server.await.unwrap();
+        let _ch = peer_responder.await.unwrap();
+        provider.shutdown().await;
+        remote.close().await.unwrap();
+    }).await.unwrap();
+}
