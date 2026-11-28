@@ -299,8 +299,10 @@ pub fn install(
                 })?,
             )?;
         }
+        let (fetch_host, fetch_runtime, fetch_cpu, fetch_wall) =
+            (host.clone(), runtime.clone(), cpu.clone(), wall.clone());
         api.set("fetch",lua.create_function(move |lua,(url,options):(String,Option<Table>)|{
-            let started=Instant::now();let until=*wall.lock().unwrap();
+            let started=Instant::now();let until=*fetch_wall.lock().unwrap();
             let mut url=reqwest::Url::parse(&url).map_err(|_|fail("неверный URL"))?;
             if !permitted(&url,&allowed){return Err(fail("домен не разрешён в network_allow"));}
             let options=options.map(|t|lua.from_value::<Value>(mlua::Value::Table(t))).transpose()?.unwrap_or(json!({}));
@@ -334,8 +336,8 @@ pub fn install(
             let resp_enc=options.get("response_encoding").and_then(Value::as_str).unwrap_or("utf8");
             if !matches!(resp_enc,"utf8"|"base64"){return Err(fail("неверный response_encoding"));}
             let headers: BTreeMap<String,String>=options.get("headers").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
-            let client = resolve_http_client(&host, &runtime, &plugin_id, is_service, &cached_client)?;
-            let result=runtime.block_on(async {
+            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &cached_client)?;
+            let result=fetch_runtime.block_on(async {
                 let operation=async {
                     for redirect in 0..=5 {
                         if !permitted(&url,&allowed){return Err(fail("переход на запрещённый домен"));}
@@ -374,7 +376,7 @@ pub fn install(
                     _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(fail("HTTP прерван или превышено время")),
                 }
             });
-            *cpu.lock().unwrap()+=started.elapsed();
+            *fetch_cpu.lock().unwrap()+=started.elapsed();
             lua.to_value(&result?)
         })?)?;
     }
@@ -421,6 +423,102 @@ pub fn install(
             })?,
         )?;
         api.set("timers", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "ask") {
+        let host = host.clone();
+        let runtime = runtime.clone();
+        let stop = stopped.clone();
+        let plugin_id = m.id.clone();
+        let cpu = cpu.clone();
+        let wall = wall.clone();
+        api.set(
+            "ask",
+            lua.create_function(move |lua, (text, options): (String, Option<Table>)| {
+                let text = text.trim().to_string();
+                if text.is_empty() || text.len() > 16_000 {
+                    return lua.to_value(&json!({"ok": false, "error": "Текст: от 1 до 16000 байт"}));
+                }
+                let opts = options
+                    .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+                    .transpose()?
+                    .unwrap_or(json!({}));
+                let speak = opts["speak"].as_bool().unwrap_or(false);
+                let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let pid = plugin_id.clone();
+                let started = Instant::now();
+                let res = runtime.block_on(async {
+                    let op = tokio::time::timeout(
+                        Duration::from_secs(95),
+                        (host_arc.hooks.ask)(pid, text, speak),
+                    );
+                    let wait_stop = async {
+                        while !stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    };
+                    tokio::select! {
+                        out = op => out.unwrap_or_else(|_| Err("Ассистент не ответил вовремя".into())),
+                        _ = wait_stop => Err("плагин остановлен".into()),
+                    }
+                });
+                let elapsed = started.elapsed();
+                *cpu.lock().unwrap() += elapsed;
+                *wall.lock().unwrap() += elapsed;
+                match res {
+                    Ok(answer) => lua.to_value(&json!({"ok": true, "answer": answer})),
+                    Err(error) => lua.to_value(&json!({"ok": false, "error": error})),
+                }
+            })?,
+        )?;
+    }
+    if m.permissions.iter().any(|p| p == "transcribe" || p == "ask") {
+        let host = host.clone();
+        let runtime = runtime.clone();
+        let stop = stopped.clone();
+        let cpu = cpu.clone();
+        let wall = wall.clone();
+        api.set(
+            "transcribe",
+            lua.create_function(move |lua, (audio_b64, options): (String, Option<Table>)| {
+                if audio_b64.trim().is_empty() {
+                    return lua.to_value(&json!({"ok": false, "error": "Пустые данные аудио"}));
+                }
+                let opts = options
+                    .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+                    .transpose()?
+                    .unwrap_or(json!({}));
+                let format = opts["format"].as_str().unwrap_or("ogg").to_string();
+                let language = opts["language"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let started = Instant::now();
+                let res = runtime.block_on(async {
+                    let op = tokio::time::timeout(
+                        Duration::from_secs(90),
+                        (host_arc.hooks.transcribe)(audio_b64, format, language),
+                    );
+                    let wait_stop = async {
+                        while !stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    };
+                    tokio::select! {
+                        out = op => out.unwrap_or_else(|_| Err("Распознавание речи не ответило вовремя".into())),
+                        _ = wait_stop => Err("плагин остановлен".into()),
+                    }
+                });
+                let elapsed = started.elapsed();
+                *cpu.lock().unwrap() += elapsed;
+                *wall.lock().unwrap() += elapsed;
+                match res {
+                    Ok(text) => lua.to_value(&json!({"ok": true, "text": text})),
+                    Err(error) => lua.to_value(&json!({"ok": false, "error": error})),
+                }
+            })?,
+        )?;
     }
     Ok(timers)
 }

@@ -176,7 +176,7 @@ sys.exit(subprocess.call(command + args))
         Write-LfFile (Join-Path $out $name) ($content.Replace('__REPO__', $repo))
     }
     Invoke-BuildTool tar.exe -czf (Join-Path $out 'THIRD_PARTY_NOTICES.tar.gz') LICENSE LICENSES THIRD_PARTY.md CREDITS.md
-    foreach ($id in 'weather', 'currency', 'dice') {
+    foreach ($id in 'weather', 'currency', 'dice', 'telegram') {
         $pluginDir = Join-Path $PSScriptRoot "plugins/$id"
         $files = (Join-Path $pluginDir 'plugin.json'), (Join-Path $pluginDir 'main.lua')
         Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $out "plugin-$id.zip") -Force

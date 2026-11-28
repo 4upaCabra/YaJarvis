@@ -246,9 +246,13 @@ impl Tools {
     }
     /// Каталог из контекста определяет доступность инструментов уже в первой реплике.
     pub async fn prepare(&self)->(String,Vec<Value>) {
-        let context=self.context().await;
-        let definitions=self.definitions().await;
-        (context,definitions)
+        self.prepare_except(None).await
+    }
+
+    pub async fn prepare_except(&self, skip_plugin: Option<&str>) -> (String, Vec<Value>) {
+        let context = self.context().await;
+        let definitions = self.definitions_except(skip_plugin).await;
+        (context, definitions)
     }
 
     /// Запрос к плагину, который даёт возможность cap.
@@ -427,6 +431,10 @@ impl Tools {
     }
 
     pub async fn definitions(&self) -> Vec<Value> {
+        self.definitions_except(None).await
+    }
+
+    pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![];
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
@@ -479,7 +487,7 @@ impl Tools {
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
-        defs.extend(self.host.tools());
+        defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }

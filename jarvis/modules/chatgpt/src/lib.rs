@@ -5,6 +5,7 @@ use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
 pub type Callback=Arc<dyn Fn(String,Value)->Pin<Box<dyn Future<Output=Result<Value,String>>+Send>>+Send+Sync>;
 const ISSUER:&str="https://auth.openai.com";
 const CLIENT:&str="app_EMoamEEZ73f0CkXaXp7hrann";
+mod ogg;
 mod opus;
 mod mic;
 mod rtc_runtime;
@@ -76,6 +77,7 @@ impl ChatGpt {
             "accounts.select"|"accounts.remove"=>{let _lock=self.voice_lock.lock().await;let _admin=self.account_admin.lock().await;self.shutdown().await;(self.services)(method.into(),params).await},
             "auth.logout"=>{let _lock=self.voice_lock.lock().await;let _admin=self.account_admin.lock().await;self.shutdown().await;let before=(self.services)("auth.get".into(),Value::Null).await?;(self.services)("accounts.remove".into(),json!({"id":before["_local_id"]})).await?;Ok(json!({}))},
             "codex.request"=>Box::pin(self.codex(params)).await,
+            "voice.transcribe"=>Box::pin(rtc_voice::RtcVoice::transcribe(self, &params)).await,
             "voice.warm"=>Box::pin(async move {
                 let auth=(self.services)("auth.get".into(),Value::Null).await?;
                 if auth["refresh"].as_str().is_some_and(|value| !value.is_empty()) {

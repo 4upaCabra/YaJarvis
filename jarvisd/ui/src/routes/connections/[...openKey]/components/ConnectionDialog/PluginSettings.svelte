@@ -4,7 +4,7 @@
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
-  import { icon, tip } from "#helpers/core.js";
+  import { icon } from "#helpers/core.js";
   import { PL_KIND, plCatItem, plHasUpdate, plSize } from "#state/plugins.js";
 
   let { plugin, services, training } = $props();
@@ -18,6 +18,7 @@
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
   let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
 
@@ -47,11 +48,16 @@
   function save(event) {
     const values = Object.fromEntries(fields.map(({ key, type }) => {
       const value = draft[key];
-      return [key, type === "number" ? (value === "" || value == null ? null : Number(value)) : value];
+      if (type === "number") return [key, value === "" || value == null ? null : Number(value)];
+      if (type === "password") return [key, typeof value === "string" ? value.trim() : value];
+      return [key, value];
     }));
     return saveConnectionPlugin(installed.id, values, event.currentTarget, () => {
       for (const { key, type } of fields) {
-        if (type === "password" && draft[key] === values[key]) draft[key] = "";
+        if (type === "password") {
+          if ((draft[key] ?? "").trim() === values[key]) draft[key] = "";
+          shown[key] = false;
+        }
       }
     });
   }
@@ -89,10 +95,13 @@
         {@const value = installed.values?.[field.key]}
         {@const id = "pl-setting-" + field.key}
         {#snippet label()}
-          {field.label || field.key}{#if field.hint} {@html tip(field.hint)}{/if}
+          {field.label || field.key}
         {/snippet}
         {#if field.type === "bool"}
-          <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+          <div class="f">
+            <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+          </div>
         {:else}
           <div class="f">
             <label for={id}>{@render label()}</label>
@@ -103,13 +112,20 @@
             {:else if field.type === "textarea"}
               <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
             {:else if field.type === "password"}
-              <input {id} type="password" autocomplete="off" data-k={field.key} data-type={field.type}
-                placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "не задан"} bind:value={draft[field.key]}>
+              <div class="row">
+                <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+                  data-k={field.key} data-type={field.type}
+                  placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
+                <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
+                  {shown[field.key] ? "Скрыть" : "Показать"}
+                </button>
+              </div>
             {:else if field.type === "number"}
               <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
             {:else}
-              <input {id} type="text" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+              <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
             {/if}
+            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
           </div>
         {/if}
       {/each}

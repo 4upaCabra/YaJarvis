@@ -1,0 +1,47 @@
+{
+  "id": "telegram",
+  "name": "Telegram-бот",
+  "version": "1.0.0",
+  "description": "Общение с Джарвисом в Telegram: текстовые команды и голосовые сообщения (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
+  "author": "YaJarvis",
+  "homepage": "https://github.com/newfpv/YaJarvis/tree/main/plugins/telegram",
+  "kind": "lua",
+  "main": "main.lua",
+  "permissions": ["tools", "network", "storage", "timers", "ask", "transcribe"],
+  "network_allow": ["api.telegram.org"],
+  "api": 1,
+  "category": "assistant",
+  "icon": "voice",
+  "provides": ["tools"],
+  "min_core": "0.10.25",
+  "settings": [
+    {
+      "key": "bot_token",
+      "label": "Bot Token от @BotFather",
+      "type": "password",
+      "required": true,
+      "hint": "Создайте бота у @BotFather командой /newbot и вставьте токен сюда. Если Telegram не открывается напрямую — включите «Плагины» в Сервисы → VPN"
+    },
+    {
+      "key": "allowed_users",
+      "label": "Разрешённые Telegram ID",
+      "type": "text",
+      "default": "",
+      "hint": "Числовые ID пользователей через запятую (узнать ID: напишите /start своему боту)"
+    },
+    {
+      "key": "speak_on_speaker",
+      "label": "Озвучивать ответы вслух на колонке",
+      "type": "bool",
+      "default": false,
+      "hint": "Если включено, ответ на сообщение в Telegram также прозвучит из динамика колонки"
+    },
+    {
+      "key": "poll_interval_s",
+      "label": "Пауза между опросами (сек)",
+      "type": "number",
+      "default": 2,
+      "hint": "Интервал опроса Telegram, от 1 до 60 секунд"
+    }
+  ]
+}

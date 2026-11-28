@@ -255,6 +255,8 @@ pub struct Hooks {
     pub say: Box<dyn Fn(String) + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
+    pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
+    pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -266,6 +268,8 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
+            ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
+            transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
         }
     }
 }
@@ -847,9 +851,20 @@ impl Host {
     }
 
     pub fn tools(&self) -> Vec<Value> {
+        self.tools_except(None)
+    }
+
+    pub fn tools_except(&self, skip_id: Option<&str>) -> Vec<Value> {
+        let running: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .collect()
+        };
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
-        for rt in self.running() {
+        for rt in running {
             for t in rt.tools() {
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
@@ -871,7 +886,18 @@ impl Host {
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.
     pub async fn command(&self, text: &str) -> Option<String> {
-        for rt in self.running() {
+        self.command_except(text, None).await
+    }
+
+    pub async fn command_except(&self, text: &str, skip_id: Option<&str>) -> Option<String> {
+        let running: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .collect()
+        };
+        for rt in running {
             if let Some(a) = rt.command(text).await {
                 return Some(a);
             }
@@ -952,7 +978,15 @@ impl Host {
             let st = g.state_mut(id);
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
-                if s.kind == "password" && v.as_str().is_some_and(str::is_empty) {
+                if s.kind == "password" {
+                    if let Some(text) = v.as_str() {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        st.settings.insert(s.key.clone(), Value::String(trimmed.to_string()));
+                        continue;
+                    }
                     continue;
                 }
                 if s.kind == "select" && !s.options.is_empty() && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str()) {
@@ -1088,7 +1122,12 @@ impl Host {
                 let p = &g.plugins[&id];
                 for s in p.manifest.settings.iter().filter(|s| s.kind == "password") {
                     if let Some(v) = vals.get(&s.key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
-                        let tail = if v.len() <= 8 { String::new() } else { v[v.len() - 4..].to_string() };
+                        let chars: Vec<char> = v.chars().collect();
+                        let tail: String = if chars.len() <= 8 {
+                            String::new()
+                        } else {
+                            chars[chars.len() - 4..].iter().collect()
+                        };
                         vals.insert(s.key.clone(), format!("•••{tail}").into());
                     }
                 }
