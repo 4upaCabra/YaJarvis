@@ -153,6 +153,10 @@ fn main() {
         return;
     }
     log::info!("jarvis {} (ядро на Rust)", version());
+    if let Err(e) = web::backup::recover(&f.data) {
+        log::error!("Ошибка восстановления резервной копии: {e}");
+        std::process::exit(1);
+    }
     let store = match settings::Store::open(f.data.join("settings.json")) {
         Ok(s) => s,
         Err(e) => {
@@ -316,7 +320,7 @@ async fn run(f: Flags, store: settings::Store) {
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
     let player = {
         let st = store.clone();
-        audio::Player::new(Box::new(move || st.voice_volume()), Box::new(|| speakervol::voice_trim(speakervol::speaker_level())))
+        audio::Player::new(&f.data, Box::new(move || st.voice_volume()), Box::new(|| speakervol::voice_trim(speakervol::speaker_level())))
     };
     let leds = {
         let st = store.clone();
