@@ -33,14 +33,17 @@ fn rewrite(value: &mut Value, lib: &str, socket: &str, channel: Option<&str>) ->
     }
 }
 
+fn valid_channel(channel: &str) -> bool {
+    regex_lite::Regex::new(r"^([0-9]{1,2}:[0-9]|alsa:[0-9]{1,2})$").unwrap().is_match(channel)
+}
+
 pub fn patch(input: &str, output: &str, lib: &str, socket: &str) -> Result<(), String> {
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| "launch.json не JSON")?;
     if !value.is_object() { return Err("launch.json должен быть объектом".into()); }
     let channel = std::fs::read_to_string(Path::new(lib).parent().unwrap_or(Path::new(".")).join("mic-channel")).unwrap_or_default();
     let channel = channel.trim();
-    let valid = regex_lite::Regex::new(r"^[0-9]{1,2}:[0-9]$").unwrap().is_match(channel);
-    if rewrite(&mut value, lib, socket, valid.then_some(channel)) == 0 {
+    if rewrite(&mut value, lib, socket, valid_channel(channel).then_some(channel)) == 0 {
         return Err("в launch.json нет процесса maind --platformd; микрофон на этой прошивке не подключить".into());
     }
     crate::settings::write_atomic(Path::new(output), &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?, 0o644).map_err(|e| e.to_string())
@@ -62,5 +65,12 @@ mod tests {
         assert_eq!(doc["nodes"][0]["tasks"][0]["envs"], json!(["A=1"]));
         assert_eq!(doc["nodes"][0]["tasks"][1]["envs"], json!(["MALLOC_ARENA_MAX=2","LD_PRELOAD=/new/vqe_tap.so:/x/other.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_MIC_CHANNEL=6:0"]));
         assert_eq!(rewrite(&mut json!({}), "x", "y", None), 0);
+        assert!(valid_channel("alsa:6"));
+        assert!(valid_channel("6:0"));
+        assert!(!valid_channel("alsa:"));
+        assert!(!valid_channel("alsa:100"));
+        let mut street = json!({"tasks":[{"path":"/system/vendor/quasar/maind","arg":["--platformd"],"envs":[]}]});
+        assert_eq!(rewrite(&mut street, "/new/vqe_tap.so", "/tmp/mic.sock", Some("alsa:6")), 1);
+        assert_eq!(street["tasks"][0]["envs"], json!(["LD_PRELOAD=/new/vqe_tap.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_MIC_CHANNEL=alsa:6"]));
     }
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jarvis-home-common = { path = "../home-common" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

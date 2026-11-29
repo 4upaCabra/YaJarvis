@@ -758,16 +758,25 @@ impl Remote {
             &client,
             "next",
             WEB_AGENT,
+            &json!({"context":{"client":web()},"videoId":id,"playlistId":format!("RD{id}")}),
+            headers.clone(),
+        )
+        .await?;
+        self.note_visitor(&data);
+        let tracks = parse_related_response(&data, id);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+        let fallback = post(
+            &client,
+            "next",
+            WEB_AGENT,
             &json!({"context":{"client":web()},"videoId":id}),
             headers,
         )
         .await?;
-        self.note_visitor(&data);
-        let items = &data["contents"]["twoColumnWatchNextResults"]["secondaryResults"]["secondaryResults"]
-            ["results"];
-        let mut result = vec![];
-        organic(items, &mut result, &mut HashSet::from([id.to_owned()]), 0);
-        Ok(result)
+        self.note_visitor(&fallback);
+        Ok(parse_related_response(&fallback, id))
     }
     async fn visitor(&self) -> String {
         let current = || {
@@ -1114,6 +1123,57 @@ pub(crate) fn continuation_token(root: &Value) -> Option<String> {
     }
     walk(root, 0)
 }
+fn is_music_only_track(track: &Track) -> bool {
+    let author = track.author.to_lowercase();
+    if author.ends_with(" - topic") || author.ends_with(" - тема") {
+        return true;
+    }
+    let title = track.title.to_lowercase();
+    [
+        "official music video",
+        "official audio",
+        "lyric video",
+        "official lyric",
+    ]
+    .iter()
+    .any(|tag| title.contains(tag))
+}
+
+pub(crate) fn parse_related_response(data: &Value, seed_id: &str) -> Vec<Track> {
+    let playlist_contents =
+        &data["contents"]["twoColumnWatchNextResults"]["playlist"]["playlist"]["contents"];
+    let mut mix = Vec::new();
+    organic(
+        playlist_contents,
+        &mut mix,
+        &mut HashSet::from([seed_id.to_owned()]),
+        0,
+    );
+    if !mix.is_empty() {
+        return mix;
+    }
+
+    let items = &data["contents"]["twoColumnWatchNextResults"]["secondaryResults"]
+        ["secondaryResults"]["results"];
+    let mut videos = Vec::new();
+    organic(
+        items,
+        &mut videos,
+        &mut HashSet::from([seed_id.to_owned()]),
+        0,
+    );
+    let non_music: Vec<Track> = videos
+        .iter()
+        .filter(|t| !is_music_only_track(t))
+        .cloned()
+        .collect();
+    if non_music.len() >= 3 {
+        non_music
+    } else {
+        videos
+    }
+}
+
 fn organic(value: &Value, out: &mut Vec<Track>, seen: &mut HashSet<String>, depth: u8) {
     organic_limit(value, out, seen, depth, 30);
 }
@@ -2383,5 +2443,64 @@ mod tests {
         assert_eq!(track.title, "ЗОМБИ (feat. DK, Серёга Пират)");
         assert_eq!(track.author, "Джарахов");
         assert!((stream.duration - 317.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parse_related_response_prefers_music_mix_and_keeps_videos_for_non_music() {
+        let music_resp = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "contents": [
+                                {"playlistPanelVideoRenderer": {"videoId": "seed0000001", "title": {"simpleText": "Current Song"}, "longBylineText": {"runs": [{"text": "Artist A"}]}}},
+                                {"playlistPanelVideoRenderer": {"videoId": "mix00000002", "title": {"simpleText": "Next Track 1"}, "longBylineText": {"runs": [{"text": "Artist A"}]}}},
+                                {"playlistPanelVideoRenderer": {"videoId": "mix00000003", "title": {"simpleText": "Next Track 2"}, "longBylineText": {"runs": [{"text": "Artist B"}]}}}
+                            ]
+                        }
+                    },
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {"compactVideoRenderer": {"videoId": "vid00000004", "title": {"simpleText": "Non-music interview"}, "shortBylineText": {"simpleText": "Talk Channel"}}}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let music_related = parse_related_response(&music_resp, "seed0000001");
+        assert_eq!(
+            music_related
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mix00000002", "mix00000003"]
+        );
+
+        let video_resp = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {"compactVideoRenderer": {"videoId": "vid00000010", "title": {"simpleText": "Vlog episode 1"}, "shortBylineText": {"simpleText": "Blogger"}}},
+                                {"compactVideoRenderer": {"videoId": "mus00000011", "title": {"simpleText": "Random Song"}, "shortBylineText": {"simpleText": "Artist - Topic"}}},
+                                {"compactVideoRenderer": {"videoId": "vid00000012", "title": {"simpleText": "Tech Review"}, "shortBylineText": {"simpleText": "Reviewer"}}},
+                                {"compactVideoRenderer": {"videoId": "vid00000013", "title": {"simpleText": "Podcast #5"}, "shortBylineText": {"simpleText": "Host"}}}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let video_related = parse_related_response(&video_resp, "seedvid0001");
+        assert_eq!(
+            video_related
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["vid00000010", "vid00000012", "vid00000013"]
+        );
     }
 }

@@ -46,6 +46,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
+        "smart_volume",
         "memory",
         "follow_up_s",
         "city",
@@ -63,6 +64,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "train_limit_mb",
         "night",
         "radio",
+        "standalone_no_alice",
+        "native_timers",
+        "offline_home_commands",
+        "standalone_clock",
+        "bio_enabled",
+        "counteractivation_enabled",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {
@@ -165,6 +172,11 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         8.0
     } else {
         p.idle_s.clamp(2.0, 60.0)
+    };
+    p.stt_silence_s = if p.stt_silence_s <= 0.0 {
+        0.7
+    } else {
+        p.stt_silence_s.clamp(0.4, 5.0)
     };
     if p.volume != 0 {
         p.volume = p.volume.clamp(10, 100);

@@ -336,6 +336,7 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => s.dialog.heard_input(Instant::now()),
+        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => s.dialog.on_user_final(text),
         "user" => s.dialog.on_user(text),
         "bot" => s.dialog.on_bot(text),
         "heard" => {

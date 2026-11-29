@@ -18,6 +18,18 @@ pub struct Track {
     albums: Vec<Album>,
 }
 
+impl Track {
+    pub fn from_meta(title: String, artist: String, cover_uri: String, duration_ms: u64) -> Self {
+        Self {
+            title,
+            duration_ms,
+            cover_uri,
+            artists: if artist.is_empty() { vec![] } else { vec![Name { name: artist }] },
+            albums: vec![],
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Name {
     name: String,
@@ -237,6 +249,34 @@ impl AliceMusic {
     pub fn set_track(&mut self, id: &str, track: Track) {
         if self.id == id {
             self.track = track;
+        }
+    }
+
+    pub fn has_track(&self, id: &str) -> bool {
+        self.id == id && !self.track.title.is_empty()
+    }
+
+    pub fn apply_iohub_meta(&mut self, id: &str, meta: Track) {
+        if !track_id(id) || meta.title.is_empty() {
+            return;
+        }
+        if self.id.is_empty() {
+            self.id = id.to_string();
+        }
+        if self.id != id {
+            return;
+        }
+        if self.track.title.is_empty() {
+            self.track.title = meta.title;
+        }
+        if self.track.artists.is_empty() && !meta.artists.is_empty() {
+            self.track.artists = meta.artists;
+        }
+        if self.track.cover_uri.is_empty() && !meta.cover_uri.is_empty() {
+            self.track.cover_uri = meta.cover_uri;
+        }
+        if self.track.duration_ms == 0 && meta.duration_ms > 0 {
+            self.track.duration_ms = meta.duration_ms;
         }
     }
 }

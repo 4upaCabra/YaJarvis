@@ -115,8 +115,8 @@
 | `api` | `integer` | **Да** | Версия API плагинов. Сейчас актуальна **`1`**. |
 | `category` | `string` | **Да** | Одна из 9 допустимых категорий (см. таблицу ниже). |
 | `icon` | `string` | Опционально | Имя встроенной иконки панели. Доступные имена: `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`. Любое другое имя молча заменится на `puzzle`. |
-| `provides` | `string[]` | Опционально | Возможности плагина: `"tools"`, `"commands"`, `"llm"`, `"stt"`, `"tts"`. (Значения `"vpn"` и ID официальных систем умного дома разрешены только официальным плагинам.) |
-| `permissions` | `string[]` | Для Lua | Запрашиваемые права: `"tools"`, `"commands"`, `"say"`, `"network"`, `"storage"`, `"timers"`. |
+| `provides` | `string[]` | Опционально | Возможности плагина: `"tools"`, `"commands"`, `"events"`, `"llm"`, `"stt"`, `"tts"`. (Значения `"vpn"` и ID официальных систем умного дома разрешены только официальным плагинам.) |
+| `permissions` | `string[]` | Для Lua | Запрашиваемые права: `"tools"`, `"commands"`, `"events"`, `"say"`, `"ask"`, `"transcribe"`, `"network"`, `"storage"`, `"timers"`. |
 | `network_allow` | `string[]` | Если есть `network` | Белый список доменов/origin для `jarvis.fetch`: точный хост (`api.example.com`), origin (`https://api.example.com:8443`) или поддомены (`*.example.com`). |
 | `settings` | `Setting[]` | Опционально | Описание формы настроек, которую панель отрисует автоматически. |
 | `min_core` | `string` | Опционально | Минимальная версия ядра YaJarvis, например `"0.10.5"`. На более старом ядре установка вернёт просьбу обновиться. |
@@ -203,6 +203,10 @@ return {
 
   command = function(text)
     -- Нужны permission "commands". Возврат строки или { handled = true, answer = "..." }
+  end,
+
+  on_event = function(ev)
+    -- Нужны permission "events". События диалога: ev.type, ev.ts, ev.profile, ev.engine...
   end,
 
   tools = {
@@ -332,6 +336,20 @@ return {
   - Вход `request`: `{ text = "что сказать", voice = "выбранный ID", model = "...", language = "ru" }`.
   - Выход: `{ audio = "<PCM16 mono LE в base64>", rate = 24000 }`. Поддерживаемые частоты: **`16000`**, **`24000`**, **`48000`** Гц (моно, signed 16-bit little-endian PCM).
   - Опциональная функция `voices()` возвращает массив `{ { id = "v1", name = "Алёна", note = "спокойный" }, ... }` — тогда панель покажет выпадающий список голосов в профиле ассистента.
+
+### 5.6a. События жизненного цикла диалога (`permissions: ["events"]`)
+
+Плагины могут подписываться на этапы голосового диалога в реальном времени (неблокирующая рассылка без торможения звука):
+
+- **В Lua:** добавьте `"events"` в `permissions` и экспортируйте `on_event(ev)` (лимит вызова: 500 мс CPU, 3 с wall-clock).
+- **В Rust-плагинах (`kind: "rust"` / `module`):** добавьте `"events"` в `provides` или `permissions` и обрабатывайте метод RPC `"event"` (таймаут 2 с).
+
+Полезная нагрузка `ev`: `{ type, ts, profile, engine, ... }`, где `ts` — Unix timestamp в мс:
+- `"dialog.listening"` — колонка перешла в прослушивание (`source`: `"слово"` | `"кнопка в настройках"` | `"ready"` | `"after_reply"` | `"interrupt"` | `"resume"`, опционально `prob`).
+- `"dialog.thinking"` — запрос передан модели / на обработку (`text` — если текст пользователя уже расшифрован).
+- `"dialog.speaking_start"` — началось воспроизведение ответа.
+- `"dialog.speaking_end"` — воспроизведение ответа завершилось (`interrupted`: `true`/`false`).
+- `"dialog.ended"` — разговор полностью завершён (`reason`: `"stop"` | `"idle"` | `"alice"` | `"false_wake"` | `"command"` | `"error"`).
 
 ### 5.7. Готовые шаблоны кода
 

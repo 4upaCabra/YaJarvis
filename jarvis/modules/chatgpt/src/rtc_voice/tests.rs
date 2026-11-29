@@ -101,7 +101,7 @@ async fn call(network:Value, fallback: bool){
         let mut confirmed = false;
         let mut heard=false;while let Some(event)=event_rx.recv().await{
             if event["kind"]=="model" { assert_eq!(event["value"], actual); confirmed = true; }
-            if event["kind"]=="user" && event["value"]=="hello"{heard=true;break;}
+            if event["kind"]=="user" && event["value"]=="hello"{assert_eq!(event["final"], true);heard=true;break;}
         }assert!(heard && confirmed);
         provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();let packet=audio_rx.recv().await.unwrap();assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet),false,5760).unwrap().len(),960);
         let text="Проверка голоса. ".repeat(40);provider.request("voice.say",json!({"id":"local-call","text":text})).await.unwrap();

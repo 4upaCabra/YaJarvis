@@ -176,6 +176,99 @@
   },
   "type": "function"
  },
+ "bluetooth": {
+  "description": "Управление Bluetooth колонки: включить сопряжение (чтобы подключить телефон), выключить Bluetooth или узнать статус.",
+  "name": "bluetooth",
+  "parameters": {
+   "properties": {
+    "action": {
+     "enum": [
+      "pair",
+      "off",
+      "status"
+     ],
+     "type": "string"
+    },
+    "name": {
+     "description": "имя колонки в Bluetooth (необязательно)",
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "type": "object"
+  },
+  "type": "function"
+ },
+ "schedule": {
+  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). Передай action и нужные поля.",
+  "name": "schedule",
+  "parameters": {
+   "properties": {
+    "action": {
+     "enum": [
+      "set_timer",
+      "set_alarm",
+      "set_reminder",
+      "list",
+      "cancel",
+      "dismiss"
+     ],
+     "type": "string"
+    },
+    "hours": {
+     "description": "часы таймера (для set_timer)",
+     "type": "integer"
+    },
+    "id": {
+     "description": "id элемента для cancel",
+     "type": "string"
+    },
+    "in_minutes": {
+     "description": "через сколько минут напомнить (для set_reminder)",
+     "type": "integer"
+    },
+    "kind": {
+     "enum": [
+      "timer",
+      "alarm",
+      "reminder"
+     ],
+     "description": "тип элементов для массовой отмены (cancel)",
+     "type": "string"
+    },
+    "label": {
+     "description": "название или текст напоминания",
+     "type": "string"
+    },
+    "minutes": {
+     "description": "минуты таймера (для set_timer)",
+     "type": "integer"
+    },
+    "repeat_days": {
+     "description": "дни недели 0..6 (0 — воскресенье) для повторяющегося будильника",
+     "items": {
+      "type": "integer"
+     },
+     "type": "array"
+    },
+    "seconds": {
+     "description": "секунды таймера (для set_timer)",
+     "type": "integer"
+    },
+    "time": {
+     "description": "время ЧЧ:ММ для set_alarm или set_reminder",
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "type": "object"
+  },
+  "type": "function"
+ },
  "smart_life": {
   "description": "Устройства Smart Life (Tuya): узнать состояние или изменить функции — включить/выключить (switch_led, switch_1…), яркость, цвет, режим, температуру.",
   "name": "smart_life",

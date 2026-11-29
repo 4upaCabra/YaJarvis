@@ -59,6 +59,7 @@ pub struct Process {
     chat: bool,
     stt: bool,
     tts: bool,
+    events: bool,
 }
 
 impl Process {
@@ -114,7 +115,7 @@ impl Process {
             .take(64)
             .cloned()
             .collect();
-        let (tx, mut calls) = mpsc::channel::<Call>(8);
+        let (tx, mut calls) = mpsc::channel::<Call>(16);
         let (stop, mut stopped) = watch::channel(false);
         let (alive, running) = watch::channel(true);
         tokio::spawn(async move {
@@ -158,6 +159,7 @@ impl Process {
             chat: manifest.provides("llm"),
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
+            events: manifest.provides("events") || manifest.permissions.iter().any(|p| p == "events"),
         }))
     }
 
@@ -222,6 +224,18 @@ impl Process {
                 Err(err) => err,
             },
         )
+    }
+    /// Отправить событие жизненного цикла диалога без ожидания ответа.
+    pub fn emit_event(&self, payload: Value) {
+        if !self.events || !self.running() {
+            return;
+        }
+        let _ = self.tx.try_send(Call {
+            method: "event".into(),
+            params: payload,
+            timeout: Duration::from_secs(2),
+            reply: None,
+        });
     }
     pub fn configure(&self, values: Map<String, Value>) {
         let _ = self.tx.try_send(Call {

@@ -96,6 +96,7 @@
         if (stored) {
           profile.name = stored.name;
           brain.updateIdle(stored.idle_s);
+          brain.updateSttSilence(stored.stt_silence_s);
         }
         clearDirty();
       }

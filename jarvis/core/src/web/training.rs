@@ -118,7 +118,7 @@ async fn clip(State(app): State<App>, Query(input): Query<Clip>) -> Response {
     };
     Response::builder()
         .header(header::CONTENT_TYPE, "audio/wav")
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "private, max-age=300")
         .body(Body::from(body))
         .unwrap()
 }

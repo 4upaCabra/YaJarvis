@@ -99,8 +99,8 @@
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
 - `icon`: строго одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
-- `provides`: массив из `tools`, `commands`, `llm`, `stt`, `tts`. (НЕ указывай `vpn`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
+- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`. (НЕ указывай `vpn`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
+- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
 - `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
 - `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`.
 
@@ -127,6 +127,12 @@
   - `jarvis.urlencode(text)` - percent-encoding для query-строк.
   - `jarvis.random(min, max)` - криптографически стойкое целое в `[min, max]`.
 - По правам в `permissions`:
+  - `"events"`: подписка на события жизненного цикла диалога через экспорт `on_event(ev)` (лимит 500 мс CPU / 3 с wall). Таблица `ev`: `{ type, ts, profile, engine, ... }`:
+    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"`, опц. `prob`)
+    - `"dialog.thinking"` (опц. `text`)
+    - `"dialog.speaking_start"`
+    - `"dialog.speaking_end"` (`interrupted`: boolean)
+    - `"dialog.ended"` (`reason`: `"stop"|"idle"|"alice"|"false_wake"|"command"|"error"`)
   - `"say"`: `jarvis.say(text)` (до 600 символов).
   - `"ask"`: `jarvis.ask(text, { speak = false })` -> `{ ok = true, answer = "..." }` или `{ ok = false, error = "..." }` (отправить текстовый или распознанный запрос в ассистента/команды/умный дом/плагины колонки и получить ответ; также включает `"transcribe"`).
   - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (расшифровка голосового сообщения через подключённый на колонке провайдер Gemini / OpenAI / ElevenLabs / STT-плагин).
@@ -233,6 +239,7 @@ strip = true
 | `init` | `Init { settings, info }` в `process::serve` | `Ok(Box::new(plugin))` / `Err(msg)` | **5 с** (при провале установка откатывается!) |
 | `configure` | `Plugin::configure(&self, settings)` | обновить внутренний `RwLock`/`Mutex` | **5 с** |
 | `"command"` | `params`: JSON-строка (нормализованная фраза) | `Ok(json!("Ответ"))` или `Ok(Value::Null)` | **2 с** |
+| `"event"` | `{ type, ts, profile, engine, ... }` | `Ok(Value::Null)` (при `provides`/`permissions` `"events"`) | **2 с** |
 | `"tool"` | `params`: `{"name": "...", "arguments": {...}}` | `Ok(json!("Ответ"))` или `Err(msg)` | **15 с** |
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |

@@ -121,6 +121,8 @@ async fn service(
         e.state = match action.as_str() {
             "turn_on" => "on",
             "turn_off" => "off",
+            "open_cover" => "open",
+            "close_cover" => "closed",
             "start" => "cleaning",
             "pause" => "paused",
             "stop" => "idle",
@@ -128,6 +130,15 @@ async fn service(
             _ => &e.state,
         }
         .into();
+        if let Some(pct) = v.get("brightness_pct").and_then(Value::as_u64) {
+            e.attributes["brightness"] = json!((pct * 255 / 100) as u64);
+        }
+        if let Some(rgb) = v.get("rgb_color") {
+            e.attributes["rgb_color"] = rgb.clone();
+        }
+        if let Some(temp) = v.get("temperature") {
+            e.attributes["temperature"] = temp.clone();
+        }
         e.last_updated = jiff::Timestamp::now().to_string();
     }
     if action == "send_message" && s.ack.load(Ordering::Relaxed) {
@@ -475,4 +486,63 @@ async fn caches_states_but_drops_cache_on_config_changes() {
     let mut bad = params(&server, "catalog", false.into(), vec![]);
     bad["config"]["token"] = "invalid".into();
     assert!(ha.request(bad).await.is_err());
+}
+
+#[tokio::test]
+async fn fast_handles_lights_brightness_color_covers_climate_and_ignores_unrelated() {
+    let mut lamp_zal = entity("light.zal_svet", "off");
+    lamp_zal.attributes = json!({"friendly_name": "Свет зал", "brightness": 102});
+    let mut lamp_kitchen = entity("light.kitchen_svet", "off");
+    lamp_kitchen.attributes = json!({"friendly_name": "Свет кухня"});
+    let mut curtain = entity("cover.bedroom_curtain", "closed");
+    curtain.attributes = json!({"friendly_name": "Шторы спальня"});
+    let mut ac = entity("climate.ac", "off");
+    ac.attributes = json!({"friendly_name": "Кондиционер"});
+    let mut sc = entity("scene.night", "scening");
+    sc.attributes = json!({"friendly_name": "Ночь"});
+    let server = server(vec![lamp_zal, lamp_kitchen, curtain, ac, sc]).await;
+    let ha = HomeAssistant::new().unwrap();
+
+    let call_fast = |text: &str, room: &str| {
+        let mut p = params(&server, "fast", json!(text), vec![]);
+        p["room"] = json!(room);
+        ha.request(p)
+    };
+
+    let r = call_fast("Джарвис, включи свет", "Зал").await.unwrap();
+    assert_eq!(r["handled"], true);
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts.last().unwrap().0, "light/turn_on");
+    assert_eq!(posts.last().unwrap().1["entity_id"], "light.zal_svet");
+    drop(posts);
+
+    let r = call_fast("сделай свет на кухне ярче", "Зал").await.unwrap();
+    assert_eq!(r["handled"], true);
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["entity_id"], "light.kitchen_svet");
+
+    let r = call_fast("поставь яркость света в зале 60%", "").await.unwrap();
+    assert_eq!(r["handled"], true);
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["brightness_pct"], 60);
+
+    let r = call_fast("сделай свет в зале синим", "").await.unwrap();
+    assert_eq!(r["handled"], true);
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["rgb_color"], json!([0, 48, 255]));
+
+    let r = call_fast("открой шторы в спальне", "").await.unwrap();
+    assert_eq!(r["handled"], true);
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().0, "cover/open_cover");
+
+    let r = call_fast("поставь кондиционер на 23 градуса", "").await.unwrap();
+    assert_eq!(r["handled"], true);
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts.last().unwrap().0, "climate/set_temperature");
+    assert_eq!(posts.last().unwrap().1["temperature"], 23.0);
+    drop(posts);
+
+    let r = call_fast("запусти сценарий ночь", "").await.unwrap();
+    assert_eq!(r["handled"], true);
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().0, "scene/turn_on");
+
+    assert_eq!(call_fast("включи музыку", "Зал").await.unwrap()["handled"], false);
+    assert_eq!(call_fast("включи свет в лаборатории", "Зал").await.unwrap()["handled"], false);
 }

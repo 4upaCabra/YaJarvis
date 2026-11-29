@@ -78,16 +78,14 @@
   }
 </script>
 
-{#snippet trackInfo(track, image, badge, isCurrent = false)}
+{#snippet trackInfo(track, image, badge)}
   {#if image}
     <img class={styles.image} src={image} alt="" loading="lazy">
   {:else}
     <span class={styles.image}></span>
   {/if}
   <span class={styles.description}><b>{track.Title || "…"}</b><span>{track.Author || ""}</span></span>
-  {#if isCurrent}
-    <span class={["np-eq", styles.equalizer]} aria-hidden="true"><i></i><i></i><i></i></span>
-  {:else if badge}
+  {#if badge}
     <span class="badge">{badge}</span>
   {/if}
 {/snippet}
@@ -139,7 +137,7 @@
     <ul class={styles.list}>
       {#if playing}
         <li class={[styles.row, styles.current]} aria-current="true">
-          <div class={styles.track}>{@render trackInfo(current, (yandex && state.cover) || thumbnail(current), "", true)}</div>
+          <div class={styles.track}>{@render trackInfo(current, (yandex && state.cover) || thumbnail(current), "")}</div>
           {#if youtubeSigned && !yandex && isYoutubeTrack(current)}
             {@const curLiked = likedSet.has(current.ID)}
             <button class={["ib", styles.remove, { [styles.keepVisible]: curLiked, liked: curLiked }]} type="button"

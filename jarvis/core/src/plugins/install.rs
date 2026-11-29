@@ -312,7 +312,12 @@ impl Host {
         };
         let had = previous.is_some();
         let updating = request.is_some_and(|r| r.update);
-        if updating && (!had || !previous_state.as_ref().is_some_and(|s| s.source.eq_ignore_ascii_case(source))) {
+        if updating
+            && (!had
+                || !previous_state
+                    .as_ref()
+                    .is_some_and(|s| s.source.eq_ignore_ascii_case(source) || (official && s.official)))
+        {
             return Err("Исходный плагин для обновления не найден".into());
         }
         if let Some((prior, _)) = &previous {

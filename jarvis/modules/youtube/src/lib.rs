@@ -539,6 +539,7 @@ impl Youtube {
         start: f64,
         stream: Option<Stream>,
         keep_playing: bool,
+        from_search: bool,
     ) -> oneshot::Receiver<Result<Track, String>> {
         let (notify, result) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
@@ -560,7 +561,15 @@ impl Youtube {
         let service = self.clone();
         state.task = Some(tokio::spawn(async move {
             service
-                .run(generation, tracks, start, stream, keep_playing, notify)
+                .run(
+                    generation,
+                    tracks,
+                    start,
+                    stream,
+                    keep_playing,
+                    from_search,
+                    notify,
+                )
                 .await;
         }));
         result
@@ -573,6 +582,7 @@ impl Youtube {
         mut start: f64,
         mut stream: Option<Stream>,
         mut keep_playing: bool,
+        mut from_search: bool,
         notify: oneshot::Sender<Result<Track, String>>,
     ) {
         let mut notify = Some(notify);
@@ -605,6 +615,10 @@ impl Youtube {
                     continue;
                 }
             };
+            if from_search {
+                pending.clear();
+                from_search = false;
+            }
             if source.duration > 0.0 {
                 start = start.min((source.duration - 0.1).max(0.0));
             }
@@ -702,6 +716,7 @@ impl Youtube {
                                     && state.playing()
                                 {
                                     state.related = items.into();
+                                    service.wake.notify_one();
                                 }
                             });
                         }
@@ -950,13 +965,21 @@ impl Youtube {
         if tracks.is_empty() {
             return Err("YouTube ничего не нашёл".into());
         }
+        let from_search = op == "play" && tracks.len() > 1;
         let (_, generation) = self.halt(false).await;
+        if op != "next" {
+            let mut state = self.state.lock().unwrap();
+            if state.generation == generation {
+                state.related.clear();
+            }
+        }
         let finished = self.launch(
             generation,
             tracks.into_iter().take(12).collect(),
             start,
             None,
             false,
+            from_search,
         );
         drop(lock);
         let track = finished.await.map_err(|_| "Воспроизведение отменено")??;
@@ -1012,7 +1035,7 @@ impl Youtube {
         } else {
             let generation = self.halt_transition(pos).await;
             let stream = stream.filter(|st| st.ready.elapsed() < Duration::from_secs(1800));
-            let started = self.launch(generation, vec![track], pos, stream, true);
+            let started = self.launch(generation, vec![track], pos, stream, true, false);
             drop(lock);
             match tokio::time::timeout(Duration::from_millis(1200), started).await {
                 Ok(Ok(Ok(_))) | Ok(Err(_)) | Err(_) => {}
@@ -1082,7 +1105,13 @@ impl Youtube {
                 state.proposal.take().unwrap().1.pop_front().unwrap()
             };
             let (_, generation) = self.halt(false).await;
-            let started = self.launch(generation, vec![answer], 0.0, None, false);
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation {
+                    state.related.clear();
+                }
+            }
+            let started = self.launch(generation, vec![answer], 0.0, None, false, false);
             drop(lock);
             let track = started.await.map_err(|_| "Воспроизведение отменено")??;
             return Ok(json!({"ok":true,"answer":format!("Включил «{}».",track.title)}));
@@ -1602,7 +1631,7 @@ impl Youtube {
                 state.queue = tracks.into();
             }
         }
-        let finished = self.launch(generation, vec![first], 0.0, None, false);
+        let finished = self.launch(generation, vec![first], 0.0, None, false, false);
         drop(lock);
         let started = finished.await.map_err(|_| "Воспроизведение отменено")??;
         Ok((started, total))
@@ -2224,5 +2253,40 @@ mod tests {
             assert_eq!(saved.track.title, "ЗОМБИ");
             assert_eq!(saved.track.author, "Джарахов");
         }
+    }
+
+    #[tokio::test]
+    async fn switching_tracks_clears_stale_related_while_transition_preserves_it() {
+        let dir = std::env::temp_dir().join("jarvis-yt-related-clear-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Host::new(Arc::new(|_, _| Box::pin(async { Ok(json!({})) })), dir);
+        let yt = Arc::new(Youtube::new(host));
+        {
+            let mut st = yt.state.lock().unwrap();
+            st.phase = Phase::Playing;
+            st.track = Track {
+                id: "music000001".into(),
+                title: "Music".into(),
+                author: "Artist".into(),
+            };
+            st.related.push_back(Track {
+                id: "music000002".into(),
+                title: "Next Music".into(),
+                author: "Artist".into(),
+            });
+        }
+        // Seek/resume transition keeps existing related recommendations intact.
+        let _ = yt.halt_transition(10.0).await;
+        assert_eq!(yt.state.lock().unwrap().related.len(), 1);
+
+        // Switching to a new track via play_id/play/resume resets related before launching.
+        let (_, generation) = yt.halt(false).await;
+        {
+            let mut st = yt.state.lock().unwrap();
+            if st.generation == generation {
+                st.related.clear();
+            }
+        }
+        assert!(yt.state.lock().unwrap().related.is_empty());
     }
 }

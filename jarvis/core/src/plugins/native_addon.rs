@@ -50,6 +50,7 @@ pub struct Native {
     chat: bool,
     stt: bool,
     tts: bool,
+    events: bool,
     stopped: watch::Sender<bool>,
 }
 
@@ -95,6 +96,7 @@ impl Native {
             chat: entry.chat,
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
+            events: manifest.provides("events") || manifest.permissions.iter().any(|p| p == "events"),
             stopped: watch::channel(false).0,
         })
     }
@@ -166,6 +168,17 @@ impl Native {
                 Err(error) => error,
             },
         )
+    }
+
+    /// Отправить событие жизненного цикла диалога без блокировки вызывающего потока.
+    pub fn emit_event(self: &Arc<Self>, payload: Value) {
+        if !self.events || *self.stopped.borrow() {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = this.request("event", payload, Duration::from_secs(2)).await;
+        });
     }
 
     pub fn configure(&self, settings: Map<String, Value>) {

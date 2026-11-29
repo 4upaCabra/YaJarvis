@@ -107,6 +107,8 @@ pub struct Profile {
     pub priority: bool,
     pub web_search: bool,
     pub idle_s: f64,
+    #[serde(default)]
+    pub stt_silence_s: f64,
     pub prompt: String,
     pub llm_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -136,6 +138,24 @@ impl Profile {
     pub fn is_classic(&self) -> bool {
         self.engine != "eleven_realtime"
             && (self.mode == "classic" || self.engine == "elevenlabs" || self.engine == "classic")
+    }
+
+    /// Пауза тишины после фразы в классическом режиме (с) перед отправкой в STT.
+    pub fn effective_stt_silence_s(&self) -> f64 {
+        if self.stt_silence_s <= 0.0 {
+            0.7
+        } else {
+            self.stt_silence_s.clamp(0.4, 5.0)
+        }
+    }
+
+    /// Таймаут молчания после ответа до закрытия диалога (с).
+    pub fn effective_idle_s(&self) -> f64 {
+        if self.idle_s < 2.0 {
+            8.0
+        } else {
+            self.idle_s.clamp(2.0, 60.0)
+        }
     }
 
     pub fn effective_stt_engine(&self) -> &str {
@@ -220,6 +240,9 @@ impl Profile {
         }
         if self.volume <= 0 {
             self.volume = if volume > 0 { volume } else { 40 };
+        }
+        if self.stt_silence_s <= 0.0 {
+            self.stt_silence_s = 0.7;
         }
         self.city = city.into();
         self.timezone = tz.into();
@@ -320,6 +343,7 @@ pub struct Settings {
     pub wake_sensitivity: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    pub smart_volume: bool,
     pub follow_up_s: f64,
     pub memory: MemorySettings,
     pub city: String,
@@ -333,6 +357,13 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
+    pub standalone_no_alice: bool,
+    #[serde(default = "default_true")]
+    pub native_timers: bool,
+    pub offline_home_commands: bool,
+    pub standalone_clock: bool,
+    pub bio_enabled: bool,
+    pub counteractivation_enabled: bool,
 
     pub led: LedSettings,
     pub dev_mode: bool,
@@ -392,6 +423,7 @@ impl Default for Settings {
                 priority: true,
                 web_search: true,
                 idle_s: 8.0,
+                stt_silence_s: 0.7,
                 prompt: "jarvis".into(),
                 ..Default::default()
             }],
@@ -410,6 +442,7 @@ impl Default for Settings {
             wake_sensitivity: 5,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            smart_volume: true,
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
             city: String::new(),
@@ -421,6 +454,12 @@ impl Default for Settings {
             lan_only: true,
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
+            standalone_no_alice: false,
+            native_timers: true,
+            offline_home_commands: false,
+            standalone_clock: false,
+            bio_enabled: false,
+            counteractivation_enabled: false,
             led: default_led(),
             dev_mode: false,
             onboarded: false,
@@ -558,6 +597,9 @@ impl Settings {
     }
 
     pub fn use_home(&self, ch: &str) -> bool {
+        if ch == "alice" && self.standalone_no_alice {
+            return false;
+        }
         if !self.home_connected(ch) {
             return false;
         }

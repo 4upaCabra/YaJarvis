@@ -157,11 +157,6 @@ button.track:not(:disabled) {
   opacity: 1;
 }
 
-.equalizer {
-  height: 14px;
-  margin: 0 6px;
-}
-
 @media (hover: none) {
   .remove {
     opacity: 1;

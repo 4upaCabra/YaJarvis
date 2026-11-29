@@ -10,6 +10,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
+aes = "0.8"
+md-5 = "0.10"
+hex = "0.4"
 base64 = "0.22"
 ring = "0.17"
 zeroize = "1"

@@ -218,6 +218,95 @@ pub fn wav(pcm: &[i16], rate: u32) -> Vec<u8> {
     b
 }
 
+const NOISE_WINDOW: usize = 256;
+const NOISE_FRAME: usize = 1600; // 100 мс @ 16 кГц
+const NOISE_WARMUP: usize = 16;
+
+/// Оценка фонового шума комнаты (15-й перцентиль 100-мс RMS в dBFS по окну до 25,6 с).
+/// Игнорирует короткие всплески/речь и даёт поправку громкости ответа (SmartVolume).
+pub struct AmbientNoise {
+    slots: [f64; NOISE_WINDOW],
+    pos: usize,
+    filled: usize,
+    sum_sq: f64,
+    count: usize,
+}
+
+impl Default for AmbientNoise {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AmbientNoise {
+    pub fn new() -> Self {
+        Self {
+            slots: [-90.0; NOISE_WINDOW],
+            pos: 0,
+            filled: 0,
+            sum_sq: 0.0,
+            count: 0,
+        }
+    }
+
+    pub fn observe(&mut self, pcm: &[i16]) {
+        let mut idx = 0;
+        while idx < pcm.len() {
+            let take = (NOISE_FRAME - self.count).min(pcm.len() - idx);
+            for &s in &pcm[idx..idx + take] {
+                let x = s as f64;
+                self.sum_sq += x * x;
+            }
+            self.count += take;
+            idx += take;
+            if self.count == NOISE_FRAME {
+                let rms = (self.sum_sq / NOISE_FRAME as f64).sqrt();
+                let dbfs = if rms <= 0.0 {
+                    -90.0
+                } else {
+                    (20.0 * (rms / 32768.0).log10()).clamp(-90.0, 0.0)
+                };
+                self.slots[self.pos] = dbfs;
+                self.pos = (self.pos + 1) % NOISE_WINDOW;
+                if self.filled < NOISE_WINDOW {
+                    self.filled += 1;
+                }
+                self.sum_sq = 0.0;
+                self.count = 0;
+            }
+        }
+    }
+
+    /// Нижний порог шума комнаты (15-й перцентиль dBFS), None до накопления прогрева.
+    pub fn noise_floor_dbfs(&self) -> Option<f64> {
+        if self.filled < NOISE_WARMUP {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.slots[..self.filled].to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let q_idx = ((self.filled - 1) as f64 * 0.15).floor() as usize;
+        Some(sorted[q_idx])
+    }
+
+    /// Коэффициент громкости ответа в диапазоне [0.80, 1.35] по фоновому шуму.
+    pub fn gain_factor(&self) -> f64 {
+        let Some(db) = self.noise_floor_dbfs() else {
+            return 1.0;
+        };
+        if db <= -58.0 {
+            0.80
+        } else if db < -50.0 {
+            0.80 + (db + 58.0) / 8.0 * 0.20
+        } else if db <= -42.0 {
+            1.00
+        } else if db < -30.0 {
+            1.00 + (db + 42.0) / 12.0 * 0.35
+        } else {
+            1.35
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +342,47 @@ mod tests {
         let max_abs = steady.iter().map(|v| v.unsigned_abs()).max().unwrap();
         assert!(max_abs <= 29100, "unexpected clipping peak: {max_abs}");
         assert!(max_abs >= 27000, "limiter over-attenuated signal: {max_abs}");
+    }
+
+    #[test]
+    fn ambient_noise_warmup_and_spike_resistance() {
+        let mut n = AmbientNoise::new();
+        assert_eq!(n.noise_floor_dbfs(), None);
+        assert!((n.gain_factor() - 1.0).abs() < 1e-9);
+
+        let quiet = vec![15i16; 1600]; // ~ -66.8 dBFS
+        for _ in 0..14 {
+            n.observe(&quiet);
+        }
+        assert_eq!(n.noise_floor_dbfs(), None);
+
+        let loud = vec![5000i16; 1600]; // громкий всплеск не должен завысить 15-й перцентиль
+        for _ in 0..10 {
+            n.observe(&loud);
+        }
+        let floor = n.noise_floor_dbfs().unwrap();
+        assert!(floor < -58.0, "floor={floor}");
+        assert!((n.gain_factor() - 0.80).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ambient_noise_scales_quiet_normal_and_noisy_rooms() {
+        let mut quiet = AmbientNoise::new();
+        for _ in 0..20 {
+            quiet.observe(&[20i16; 1600]); // -64.3 dBFS
+        }
+        assert!(quiet.gain_factor() < 0.85);
+
+        let mut normal = AmbientNoise::new();
+        for _ in 0..20 {
+            normal.observe(&[180i16; 1600]); // -45.2 dBFS
+        }
+        assert!((normal.gain_factor() - 1.0).abs() < 1e-9);
+
+        let mut noisy = AmbientNoise::new();
+        for _ in 0..20 {
+            noisy.observe(&[1500i16; 1600]); // -26.8 dBFS
+        }
+        assert!((noisy.gain_factor() - 1.35).abs() < 1e-9);
     }
 }

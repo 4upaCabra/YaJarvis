@@ -10,42 +10,44 @@ use std::io::{self, Read};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Property {
-    name: String,
-    siid: u32,
-    piid: u32,
-    format: String,
-    access: String,
-    range: Vec<Value>,
-    values: Vec<String>,
-    unit: String,
+pub(crate) struct Property {
+    pub(crate) name: String,
+    pub(crate) siid: u32,
+    pub(crate) piid: u32,
+    pub(crate) format: String,
+    pub(crate) access: String,
+    pub(crate) range: Vec<Value>,
+    pub(crate) values: Vec<String>,
+    pub(crate) unit: String,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Action {
-    name: String,
-    siid: u32,
-    aiid: u32,
+pub(crate) struct Action {
+    pub(crate) name: String,
+    pub(crate) siid: u32,
+    pub(crate) aiid: u32,
     #[serde(default)]
-    r#in: Vec<u32>,
+    pub(crate) r#in: Vec<u32>,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Device {
-    did: String,
-    name: String,
-    room: String,
-    region: String,
-    model: String,
+    pub(crate) did: String,
+    pub(crate) name: String,
+    pub(crate) room: String,
+    pub(crate) region: String,
+    pub(crate) model: String,
     #[serde(rename = "type")]
-    kind: String,
-    online: bool,
-    props: Vec<Property>,
-    actions: Vec<Action>,
+    pub(crate) kind: String,
+    pub(crate) online: bool,
+    pub(crate) localip: String,
+    pub(crate) token: String,
+    pub(crate) props: Vec<Property>,
+    pub(crate) actions: Vec<Action>,
 }
 impl Device {
     pub fn view(&self) -> Value {
-        json!({"name":self.name,"room":self.room,"type":self.kind,"model":self.model,"region":self.region,"online":self.online})
+        json!({"name":self.name,"room":self.room,"type":self.kind,"model":self.model,"region":self.region,"online":self.online,"local":!self.localip.is_empty() && self.token.len() == 32})
     }
 }
 fn array(value: &Value) -> impl Iterator<Item = &Value> {
@@ -86,6 +88,8 @@ impl Xiaomi {
                     model: text(&item["model"]),
                     kind: text(&item["spec_type"]),
                     online: item["isOnline"] == true,
+                    localip: text(&item["localip"]),
+                    token: text(&item["token"]),
                     ..Default::default()
                 });
             }
@@ -311,9 +315,14 @@ impl Xiaomi {
                     .iter()
                     .map(|p| json!({"did":device.did,"siid":p.siid,"piid":p.piid}))
                     .collect();
-                let result = self
-                    .call(region, "/miotspec/prop/get", &json!({"params":params}))
-                    .await?;
+                let result = if let Some((ip, token)) = crate::miio_lan::parse_lan_target(&device.localip, &device.token) {
+                    match crate::miio_lan::send_rpc(ip, &token, "get_properties", json!(params)).await {
+                        Ok(v) if v.is_array() => v,
+                        _ => self.call(region, "/miotspec/prop/get", &json!({"params":params})).await?,
+                    }
+                } else {
+                    self.call(region, "/miotspec/prop/get", &json!({"params":params})).await?
+                };
                 let output: Vec<_> = array(&result)
                     .filter(|r| r["code"] == 0)
                     .filter_map(|r| {
@@ -338,8 +347,19 @@ impl Xiaomi {
                     .get("value")
                     .filter(|v| !v.is_null())
                     .ok_or("Передайте значение свойства")?;
-                let result=self.call(region,"/miotspec/prop/set",&json!({"params":[{"did":device.did,"siid":prop.siid,"piid":prop.piid,"value":new_value}]})).await?;
-                confirm(&result[0])?;
+                let params = json!([{"did":device.did,"siid":prop.siid,"piid":prop.piid,"value":new_value}]);
+                let lan_ok = if let Some((ip, token)) = crate::miio_lan::parse_lan_target(&device.localip, &device.token) {
+                    crate::miio_lan::send_rpc(ip, &token, "set_properties", params.clone())
+                        .await
+                        .ok()
+                        .is_some_and(|res| confirm(&res[0]).is_ok())
+                } else {
+                    false
+                };
+                if !lan_ok {
+                    let result=self.call(region,"/miotspec/prop/set",&json!({"params":params})).await?;
+                    confirm(&result[0])?;
+                }
                 Ok(format!(
                     "Готово: «{}» {} = {new_value}",
                     device.name, prop.name
@@ -356,8 +376,18 @@ impl Xiaomi {
                 if (!value["params"].is_null() && !value["params"].is_array()) || input.len() > 32 {
                     return Err("Неверные параметры действия".into());
                 }
-                let result=self.call(region,"/miotspec/action",&json!({"params":{"did":device.did,"siid":action.siid,"aiid":action.aiid,"in":input}})).await?;
-                confirm(&result)?;
+                let lan_ok = if let Some((ip, token)) = crate::miio_lan::parse_lan_target(&device.localip, &device.token) {
+                    crate::miio_lan::send_rpc(ip, &token, "action", json!({"did":device.did,"siid":action.siid,"aiid":action.aiid,"in":input}))
+                        .await
+                        .ok()
+                        .is_some_and(|res| confirm(&res).is_ok())
+                } else {
+                    false
+                };
+                if !lan_ok {
+                    let result=self.call(region,"/miotspec/action",&json!({"params":{"did":device.did,"siid":action.siid,"aiid":action.aiid,"in":input}})).await?;
+                    confirm(&result)?;
+                }
                 Ok(format!("Готово: «{}» {}", device.name, action.name))
             }
             _ => Err("Неизвестная команда Xiaomi".into()),

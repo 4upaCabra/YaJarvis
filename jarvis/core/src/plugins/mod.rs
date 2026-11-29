@@ -245,6 +245,33 @@ pub fn now_rfc3339() -> String {
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Handled(String),
+    Passthrough,
+    None,
+}
+
+impl CommandOutcome {
+    pub fn into_option(self) -> Option<String> {
+        match self {
+            Self::Handled(answer) => Some(answer),
+            Self::Passthrough | Self::None => None,
+        }
+    }
+}
+
+fn parse_command_value(value: Value) -> CommandOutcome {
+    match value {
+        Value::String(s) => CommandOutcome::Handled(s),
+        v if v["handled"].as_bool() == Some(true) => {
+            CommandOutcome::Handled(v["answer"].as_str().unwrap_or("").into())
+        }
+        v if v["passthrough"].as_bool() == Some(true) => CommandOutcome::Passthrough,
+        _ => CommandOutcome::None,
+    }
+}
+
 /// Что ядро даёт плагинам.
 pub struct Hooks {
     pub network: Box<dyn Fn() -> Value + Send + Sync>,
@@ -306,17 +333,26 @@ impl Runtime {
             Runtime::Lua(n) => n.call_tool(name, args).await,
         }
     }
-    pub async fn command(&self, text: &str) -> Option<String> {
+    pub async fn command_outcome(&self, text: &str) -> CommandOutcome {
         match self {
-            Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2))
-                .await.ok().and_then(|value| value.as_str().map(str::to_owned)),
+            Runtime::Builtin(_) | Runtime::Official(_) => CommandOutcome::None,
+            Runtime::Process(n) => n
+                .request("command", command_text(text).into(), Duration::from_secs(2))
+                .await
+                .map(parse_command_value)
+                .unwrap_or(CommandOutcome::None),
             #[cfg(feature = "native-plugins")]
-            Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2))
-                .await.ok().and_then(|value| value.as_str().map(str::to_owned)),
+            Runtime::Native(n) => n
+                .request("command", command_text(text).into(), Duration::from_secs(2))
+                .await
+                .map(parse_command_value)
+                .unwrap_or(CommandOutcome::None),
             #[cfg(feature = "lua")]
-            Runtime::Lua(n) => n.command(text).await,
+            Runtime::Lua(n) => n.command_outcome(text).await,
         }
+    }
+    pub async fn command(&self, text: &str) -> Option<String> {
+        self.command_outcome(text).await.into_option()
     }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
@@ -326,6 +362,16 @@ impl Runtime {
             Runtime::Native(n) => n.configure(settings),
             #[cfg(feature = "lua")]
             Runtime::Lua(n) => n.configure(settings),
+        }
+    }
+    pub fn emit_event(&self, payload: &Value) {
+        match self {
+            Runtime::Process(n) => n.emit_event(payload.clone()),
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.emit_event(payload.clone()),
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => n.emit_event(payload.clone()),
+            Runtime::Builtin(_) | Runtime::Official(_) => {}
         }
     }
     pub fn status(&self) -> String {
@@ -546,7 +592,18 @@ impl Host {
         {
             let mut g = self.inner.lock().unwrap();
             for (id, st) in state {
-                if let Some(st) = st {
+                if let Some(mut st) = st {
+                    if st.official
+                        && st.source != "core"
+                        && !st.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+                    {
+                        log::info!(
+                            "плагины: {id}: обновляю официальный источник {} -> {}",
+                            st.source,
+                            crate::DEFAULT_REPO
+                        );
+                        st.source = crate::DEFAULT_REPO.into();
+                    }
                     g.state.insert(id, st);
                 }
             }
@@ -892,10 +949,14 @@ impl Host {
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.
     pub async fn command(&self, text: &str) -> Option<String> {
-        self.command_except(text, None).await
+        self.command_outcome(text, None).await.into_option()
     }
 
     pub async fn command_except(&self, text: &str, skip_id: Option<&str>) -> Option<String> {
+        self.command_outcome(text, skip_id).await.into_option()
+    }
+
+    pub async fn command_outcome(&self, text: &str, skip_id: Option<&str>) -> CommandOutcome {
         let running: Vec<Runtime> = {
             let g = self.inner.lock().unwrap();
             g.plugins
@@ -903,12 +964,34 @@ impl Host {
                 .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
                 .collect()
         };
+        let mut passthrough = false;
         for rt in running {
-            if let Some(a) = rt.command(text).await {
-                return Some(a);
+            match rt.command_outcome(text).await {
+                CommandOutcome::Handled(a) => return CommandOutcome::Handled(a),
+                CommandOutcome::Passthrough => passthrough = true,
+                CommandOutcome::None => {}
             }
         }
-        None
+        if passthrough {
+            CommandOutcome::Passthrough
+        } else {
+            CommandOutcome::None
+        }
+    }
+
+    /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.
+    pub fn emit_event(&self, payload: Value) {
+        let runtimes: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .values()
+                .filter_map(|p| p.rt.clone())
+                .filter(|rt| rt.running())
+                .collect()
+        };
+        for rt in runtimes {
+            rt.emit_event(&payload);
+        }
     }
 
     /// Запущенный провайдер cap: отдельный процесс или выбранный встроенный Rust-модуль.
@@ -1252,6 +1335,74 @@ mod tests {
             Err(err) => assert!(err.contains("встроен"), "{err}"),
             Ok(_) => panic!("embedded provider zip must be rejected"),
         }
+
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_load_migrates_legacy_official_plugin_sources() {
+        let dir = std::env::temp_dir().join(format!("jarvis-migrate-{}", crate::settings::rand_hex(6)));
+        for id in ["yandexhome", "weather", "custom"] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let (kind, main, provides) = if id == "yandexhome" {
+                ("lua", "main.lua", vec![id])
+            } else {
+                ("lua", "main.lua", vec![])
+            };
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": id,
+                    "version": "0.1.0",
+                    "kind": kind,
+                    "category": "other",
+                    "main": main,
+                    "provides": provides
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("main.lua"), "return {}").unwrap();
+        }
+        let mut st = BTreeMap::new();
+        st.insert(
+            "yandexhome",
+            PluginState { official: true, source: "newfpv/YaJavis".into(), ..Default::default() },
+        );
+        st.insert(
+            "weather",
+            PluginState { official: true, source: "newfpv/YaJarvisTest".into(), ..Default::default() },
+        );
+        st.insert(
+            "custom",
+            PluginState { official: false, source: "other/repo".into(), ..Default::default() },
+        );
+        std::fs::write(dir.join("plugins.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let listed = host.list();
+        let src_of = |id: &str| -> String {
+            listed
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap()["source"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(src_of("yandexhome"), crate::DEFAULT_REPO);
+        assert_eq!(src_of("weather"), crate::DEFAULT_REPO);
+        assert_eq!(src_of("custom"), "other/repo");
+
+        let saved: BTreeMap<String, PluginState> =
+            serde_json::from_slice(&std::fs::read(dir.join("plugins.json")).unwrap()).unwrap();
+        assert_eq!(saved["yandexhome"].source, crate::DEFAULT_REPO);
+        assert_eq!(saved["weather"].source, crate::DEFAULT_REPO);
+        assert_eq!(saved["custom"].source, "other/repo");
 
         host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();

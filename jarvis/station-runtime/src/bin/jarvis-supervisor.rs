@@ -34,12 +34,71 @@ fn main() -> io::Result<()> {
     supervise(&data, &runtime)
 }
 
+const DEFAULT_MAX_RSS_KB: u64 = 98_304;
+const RSS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const RSS_EXCEED_LIMIT: u32 = 3;
+const FAST_CRASH_UPTIME: Duration = Duration::from_secs(15);
+const STABLE_UPTIME: Duration = Duration::from_secs(30);
+const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15];
+
+#[derive(Default)]
+struct Backoff {
+    step: usize,
+}
+
+impl Backoff {
+    fn next_delay(&mut self, ran_for: Duration) -> Duration {
+        if ran_for >= STABLE_UPTIME {
+            self.step = 0;
+            return Duration::from_secs(BACKOFF_SECS[0]);
+        }
+        let delay = Duration::from_secs(BACKOFF_SECS[self.step.min(BACKOFF_SECS.len() - 1)]);
+        if ran_for < FAST_CRASH_UPTIME && self.step + 1 < BACKOFF_SECS.len() {
+            self.step += 1;
+        }
+        delay
+    }
+}
+
+fn parse_vm_rss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<u64>().ok())
+}
+
+fn max_rss_kb() -> Option<u64> {
+    match env::var("JARVIS_MAX_RSS_KB") {
+        Ok(val) => match val.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(limit) => Some(limit),
+            Err(_) => Some(DEFAULT_MAX_RSS_KB),
+        },
+        Err(_) => Some(DEFAULT_MAX_RSS_KB),
+    }
+}
+
+fn read_vm_rss_kb(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_vm_rss_kb(&status)
+}
+
+fn sleep_interruptible(d: Duration) {
+    let start = Instant::now();
+    while !STOP.load(Ordering::Relaxed) && start.elapsed() < d {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let binary = data.join(CORE);
     let marker = data.join(PENDING);
     let next = data.join(NEXT);
     let previous = data.join(PREVIOUS);
     let ready = runtime.join("rust.ready");
+    let rss_limit = max_rss_kb();
+    let mut backoff = Backoff::default();
     while !STOP.load(Ordering::Relaxed) && !data.join("disabled").exists() {
         let update = if marker.exists() {
             match prepare(data) {
@@ -76,6 +135,21 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
         if let Some(module) = update.as_ref().and_then(|p| p.module.as_deref()) {
             command.env("JARVIS_INSTALL_MODULE", module);
         }
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let child_started = Instant::now();
         match command.spawn() {
             Ok(mut child) => {
                 if let Err(error) = fs::write(runtime.join("jarvisd.pid"), child.id().to_string()) {
@@ -93,12 +167,34 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                         continue;
                     }
                 }
+                let mut last_rss_check = Instant::now();
+                let mut high_rss_hits = 0u32;
                 while child.try_wait()?.is_none() {
                     if STOP.load(Ordering::Relaxed) || data.join("disabled").exists() {
                         terminate(&mut child);
                         break;
                     }
-                    thread::sleep(Duration::from_millis(1000));
+                    if let Some(limit) = rss_limit
+                        && last_rss_check.elapsed() >= RSS_CHECK_INTERVAL
+                    {
+                        last_rss_check = Instant::now();
+                        if read_vm_rss_kb(child.id()).is_some_and(|rss| {
+                            if rss > limit {
+                                high_rss_hits += 1;
+                                if high_rss_hits >= RSS_EXCEED_LIMIT {
+                                    eprintln!("jarvis-supervisor: VmRSS {rss} кБ > лимита {limit} кБ — мягкий перезапуск");
+                                    return true;
+                                }
+                            } else {
+                                high_rss_hits = 0;
+                            }
+                            false
+                        }) {
+                            terminate(&mut child);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(200));
                 }
             }
             Err(error) if update.is_some() => {
@@ -112,12 +208,10 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             }
         }
         remove(&runtime.join("jarvisd.pid"))?;
-        for _ in 0..10 {
-            if STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
+        if STOP.load(Ordering::Relaxed) {
+            break;
         }
+        sleep_interruptible(backoff.next_delay(child_started.elapsed()));
     }
     Ok(())
 }
@@ -202,4 +296,29 @@ fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vm_rss_kb_from_proc_status() {
+        let sample = "Name:\tjarvisd\nVmPeak:\t  120000 kB\nVmRSS:\t   45678 kB\nThreads:\t6\n";
+        assert_eq!(parse_vm_rss_kb(sample), Some(45_678));
+        assert_eq!(parse_vm_rss_kb("Name:\tjarvisd\n"), None);
+    }
+
+    #[test]
+    fn backoff_scales_on_fast_crashes_and_resets_after_stability() {
+        let mut b = Backoff::default();
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(1));
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(2));
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(4));
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(8));
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
+        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
+        assert_eq!(b.next_delay(Duration::from_secs(30)), Duration::from_secs(1));
+        assert_eq!(b.next_delay(Duration::from_secs(1)), Duration::from_secs(1));
+    }
 }

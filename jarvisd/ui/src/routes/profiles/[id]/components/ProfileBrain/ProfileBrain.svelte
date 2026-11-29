@@ -12,6 +12,7 @@
   const { providers, models, initial: defaults } = brainOptions(S, original);
   let draft = $state(defaults);
   let idle = $state(original.idle_s);
+  let sttSilence = $state(original.stt_silence_s || 0.7);
   let effort = $state(availableEffort(defaults.backend, original.effort));
   let classic = $derived(profile.engine === "classic");
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
@@ -63,12 +64,16 @@
       backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
       live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : "",
       geminiModels,
-      idle: Number(idle), effort,
+      idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
   }
 
   export function updateIdle(value) {
     idle = value;
+  }
+
+  export function updateSttSilence(value) {
+    sttSilence = value || 0.7;
   }
 </script>
 
@@ -238,9 +243,22 @@
         <span class="tr"></span>Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили.")}
       </label>
     </div>
-    <div class="f narrow">
-      <label for="p-idle">Конец разговора, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-      <input type="number" id="p-idle" min="2" max="60" step="1" bind:value={idle} oninput={onchange}>
-    </div>
+    {#if classic}
+      <div class="grid g2">
+        <div class="f">
+          <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
+          <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
+        </div>
+        <div class="f">
+          <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+          <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange}>
+        </div>
+      </div>
+    {:else}
+      <div class="f narrow">
+        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange}>
+      </div>
+    {/if}
   </div>
 </section>

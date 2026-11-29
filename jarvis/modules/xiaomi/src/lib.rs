@@ -1,7 +1,9 @@
 //! Xiaomi Home account and MIoT device operations.
 mod cloud;
 mod devices;
+mod fast;
 mod login;
+mod miio_lan;
 
 use jarvis_home_common::{Host, load, random, save};
 use serde::{Deserialize, Serialize};
@@ -112,7 +114,7 @@ impl Xiaomi {
     pub async fn request(self: &Arc<Self>, params: Value) -> Result<Value, String> {
         if matches!(
             params["op"].as_str(),
-            Some("state" | "devices" | "context" | "control" | "refresh")
+            Some("state" | "devices" | "context" | "control" | "fast" | "refresh")
         ) {
             self.host.migrate(CACHE).await?;
         }
@@ -149,8 +151,22 @@ impl Xiaomi {
                     "state" => Ok(
                         json!({"signed_in":auth.signed_in(),"region":auth.region,"login":self.login_state(),"devices":devices.iter().map(|d|d.view()).collect::<Vec<_>>()}),
                     ),
-                    "devices" => Ok(json!(devices)),
+                    "devices" => {
+                        let mut clean = devices;
+                        for d in &mut clean {
+                            d.token.clear();
+                        }
+                        Ok(json!(clean))
+                    }
                     "context" => Ok(devices::context(&devices).into()),
+                    "fast" => {
+                        let cfg = self.host.config().await.unwrap_or(Value::Null);
+                        let speaker_room = cfg["speaker_room"].as_str().unwrap_or("");
+                        let (handled, answer) = self
+                            .fast(&auth, &devices, params["args"].as_str().unwrap_or(""), speaker_room)
+                            .await;
+                        Ok(json!({"handled": handled, "answer": answer}))
+                    }
                     "control" => Ok(self
                         .control(&auth, &devices, &params["args"])
                         .await

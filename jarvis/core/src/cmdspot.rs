@@ -25,11 +25,23 @@ struct St {
     broken: Option<Instant>, // последний неудачный запуск: не перезапускать чаще раза в минуту
 }
 
+const IDLE_STOP: Duration = Duration::from_secs(120);
+
 pub struct CmdSpotter {
     path: PathBuf,
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
     active: Arc<AtomicBool>,
+}
+
+impl Drop for CmdSpotter {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.st.lock() {
+            st.child = None;
+            st.feed = None;
+            self.active.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl CmdSpotter {
@@ -53,13 +65,13 @@ impl CmdSpotter {
         }
     }
 
-    /// Джарвис свободен: через 15 с распознаватель выключается (закрытый вход — он завершится сам).
+    /// Джарвис свободен: через 120 с распознаватель выключается (закрытый вход — он завершится сам).
     pub fn idle(&self) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
         let mut st = self.st.lock().unwrap();
-        if st.child.is_some() && st.last_on.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
+        if st.child.is_some() && st.last_on.is_some_and(|t| t.elapsed() > IDLE_STOP) {
             st.child = None;
             st.feed = None;
             self.active.store(false, Ordering::Release);
@@ -67,7 +79,23 @@ impl CmdSpotter {
     }
 
     fn start(&self, st: &mut St) {
-        let mut child: Child = match Command::new(&self.path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        let mut cmd = Command::new(&self.path);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 log::info!("команды: распознаватель не запустился: {e}");

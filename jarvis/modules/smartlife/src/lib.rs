@@ -10,9 +10,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json as j};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
+
+const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const REFRESH_RETRY_GAP: Duration = Duration::from_secs(60);
 
 const CLIENT_ID: &str = "HA_3y9q4ak7g4ephrvke";
 const LOGIN_API: &str = "https://apigw.iotbing.com";
@@ -75,6 +81,15 @@ pub struct SmartLife {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     poller: Mutex<Option<tokio::task::JoinHandle<()>>>,
     auth_notify: Arc<tokio::sync::Notify>,
+    last_refresh_attempt: Mutex<Option<Instant>>,
+    refreshing: Arc<AtomicBool>,
+}
+
+struct RefreshGuard(Arc<AtomicBool>);
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl SmartLife {
@@ -90,6 +105,8 @@ impl SmartLife {
             tasks: Default::default(),
             poller: Default::default(),
             auth_notify: Arc::new(tokio::sync::Notify::new()),
+            last_refresh_attempt: Default::default(),
+            refreshing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -176,6 +193,43 @@ impl SmartLife {
         self.host.data.join("tuya-devices.json")
     }
 
+    fn cache_stale(&self) -> bool {
+        let Ok(meta) = std::fs::metadata(self.cache_path()) else {
+            return true;
+        };
+        let Ok(modified) = meta.modified() else {
+            return true;
+        };
+        modified
+            .elapsed()
+            .map_or(true, |age| age >= CACHE_TTL)
+    }
+
+    fn maybe_refresh(self: &Arc<Self>) {
+        if !self.cache_stale() {
+            return;
+        }
+        {
+            let mut last = self.last_refresh_attempt.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < REFRESH_RETRY_GAP) {
+                return;
+            }
+            if self.refreshing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let this = Arc::clone(self);
+        let guard_flag = self.refreshing.clone();
+        tokio::spawn(async move {
+            let _guard = RefreshGuard(guard_flag);
+            let signed_in = this.config().await.is_ok_and(|a| a.signed_in());
+            if signed_in {
+                let _ = this.refresh_devices().await;
+            }
+        });
+    }
+
     pub async fn request(self: &Arc<Self>, p: Value) -> Result<Value, String> {
         tokio::time::timeout(Duration::from_secs(90), self.handle(p))
             .await
@@ -187,6 +241,12 @@ impl SmartLife {
             Some("state" | "devices" | "context" | "control" | "fast" | "refresh")
         ) {
             self.host.migrate("tuya-devices.json").await?;
+        }
+        if matches!(
+            p["op"].as_str(),
+            Some("state" | "context" | "fast" | "control")
+        ) {
+            self.maybe_refresh();
         }
         match p["op"].as_str().unwrap_or("") {
             "login" => {
@@ -750,21 +810,19 @@ impl SmartLife {
         {
             return (false, String::new());
         }
-        let Some((on, picked)) = fast::pick(
+        let picked = fast::plan(
             text,
             self.devices(),
             config["speaker_room"].as_str().unwrap_or(""),
-        ) else {
+        );
+        if picked.is_empty() {
             return (false, String::new());
-        };
+        }
         let count = picked.len();
         let mut tasks = tokio::task::JoinSet::new();
-        for device in picked {
+        for (device, commands) in picked {
             let this = self.clone();
             tasks.spawn(async move {
-                let commands = fast::switches(&device)
-                    .map(|f| (f.code.clone(), Value::Bool(on)))
-                    .collect();
                 this.set(&device, &commands).await.map_err(|_| device.name)
             });
         }
@@ -866,4 +924,24 @@ fn endpoint(raw: &str) -> Result<reqwest::Url, String> {
         return Err("Неверный адрес Smart Life".into());
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_stale_checks_file_presence_and_ttl() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sl-ttl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+            dir.clone(),
+        );
+        let sl = SmartLife::new(host);
+        assert!(sl.cache_stale());
+        save(&sl.cache_path(), b"[]").unwrap();
+        assert!(!sl.cache_stale());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

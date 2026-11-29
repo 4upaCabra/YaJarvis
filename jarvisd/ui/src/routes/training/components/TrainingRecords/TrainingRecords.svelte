@@ -9,7 +9,19 @@
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
-  import { clipKey, clipProb, clipSec, clipUrl, clipWhen, needsReview, recordsUrl, reviewQueue } from "./records.js";
+  import {
+    clearClipCache,
+    clipKey,
+    clipProb,
+    clipSec,
+    clipUrl,
+    clipWhen,
+    evictClip,
+    needsReview,
+    prefetchQueue,
+    recordsUrl,
+    reviewQueue,
+  } from "./records.js";
   import styles from "./TrainingRecords.module.css";
 
   const controller = new AbortController();
@@ -23,6 +35,10 @@
   let audio = $state();
   let selectedKey = $state("");
   let archivePlaying = $state(false);
+  const moveQueue = [];
+  let drainingMoves = false;
+  let moveEpoch = 0;
+  let syncTimer = null;
 
   let clips = $derived(data?.clips || []);
   let counts = $derived(data?.counts || {});
@@ -30,7 +46,6 @@
   let hasCloud = $derived(connected ?? Boolean(offload.connected));
   let queue = $derived(reviewQueue(clips, view.skipped));
   let current = $derived(queue[0]);
-  let nextRemoteUrl = $derived(queue[1]?.remote ? clipUrl(queue[1]) : "");
   let visibleClips = $derived(clips.filter((clip) => {
     if (view.filter === "all") return true;
     if (view.filter === "todo") return needsReview(clip);
@@ -54,22 +69,27 @@
 
   onMount(() => {
     void run(refresh);
-    return () => controller.abort();
+    return () => {
+      clearTimeout(syncTimer);
+      clearClipCache();
+      controller.abort();
+    };
   });
 
   $effect(() => {
-    if (!nextRemoteUrl) return;
-    const prefetch = new AbortController();
-    void fetch(nextRemoteUrl, { signal: prefetch.signal }).catch(() => {});
-    return () => prefetch.abort();
+    const upcoming = queue.slice(0, 6);
+    if (upcoming.length) prefetchQueue(upcoming, 6);
   });
 
   async function refresh(force = false) {
+    const epoch = moveEpoch;
     try {
       const url = force ? recordsUrl + "?refresh=1" : recordsUrl;
-      data = await api("GET", url, undefined, { signal });
+      const fresh = await api("GET", url, undefined, { signal });
+      if (!force && (epoch !== moveEpoch || drainingMoves || moveQueue.length)) return;
+      data = fresh;
       error = "";
-      if (selectedKey && !data.clips?.some((clip) => clipKey(clip) === selectedKey)) {
+      if (selectedKey && !fresh.clips?.some((clip) => clipKey(clip) === selectedKey)) {
         audio.pause();
         audio.removeAttribute("src");
         audio.load();
@@ -135,12 +155,67 @@
     });
   }
 
-  function moveClip(clip, to) {
-    if (busy) return;
-    return run(async () => {
-      await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
-      await refresh();
-    });
+  async function drainMoves() {
+    if (drainingMoves) return;
+    drainingMoves = true;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    let failed = false;
+    try {
+      while (moveQueue.length && !signal.aborted) {
+        const { clip, to } = moveQueue.shift();
+        try {
+          await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
+        } catch (failure) {
+          failed = true;
+          moveQueue.length = 0;
+          if (!signal.aborted) toast(failure.message, true);
+          break;
+        }
+      }
+    } finally {
+      drainingMoves = false;
+    }
+    if (signal.aborted) return;
+    if (failed) {
+      await refresh(true);
+    } else if (!moveQueue.length) {
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        if (!drainingMoves && !moveQueue.length && !pending && !signal.aborted) {
+          void refresh();
+        }
+      }, 2500);
+    }
+  }
+
+  function moveClipOptimistic(clip, to) {
+    if (busy || !data) return;
+    const key = clipKey(clip);
+    if (!data.clips?.some((item) => clipKey(item) === key)) return;
+    moveEpoch++;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    evictClip(clip);
+    if (selectedKey === key) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      selectedKey = "";
+      archivePlaying = false;
+    }
+    const nextCounts = { ...(data.counts || {}) };
+    nextCounts[clip.kind] = Math.max(0, (nextCounts[clip.kind] || 0) - 1);
+    let nextClips;
+    if (to === "delete") {
+      nextClips = data.clips.filter((item) => clipKey(item) !== key);
+    } else {
+      nextCounts[to] = (nextCounts[to] || 0) + 1;
+      nextClips = data.clips.map((item) => (clipKey(item) === key ? { ...item, kind: to, reviewed: true } : item));
+    }
+    data = { ...data, counts: nextCounts, clips: nextClips };
+    moveQueue.push({ clip, to });
+    void drainMoves();
   }
 
   function answer(to) {
@@ -148,7 +223,7 @@
     autoplay = true;
     stopArchive();
     if (to === "skip") saveView({ skipped: new Set(view.skipped).add(clipKey(current)) });
-    else void moveClip(current, to);
+    else moveClipOptimistic(current, to);
   }
 
   function clearRecords() {
@@ -157,6 +232,11 @@
       : "Удалить все записи для обучения? Сначала лучше скачать архив.";
     if (busy || !confirm(prompt)) return;
     void run(async () => {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+      moveQueue.length = 0;
+      moveEpoch++;
+      clearClipCache();
       await api("DELETE", recordsUrl, undefined, { signal });
       toast("Записи удалены");
       await refresh(true);
@@ -317,13 +397,13 @@
                 <button type="button" class="on" disabled>Фон</button>
               {:else}
                 <button type="button" class:on={clip.kind === "pos"} aria-pressed={clip.kind === "pos"} disabled={busy}
-                  onclick={() => clip.kind !== "pos" && moveClip(clip, "pos")}>Джарвис</button>
+                  onclick={() => clip.kind !== "pos" && moveClipOptimistic(clip, "pos")}>Джарвис</button>
                 <button type="button" class:on={clip.kind === "false"} aria-pressed={clip.kind === "false"} disabled={busy}
-                  onclick={() => clip.kind !== "false" && moveClip(clip, "false")}>Не Джарвис</button>
+                  onclick={() => clip.kind !== "false" && moveClipOptimistic(clip, "false")}>Не Джарвис</button>
               {/if}
             </div>
             <button class="ib {styles.delete}" type="button" aria-label="Удалить" disabled={busy}
-              onclick={() => moveClip(clip, "delete")}>{@html icon("x")}</button>
+              onclick={() => moveClipOptimistic(clip, "delete")}>{@html icon("x")}</button>
           </div>
         {:else}
           <p class="note">Здесь пока пусто</p>

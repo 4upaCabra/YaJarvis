@@ -21,6 +21,7 @@ pub enum Mode {
     Listening,
     Thinking,
     Speaking,
+    Alarm,
 }
 
 impl Mode {
@@ -30,6 +31,7 @@ impl Mode {
             Mode::Listening => "listening",
             Mode::Thinking => "thinking",
             Mode::Speaking => "speaking",
+            Mode::Alarm => "alarm",
         }
     }
 }
@@ -46,11 +48,14 @@ struct Chan {
 
 type Rgbw = [f64; 4];
 
+type ClockSource = Box<dyn Fn() -> Option<(u8, u8)> + Send + Sync>;
+
 #[derive(Clone, Copy)]
 struct Palette {
     listening: Rgbw,
     thinking: Rgbw,
     speaking: Rgbw,
+    alarm: Rgbw,
 }
 
 impl Palette {
@@ -59,6 +64,7 @@ impl Palette {
             Mode::Listening => self.listening,
             Mode::Thinking => self.thinking,
             Mode::Speaking => self.speaking,
+            Mode::Alarm => self.alarm,
             Mode::Off => [0.0; 4],
         }
     }
@@ -68,6 +74,7 @@ impl Palette {
             Mode::Listening => self.listening = c,
             Mode::Thinking => self.thinking = c,
             Mode::Speaking => self.speaking = c,
+            Mode::Alarm => self.alarm = c,
             Mode::Off => {}
         }
     }
@@ -84,10 +91,12 @@ fn color_idx(name: &str) -> usize {
 
 struct St {
     palette: Palette,
+    matrix: ColorMatrix,
     off: bool,
     stopped: bool,
     chans: Vec<Chan>,
-    clock: Vec<Chan>, // сегменты LED-часов (Мини 3): у них своя анимация
+    clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
+    clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
     mode: Mode,
     until: Option<Instant>,
@@ -100,6 +109,160 @@ struct St {
     frames: u64,
     lvl_at: Instant,
     phase: Mode,
+    doa: Option<(f64, Instant)>,
+    muted: bool,
+    vol_flash: Option<(i64, Instant)>,
+    clock_fn: Option<ClockSource>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColorMatrix([[f64; 3]; 3]);
+
+impl Default for ColorMatrix {
+    fn default() -> Self {
+        Self([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    }
+}
+
+impl ColorMatrix {
+    fn parse(raw: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let rows = v.get("matrix")?.as_array()?;
+        if rows.len() != 3 {
+            return None;
+        }
+        let mut m = [[0.0f64; 3]; 3];
+        for (i, row) in rows.iter().enumerate() {
+            let cols = row.as_array()?;
+            if cols.len() != 3 {
+                return None;
+            }
+            for (j, val) in cols.iter().enumerate() {
+                let x = val.as_f64()?;
+                if !x.is_finite() {
+                    return None;
+                }
+                m[i][j] = x;
+            }
+        }
+        Some(Self(m))
+    }
+
+    fn apply(&self, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+        let m = &self.0;
+        (
+            (m[0][0] * r + m[0][1] * g + m[0][2] * b).clamp(0.0, 1.0),
+            (m[1][0] * r + m[1][1] * g + m[1][2] * b).clamp(0.0, 1.0),
+            (m[2][0] * r + m[2][1] * g + m[2][2] * b).clamp(0.0, 1.0),
+        )
+    }
+}
+
+fn shell_color_from_serial(serial: &str) -> Option<&'static str> {
+    let b = serial.trim().as_bytes();
+    if b.len() < 2 || b[0] != b'L' {
+        return None;
+    }
+    match b[1] {
+        b'B' => Some("beige"),
+        b'G' => Some("green"),
+        b'K' => Some("pink"),
+        b'P' => Some("purple"),
+        b'R' => Some("red"),
+        b'Y' => Some("yellow"),
+        _ => None,
+    }
+}
+
+fn extract_serial_from_cmdline(cmdline: &str) -> Option<&str> {
+    cmdline.split_whitespace().find_map(|tok| {
+        tok.strip_prefix("androidboot.serialno=")
+            .or_else(|| tok.strip_prefix("androidboot.deviceid="))
+    })
+}
+
+fn load_color_matrix() -> ColorMatrix {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return ColorMatrix::default();
+    };
+    let Some(serial) = extract_serial_from_cmdline(&cmdline) else {
+        return ColorMatrix::default();
+    };
+    let Some(color_name) = shell_color_from_serial(serial) else {
+        return ColorMatrix::default();
+    };
+    let path = format!("/system/vendor/quasar/ledconfigs/{color_name}.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| ColorMatrix::parse(&s))
+        .unwrap_or_default()
+}
+
+pub fn gamma_brightness(v: f64, max: i64) -> i64 {
+    if v <= 0.0 || max <= 0 {
+        return 0;
+    }
+    let scaled = (v.clamp(0.0, 1.0).powf(2.2) * max as f64).round() as i64;
+    if v > 0.004 && scaled == 0 {
+        1
+    } else {
+        scaled.min(max)
+    }
+}
+
+pub fn clock_digit_pos(seg: &str, one_based: bool) -> Option<usize> {
+    let b = seg.trim_start_matches(['-', '_', ':']).as_bytes();
+    if b.len() != 2 || b[0] != b'g' || !b[1].is_ascii_digit() {
+        return None;
+    }
+    let d = (b[1] - b'0') as usize;
+    if one_based {
+        (1..=4).contains(&d).then(|| d - 1)
+    } else {
+        (d <= 3).then_some(d)
+    }
+}
+
+/// 7-сегментная маска цифр HH:MM (`a..g` по 4 разрядам 0..3).
+pub fn clock_digits_mask(hh: u8, mm: u8) -> [[bool; 7]; 4] {
+    const DIGITS: [[bool; 7]; 10] = [
+        [true, true, true, true, true, true, false],   // 0: a,b,c,d,e,f
+        [false, true, true, false, false, false, false], // 1: b,c
+        [true, true, false, true, true, false, true],   // 2: a,b,d,e,g
+        [true, true, true, true, false, false, true],   // 3: a,b,c,d,g
+        [false, true, true, false, false, true, true],  // 4: b,c,f,g
+        [true, false, true, true, false, true, true],   // 5: a,c,d,f,g
+        [true, false, true, true, true, true, true],    // 6: a,c,d,e,f,g
+        [true, true, true, false, false, false, false], // 7: a,b,c
+        [true, true, true, true, true, true, true],     // 8: a..g
+        [true, true, true, true, false, true, true],    // 9: a,b,c,d,f,g
+    ];
+    let h = hh.min(99);
+    let m = mm.min(59);
+    [
+        DIGITS[(h / 10) as usize],
+        DIGITS[(h % 10) as usize],
+        DIGITS[(m / 10) as usize],
+        DIGITS[(m % 10) as usize],
+    ]
+}
+
+fn clock_seg_lit(seg: &str, one_based: bool, mask: &[[bool; 7]; 4]) -> Option<bool> {
+    let b = seg.trim_start_matches(['-', '_', ':']).as_bytes();
+    if b.len() != 2 || !b[1].is_ascii_digit() {
+        return None;
+    }
+    let idx = b[0].to_ascii_lowercase().checked_sub(b'a')? as usize;
+    if idx >= 7 {
+        return None;
+    }
+    let d = (b[1] - b'0') as usize;
+    let pos = if one_based {
+        (1..=4).contains(&d).then(|| d - 1)?
+    } else {
+        (d <= 3).then_some(d)?
+    };
+    Some(mask[pos][idx])
 }
 
 struct Inner {
@@ -124,6 +287,7 @@ fn default_palette() -> Palette {
         listening: [0.43, 0.43, 0.43, 0.43],
         thinking: [0.0, 0.43, 0.6, 0.2],
         speaking: [0.2, 0.1, 0.55, 0.3],
+        alarm: [1.0, 0.25, 0.0, 0.2],
     }
 }
 
@@ -141,16 +305,24 @@ fn color_rgbw(hex: &str, bright: i64) -> Rgbw {
     [r * k, g * k, b * k, r.min(g).min(b) * k]
 }
 
+fn color_rgbw_with_matrix(hex: &str, bright: i64, m: &ColorMatrix) -> Rgbw {
+    let k = bright.clamp(0, 100) as f64 / 100.0;
+    let (r, g, b) = parse_hex(hex);
+    let (r, g, b) = m.apply(r, g, b);
+    [r * k, g * k, b * k, r.min(g).min(b) * k]
+}
+
 pub fn color(hex: &str, bright: i64) -> HashMap<&'static str, f64> {
     let [r, g, b, w] = color_rgbw(hex, bright);
     HashMap::from([("red", r), ("green", g), ("blue", b), ("white", w)])
 }
 
-fn palette_of(s: &LedSettings) -> Palette {
+fn palette_of(s: &LedSettings, m: &ColorMatrix) -> Palette {
     Palette {
-        listening: color_rgbw(&s.listening, s.brightness),
-        thinking: color_rgbw(&s.thinking, s.brightness),
-        speaking: color_rgbw(&s.speaking, s.brightness),
+        listening: color_rgbw_with_matrix(&s.listening, s.brightness, m),
+        thinking: color_rgbw_with_matrix(&s.thinking, s.brightness, m),
+        speaking: color_rgbw_with_matrix(&s.speaking, s.brightness, m),
+        alarm: color_rgbw_with_matrix("#ff4000", s.brightness.max(60), m),
     }
 }
 
@@ -198,9 +370,29 @@ impl St {
         }
     }
 
-    fn shape_at(mode: Mode, groups: usize, lvl_elapsed: Duration, level: f64, group: usize, t: f64) -> f64 {
+    fn shape_at(
+        mode: Mode,
+        groups: usize,
+        lvl_elapsed: Duration,
+        level: f64,
+        doa: Option<(f64, Instant)>,
+        group: usize,
+        t: f64,
+    ) -> f64 {
         match mode {
-            Mode::Listening => 0.75 + 0.25 * (2.0 * PI * t / 2.8).cos(),
+            Mode::Listening => {
+                let base = 0.75 + 0.25 * (2.0 * PI * t / 2.8).cos();
+                if let Some((deg, at)) = doa
+                    && at.elapsed() < Duration::from_secs(4)
+                    && groups > 1
+                {
+                    let target = (deg.rem_euclid(360.0) / 360.0) * groups as f64;
+                    let d = (group as f64 - target).abs();
+                    let wrap = d.min(groups as f64 - d) / (groups as f64 * 0.5);
+                    return (0.25 + 0.75 * (1.0 - wrap).powi(2)) * base;
+                }
+                base
+            }
             Mode::Thinking => {
                 let n = groups.max(1) as f64;
                 let c = (2.0 * PI * (t * 1.2 - group as f64 / n)).cos();
@@ -213,17 +405,17 @@ impl St {
                     0.3 + 0.7 * level
                 }
             }
+            Mode::Alarm => 0.25 + 0.75 * (2.0 * PI * t * 2.5).sin().abs(),
             Mode::Off => 0.0,
         }
     }
 
-    fn clock_shape_at(mode: Mode, level: f64, hear: f64, seg: &str, t: f64) -> f64 {
-        let b = seg.as_bytes();
-        if b.len() != 2 || b[0] != b'g' || !(b'0'..=b'3').contains(&b[1]) {
+    fn clock_shape_at(mode: Mode, one_based: bool, level: f64, hear: f64, seg: &str, t: f64) -> f64 {
+        let Some(p) = clock_digit_pos(seg, one_based) else {
             return 0.0;
-        }
-        let pos = (b[1] - b'0') as f64;
-        let inner = pos == 1.0 || pos == 2.0;
+        };
+        let pos = p as f64;
+        let inner = p == 1 || p == 2;
         match mode {
             Mode::Thinking => {
                 let c = (2.0 * PI * (t * 1.2 - pos / 4.0)).cos();
@@ -238,12 +430,59 @@ impl St {
                     ((v - 0.3) / 0.35).clamp(0.0, 1.0)
                 }
             }
+            Mode::Alarm => 0.2 + 0.8 * (2.0 * PI * t * 2.5).sin().abs(),
             Mode::Off => 0.0,
         }
     }
 
     fn frame(&mut self) {
+        if let Some((lvl, at)) = self.vol_flash {
+            if at.elapsed() < Duration::from_millis(1500) {
+                let n = self.groups.max(1);
+                let lit = ((lvl.clamp(0, 10) as f64 / 10.0) * n as f64).round() as usize;
+                for c in &mut self.chans {
+                    let on = c.group < lit;
+                    let v = if on && matches!(c.color.as_str(), "white" | "blue") {
+                        gamma_brightness(0.65, c.max)
+                    } else {
+                        0
+                    };
+                    if v != c.last {
+                        write(&c.path, v);
+                        c.last = v;
+                    }
+                }
+                return;
+            }
+            self.vol_flash = None;
+            for c in &mut self.chans {
+                c.last = -1;
+            }
+        }
         if self.mode == Mode::Off {
+            if self.muted && !self.chans.is_empty() {
+                for c in &mut self.chans {
+                    let v = if c.color == "red" { gamma_brightness(0.35, c.max) } else { 0 };
+                    if v != c.last {
+                        write(&c.path, v);
+                        c.last = v;
+                    }
+                }
+            }
+            if !self.clock.is_empty()
+                && let Some(cb) = &self.clock_fn
+                && let Some((hh, mm)) = cb()
+            {
+                let mask = clock_digits_mask(hh, mm);
+                for c in &mut self.clock {
+                    let lit = clock_seg_lit(&c.color, self.clock_one_based, &mask).unwrap_or(false);
+                    let v = if lit { gamma_brightness(0.6, c.max) } else { 0 };
+                    if v != c.last {
+                        write(&c.path, v);
+                        c.last = v;
+                    }
+                }
+            }
             return;
         }
         self.level = self.level * 0.6 + self.target * 0.4;
@@ -252,8 +491,8 @@ impl St {
         self.hear_t *= 0.5;
         let t = self.since.elapsed().as_secs_f64();
         let pal = self.palette.get(self.mode);
-        let (mode, level, hear, groups, lvl_elapsed) =
-            (self.mode, self.level, self.hear, self.groups, self.lvl_at.elapsed());
+        let (mode, one_based, level, hear, groups, lvl_elapsed, doa) =
+            (self.mode, self.clock_one_based, self.level, self.hear, self.groups, self.lvl_at.elapsed(), self.doa);
         if !self.clock.is_empty() {
             self.frames += 1;
             let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
@@ -262,8 +501,8 @@ impl St {
                 if rewrite {
                     c.last = -1;
                 }
-                let s = Self::clock_shape_at(mode, level, hear, &c.color, t);
-                let v = (k * s * c.max as f64) as i64;
+                let s = Self::clock_shape_at(mode, one_based, level, hear, &c.color, t);
+                let v = gamma_brightness(k * s, c.max);
                 if v != c.last {
                     write(&c.path, v);
                     c.last = v;
@@ -271,8 +510,8 @@ impl St {
             }
         }
         for c in self.chans.iter_mut() {
-            let s = Self::shape_at(mode, groups, lvl_elapsed, level, c.group, t);
-            let v = (pal[c.color_idx] * s * c.max as f64) as i64;
+            let s = Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t);
+            let v = gamma_brightness(pal[c.color_idx] * s, c.max);
             if v != c.last {
                 write(&c.path, v);
                 c.last = v;
@@ -299,9 +538,10 @@ impl Leds {
                 max = 255;
             }
             if let Some(i) = name.rfind("clock") {
+                let seg = name[i + 5..].trim_start_matches(['-', '_', ':']).to_string();
                 clock.push(Chan {
                     path: e.join("brightness"),
-                    color: name[i + 5..].into(),
+                    color: seg,
                     color_idx: 3,
                     max,
                     group: 0,
@@ -323,14 +563,18 @@ impl Leds {
                 trig: String::new(),
             });
         }
+        let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
+        let matrix = load_color_matrix();
         let now = Instant::now();
         let inner = Arc::new(Inner {
             st: Mutex::new(St {
                 palette: default_palette(),
+                matrix,
                 off: false,
                 stopped: false,
                 chans,
                 clock,
+                clock_one_based,
                 saved: HashMap::new(),
                 mode: Mode::Off,
                 until: None,
@@ -343,6 +587,10 @@ impl Leds {
                 frames: 0,
                 lvl_at: now,
                 phase: Mode::Off,
+                doa: None,
+                muted: false,
+                vol_flash: None,
+                clock_fn: None,
             }),
             wake: Condvar::new(),
             source,
@@ -359,6 +607,18 @@ impl Leds {
                             break;
                         }
                         if st.mode == Mode::Off {
+                            if st.vol_flash.is_some() {
+                                st.frame();
+                                let (guard, _) = inner.wake.wait_timeout(st, Duration::from_millis(100)).unwrap();
+                                st = guard;
+                                continue;
+                            }
+                            if st.clock_fn.is_some() && !st.clock.is_empty() {
+                                st.frame();
+                                let (guard, _) = inner.wake.wait_timeout(st, Duration::from_secs(1)).unwrap();
+                                st = guard;
+                                continue;
+                            }
                             st = inner.wake.wait(st).unwrap();
                             continue;
                         }
@@ -397,11 +657,40 @@ impl Leds {
         st.lvl_at = Instant::now();
     }
 
+    pub fn set_doa(&self, deg: f64) {
+        if deg.is_finite() {
+            self.inner.st.lock().unwrap().doa = Some((deg, Instant::now()));
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let mut st = self.inner.st.lock().unwrap();
+        st.muted = muted;
+        for c in &mut st.chans {
+            c.last = -1;
+        }
+        st.frame();
+        self.inner.wake.notify_one();
+    }
+
+    pub fn flash_volume(&self, lvl: i64) {
+        let mut st = self.inner.st.lock().unwrap();
+        st.vol_flash = Some((lvl.clamp(0, 10), Instant::now()));
+        st.frame();
+        self.inner.wake.notify_one();
+    }
+
+    pub fn set_clock_source(&self, f: ClockSource) {
+        self.inner.st.lock().unwrap().clock_fn = Some(f);
+        self.inner.wake.notify_one();
+    }
+
     /// Цвета и яркость из настроек.
     pub fn configure(&self, s: &LedSettings) {
         {
             let mut st = self.inner.st.lock().unwrap();
-            st.palette = palette_of(s);
+            let m = st.matrix;
+            st.palette = palette_of(s, &m);
             st.off = !s.enabled;
         }
         if !s.enabled {
@@ -413,7 +702,8 @@ impl Leds {
     pub fn show(self: &Arc<Self>, mode: Mode, hex: &str, bright: i64, dur: Duration) {
         let same = {
             let mut st = self.inner.st.lock().unwrap();
-            st.palette.set(mode, color_rgbw(hex, bright));
+            let c = color_rgbw_with_matrix(hex, bright, &st.matrix);
+            st.palette.set(mode, c);
             let same = st.mode == mode;
             if same {
                 st.frame();
@@ -450,7 +740,7 @@ impl Leds {
                     false
                 }
                 Mode::Off => !st.off && st.available(),
-                Mode::Thinking | Mode::Speaking => false,
+                Mode::Thinking | Mode::Speaking | Mode::Alarm => false,
             }
         };
         if activate {
@@ -467,7 +757,8 @@ impl Inner {
         }
         if st.mode == Mode::Off && mode != Mode::Off && !force {
             let s = (self.source)();
-            st.palette = palette_of(&s);
+            let m = st.matrix;
+            st.palette = palette_of(&s, &m);
             st.off = !s.enabled;
         }
         if mode == st.mode || !st.available() || (st.off && mode != Mode::Off && !force) {
@@ -513,7 +804,7 @@ impl Inner {
         }
         st.until = match mode {
             Mode::Listening => Some(Instant::now() + Duration::from_secs(20)),
-            Mode::Thinking | Mode::Speaking => Some(Instant::now() + Duration::from_secs(600)),
+            Mode::Thinking | Mode::Speaking | Mode::Alarm => Some(Instant::now() + Duration::from_secs(600)),
             Mode::Off => None,
         };
         if mode != Mode::Off {
@@ -534,6 +825,70 @@ mod tests {
     }
 
     #[test]
+    fn clock_digit_positions_and_cucumber_hyphens() {
+        assert_eq!(clock_digit_pos("g0", false), Some(0));
+        assert_eq!(clock_digit_pos("g3", false), Some(3));
+        assert_eq!(clock_digit_pos("g4", false), None);
+        assert_eq!(clock_digit_pos("g1", true), Some(0));
+        assert_eq!(clock_digit_pos("-g1", true), Some(0));
+        assert_eq!(clock_digit_pos("-g4", true), Some(3));
+        assert_eq!(clock_digit_pos("-g0", true), None);
+    }
+
+    #[test]
+    fn color_matrix_parses_and_applies_calibration() {
+        let json = r#"{
+            "type": "matrix",
+            "matrix": [
+                [ 1.70072241, -0.03917464,  0.00178461],
+                [-0.02220283,  0.91253246, -0.01973520],
+                [ 0.00005992,  0.03041158,  1.09972602]
+            ]
+        }"#;
+        let m = ColorMatrix::parse(json).unwrap();
+        let (r, g, b) = m.apply(0.5, 0.5, 0.0);
+        assert!((r - 0.830773885).abs() < 1e-6);
+        assert!((g - 0.445164815).abs() < 1e-6);
+        assert!((b - 0.01523575).abs() < 1e-6);
+        assert_eq!(m.apply(1.0, 0.0, 0.0).0, 1.0); // clamp top
+        assert_eq!(m.apply(0.0, 1.0, 0.0).0, 0.0); // clamp negative off-diagonal
+    }
+
+    #[test]
+    fn serial_to_shell_color_and_gamma() {
+        let cmdline = "console=ttyS0 androidboot.serialno=LR000000000000000000000000000000 root=/dev/ram0";
+        assert_eq!(
+            extract_serial_from_cmdline(cmdline).and_then(shell_color_from_serial),
+            Some("red")
+        );
+        assert_eq!(shell_color_from_serial("LB123"), Some("beige"));
+        assert_eq!(shell_color_from_serial("LK123"), Some("pink"));
+        assert_eq!(shell_color_from_serial("LP123"), Some("purple"));
+        assert_eq!(shell_color_from_serial("LY123"), Some("yellow"));
+        assert_eq!(shell_color_from_serial("LG123"), Some("green"));
+
+        assert_eq!(gamma_brightness(0.0, 255), 0);
+        assert_eq!(gamma_brightness(1.0, 255), 255);
+        assert_eq!(gamma_brightness(0.01, 255), 1); // мягкий пол, не тухнет на минимальном дыхании
+        assert!(gamma_brightness(0.5, 255) < 64); // 0.5^2.2 ≈ 0.217 -> 55
+    }
+
+    #[test]
+    fn clock_digits_mask_renders_time() {
+        let m = clock_digits_mask(12, 30);
+        // digit 1: b, c only
+        assert_eq!(m[0], [false, true, true, false, false, false, false]);
+        // digit 2: a, b, d, e, g
+        assert_eq!(m[1], [true, true, false, true, true, false, true]);
+        // digit 3: a, b, c, d, g
+        assert_eq!(m[2], [true, true, true, true, false, false, true]);
+        // digit 0: a, b, c, d, e, f
+        assert_eq!(m[3], [true, true, true, true, true, true, false]);
+        assert_eq!(clock_seg_lit("a0", false, &m), Some(false));
+        assert_eq!(clock_seg_lit("b0", false, &m), Some(true));
+    }
+
+    #[test]
     fn triggered_channels_clear_to_zero_before_restoring_trigger() {
         let dir = std::env::temp_dir().join(format!("jarvis-led-test-{}", crate::settings::rand_hex(6)));
         let trig_led = dir.join("bergamot_red_logo0");
@@ -549,6 +904,7 @@ mod tests {
         let inner = Inner {
             st: Mutex::new(St {
                 palette: default_palette(),
+                matrix: ColorMatrix::default(),
                 off: false,
                 stopped: false,
                 chans: vec![
@@ -572,6 +928,7 @@ mod tests {
                     },
                 ],
                 clock: vec![],
+                clock_one_based: false,
                 saved: HashMap::new(),
                 mode: Mode::Off,
                 until: None,
@@ -584,6 +941,10 @@ mod tests {
                 frames: 0,
                 lvl_at: now,
                 phase: Mode::Off,
+                doa: None,
+                muted: false,
+                vol_flash: None,
+                clock_fn: None,
             }),
             wake: Condvar::new(),
             source: Box::new(crate::settings::default_led),
@@ -611,6 +972,7 @@ mod tests {
             inner: Arc::new(Inner {
                 st: Mutex::new(St {
                     palette: default_palette(),
+                    matrix: ColorMatrix::default(),
                     off: false,
                     stopped: false,
                     chans: vec![Chan {
@@ -623,6 +985,7 @@ mod tests {
                         trig: String::new(),
                     }],
                     clock: vec![],
+                    clock_one_based: false,
                     saved: HashMap::new(),
                     mode: Mode::Off,
                     until: None,
@@ -635,6 +998,10 @@ mod tests {
                     frames: 0,
                     lvl_at: now,
                     phase: Mode::Off,
+                    doa: None,
+                    muted: false,
+                    vol_flash: None,
+                    clock_fn: None,
                 }),
                 wake: Condvar::new(),
                 source: Box::new(crate::settings::default_led),

@@ -137,11 +137,16 @@ async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bo
 fn automatic_requests(installed: &[Value], catalog: &[Value]) -> Vec<InstallRequest> {
     installed.iter().filter_map(|plugin| {
         let id = plugin["id"].as_str()?;
-        let repo = plugin["source"].as_str()?;
+        let is_official = plugin["official"] == true;
+        let repo = if is_official {
+            crate::DEFAULT_REPO
+        } else {
+            plugin["source"].as_str()?
+        };
         if !valid_repo(repo) || !matches!(plugin["kind"].as_str(), Some("lua" | "rust")) {
             return None;
         }
-        let expected_version = if plugin["official"] == true {
+        let expected_version = if is_official {
             let available = catalog.iter().find(|item| item["id"] == id)?["version"].as_str()?;
             if !newer(available, plugin["version"].as_str().unwrap_or("")) {
                 return None;
@@ -269,5 +274,29 @@ mod tests {
         let requests = automatic_requests(&installed, &catalog);
         let updates: Vec<_> = requests.iter().map(|request| (request.id.as_str(), request.expected_version.as_str())).collect();
         assert_eq!(updates, [("chatgpt", "0.2.5"), ("tracked", "")]);
+    }
+
+    #[test]
+    fn official_plugins_with_legacy_source_use_default_repo_for_auto_updates() {
+        let installed = [
+            json!({"id":"yandexhome","official":true,"source":"newfpv/YaJavis","kind":"rust","version":"0.2.2"}),
+            json!({"id":"weather","official":true,"source":"newfpv/YaJarvisTest","kind":"lua","version":"1.0.0"}),
+        ];
+        let catalog = [
+            json!({"id":"yandexhome","version":"0.2.3"}),
+            json!({"id":"weather","version":"1.0.1"}),
+        ];
+        let requests = automatic_requests(&installed, &catalog);
+        let mapped: Vec<_> = requests
+            .iter()
+            .map(|r| (r.id.as_str(), r.repo.as_str(), r.expected_version.as_str()))
+            .collect();
+        assert_eq!(
+            mapped,
+            [
+                ("yandexhome", crate::DEFAULT_REPO, "0.2.3"),
+                ("weather", crate::DEFAULT_REPO, "1.0.1"),
+            ]
+        );
     }
 }

@@ -432,3 +432,51 @@ fn accepts_null_fields_from_platform_catalog() {
     assert!(c.devices[0].room.is_empty());
     assert!(c.groups.is_empty());
 }
+
+#[test]
+fn plans_brightness_covers_and_climate_without_llm() {
+    use crate::model::{Capability, Device};
+    let mut c = catalog();
+    if let Some(l4) = c.devices.iter_mut().find(|d| d.id == "l4") {
+        l4.capabilities.push(Capability {
+            kind: "devices.capabilities.range".into(),
+            parameters: json!({"instance": "brightness", "range": {"min": 1, "max": 100}}),
+            state: json!({"value": 50}),
+        });
+    }
+    c.devices.push(Device {
+        id: "curtain1".into(),
+        name: "Шторы".into(),
+        kind: "devices.types.openable.curtain".into(),
+        room: "r3".into(),
+        aliases: vec![],
+        capabilities: vec![
+            Capability {
+                kind: "devices.capabilities.on_off".into(),
+                parameters: json!({}),
+                state: json!({}),
+            },
+            Capability {
+                kind: "devices.capabilities.range".into(),
+                parameters: json!({"instance": "open", "range": {"min": 0, "max": 100}}),
+                state: json!({}),
+            },
+        ],
+    });
+    let b = fast::plan_intent(&c, "поставь яркость ленты на 45%", "Зал").unwrap();
+    assert_eq!(b.device_ids, ["l4"]);
+    assert_eq!(b.brightness, 45);
+
+    let b2 = fast::plan_intent(&c, "сделай ленту ярче", "Зал").unwrap();
+    assert_eq!(b2.device_ids, ["l4"]);
+    assert_eq!(b2.brightness, 75);
+
+    let cov = fast::plan_intent(&c, "закрой шторы в спальне", "Зал").unwrap();
+    assert_eq!(cov.device_ids, ["curtain1"]);
+    assert_eq!(cov.on, Some(false));
+    assert_eq!(cov.ranges["open"], 0.0);
+
+    let cli = fast::plan_intent(&c, "поставь кондиционер на 21 градус", "Зал").unwrap();
+    assert_eq!(cli.device_ids, ["ac"]);
+    assert_eq!(cli.ranges["temperature"], 21.0);
+}

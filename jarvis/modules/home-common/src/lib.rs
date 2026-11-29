@@ -1,4 +1,5 @@
 //! Shared transport/storage helpers; provider protocols stay in their optional modules.
+pub mod parser;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{

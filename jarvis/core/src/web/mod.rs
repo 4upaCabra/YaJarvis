@@ -21,6 +21,7 @@ mod keys;
 mod memory;
 mod music;
 mod plugins;
+mod standalone;
 pub mod state;
 mod talk;
 mod ui;
@@ -51,6 +52,8 @@ pub struct Web {
     pub plugins: Arc<Host>,
     pub proxy: Arc<Proxy>,
     pub engine: Arc<crate::engine::Engine>,
+    pub timers: Arc<crate::timers::Timers>,
+    pub bio: Arc<crate::bio::BioStore>,
     pub data_dir: PathBuf,
     pub started: Instant,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
@@ -63,10 +66,21 @@ pub struct Web {
 pub type App = Arc<Web>;
 
 impl Web {
-    pub fn new(store: Store, plugins: Arc<Host>, proxy: Arc<Proxy>, data_dir: PathBuf, engine: Arc<crate::engine::Engine>) -> App {
-        let telemetry=crate::telemetry::Telemetry::start(data_dir.clone());
+    pub fn new(
+        store: Store,
+        plugins: Arc<Host>,
+        proxy: Arc<Proxy>,
+        data_dir: PathBuf,
+        engine: Arc<crate::engine::Engine>,
+        timers: Arc<crate::timers::Timers>,
+        bio: Arc<crate::bio::BioStore>,
+    ) -> App {
+        let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
-        Arc::new(Web { store, plugins, proxy, engine, data_dir, telemetry, updater, wake_update:Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default() })
+        Arc::new(Web {
+            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
+            wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
+        })
     }
 }
 
@@ -190,6 +204,19 @@ pub fn router(app: App) -> Router {
         .route("/api/memory/forget", post(memory::forget))
         .route("/api/memory/compact", post(memory::compact))
         .route("/api/chatgpt/newchat", post(memory::new_chat))
+        .route("/api/timers", get(standalone::timers_list).post(standalone::timers_add))
+        .route("/api/timers/{id}", delete(standalone::timers_delete))
+        .route("/api/timers/dismiss", post(standalone::timers_dismiss))
+        .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
+        .route("/api/wifi", get(standalone::wifi_get))
+        .route("/api/wifi/scan", post(standalone::wifi_scan))
+        .route("/api/wifi/connect", post(standalone::wifi_connect))
+        .route("/api/wifi/{id}", delete(standalone::wifi_delete))
+        .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
+        .route("/api/bio/{id}", delete(standalone::bio_delete))
+        .route("/api/hw/vqe", get(standalone::vqe_get))
+        .route("/api/hw/loopback", post(standalone::hw_loopback))
+        .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {

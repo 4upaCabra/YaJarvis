@@ -310,6 +310,11 @@ pub(crate) struct ReportData {
     pub active_engine: String,
     pub active_model: String,
     pub active_classic: bool,
+    pub active_idle_s: f64,
+    pub active_stt_silence_s: f64,
+    pub active_stt_engine: String,
+    pub active_llm_engine: String,
+    pub active_tts_engine: String,
     pub wake_enabled: bool,
     pub wake_sensitivity: i64,
     pub wake_check: bool,
@@ -370,6 +375,13 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "active_profile_engine: {}", data.active_engine);
     let _ = writeln!(out, "active_profile_model: {}", data.active_model);
     let _ = writeln!(out, "active_profile_classic: {}", data.active_classic);
+    let _ = writeln!(out, "active_profile_idle_s: {}", data.active_idle_s);
+    if data.active_classic {
+        let _ = writeln!(out, "active_profile_stt_engine: {}", data.active_stt_engine);
+        let _ = writeln!(out, "active_profile_llm_engine: {}", data.active_llm_engine);
+        let _ = writeln!(out, "active_profile_tts_engine: {}", data.active_tts_engine);
+        let _ = writeln!(out, "active_profile_stt_silence_s: {}", data.active_stt_silence_s);
+    }
     let _ = writeln!(out, "wake_enabled: {}", data.wake_enabled);
     let _ = writeln!(out, "wake_sensitivity: {}", data.wake_sensitivity);
     let _ = writeln!(out, "wake_check: {}", data.wake_check);
@@ -529,6 +541,11 @@ pub async fn report(State(app): State<App>) -> Response {
         active_engine: active.engine.clone(),
         active_model,
         active_classic: active.is_classic(),
+        active_idle_s: active.effective_idle_s(),
+        active_stt_silence_s: active.effective_stt_silence_s(),
+        active_stt_engine: active.effective_stt_engine().to_string(),
+        active_llm_engine: active.effective_llm_engine().to_string(),
+        active_tts_engine: active.effective_tts_engine().to_string(),
         wake_enabled: s.wake_enabled,
         wake_sensitivity: s.wake_sensitivity,
         wake_check: s.wake_check,
@@ -679,6 +696,11 @@ mod tests {
             active_engine: "gemini".into(),
             active_model: "gemini-3.8-live".into(),
             active_classic: false,
+            active_idle_s: 8.0,
+            active_stt_silence_s: 0.7,
+            active_stt_engine: String::new(),
+            active_llm_engine: String::new(),
+            active_tts_engine: String::new(),
             wake_enabled: true,
             wake_sensitivity: 5,
             wake_check: false,

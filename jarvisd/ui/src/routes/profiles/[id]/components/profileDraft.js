@@ -6,8 +6,9 @@ export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(en
 export function createProfile(base, state) {
   const profile = structuredClone(base || {
     id: "", name: "", color: state.profiles.length % 6 + 1, mode: "live", engine: "", voice: "",
-    effort: "low", priority: true, web_search: true, idle_s: 8, prompt: state.prompts[0]?.id || "",
+    effort: "low", priority: true, web_search: true, idle_s: 8, stt_silence_s: 0.7, prompt: state.prompts[0]?.id || "",
   });
+  profile.stt_silence_s ||= 0.7;
   profile.led ||= { ...state.settings.led };
   profile.led.brightness ||= 45;
   profile.volume ||= state.settings.volume || 40;
@@ -36,7 +37,13 @@ export function createProfile(base, state) {
 }
 
 export function profilePayload(profile, models) {
-  const payload = { ...profile, name: profile.name.trim(), idle_s: models.idle || 8, effort: models.effort };
+  const payload = {
+    ...profile,
+    name: profile.name.trim(),
+    idle_s: models.idle || 8,
+    stt_silence_s: models.sttSilence || 0.7,
+    effort: models.effort,
+  };
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;

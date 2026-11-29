@@ -4,12 +4,35 @@
 
 use crate::{alice, led::Leds, settings::Store};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Seek, SeekFrom},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_alice_available() -> bool {
+    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_millis(300)).is_ok()
+}
+
+pub fn direct_master_pct(lvl: i64) -> i64 {
+    DIRECT_MASTER_PCT[lvl.clamp(0, 10) as usize]
+}
+
+pub fn master_level_from_pct(pct: i64) -> f64 {
+    DIRECT_MASTER_PCT
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, p)| (p - pct).abs())
+        .map(|(i, _)| i as f64)
+        .unwrap_or(4.0)
+}
 
 #[derive(Default)]
 struct Vol {
@@ -29,6 +52,134 @@ struct Vol {
 }
 
 static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
+static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::default);
+
+// Штатный распознаватель Алисы может услышать то же «тише»/«громче» чуть раньше
+// или позже spotcmd. Даём ему закончить, прежде чем отправлять свой запрос.
+const VOICE_GRACE: Duration = Duration::from_millis(400);
+const VOICE_LOOKBACK_MS: i64 = 350;
+const NATIVE_LOGS: [&str; 4] = [
+    "/data/quasar/daemons_logs/maind.log",
+    "/data/quasar/daemons_logs/maind.log.1",
+    "/data/quasar/daemons_logs/aliced.log",
+    "/data/quasar/daemons_logs/aliced.log.1",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct NativeStep {
+    at_ms: i64,
+    request: String,
+}
+
+// Не засчитываем одно штатное событие за два быстрых голосовых запроса.
+static USED_NATIVE: LazyLock<Mutex<VecDeque<(i64, String)>>> = LazyLock::new(Mutex::default);
+
+fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
+    let marker = if dir < 0 { "sound_quiter.command" } else { "sound_louder.command" };
+    log.lines()
+        .filter_map(|line| {
+            // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
+            if !line.contains("routeDirective") || !line.contains(marker) || !line.contains("via VolumeCapability") {
+                return None;
+            }
+            let request = line.split_once("vins=")?.1.split_whitespace().next()?;
+            if request.starts_with("jarvis-") || request.is_empty() {
+                return None;
+            }
+            let stamp = line
+                .split('[')
+                .filter_map(|s| s.split_once(']').map(|p| p.0))
+                .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
+            // На Linux-станциях quasar пишет время в системном часовом поясе.
+            // TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
+            let dt = stamp.parse::<jiff::civil::DateTime>().ok()?;
+            let at_ms = dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond();
+            if at_ms < hit_ms.saturating_sub(VOICE_LOOKBACK_MS) || at_ms > end_ms {
+                return None;
+            }
+            Some(NativeStep { at_ms, request: request.to_owned() })
+        })
+        .collect()
+}
+
+fn claim_native(mut steps: Vec<NativeStep>, hit_ms: i64, used: &mut VecDeque<(i64, String)>) -> bool {
+    used.retain(|(ts, _)| ts.abs_diff(hit_ms) < 5_000);
+    steps.sort_by_key(|s| s.at_ms.abs_diff(hit_ms));
+    if let Some(step) = steps.into_iter().find(|s| !used.iter().any(|(_, id)| id == &s.request)) {
+        used.push_back((step.at_ms, step.request));
+        true
+    } else {
+        false
+    }
+}
+
+fn native_handled(dir: i64, hit_ms: i64) -> bool {
+    let end_ms = jiff::Timestamp::now().as_millisecond();
+    let mut steps = Vec::new();
+    let tz = jiff::tz::TimeZone::system();
+    for path in NATIVE_LOGS {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut buf = Vec::new();
+            if f.seek(SeekFrom::Start(size.saturating_sub(64 << 10))).is_ok()
+                && f.take(128 << 10).read_to_end(&mut buf).is_ok()
+            {
+                steps.extend(native_steps(&String::from_utf8_lossy(&buf), dir, hit_ms, end_ms, &tz));
+            }
+        }
+    }
+    claim_native(steps, hit_ms, &mut USED_NATIVE.lock().unwrap())
+}
+
+/// Только для коротких команд распознавателя при музыке. Команды из панели,
+/// ночной режим и громкость голоса ассистента не меняются.
+pub fn voice_step(dir: i64) {
+    if !is_alice_available() {
+        let level = speaker_volume().unwrap_or(5);
+        let _ = set_direct_volume((level + dir).clamp(0, 10));
+        return;
+    }
+    let hit_ms = jiff::Timestamp::now().as_millisecond();
+    std::thread::spawn(move || {
+        std::thread::sleep(VOICE_GRACE);
+        let word = if dir < 0 { "тише" } else { "громче" };
+        if native_handled(dir, hit_ms) {
+            let mut v = VOL.lock().unwrap();
+            if !v.busy {
+                v.set = None;
+                v.set_at = None;
+            }
+            log::info!("громкость: «{word}» уже обработала Алиса, пропускаю повтор");
+            return;
+        }
+        // Если штатный споттер не сработал (или на модели нет такого журнала),
+        // сохраняем прежнее поведение, но не берём устаревшую цель прошлой команды.
+        let pending = {
+            let v = VOL.lock().unwrap();
+            if v.busy { v.set } else { None }
+        };
+        let level = pending.or_else(|| current_volume().map(|v| v.round() as i64)).unwrap_or(5);
+        log::info!("громкость: «{word}» — штатного события нет, выполняю шаг");
+        if let Err(e) = set_alice_volume((level + dir).clamp(0, 10)) {
+            log::info!("громкость: {e}");
+        }
+    });
+}
+
+pub fn update_live_volume(level_0_10: f64) {
+    if level_0_10.is_finite() {
+        *LIVE_VOL.lock().unwrap() = Some((level_0_10.clamp(0.0, 10.0), Instant::now()));
+    }
+}
+
+fn live_volume() -> Option<f64> {
+    LIVE_VOL
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
+        .map(|(v, _)| *v)
+}
 
 fn recent(t: Option<Instant>, d: Duration) -> bool {
     t.is_some_and(|t| t.elapsed() < d)
@@ -47,9 +198,11 @@ pub fn speaker_volume() -> Option<i64> {
     current_volume().map(|v| v.round() as i64)
 }
 
-/// Уровень Алисы 0..10 с половинками: свежая строка журнала, иначе то, что знаем про текущий процент Master,
-/// иначе последняя строка журнала, иначе грубо по Master.
+/// Уровень Алисы 0..10 с половинками: свежий iohub/stereo_pair -> свежая строка журнала -> Master.
 fn current_volume() -> Option<f64> {
+    if let Some(v) = live_volume() {
+        return Some(v);
+    }
     let (v, stamp) = alice_volume_log();
     let pct = master_percent();
     let mut st = VOL.lock().unwrap();
@@ -73,7 +226,7 @@ fn current_volume() -> Option<f64> {
         }
         return Some(v);
     }
-    pct.map(|p| (p as f64 / 10.0).round())
+    pct.map(master_level_from_pct)
 }
 
 /// Журналы Алисы: «glagol … Changed volume to 0.7». Маленькие (ротация на ~110 КБ) — смотрим и предыдущий файл.
@@ -165,14 +318,150 @@ fn master_percent() -> Option<i64> {
     rest[..j].parse().ok()
 }
 
+fn amixer_set(args: &[&str]) -> Result<(), String> {
+    let ok = Command::new("amixer")
+        .args(["-c", "0", "sset", "Master"])
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Command::new("amixer")
+            .args(["sset", "Master"])
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if ok {
+        Ok(())
+    } else {
+        Err("amixer не смог изменить Master".into())
+    }
+}
+
+pub fn set_direct_volume(lvl: i64) -> Result<(), String> {
+    let lvl = lvl.clamp(0, 10);
+    let pct = direct_master_pct(lvl);
+    amixer_set(&[&format!("{pct}%")])?;
+    let now = Instant::now();
+    *LIVE_VOL.lock().unwrap() = Some((lvl as f64, now));
+    {
+        let mut v = VOL.lock().unwrap();
+        v.set = Some(lvl);
+        v.set_at = Some(now);
+        v.busy = false;
+        v.pct = Some(lvl as f64);
+        v.pct_at = Some(now);
+    }
+    crate::vqe_ctl::set_volume(lvl);
+    Ok(())
+}
+
+pub fn set_mute(mute: bool) -> Result<(), String> {
+    MUTED.store(mute, Ordering::Release);
+    crate::vqe_ctl::set_mute(mute);
+    amixer_set(&[if mute { "mute" } else { "unmute" }])
+}
+
+pub fn is_muted() -> bool {
+    MUTED.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeAction {
+    Set(i64),
+    Step(i64),
+    Mute(bool),
+}
+
+pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
+    let norm = crate::fastcmd::norm_text(text);
+    let t = crate::fastcmd::strip_lead(&norm).trim().to_string();
+    if t.is_empty()
+        || t.contains('?')
+        || ["почему", "зачем", "как ", "когда ", "что такое", "сколько"]
+            .iter()
+            .any(|q| t.starts_with(q))
+    {
+        return None;
+    }
+    if [
+        "выключи звук",
+        "выруби звук",
+        "отключи звук",
+        "убери звук",
+        "без звука",
+        "режим без звука",
+        "замьют",
+    ]
+    .iter()
+    .any(|p| t == *p || t.starts_with(p))
+    {
+        return Some(VolumeAction::Mute(true));
+    }
+    if ["включи звук", "верни звук", "размьют"]
+        .iter()
+        .any(|p| t == *p || t.starts_with(p))
+    {
+        return Some(VolumeAction::Mute(false));
+    }
+    if [
+        "громче",
+        "погромче",
+        "прибавь звук",
+        "прибавь громкость",
+        "сделай громче",
+        "сделай погромче",
+        "увеличь громкость",
+    ]
+    .contains(&t.as_str())
+    {
+        return Some(VolumeAction::Step(1));
+    }
+    if [
+        "тише",
+        "потише",
+        "убавь звук",
+        "убавь громкость",
+        "сделай тише",
+        "сделай потише",
+        "уменьши громкость",
+    ]
+    .contains(&t.as_str())
+    {
+        return Some(VolumeAction::Step(-1));
+    }
+    if t.contains("громкост") {
+        if t.contains("максимум") || t.contains("на полную") {
+            return Some(VolumeAction::Set(10));
+        }
+        if t.contains("минимум") {
+            return Some(VolumeAction::Set(1));
+        }
+        for tok in t.split_whitespace() {
+            let clean = tok.trim_end_matches('%');
+            if let Ok(n) = clean.parse::<i64>() {
+                let lvl = if tok.ends_with('%') || n > 10 {
+                    ((n as f64) / 10.0).round() as i64
+                } else {
+                    n
+                };
+                return Some(VolumeAction::Set(lvl.clamp(0, 10)));
+            }
+        }
+    }
+    None
+}
+
 /// Поставить уровень Алисы lvl (0..10). Сразу возвращается: шагает фоновый поток, а частые нажатия
 /// в панели просто меняют цель. Шаги — «громче»/«тише»: их Алиса выполняет на колонке сама, без облака
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
-    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_secs(1)).map_err(|e| format!("Алиса недоступна: {e}"))?;
+    let lvl = lvl.clamp(0, 10);
+    crate::vqe_ctl::set_volume(lvl);
+    if !is_alice_available() {
+        return set_direct_volume(lvl);
+    }
     let start = {
         let mut v = VOL.lock().unwrap();
-        v.set = Some(lvl.clamp(0, 10));
+        v.set = Some(lvl);
         v.set_at = Some(Instant::now());
         let start = !v.busy;
         v.busy = true;
@@ -261,6 +550,9 @@ pub fn voice_trim(level: f64) -> f64 {
 
 /// Громкость колонки 0..10 для поправки голоса: читается в фоне не чаще раза в 3 с — звук не ждёт amixer.
 pub fn speaker_level() -> f64 {
+    if let Some(v) = live_volume() {
+        return v;
+    }
     let mut v = VOL.lock().unwrap();
     if let Some(set) = v.set
         && recent(v.set_at, Duration::from_secs(4))
@@ -334,5 +626,67 @@ mod tests {
         assert_eq!(stamp, "2026-11-17 03:14:57.123");
         assert_eq!(parse_volume_line("Changed volume to 1.7\n").0, None);
         assert!((voice_trim(3.0) - 1.0).abs() < 1e-9 && voice_trim(10.0) < 0.2);
+    }
+
+    #[test]
+    fn direct_volume_table_and_voice_parser() {
+        assert_eq!(direct_master_pct(0), 0);
+        assert_eq!(direct_master_pct(10), 100);
+        assert_eq!(master_level_from_pct(55), 5.0);
+        assert_eq!(parse_volume_command("сделай погромче"), Some(VolumeAction::Step(1)));
+        assert_eq!(parse_volume_command("тише"), Some(VolumeAction::Step(-1)));
+        assert_eq!(parse_volume_command("громкость на 7"), Some(VolumeAction::Set(7)));
+        assert_eq!(parse_volume_command("громкость 50%"), Some(VolumeAction::Set(5)));
+        assert_eq!(parse_volume_command("выключи звук"), Some(VolumeAction::Mute(true)));
+        assert_eq!(parse_volume_command("включи звук"), Some(VolumeAction::Mute(false)));
+        assert_eq!(parse_volume_command("почему громкость такая?"), None);
+    }
+}
+
+#[cfg(test)]
+mod voice_step_tests {
+    use super::*;
+
+    fn ms(s: &str) -> i64 {
+        s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+    fn line(time: &str, directive: &str, request: &str) -> String {
+        format!(
+            "[1:2] [2026-11-27 {time}] [sdk] [info] routeDirective (xx1){directive} via VolumeCapability, vins={request}\n"
+        )
+    }
+    fn events(log: &str, dir: i64, hit: i64) -> Vec<NativeStep> {
+        native_steps(log, dir, hit, hit + 400, &jiff::tz::TimeZone::UTC)
+    }
+    #[test]
+    fn native_volume_before_or_after_jarvis_is_recognized() {
+        let later = line("13:47:58.639", "sound_louder.command", "native-later");
+        let hit = ms("2026-11-27T13:47:58.574Z");
+        assert_eq!(events(&later, 1, hit).len(), 1);
+        let earlier = line("13:48:07.047", "sound_quiter.command", "native-earlier");
+        let hit = ms("2026-11-27T13:48:07.071Z");
+        assert_eq!(events(&earlier, -1, hit).len(), 1);
+    }
+    #[test]
+    fn ignores_jarvis_wrong_direction_and_stale_events() {
+        let hit = ms("2026-11-27T13:48:07.100Z");
+        let log = line("13:48:07.111", "sound_quiter", "jarvis-1")
+            + &line("13:48:07.120", "sound_quiter.command", "jarvis-2")
+            + &line("13:48:07.130", "sound_louder.command", "wrong-dir")
+            + &line("13:48:06.300", "sound_quiter.command", "old")
+            + &line("13:48:07.600", "sound_quiter.command", "future");
+        assert!(events(&log, -1, hit).is_empty());
+        assert!(events("", -1, hit).is_empty());
+    }
+    #[test]
+    fn one_native_event_only_satisfies_one_hit_even_across_rotated_logs() {
+        let hit = ms("2026-11-27T13:48:07.045Z");
+        let event = line("13:48:07.047", "sound_quiter.command", "native-1");
+        let log = event.clone() + &event;
+        let mut used = VecDeque::new();
+        assert!(claim_native(events(&log, -1, hit), hit, &mut used));
+        assert!(!claim_native(events(&log, -1, hit + 200), hit + 200, &mut used));
+        let next = line("13:48:07.300", "sound_quiter.command", "native-2");
+        assert!(claim_native(events(&(log + &next), -1, hit + 200), hit + 200, &mut used));
     }
 }

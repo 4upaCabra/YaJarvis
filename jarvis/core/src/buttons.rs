@@ -11,9 +11,89 @@ use std::{
     sync::mpsc::{SyncSender, sync_channel},
 };
 
+const KEY_MUTE: u16 = 113;
 const KEY_VOLUME_DOWN: u16 = 114;
 const KEY_VOLUME_UP: u16 = 115;
+const KEY_PLAYPAUSE: u16 = 164;
+const KEY_MICMUTE: u16 = 248;
+const KEY_ACTION: u16 = 582;
 const RESET_PRESSES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonAction {
+    VolumeUp,
+    VolumeDown,
+    MuteToggle,
+    PlayPause,
+    BluetoothPair,
+    PasswordReset,
+}
+
+#[derive(Default)]
+pub struct ButtonResolver {
+    seq: Seq,
+    hold_down: Option<(u16, Instant)>,
+    pair_fired: bool,
+}
+
+impl ButtonResolver {
+    pub fn handle(&mut self, code: u16, val: i32, now: Instant) -> Vec<ButtonAction> {
+        let mut out = vec![];
+        match val {
+            1 => {
+                match code {
+                    KEY_VOLUME_UP => {
+                        out.push(ButtonAction::VolumeUp);
+                        if self.seq.press(code, now) {
+                            out.push(ButtonAction::PasswordReset);
+                        }
+                    }
+                    KEY_VOLUME_DOWN => {
+                        out.push(ButtonAction::VolumeDown);
+                        if self.seq.press(code, now) {
+                            out.push(ButtonAction::PasswordReset);
+                        }
+                    }
+                    KEY_PLAYPAUSE => {
+                        out.push(ButtonAction::PlayPause);
+                    }
+                    KEY_MUTE | KEY_MICMUTE | KEY_ACTION => {
+                        self.hold_down = Some((code, now));
+                        self.pair_fired = false;
+                    }
+                    _ => {}
+                }
+            }
+            2 => {
+                if !self.pair_fired
+                    && let Some((held, t0)) = self.hold_down
+                    && held == code
+                    && now.duration_since(t0) >= Duration::from_secs(2)
+                {
+                    self.pair_fired = true;
+                    out.push(ButtonAction::BluetoothPair);
+                }
+            }
+            0 => {
+                if matches!(code, KEY_MUTE | KEY_MICMUTE | KEY_ACTION)
+                    && let Some((held, t0)) = self.hold_down.take()
+                    && held == code
+                    && !self.pair_fired
+                {
+                    if now.duration_since(t0) >= Duration::from_secs(2) {
+                        out.push(ButtonAction::BluetoothPair);
+                    } else if code == KEY_ACTION {
+                        out.push(ButtonAction::PlayPause);
+                    } else {
+                        out.push(ButtonAction::MuteToggle);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
 
 /// Распознавание последовательности сброса по нажатиям.
 #[derive(Default)]
@@ -47,17 +127,26 @@ impl Seq {
 
 /// Следить за кнопками устройств ввода в одном потоке; on_reset — набрана последовательность сброса.
 pub fn watch(on_reset: impl Fn() + Send + 'static) {
+    watch_actions(move |act| {
+        if act == ButtonAction::PasswordReset {
+            on_reset();
+        }
+    });
+}
+
+/// Следить за аппаратными кнопками (сброс пароля, громкость, mute, play/pause, Bluetooth-пейринг >= 2 с).
+pub fn watch_actions(on_action: impl Fn(ButtonAction) + Send + 'static) {
     let devs: Vec<_> = std::fs::read_dir("/dev/input")
         .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect())
         .unwrap_or_default();
     if devs.is_empty() {
         return;
     }
-    watch_inner(devs, Box::new(on_reset));
+    watch_inner(devs, Box::new(on_action));
 }
 
 #[cfg(target_os = "linux")]
-fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 'static>) {
+fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction) + Send + 'static>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -81,7 +170,14 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut bits = [0u8; 96];
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        if rc < 0 || has_bit(&bits, KEY_VOLUME_DOWN) || has_bit(&bits, KEY_VOLUME_UP) {
+        if rc < 0
+            || has_bit(&bits, KEY_VOLUME_DOWN)
+            || has_bit(&bits, KEY_VOLUME_UP)
+            || has_bit(&bits, KEY_MUTE)
+            || has_bit(&bits, KEY_MICMUTE)
+            || has_bit(&bits, KEY_PLAYPAUSE)
+            || has_bit(&bits, KEY_ACTION)
+        {
             fds.push(owned);
         }
     }
@@ -102,7 +198,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
                     revents: 0,
                 })
                 .collect();
-            let mut seq = Seq::default();
+            let mut resolver = ButtonResolver::default();
             while !pfds.is_empty() {
                 for p in &mut pfds {
                     p.revents = 0;
@@ -142,8 +238,13 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-                            if typ == 1 && val == 1 && seq.press(code, Instant::now()) {
-                                on_reset();
+                            if typ == 1
+                                && matches!(val, 0 | 1 | 2)
+                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
+                            {
+                                for act in resolver.handle(code, val, Instant::now()) {
+                                    on_action(act);
+                                }
                             }
                         }
                     }
@@ -158,8 +259,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
 }
 
 #[cfg(not(target_os = "linux"))]
-fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 'static>) {
-    let (tx, rx) = sync_channel::<u16>(16);
+fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction) + Send + 'static>) {
+    let (tx, rx) = sync_channel::<(u16, i32)>(32);
     for d in devs {
         let tx = tx.clone();
         std::thread::Builder::new()
@@ -172,10 +273,10 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
         .name("buttons".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let mut seq = Seq::default();
-            for k in rx {
-                if seq.press(k, Instant::now()) {
-                    on_reset();
+            let mut resolver = ButtonResolver::default();
+            for (code, val) in rx {
+                for act in resolver.handle(code, val, Instant::now()) {
+                    on_action(act);
                 }
             }
         })
@@ -183,8 +284,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_reset: Box<dyn Fn() + Send + 's
 }
 
 #[cfg(not(target_os = "linux"))]
-/// Нажатия (EV_KEY, value=1) из одного /dev/input/eventN.
-fn read_keys(path: &std::path::Path, out: SyncSender<u16>) {
+/// События EV_KEY (value 0/1/2) из одного /dev/input/eventN.
+fn read_keys(path: &std::path::Path, out: SyncSender<(u16, i32)>) {
     let Ok(mut f) = std::fs::File::open(path) else { return };
     // struct input_event: timeval (2×long) + type u16 + code u16 + value s32
     let size = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
@@ -202,8 +303,11 @@ fn read_keys(path: &std::path::Path, out: SyncSender<u16>) {
             let ev = &ev[size - 8..];
             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-            if typ == 1 && val == 1 {
-                let _ = out.try_send(code);
+            if typ == 1
+                && matches!(val, 0 | 1 | 2)
+                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
+            {
+                let _ = out.try_send((code, val));
             }
         }
     }

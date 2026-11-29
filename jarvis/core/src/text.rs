@@ -57,6 +57,7 @@ impl Engine {
             t.live = true;
         });
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
@@ -68,8 +69,29 @@ impl Engine {
                     Ok(answer) | Err(answer) => answer,
                 });
             }
-            if let Some(answer) = self.host.command_except(command, skip_plugin.as_deref()).await {
-                return Ok(answer);
+            match self.host.command_outcome(command, skip_plugin.as_deref()).await {
+                crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
+                crate::plugins::CommandOutcome::Passthrough => {
+                    let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+                    let instructions = format!(
+                        "{}{}{}\n{context}",
+                        self.instructions(&s, &p),
+                        rules::TEXT_RULES,
+                        rules::BACKEND_RULES
+                    );
+                    return crate::llm::ask_with_pool(
+                        &self.host,
+                        &s,
+                        &p,
+                        &instructions,
+                        text,
+                        &self.tools,
+                        defs,
+                        Some(&self.gemini_pool),
+                    )
+                    .await;
+                }
+                crate::plugins::CommandOutcome::None => {}
             }
             if let Some(answer) = self.music.control(&self.host, command).await {
                 return Ok(answer);
@@ -77,20 +99,37 @@ impl Engine {
             if let Some(answer) = self.music.play_intent(&self.host, command).await {
                 return Ok(answer);
             }
+            if let Some(on) = crate::bluetooth::parse_bt_command(command) {
+                return Ok(if on {
+                    crate::bluetooth::enable_pairing(None).unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                } else {
+                    crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                });
+            }
+            if (s.native_timers || s.standalone_no_alice)
+                && let Some(answer) = self.tools.timers.as_ref().and_then(|tm| {
+                    let now = s.now();
+                    tm.handle_voice(command, &now)
+                })
+            {
+                return Ok(answer);
+            }
             if let Some(answer) = self.tools.ha_vacuum(command).await {
                 return Ok(answer);
             }
-            if let Some(answer) = self.tools.smartlife_fast(command).await {
+            if let Some((_, answer)) = self.tools.fast_smart_home(command).await {
+                if answer == "Готово." {
+                    *iot_sound.lock().unwrap() = Some(command.to_string());
+                }
                 return Ok(answer);
             }
-            if let Some(command) = fastcmd::alice_skill_for(command, s.use_home("yandexmusic")) {
+            if !s.standalone_no_alice
+                && let Some(command) = fastcmd::alice_skill_for(command, s.use_home("yandexmusic"))
+            {
                 let answer = format!("Передал Алисе: {command}");
                 tokio::task::spawn_blocking(move || alice::text(&command, false))
                     .await
                     .map_err(|e| e.to_string())??;
-                return Ok(answer);
-            }
-            if let Some(answer) = self.tools.fast(command).await {
                 return Ok(answer);
             }
             let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
@@ -148,8 +187,13 @@ impl Engine {
             && let Ok(answer) = &result
         {
             let e = self.clone();
+            let cmd = iot_sound.lock().unwrap().take();
             let text = answer.clone();
-            let _ = tokio::task::spawn_blocking(move || e.say_text(&text)).await;
+            let _ = tokio::task::spawn_blocking(move || match cmd {
+                Some(cmd) => e.iot_earcon(&cmd, true),
+                None => e.say_text(&text),
+            })
+            .await;
         }
         result
     }

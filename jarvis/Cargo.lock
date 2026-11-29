@@ -1281,7 +1281,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1299,8 +1299,10 @@ dependencies = [
  "jarvis-station",
  "jiff",
  "libc",
+ "libopus_sys",
  "log",
  "mlua",
+ "nanomp3",
  "regex-lite",
  "reqwest",
  "serde",
@@ -1312,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-chatgpt"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1328,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-cloud"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1340,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-dsp"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "serde",
  "serde_json",
@@ -1348,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-home-common"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1362,10 +1364,11 @@ dependencies = [
 
 [[package]]
 name = "jarvis-homeassistant"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "axum",
  "futures-util",
+ "jarvis-home-common",
  "jiff",
  "reqwest",
  "serde",
@@ -1376,14 +1379,14 @@ dependencies = [
 
 [[package]]
 name = "jarvis-native-plugins"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "jarvis-plugin-sdk",
 ]
 
 [[package]]
 name = "jarvis-official-plugin"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1421,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-setup"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1439,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-smartlife"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1458,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-station"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "libc",
  "serde",
@@ -1468,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-vpn"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1494,17 +1497,20 @@ dependencies = [
 
 [[package]]
 name = "jarvis-wake-train"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "jarvis-dsp",
 ]
 
 [[package]]
 name = "jarvis-xiaomi"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
+ "aes",
  "base64 0.22.1",
+ "hex",
  "jarvis-home-common",
+ "md-5",
  "reqwest",
  "ring",
  "serde",
@@ -1515,9 +1521,10 @@ dependencies = [
 
 [[package]]
 name = "jarvis-yandexhome"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "axum",
+ "jarvis-home-common",
  "regex-lite",
  "reqwest",
  "serde",
@@ -1527,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-youtube"
-version = "0.10.25"
+version = "0.10.26"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1852,6 +1859,21 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "nanomp3"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acd9a8d0592a17ee5211aae2f976e6dc2f6846135d1f49665b3f19a7afd23435"
+dependencies = [
+ "nanomp3-core",
+]
+
+[[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "nix"

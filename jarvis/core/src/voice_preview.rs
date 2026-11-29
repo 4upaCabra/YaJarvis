@@ -460,6 +460,7 @@ impl Engine {
                 "Джарвис".into(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
+                24.0,
             );
         }
         match profile.engine.as_str() {

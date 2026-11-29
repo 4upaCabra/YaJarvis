@@ -1,6 +1,7 @@
 //! Home Assistant: самостоятельный модуль, без зависимости от ядра и Go.
 mod commands;
 mod control;
+mod fast;
 mod rooms;
 #[cfg(test)]
 mod tests;
@@ -183,6 +184,10 @@ impl HomeAssistant {
             "rooms" => serde_json::to_value(c.discover_rooms().await?).map_err(|e| e.to_string()),
             "intent" => Ok(c.intent(text).into()),
             "command" => Ok(c.vacuum_command(text).await.into()),
+            "fast" => {
+                let speaker_room = p["room"].as_str().unwrap_or("");
+                Ok(c.fast(text, speaker_room).await)
+            }
             "control" => Ok(c
                 .control(serde_json::from_str(text).unwrap_or(Value::Null))
                 .await
@@ -376,6 +381,10 @@ fn state_text(s: &str) -> &str {
         "idle" => "ожидает",
         "on" => "включено",
         "off" => "выключено",
+        "open" => "открыто",
+        "closed" => "закрыто",
+        "opening" => "открывается",
+        "closing" => "закрывается",
         "unavailable" => "недоступно",
         "unknown" => "состояние пока неизвестно",
         _ => s,

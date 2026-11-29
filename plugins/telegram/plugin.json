@@ -13,7 +13,7 @@
   "category": "assistant",
   "icon": "voice",
   "provides": ["tools"],
-  "min_core": "0.10.25",
+  "min_core": "0.10.26",
   "settings": [
     {
       "key": "bot_token",

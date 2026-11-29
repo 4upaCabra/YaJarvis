@@ -1,20 +1,28 @@
 /*
  * vqe_tap.so — копия обработанного микрофона Станции для jarvisd.
  *
- * Загружается в maind --platformd через LD_PRELOAD. Перехватывает YandexVqeC_GetOutputChannelData
- * (выход Yandex VQE), вызывает оригинал и, если это канал vqe_0 (тип 6, индекс 0, моно 16 кГц,
- * float32 в диапазоне [-1, 1]), отправляет копию в Unix-сокет JARVIS_MIC_SOCKET
- * (или ALICE_CAPTURE_SOCKET) датаграммами по 10 мс s16le.
+ * Загружается в maind --platformd через LD_PRELOAD.
+ * 1) На станциях с программным VQE (Lite, Mini, Midi и др.) перехватывает
+ *    YandexVqeC_GetOutputChannelData и отправляет канал vqe_0 (или JARVIS_MIC_CHANNEL="<kind>:<idx>")
+ *    в Unix-сокет JARVIS_MIC_SOCKET датаграммами по 10 мс s16le (16 кГц моно).
+ * 2) На станциях с HiFi-DSP (Станция Стрит / dspsound), где libyandex_vqe.so нет,
+ *    перехватывает захват ALSA (snd_pcm_open / snd_pcm_hw_params / snd_pcm_readi /
+ *    snd_pcm_readn / snd_pcm_close), логирует пики каналов за первую секунду в <сокет>.seen
+ *    и пересылает выбранный канал (по умолчанию vqe_0 = 6 для >=7 каналов, иначе автовыбор активного
+ *    или JARVIS_MIC_CHANNEL="alsa:<ch>") в тот же сокет 10 мс s16le 16 кГц.
  *
  * Правила: оригинальный результат, буфер и errno не меняются; отправка неблокирующая —
  * если jarvisd не запущен или не успевает, штатная Алиса этого не замечает.
  *
- * Сборка: zig cc -target arm-linux-gnueabihf.2.30 -shared -fPIC -O2 -o vqe_tap.so vqe_tap.c -ldl
+ * Сборка:
+ *   zig cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -shared -fPIC -O2 -s -o vqe_tap-armhf.so vqe_tap.c -ldl
+ *   zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -o vqe_tap-arm64.so vqe_tap.c -ldl
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -24,60 +32,358 @@
 #include <unistd.h>
 
 typedef void *(*vqe_output_fn)(void *, unsigned int, unsigned int, const float **, size_t *);
+typedef int (*alsa_open_fn)(void **, const char *, int, int);
+typedef int (*alsa_hw_params_fn)(void *, void *);
+typedef long (*alsa_readi_fn)(void *, void *, unsigned long);
+typedef long (*alsa_readn_fn)(void *, void **, unsigned long);
+typedef int (*alsa_close_fn)(void *);
+typedef int (*alsa_stream_fn)(void *);
+typedef int (*alsa_get_uint_fn)(const void *, unsigned int *);
+typedef int (*alsa_get_int_fn)(const void *, int *);
+typedef int (*alsa_get_rate_fn)(const void *, unsigned int *, int *);
 
 static vqe_output_fn real_output;
+static alsa_open_fn real_pcm_open;
+static alsa_hw_params_fn real_hw_params;
+static alsa_readi_fn real_readi;
+static alsa_readn_fn real_readn;
+static alsa_close_fn real_pcm_close;
+static alsa_stream_fn real_pcm_stream;
+static alsa_get_uint_fn real_get_channels;
+static alsa_get_int_fn real_get_format;
+static alsa_get_rate_fn real_get_rate;
+static alsa_get_int_fn real_get_access;
+
 static int sock = -1;
-static int ready;
+static int raw_sock = -1;
+static volatile int setup_state; /* 0 = не инициализировано, 1 = идёт setup, 2 = готово */
+static volatile int vqe_seen;
+static int has_vqe_symbol;
+static int force_alsa;
+static int want_alsa_ch = -1;
+
 static struct sockaddr_un dest;
+static struct sockaddr_un raw_dest;
 static socklen_t dest_len;
+static socklen_t raw_dest_len;
 static float gain = 1.0f;
 static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" — другой канал на другой прошивке */
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static unsigned char seen[16][8];
 
-/* note_channel — какие каналы VQE вообще приходят: по строке на каждую новую пару в <сокет>.seen.
- * Пишется редко (только новая пара, их единицы) — для самодиагностики jarvisd на незнакомых прошивках. */
-static void note_channel(unsigned int kind, unsigned int index, size_t frames) {
-    if (!seen_path[0] || kind >= 16 || index >= 8 || seen[kind][index]) return;
-    seen[kind][index] = 1;
+#define ALSA_SLOTS 8
+#define ALSA_MAX_CH 16
+#define PKT_SAMPLES 160
+#define BATCH_FRAMES 480
+#define MAX_BATCH_PKTS 4
+
+struct alsa_slot {
+    int active;
+    int configured;
+    void *pcm;
+    unsigned int channels;
+    int format; /* 2=S16_LE, 10=S32_LE, 14=FLOAT_LE */
+    unsigned int rate; /* 16000, 32000, 48000 */
+    int access;
+    unsigned int pick;
+    short pkt[PKT_SAMPLES];
+    size_t pkt_len;
+    int64_t decim_sum;
+    unsigned int decim_cnt;
+    size_t stats_frames;
+    int stats_done;
+    uint32_t ch_peak[ALSA_MAX_CH];
+};
+
+static struct alsa_slot alsa_slots[ALSA_SLOTS];
+static volatile int alsa_lock;
+
+static void lock_alsa(void) {
+    while (__atomic_test_and_set(&alsa_lock, __ATOMIC_ACQUIRE)) {}
+}
+
+static void unlock_alsa(void) {
+    __atomic_clear(&alsa_lock, __ATOMIC_RELEASE);
+}
+
+static void append_seen_line(const char *line, size_t len) {
+    if (!seen_path[0] || !line || !len) return;
     int fd = open(seen_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    char line[64];
-    int n = snprintf(line, sizeof line, "%u %u %u\n", kind, index, (unsigned int)frames);
-    if (n > 0) (void)write(fd, line, (size_t)n);
+    (void)write(fd, line, len);
     close(fd);
 }
 
+/* note_channel — какие каналы VQE вообще приходят: по строке на каждую новую пару в <сокет>.seen.
+ * Пишется редко (только новая пара, их единицы) — для самодиагностики jarvisd на незнакомых прошивках. */
+static void note_channel(unsigned int kind, unsigned int index, size_t frames) {
+    if (!seen_path[0] || kind >= 16 || index >= 8) return;
+    if (__atomic_exchange_n(&seen[kind][index], 1, __ATOMIC_ACQ_REL)) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "%u %u %u\n", kind, index, (unsigned int)frames);
+    if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+}
+
+static int open_dgram(const char *path, struct sockaddr_un *out_dest, socklen_t *out_len) {
+    if (!path || !*path || strlen(path) >= sizeof out_dest->sun_path) return -1;
+    memset(out_dest, 0, sizeof *out_dest);
+    out_dest->sun_family = AF_UNIX;
+    strcpy(out_dest->sun_path, path);
+    *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+    return socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+}
+
+static void *alsa_rc4_sym(const char *name) {
+    void *p = dlvsym(RTLD_NEXT, name, "ALSA_0.9.0rc4");
+    return p ? p : dlsym(RTLD_NEXT, name);
+}
+
+static void resolve_alsa_syms(void) {
+    if (!real_pcm_open) real_pcm_open = (alsa_open_fn)dlsym(RTLD_NEXT, "snd_pcm_open");
+    if (!real_hw_params) real_hw_params = (alsa_hw_params_fn)dlsym(RTLD_NEXT, "snd_pcm_hw_params");
+    if (!real_readi) real_readi = (alsa_readi_fn)dlsym(RTLD_NEXT, "snd_pcm_readi");
+    if (!real_readn) real_readn = (alsa_readn_fn)dlsym(RTLD_NEXT, "snd_pcm_readn");
+    if (!real_pcm_close) real_pcm_close = (alsa_close_fn)dlsym(RTLD_NEXT, "snd_pcm_close");
+    if (!real_pcm_stream) real_pcm_stream = (alsa_stream_fn)dlsym(RTLD_NEXT, "snd_pcm_stream");
+    if (!real_get_channels) real_get_channels = (alsa_get_uint_fn)alsa_rc4_sym("snd_pcm_hw_params_get_channels");
+    if (!real_get_format) real_get_format = (alsa_get_int_fn)alsa_rc4_sym("snd_pcm_hw_params_get_format");
+    if (!real_get_rate) real_get_rate = (alsa_get_rate_fn)alsa_rc4_sym("snd_pcm_hw_params_get_rate");
+    if (!real_get_access) real_get_access = (alsa_get_int_fn)alsa_rc4_sym("snd_pcm_hw_params_get_access");
+}
+
 static void setup(void) {
-    ready = 1;
     const char *path = getenv("JARVIS_MIC_SOCKET");
     if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
-    if (!path || !*path || strlen(path) >= sizeof dest.sun_path) return;
+    if (path && *path && strlen(path) < sizeof dest.sun_path) {
+        snprintf(seen_path, sizeof seen_path, "%s.seen", path);
+        unlink(seen_path);
+        sock = open_dgram(path, &dest, &dest_len);
+    }
+    has_vqe_symbol = dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData") != NULL ? 1 : 0;
     const char *ch = getenv("JARVIS_MIC_CHANNEL");
     if (ch && *ch) {
         unsigned int k, i;
-        if (sscanf(ch, "%u:%u", &k, &i) == 2) want_kind = k, want_index = i;
+        int ach;
+        if (sscanf(ch, "alsa:%d", &ach) == 1 && ach >= 0 && ach < ALSA_MAX_CH) {
+            force_alsa = 1;
+            want_alsa_ch = ach;
+        } else if (sscanf(ch, "%u:%u", &k, &i) == 2) {
+            want_kind = k;
+            want_index = i;
+        }
     }
-    snprintf(seen_path, sizeof seen_path, "%s.seen", path);
-    unlink(seen_path);
     const char *g = getenv("JARVIS_MIC_GAIN");
     if (g && *g) {
         float v = strtof(g, NULL);
         if (v > 0.05f && v < 20.0f) gain = v;
     }
-    memset(&dest, 0, sizeof dest);
-    dest.sun_family = AF_UNIX;
-    strcpy(dest.sun_path, path);
-    dest_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
-    sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    /* Опциональный сырой микрофон (kind=1, index=0) для будущей локальной контрактивации. */
+    raw_sock = open_dgram(getenv("JARVIS_RAW_MIC_SOCKET"), &raw_dest, &raw_dest_len);
 }
 
-static short to_s16(float x) {
+static void ensure_setup(void) {
+    if (__atomic_load_n(&setup_state, __ATOMIC_ACQUIRE) == 2) return;
+    for (;;) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&setup_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            setup();
+            __atomic_store_n(&setup_state, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        if (expected == 2) return;
+    }
+}
+
+static short clamp_i64_s16(int64_t x) {
+    if (x >= 32767) return 32767;
+    if (x <= -32768) return -32768;
+    return (short)x;
+}
+
+static short to_s16(float x, float scale) {
     if (x != x) return 0; /* NaN */
-    x *= gain;
+    x *= scale;
     if (x >= 1.0f) return 32767;
     if (x <= -1.0f) return -32768;
     return (short)(x * 32768.0f);
+}
+
+static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen,
+                           const float *samples, size_t n, float scale) {
+    if (fd < 0) return;
+    short pkt[PKT_SAMPLES]; /* 10 мс моно 16 кГц */
+    for (size_t off = 0; off < n;) {
+        size_t c = n - off < PKT_SAMPLES ? n - off : PKT_SAMPLES;
+        for (size_t i = 0; i < c; i++) pkt[i] = to_s16(samples[off + i], scale);
+        (void)sendto(fd, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+                     (const struct sockaddr *)dst, dlen);
+        off += c;
+    }
+}
+
+static void send_s16_pkt(const short *pkt, size_t samples) {
+    if (sock < 0 || !samples) return;
+    (void)sendto(sock, pkt, samples * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+                 (const struct sockaddr *)&dest, dest_len);
+}
+
+static struct alsa_slot *find_slot_locked(void *pcm, int create) {
+    int free_idx = -1;
+    for (int i = 0; i < ALSA_SLOTS; i++) {
+        if (alsa_slots[i].active && alsa_slots[i].pcm == pcm) return &alsa_slots[i];
+        if (!alsa_slots[i].active && free_idx < 0) free_idx = i;
+    }
+    if (create && free_idx >= 0) {
+        memset(&alsa_slots[free_idx], 0, sizeof alsa_slots[free_idx]);
+        alsa_slots[free_idx].active = 1;
+        alsa_slots[free_idx].pcm = pcm;
+        return &alsa_slots[free_idx];
+    }
+    return NULL;
+}
+
+static int alsa_supported(unsigned int channels, int format, unsigned int rate) {
+    return channels >= 1 && channels <= ALSA_MAX_CH
+        && (rate == 16000 || rate == 32000 || rate == 48000)
+        && (format == 2 || format == 10 || format == 14);
+}
+
+static int64_t read_raw_sample(int format, const void *base, size_t idx) {
+    if (format == 2) {
+        return (int64_t)((const int16_t *)base)[idx];
+    }
+    if (format == 10) {
+        return (int64_t)(((const int32_t *)base)[idx] >> 16);
+    }
+    if (format == 14) {
+        float x = ((const float *)base)[idx];
+        if (x != x) return 0;
+        if (x >= 1.0f) return 32767;
+        if (x <= -1.0f) return -32768;
+        return (int64_t)(x * 32768.0f);
+    }
+    return 0;
+}
+
+static int64_t sample_from_frame(const void *interleaved, const void **noninterleaved,
+                                 unsigned long frame_idx, unsigned int ch,
+                                 unsigned int channels, int format) {
+    if (interleaved) {
+        return read_raw_sample(format, interleaved, (size_t)frame_idx * channels + ch);
+    }
+    if (noninterleaved && noninterleaved[ch]) {
+        return read_raw_sample(format, noninterleaved[ch], (size_t)frame_idx);
+    }
+    return 0;
+}
+
+static unsigned int pick_active_channel(const uint32_t *peaks, unsigned int channels) {
+    static const unsigned int pref[2] = {6, 7};
+    for (size_t i = 0; i < 2; i++) {
+        if (pref[i] < channels && peaks[pref[i]] > 10) return pref[i];
+    }
+    for (unsigned int c = 0; c < channels; c++) {
+        if (peaks[c] > 10) return c;
+    }
+    return 0;
+}
+
+static void capture_alsa(void *pcm, const void *interleaved, const void **noninterleaved, long got_frames) {
+    if (got_frames <= 0 || !pcm) return;
+    if (__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) || (has_vqe_symbol && !force_alsa)) return;
+    if (!interleaved && !noninterleaved) return;
+
+    unsigned long total = (unsigned long)got_frames;
+    unsigned long off = 0;
+
+    while (off < total) {
+        unsigned long chunk = total - off;
+        if (chunk > BATCH_FRAMES) chunk = BATCH_FRAMES;
+
+        short out_pkts[MAX_BATCH_PKTS][PKT_SAMPLES];
+        size_t out_pkt_lens[MAX_BATCH_PKTS];
+        size_t out_pkt_cnt = 0;
+        char stats_line[320];
+        size_t stats_len = 0;
+        char autopick_line[48];
+        size_t autopick_len = 0;
+
+        lock_alsa();
+        struct alsa_slot *s = find_slot_locked(pcm, 0);
+        if (!s || !s->configured) {
+            unlock_alsa();
+            return;
+        }
+
+        unsigned int channels = s->channels;
+        int format = s->format;
+        unsigned int decim = s->rate / 16000;
+        if (decim == 0) decim = 1;
+
+        for (unsigned long i = 0; i < chunk; i++) {
+            unsigned long frame_idx = off + i;
+            if (!s->stats_done) {
+                for (unsigned int c = 0; c < channels; c++) {
+                    int64_t v = sample_from_frame(interleaved, noninterleaved, frame_idx, c, channels, format);
+                    uint32_t av = (uint32_t)(v < 0 ? -v : v);
+                    if (av > s->ch_peak[c]) s->ch_peak[c] = av;
+                }
+                s->stats_frames++;
+                if (s->stats_frames >= 16000) {
+                    s->stats_done = 1;
+                    int pos = snprintf(stats_line, sizeof stats_line, "alsa peaks");
+                    for (unsigned int c = 0; c < channels && pos > 0 && (size_t)pos < sizeof stats_line; c++) {
+                        int added = snprintf(stats_line + pos, sizeof stats_line - (size_t)pos, " ch%u=%u", c, s->ch_peak[c]);
+                        if (added > 0) pos += added;
+                    }
+                    if (pos > 0 && (size_t)pos + 1 < sizeof stats_line) {
+                        stats_line[pos++] = '\n';
+                        stats_line[pos] = '\0';
+                        stats_len = (size_t)pos;
+                    }
+                    if (want_alsa_ch < 0 && s->pick < channels && s->ch_peak[s->pick] == 0) {
+                        unsigned int alt = pick_active_channel(s->ch_peak, channels);
+                        if (alt != s->pick) {
+                            s->pick = alt;
+                            int ap = snprintf(autopick_line, sizeof autopick_line, "alsa autopick=%u\n", alt);
+                            if (ap > 0 && (size_t)ap < sizeof autopick_line) autopick_len = (size_t)ap;
+                        }
+                    }
+                }
+            }
+
+            int64_t picked = sample_from_frame(interleaved, noninterleaved, frame_idx, s->pick, channels, format);
+            s->decim_sum += picked;
+            s->decim_cnt++;
+            if (s->decim_cnt >= decim) {
+                int64_t avg = s->decim_sum / (int64_t)s->decim_cnt;
+                if (gain != 1.0f) {
+                    avg = (int64_t)((float)avg * gain);
+                }
+                s->pkt[s->pkt_len++] = clamp_i64_s16(avg);
+                s->decim_sum = 0;
+                s->decim_cnt = 0;
+                if (s->pkt_len == PKT_SAMPLES) {
+                    if (out_pkt_cnt < MAX_BATCH_PKTS) {
+                        memcpy(out_pkts[out_pkt_cnt], s->pkt, PKT_SAMPLES * sizeof(short));
+                        out_pkt_lens[out_pkt_cnt] = PKT_SAMPLES;
+                        out_pkt_cnt++;
+                    }
+                    s->pkt_len = 0;
+                }
+            }
+        }
+        unlock_alsa();
+
+        /* Отправка и диагностика — строго без спинлока. */
+        if (stats_len) append_seen_line(stats_line, stats_len);
+        if (autopick_len) append_seen_line(autopick_line, autopick_len);
+        for (size_t p = 0; p < out_pkt_cnt; p++) {
+            send_s16_pkt(out_pkts[p], out_pkt_lens[p]);
+        }
+
+        off += chunk;
+    }
 }
 
 void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned int index,
@@ -92,22 +398,165 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
     saved = errno;
 
     if (!err && data && *data && frames && *frames > 0 && *frames <= 4096) {
-        if (!ready) setup();
+        ensure_setup();
+        __atomic_store_n(&vqe_seen, 1, __ATOMIC_RELAXED);
         note_channel(kind, index, *frames);
-    }
-    if (!err && kind == want_kind && index == want_index && data && *data && frames && *frames > 0 && *frames <= 4096) {
-        if (sock >= 0) {
-            short pkt[160]; /* 10 мс моно 16 кГц */
-            size_t n = *frames;
-            for (size_t off = 0; off < n;) {
-                size_t c = n - off < 160 ? n - off : 160;
-                for (size_t i = 0; i < c; i++) pkt[i] = to_s16((*data)[off + i]);
-                (void)sendto(sock, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
-                             (struct sockaddr *)&dest, dest_len);
-                off += c;
-            }
+        if (kind == want_kind && index == want_index) {
+            send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
+        } else if (raw_sock >= 0 && kind == 1 && index == 0) {
+            send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
         }
     }
     errno = saved;
     return err;
+}
+
+int snd_pcm_open(void **pcmp, const char *name, int stream, int mode) {
+    int saved = errno;
+    resolve_alsa_syms();
+    if (!real_pcm_open) {
+        errno = ENOSYS;
+        return -ENOSYS;
+    }
+    errno = saved;
+    int ret = real_pcm_open(pcmp, name, stream, mode);
+    saved = errno;
+
+    if (ret == 0 && stream == 1 && pcmp && *pcmp) {
+        ensure_setup();
+        if (!__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) && (!has_vqe_symbol || force_alsa)) {
+            lock_alsa();
+            struct alsa_slot *s = find_slot_locked(*pcmp, 1);
+            if (s) s->configured = 0;
+            unlock_alsa();
+        }
+    }
+    errno = saved;
+    return ret;
+}
+
+int snd_pcm_hw_params(void *pcm, void *params) {
+    int saved = errno;
+    resolve_alsa_syms();
+    if (!real_hw_params) {
+        errno = ENOSYS;
+        return -ENOSYS;
+    }
+    errno = saved;
+    int ret = real_hw_params(pcm, params);
+    saved = errno;
+
+    if (ret == 0 && pcm && params) {
+        ensure_setup();
+        if (!__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) && (!has_vqe_symbol || force_alsa)) {
+            int tracked = 0;
+            lock_alsa();
+            tracked = find_slot_locked(pcm, 0) != NULL;
+            unlock_alsa();
+
+            if (!tracked && real_pcm_stream && real_pcm_stream(pcm) == 1) {
+                tracked = 1;
+            }
+
+            if (tracked && real_get_channels && real_get_format && real_get_rate) {
+                unsigned int channels = 0, rate = 0;
+                int format = -1, access = -1, dir = 0;
+                if (real_get_channels(params, &channels) == 0
+                    && real_get_format(params, &format) == 0
+                    && real_get_rate(params, &rate, &dir) == 0
+                    && alsa_supported(channels, format, rate)) {
+                    if (real_get_access) (void)real_get_access(params, &access);
+                    unsigned int pick = 0;
+                    if (want_alsa_ch >= 0 && (unsigned int)want_alsa_ch < channels) {
+                        pick = (unsigned int)want_alsa_ch;
+                    } else if (channels == 1) {
+                        pick = 0;
+                    } else if (channels >= 7) {
+                        pick = 6;
+                    }
+
+                    lock_alsa();
+                    struct alsa_slot *s = find_slot_locked(pcm, 1);
+                    if (s) {
+                        s->channels = channels;
+                        s->format = format;
+                        s->rate = rate;
+                        s->access = access;
+                        s->pick = pick;
+                        s->pkt_len = 0;
+                        s->decim_sum = 0;
+                        s->decim_cnt = 0;
+                        s->stats_frames = 0;
+                        s->stats_done = 0;
+                        memset(s->ch_peak, 0, sizeof s->ch_peak);
+                        s->configured = 1;
+                    }
+                    unlock_alsa();
+
+                    char line[128];
+                    int n = snprintf(line, sizeof line, "alsa ch=%u fmt=%d rate=%u acc=%d pick=%u\n",
+                                     channels, format, rate, access, pick);
+                    if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                }
+            }
+        }
+    }
+    errno = saved;
+    return ret;
+}
+
+long snd_pcm_readi(void *pcm, void *buffer, unsigned long size) {
+    int saved = errno;
+    resolve_alsa_syms();
+    if (!real_readi) {
+        errno = ENOSYS;
+        return -ENOSYS;
+    }
+    errno = saved;
+    long ret = real_readi(pcm, buffer, size);
+    saved = errno;
+
+    if (ret > 0) {
+        capture_alsa(pcm, buffer, NULL, ret);
+    }
+    errno = saved;
+    return ret;
+}
+
+long snd_pcm_readn(void *pcm, void **bufs, unsigned long size) {
+    int saved = errno;
+    resolve_alsa_syms();
+    if (!real_readn) {
+        errno = ENOSYS;
+        return -ENOSYS;
+    }
+    errno = saved;
+    long ret = real_readn(pcm, bufs, size);
+    saved = errno;
+
+    if (ret > 0) {
+        capture_alsa(pcm, NULL, (const void **)bufs, ret);
+    }
+    errno = saved;
+    return ret;
+}
+
+int snd_pcm_close(void *pcm) {
+    int saved = errno;
+    resolve_alsa_syms();
+    if (pcm) {
+        lock_alsa();
+        for (int i = 0; i < ALSA_SLOTS; i++) {
+            if (alsa_slots[i].active && alsa_slots[i].pcm == pcm) {
+                memset(&alsa_slots[i], 0, sizeof alsa_slots[i]);
+            }
+        }
+        unlock_alsa();
+    }
+    if (!real_pcm_close) {
+        errno = ENOSYS;
+        return -ENOSYS;
+    }
+    errno = saved;
+    return real_pcm_close(pcm);
 }

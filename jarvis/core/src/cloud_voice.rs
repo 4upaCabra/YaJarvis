@@ -644,9 +644,11 @@ impl Voice {
                             | "conversation.item.input_audio_transcription.completed"
                     ) {
                         diag.transcripts += 1;
-                        self.dialog.on_user(event[if kind.ends_with("completed") { "transcript" } else { "delta" }].as_str().unwrap_or(""));
                         if kind.ends_with("completed") {
+                            self.dialog.on_user_final(event["transcript"].as_str().unwrap_or(""));
                             self.dialog.unmute();
+                        } else {
+                            self.dialog.on_user(event["delta"].as_str().unwrap_or(""));
                         }
                     }
                     if ["session.output_transcript.delta", "response.audio_transcript.delta", "response.output_audio_transcript.delta"].contains(&kind) {

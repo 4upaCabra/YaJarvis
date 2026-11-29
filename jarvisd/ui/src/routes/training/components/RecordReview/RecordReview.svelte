@@ -1,67 +1,67 @@
 <script module>
-  const barCount = 72;
-  const emptyWave = Array(barCount).fill(12);
   const guess = {
     pos: "колонка решила, что звали",
     false: "колонка сработала, но решила, что зря",
     near: "колонка насторожилась, но не сработала",
   };
-
-  async function waveform(url, signal) {
-    const response = await fetch(url, { signal });
-    if (!response.ok) return emptyWave;
-    const bytes = await response.arrayBuffer();
-    const context = new OfflineAudioContext(1, 1, 16000);
-    const samples = (await context.decodeAudioData(bytes)).getChannelData(0);
-    const peaks = emptyWave.map((_, i) => {
-      const from = Math.floor(i * samples.length / barCount);
-      const to = Math.floor((i + 1) * samples.length / barCount);
-      let peak = 0;
-      for (let sample = from; sample < to; sample++) peak = Math.max(peak, Math.abs(samples[sample]));
-      return peak;
-    });
-    const top = Math.max(0.05, ...peaks);
-    return peaks.map((peak) => Math.max(6, Math.round(peak * 100 / top)));
-  }
 </script>
 
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { icon } from "#helpers/core.js";
-  import { clipProb, clipStartSec, clipTriggerMs, clipTriggerSec, clipUrl, clipWhen } from "../TrainingRecords/records.js";
+  import {
+    clipProb,
+    clipStartSec,
+    clipTriggerMs,
+    clipTriggerSec,
+    clipWhen,
+    emptyWave,
+    getCachedClip,
+    preloadClip,
+  } from "../TrainingRecords/records.js";
   import styles from "./RecordReview.module.css";
 
   let { clip, remaining, autoplay, archivePlaying, busy, onplay, onanswer } = $props();
+  const initial = untrack(() => getCachedClip(clip));
   let audio = $state();
-  let bars = $state.raw(emptyWave);
+  let mediaSrc = $state(initial?.blobUrl || "");
+  let bars = $state.raw(initial?.bars || emptyWave);
   let playing = $state(false);
-  let wantPlay = $state(false);
+  let wantPlay = $state(untrack(() => Boolean(autoplay)));
   let playbackError = $state(false);
-  let currentTime = $state(0);
-  let duration = $state(0);
+  let duration = $state(initial?.duration || 0);
+  let currentTime = $state(untrack(() => (initial ? clipStartSec(clip, initial.duration) : 0)));
   let seekedInitial = false;
-  let progress = $derived(duration ? Math.round(currentTime * barCount / duration) : 0);
+  let disposed = false;
+
+  let progress = $derived(duration ? Math.round(currentTime * bars.length / duration) : 0);
   let exactTrigger = $derived(clipTriggerMs(clip) !== null);
   let triggerSec = $derived(clipTriggerSec(clip, duration));
   let startSec = $derived(clipStartSec(clip, duration));
   let triggerPct = $derived(duration > 0 ? Math.max(0, Math.min(99.5, (triggerSec / duration) * 100)) : 0);
-  let zoneStartSec = $derived(duration > 0 ? Math.max(0, triggerSec - 0.9) : 0);
+  let zoneStartSec = $derived(duration > 0 ? Math.max(0, triggerSec - 0.5) : 0);
   let zoneLeftPct = $derived(duration > 0 ? (zoneStartSec / duration) * 100 : 0);
   let zoneWidthPct = $derived(duration > 0 ? Math.max(0, Math.min(100, (triggerSec / duration) * 100) - zoneLeftPct) : 0);
 
   onMount(() => {
-    const controller = new AbortController();
     const media = audio;
-    void waveform(clipUrl(clip), controller.signal).then((peaks) => {
-      if (!controller.signal.aborted) bars = peaks;
-    }).catch(() => {});
-    if (autoplay) {
-      wantPlay = true;
-      if (media?.readyState >= 1) handleMetadata();
+    if (autoplay) wantPlay = true;
+    if (initial) {
+      if (autoplay && media?.readyState >= 1) handleMetadata();
+    } else {
+      void preloadClip(clip).then((loaded) => {
+        if (disposed) return;
+        bars = loaded.bars;
+        duration = loaded.duration;
+        if (!seekedInitial) currentTime = clipStartSec(clip, loaded.duration);
+        mediaSrc = loaded.blobUrl;
+      }).catch(() => {
+        if (!disposed) playbackError = true;
+      });
     }
     return () => {
-      controller.abort();
-      media.pause();
+      disposed = true;
+      media?.pause();
     };
   });
 
@@ -83,7 +83,7 @@
   }
 
   function handleMetadata() {
-    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : duration;
     duration = dur;
     applyInitialStart(dur);
     if (wantPlay && audio.paused) {
@@ -105,7 +105,7 @@
 
   function play() {
     wantPlay = true;
-    if (audio.readyState >= 1) {
+    if (mediaSrc && audio.readyState >= 1) {
       applyInitialStart(duration || audio.duration || 0);
       void audio.play().catch(() => {});
     }
@@ -162,13 +162,13 @@
     bind:this={audio}
     bind:currentTime
     bind:duration
-    src={clipUrl(clip)}
+    src={mediaSrc || undefined}
     preload="auto"
     onloadedmetadata={handleMetadata}
     onended={handleEnded}
     onplaying={() => { playing = true; playbackError = false; onplay(); }}
     onpause={() => { playing = false; }}
-    onerror={() => { playbackError = true; }}
+    onerror={() => { if (mediaSrc) playbackError = true; }}
   ></audio>
   <div class={styles.controls}>
     <button class="np-play" type="button" aria-label={playing ? "Пауза" : "Прослушать"} onclick={toggle}>
@@ -189,9 +189,9 @@
     </div>
     <span class={styles.time}>{currentTime.toFixed(1)} / {duration ? duration.toFixed(1) : "…"} с</span>
   </div>
-  {#if duration >= 1.2}
+  {#if startSec > 0.05}
     <div class={styles.metaRow}>
-      <span class="muted">Старт с {startSec.toFixed(1)} с (рядом с триггером)</span>
+      <span class="muted">Старт с {startSec.toFixed(1)} с (за 0.5 с до триггера)</span>
       <button class="btn sm ghost" type="button" onclick={playFromZero}>Сначала (0.0 с)</button>
     </div>
   {/if}

@@ -81,11 +81,33 @@ impl Client {
                 return Ok(format!("{}: {}.", e.name(), state_text(&e.state)));
             }
             service = match (action, domain.as_str()) {
-                ("turn_on" | "turn_off", "light" | "switch" | "fan" | "climate") => action,
+                ("turn_on" | "turn_off", "light" | "switch" | "fan" | "climate" | "input_boolean" | "media_player") => action,
+                ("open_cover" | "close_cover" | "stop_cover", "cover") => action,
+                ("set_temperature", "climate") => {
+                    let temp = a
+                        .get("temperature")
+                        .and_then(Value::as_f64)
+                        .ok_or("Укажи температуру.")?;
+                    data["temperature"] = json!(temp);
+                    "set_temperature"
+                }
                 ("turn_on", "script" | "scene") => "turn_on",
                 ("start" | "pause" | "stop" | "return_to_base", "vacuum") => action,
                 _ => return Err("Такое действие для этого устройства не поддерживается.".into()),
             };
+            if domain == "light" && service == "turn_on" {
+                if let Some(b) = a.get("brightness_pct").and_then(Value::as_u64) {
+                    data["brightness_pct"] = json!(b.min(100));
+                }
+                if let Some(rgb) = a.get("rgb_color").filter(|v| v.as_array().is_some_and(|arr| arr.len() == 3)) {
+                    data["rgb_color"] = rgb.clone();
+                } else if let Some((r, g, b)) = a.get("color").and_then(Value::as_str).and_then(jarvis_home_common::parser::hex_to_rgb) {
+                    data["rgb_color"] = json!([r, g, b]);
+                }
+                if let Some(k) = a.get("color_temp_kelvin").and_then(Value::as_u64) {
+                    data["color_temp_kelvin"] = json!(k);
+                }
+            }
         }
         let e = find(&entity)
             .ok_or("Устройство или сценарий Home Assistant не найден. Обнови подключение.")?;
@@ -156,7 +178,7 @@ impl Client {
                 "Команда уборки комнаты «{room}» передана. Жду подтверждения от пылесоса."
             ));
         }
-        if ["vacuum", "light", "switch"].contains(&domain.as_str()) {
+        if ["vacuum", "light", "switch", "cover"].contains(&domain.as_str()) {
             let wait = async {
                 loop {
                     if let Ok(current) = self.state(&entity).await {
@@ -171,6 +193,9 @@ impl Client {
                             }
                             "turn_on" => current.state == "on",
                             "turn_off" => current.state == "off",
+                            "open_cover" => ["open", "opening"].contains(&current.state.as_str()),
+                            "close_cover" => ["closed", "closing"].contains(&current.state.as_str()),
+                            "stop_cover" => true,
                             _ => false,
                         };
                         if matched {

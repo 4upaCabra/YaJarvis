@@ -3,12 +3,12 @@
 
 use jarvis_dsp::audio::{Limiter, OUT_RATE, Upsampler, gain_pcm};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
@@ -29,13 +29,29 @@ pub struct Mic {
     subs: Mutex<HashMap<u64, SyncSender<Frame>>>,
     next: AtomicU64,
     seen: AtomicU64,
+    muted: AtomicBool,
     /// Общее усиление (дБ) для всех подписчиков: слово, ИИ, записи для обучения.
     pub gain_db: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Mic {
     pub fn new(path: PathBuf, gain_db: Box<dyn Fn() -> i64 + Send + Sync>) -> Arc<Mic> {
-        Arc::new(Mic { path, subs: Mutex::default(), next: AtomicU64::new(0), seen: AtomicU64::new(0), gain_db })
+        Arc::new(Mic {
+            path,
+            subs: Mutex::default(),
+            next: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            muted: AtomicBool::new(false),
+            gain_db,
+        })
+    }
+
+    pub fn set_muted(&self, m: bool) {
+        self.muted.store(m, Ordering::Release);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
     }
 
     /// Подписаться: кадры по ~10 мс; медленный подписчик теряет кадры, а не тормозит остальных.
@@ -74,7 +90,11 @@ impl Mic {
 
     /// Раздать кадр (из сокета или для тестов).
     pub fn publish(&self, mut pcm: Vec<i16>) {
-        gain_pcm(&mut pcm, (self.gain_db)());
+        if self.muted.load(Ordering::Acquire) {
+            pcm.fill(0);
+        } else {
+            gain_pcm(&mut pcm, (self.gain_db)());
+        }
         let f: Frame = pcm.into();
         self.seen.store(now_ms(), Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();
@@ -135,6 +155,7 @@ struct Playing {
     lim: Limiter,
     up: Option<Upsampler>,
     boost: f64,
+    direct: bool,
     shaped: Vec<i16>,
     up_buf: Vec<i16>,
 }
@@ -173,15 +194,28 @@ impl Player {
             cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
         };
-        let mut child = cmd
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().unwrap();
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx))?;
-        *self.cur.lock().unwrap() = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, shaped: Vec::new(), up_buf: Vec::new() });
+        *self.cur.lock().unwrap() = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, shaped: Vec::new(), up_buf: Vec::new() });
         Ok(())
     }
 
@@ -193,19 +227,35 @@ impl Player {
     }
 
     /// Кусок PCM; не блокирует (если aplay завис, ответ теряется, а не встаёт всё).
+    /// Прямая подача PCM без PLAY_GAIN, volume/trim и лимитера (для готовых системных звуков).
+    pub fn set_direct(&self, direct: bool) {
+        if let Some(p) = self.cur.lock().unwrap().as_mut() {
+            p.direct = direct;
+        }
+    }
+
     pub fn write(&self, pcm: &[i16]) -> Result<(), &'static str> {
-        let mut g = (self.volume)() as f64 / 50.0 * PLAY_GAIN; // 50% — прежний максимум, 100% — вдвое громче
-        g *= (self.trim)();
+        let direct = self.cur.lock().unwrap().as_ref().ok_or("плеер не запущен")?.direct;
+        let base_g = if direct {
+            1.0
+        } else {
+            (self.volume)() as f64 / 50.0 * PLAY_GAIN * (self.trim)()
+        };
         let mut cur = self.cur.lock().unwrap();
         let p = cur.as_mut().ok_or("плеер не запущен")?;
-        if p.boost > 0.0 {
-            g *= p.boost;
-        }
-        let g = g as f32;
         p.shaped.clear();
         p.shaped.reserve(pcm.len());
-        for &s in pcm {
-            p.shaped.push(p.lim.next_f32(s as f32 * g));
+        if p.direct {
+            p.shaped.extend_from_slice(pcm);
+        } else {
+            let mut g = base_g;
+            if p.boost > 0.0 {
+                g *= p.boost;
+            }
+            let g = g as f32;
+            for &s in pcm {
+                p.shaped.push(p.lim.next_f32(s as f32 * g));
+            }
         }
         let src: &[i16] = if let Some(up) = p.up.as_mut() {
             up.run_into(&p.shaped, &mut p.up_buf);
@@ -345,11 +395,11 @@ pub(crate) fn why_from_state(no_mic: bool, maps: &[String], model_id: &str, has_
     if maps.iter().any(|m| classify_platformd_maps(m) == "deleted") {
         return "библиотека микрофона обновилась, перезагрузите колонку".into();
     }
-    if model_id == "street" || has_hifi_dsp {
-        return "на Станции Стрит микрофон работает через HiFi-DSP — перехват в разработке (#37)".into();
-    }
     if maps.iter().any(|m| classify_platformd_maps(m) == "missing") {
         return "перехват микрофона ещё не загружен в систему, перезагрузите колонку".into();
+    }
+    if (model_id == "street" || has_hifi_dsp) && !maps.is_empty() {
+        return "перехват загружен, но звук с HiFi-DSP не поступает, попробуйте перезагрузить колонку".into();
     }
     if !maps.is_empty() {
         return "перехват загружен, но звук не поступает, попробуйте перезагрузить колонку".into();
@@ -423,11 +473,15 @@ mod tests {
         );
         assert_eq!(
             why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "street", false),
-            "на Станции Стрит микрофон работает через HiFi-DSP — перехват в разработке (#37)"
+            "перехват загружен, но звук с HiFi-DSP не поступает, попробуйте перезагрузить колонку"
         );
         assert_eq!(
             why_from_state(false, &["7f8000 /system/vendor/quasar/maind\n".into()], "unknown", true),
-            "на Станции Стрит микрофон работает через HiFi-DSP — перехват в разработке (#37)"
+            "перехват микрофона ещё не загружен в систему, перезагрузите колонку"
+        );
+        assert_eq!(
+            why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "unknown", true),
+            "перехват загружен, но звук с HiFi-DSP не поступает, попробуйте перезагрузить колонку"
         );
         assert_eq!(
             why_from_state(false, &["7f8000 /system/vendor/quasar/maind\n".into()], "mini2", false),
@@ -439,4 +493,78 @@ mod tests {
         );
         assert_eq!(why_from_state(false, &[], "lite", false), "");
     }
+}
+
+/// Кольцевой буфер сырого микрофона (ch0 из raw_mic.sock) для контрактивации.
+pub struct RawMicBuf {
+    samples: Mutex<VecDeque<i16>>,
+    cap: usize,
+}
+
+impl RawMicBuf {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            samples: Mutex::new(VecDeque::with_capacity(cap)),
+            cap,
+        })
+    }
+
+    pub fn push(&self, pcm: &[i16]) {
+        let mut g = self.samples.lock().unwrap();
+        for &s in pcm {
+            if g.len() >= self.cap {
+                g.pop_front();
+            }
+            g.push_back(s);
+        }
+    }
+
+    pub fn recent(&self, n: usize) -> Vec<i16> {
+        let g = self.samples.lock().unwrap();
+        let skip = g.len().saturating_sub(n);
+        g.iter().skip(skip).copied().collect()
+    }
+}
+
+pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
+    let ring = RawMicBuf::new(16000 * 3);
+    #[cfg(unix)]
+    {
+        let r = ring.clone();
+        thread::Builder::new()
+            .name("raw-mic".into())
+            .spawn(move || {
+                use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+                loop {
+                    if let Some(d) = path.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    let Ok(sock) = UnixDatagram::bind(&path) else {
+                        thread::sleep(Duration::from_secs(3));
+                        continue;
+                    };
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.recv(&mut buf) {
+                            Ok(n) if n >= 2 => {
+                                let pcm: Vec<i16> = buf[..n / 2 * 2]
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                r.push(&pcm);
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    thread::sleep(Duration::from_secs(3));
+                }
+            })
+            .ok();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    ring
 }

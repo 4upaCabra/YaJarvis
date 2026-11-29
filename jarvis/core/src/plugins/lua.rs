@@ -19,6 +19,7 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 enum Request {
     Call(String, Value, Reply),
     Configure(Map<String, Value>),
+    Event(Value),
     Stop,
 }
 pub struct Script {
@@ -30,6 +31,7 @@ pub struct Script {
     tts: bool,
     tts_voices: bool,
     service: bool,
+    events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
@@ -44,6 +46,7 @@ struct Capabilities {
     tts: bool,
     tts_voices: bool,
     service: bool,
+    events: bool,
 }
 
 struct Vm {
@@ -211,6 +214,10 @@ impl Vm {
         if commands && !m.permissions.iter().any(|p| p == "commands") {
             return Err(mlua::Error::external("нужно право commands"));
         }
+        let events = exports.get::<Option<Function>>("on_event")?.is_some();
+        if events && !m.permissions.iter().any(|p| p == "events") {
+            return Err(mlua::Error::external("нужно право events"));
+        }
         let chat = exports.get::<Option<Function>>("chat")?.is_some();
         if chat != m.provides("llm") {
             return Err(mlua::Error::external("Для текстового провайдера нужны provides: [\"llm\"] и функция chat"));
@@ -251,6 +258,7 @@ impl Vm {
                 tts,
                 tts_voices,
                 service,
+                events,
             },
         ))
     }
@@ -324,6 +332,14 @@ impl Vm {
         }
         Ok(())
     }
+    fn event(&self, payload: Value) -> mlua::Result<()> {
+        let Some(f) = self.exports.get::<Option<Function>>("on_event")? else {
+            return Ok(());
+        };
+        *self.deadline.lock().unwrap() = Instant::now() + Duration::from_millis(500);
+        *self.wall.lock().unwrap() = Instant::now() + Duration::from_secs(3);
+        f.call::<()>(self.lua.to_value(&payload)?)
+    }
 }
 
 impl Script {
@@ -389,6 +405,11 @@ impl Script {
                                 *st.lock().unwrap() = super::clip(&e.to_string(), 200);
                             }
                         }
+                        Request::Event(ev) => {
+                            if let Err(e) = vm.event(ev) {
+                                log::debug!("on_event Lua: {}", super::clip(&e.to_string(), 200));
+                            }
+                        }
                         Request::Call(name, args, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args).map_err(|e| e.to_string()));
@@ -410,6 +431,7 @@ impl Script {
             tts: caps.tts,
             tts_voices: caps.tts_voices,
             service: caps.service,
+            events: caps.events,
             status,
             stopped,
             exited: Mutex::new(Some(exited)),
@@ -512,22 +534,26 @@ impl Script {
         })
     }
     pub async fn command(&self, text: &str) -> Option<String> {
+        self.command_outcome(text).await.into_option()
+    }
+    pub async fn command_outcome(&self, text: &str) -> super::CommandOutcome {
         if !self.commands {
-            return None;
+            return super::CommandOutcome::None;
         }
         match self
             .request("command", Value::String(super::command_text(text)))
             .await
         {
-            Ok(Value::String(s)) => Some(s),
+            Ok(Value::String(s)) => super::CommandOutcome::Handled(s),
             Ok(v) if v["handled"].as_bool() == Some(true) => {
-                Some(v["answer"].as_str().unwrap_or("").into())
+                super::CommandOutcome::Handled(v["answer"].as_str().unwrap_or("").into())
             }
+            Ok(v) if v["passthrough"].as_bool() == Some(true) => super::CommandOutcome::Passthrough,
             Err(e) => {
                 log::info!("команда Lua: {e}");
-                None
+                super::CommandOutcome::None
             }
-            _ => None,
+            _ => super::CommandOutcome::None,
         }
     }
     pub fn status(&self) -> String {
@@ -536,6 +562,15 @@ impl Script {
     pub fn configure(&self, s: Map<String, Value>) {
         if let Err(e) = self.tx.try_send(Request::Configure(s)) {
             *self.status.lock().unwrap() = format!("настройки не применены: {e}");
+        }
+    }
+    /// Отправить событие диалога в `on_event` без ожидания ответа.
+    pub fn emit_event(&self, payload: Value) {
+        if !self.events || self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = self.tx.try_send(Request::Event(payload)) {
+            log::debug!("on_event Lua: пропущено: {e}");
         }
     }
     pub async fn stop(&self) {
@@ -653,6 +688,7 @@ mod tests {
     async fn rejects_missing_permissions_and_core_tool_names() {
         for (src, perms) in [
             ("return {command=function() return 'yes' end}", vec![]),
+            ("return {on_event=function() end}", vec![]),
             (
                 "return {tools={{name='smart_home',description='x',parameters={},handler=function() end}}}",
                 vec!["tools"],
@@ -1443,6 +1479,46 @@ mod tests {
         assert_eq!(tg_item["values"]["bot_token"], json!("•••абвг"));
 
         server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn passthrough_command_outcome_works() {
+        let src = r#"return {
+            command = function(text)
+                if text == 'pass me' then return { passthrough = true } end
+            end
+        }"#;
+        let (host, dir) = fixture(src, vec!["commands"]).await;
+        assert_eq!(host.command_outcome("pass me", None).await, super::super::CommandOutcome::Passthrough);
+        assert_eq!(host.command("pass me").await, None);
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delivers_dialog_events_with_permission() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev)
+                    table.insert(log, ev.type .. ':' .. tostring(ev.reason or ev.source or ''))
+                    jarvis.status(table.concat(log, ','))
+                end,
+                tools = {{
+                    name = 'get_log',
+                    description = 'read',
+                    parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let (host, dir) = fixture(src, vec!["tools", "events"]).await;
+        host.emit_event(json!({"type": "dialog.listening", "ts": 1, "profile": "p1", "engine": "classic", "source": "слово"}));
+        host.emit_event(json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"}));
+        let got = host.call_tool("get_log", "{}").await.unwrap();
+        assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
+        host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

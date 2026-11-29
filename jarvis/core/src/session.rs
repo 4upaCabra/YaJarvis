@@ -53,6 +53,8 @@ struct DState {
     muted: bool,
     muted_at: Option<Instant>,
     user_turns: usize,
+    user_finalized: bool,
+    finalized_len: usize,
     model: String,
 }
 
@@ -63,6 +65,7 @@ pub struct Dialog {
     st: Mutex<DState>,
     close_requested: AtomicBool,
     close_after_reply: AtomicBool,
+    stop_requested: AtomicBool,
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу"];
@@ -84,6 +87,7 @@ impl Dialog {
             st: Mutex::new(DState { model: model.into(), last_activity: Some(Instant::now()), ..Default::default() }),
             close_requested: AtomicBool::new(false),
             close_after_reply: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
         }
     }
 
@@ -101,6 +105,16 @@ impl Dialog {
 
     pub fn close_after_reply_requested(&self) -> bool {
         self.close_after_reply.load(Ordering::SeqCst)
+    }
+
+    /// Отметить, что разговор завершается голосовой командой «стоп».
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Было ли завершение запрошено командой «стоп».
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
     }
 
     pub fn is_turn_complete(&self) -> bool {
@@ -141,6 +155,8 @@ impl Dialog {
         st.turn_bot.clear();
         st.turn_bot_t0 = None;
         st.turn_complete = false;
+        st.user_finalized = false;
+        st.finalized_len = 0;
     }
 
     fn finish_turn_locked(&self, st: &mut DState) {
@@ -151,25 +167,70 @@ impl Dialog {
         st.turn = 0;
     }
 
-    /// Очередной кусочек расшифровки речи человека.
-    pub fn on_user(&self, d: &str) {
-        let mut st = self.st.lock().unwrap();
-        let now = Instant::now();
+    fn begin_user_fragment(&self, st: &mut DState, now: Instant) {
         st.last_activity = Some(now);
         st.user_end = Some(now);
         // новая реплика: Джарвис уже успел поговорить (>1.5 с) — значит, это не запоздавший хвост расшифровки
         if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
-            self.next_turn(&mut st);
+            self.next_turn(st);
         }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
         }
-        st.turn_user.push_str(d);
+    }
+
+    fn finish_user_fragment(&self, st: &mut DState, now: Instant) {
         let text = st.turn_user.trim().to_string();
         self.journal.update(st.turn, |t| t.text = text);
         if st.muted && st.muted_at.is_some_and(|m| now - m > Duration::from_millis(600)) {
             st.muted = false; // человек договорил новую просьбу — следующий ответ уже слушаем
         }
+    }
+
+    /// Очередной кусочек расшифровки речи человека.
+    pub fn on_user(&self, d: &str) {
+        let mut st = self.st.lock().unwrap();
+        let now = Instant::now();
+        self.begin_user_fragment(&mut st, now);
+        st.user_finalized = false;
+        if !d.is_empty()
+            && st.finalized_len > 0
+            && st.finalized_len == st.turn_user.len()
+            && !st.turn_user.ends_with(char::is_whitespace)
+            && !d.starts_with(char::is_whitespace)
+        {
+            st.turn_user.push(' ');
+        }
+        st.turn_user.push_str(d);
+        self.finish_user_fragment(&mut st, now);
+    }
+
+    /// Завершённая расшифровка текущей пользовательской реплики от провайдера.
+    pub fn on_user_final(&self, d: &str) {
+        let mut st = self.st.lock().unwrap();
+        let now = Instant::now();
+        self.begin_user_fragment(&mut st, now);
+        let d_trim = d.trim();
+        if !d_trim.is_empty() {
+            if st.finalized_len > st.turn_user.len() {
+                st.finalized_len = 0;
+            }
+            let committed = st.turn_user[..st.finalized_len].trim_end();
+            st.turn_user = if committed.is_empty() {
+                d_trim.to_string()
+            } else if committed.to_lowercase().ends_with(&d_trim.to_lowercase()) {
+                committed.to_string()
+            } else {
+                format!("{committed} {d_trim}")
+            };
+            st.finalized_len = st.turn_user.len();
+        }
+        st.user_finalized = true;
+        self.finish_user_fragment(&mut st, now);
+    }
+
+    pub fn user_finalized(&self) -> bool {
+        self.st.lock().unwrap().user_finalized
     }
 
     pub fn provider_turn_complete(&self) {
@@ -447,5 +508,32 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].answer.contains("Ща врублю."));
         assert!(items[0].answer.contains("Включил с YouTube: Сало."));
+    }
+
+    #[test]
+    fn user_final_merges_without_duplicate_deltas_and_resets_on_new_fragment() {
+        let d = Dialog::new(Arc::new(Journal::default()), "chatgpt", "gpt-live");
+        assert!(!d.user_finalized());
+
+        d.on_user("поставь ");
+        d.on_user("таймер на 5 секунд");
+        assert!(!d.user_finalized());
+
+        d.on_user_final("Поставь таймер на 5 секунд.");
+        assert!(d.user_finalized());
+        assert_eq!(d.utterance().1, "Поставь таймер на 5 секунд.");
+
+        d.on_user("пожалуйста");
+        assert!(!d.user_finalized());
+        assert_eq!(d.utterance().1, "Поставь таймер на 5 секунд. пожалуйста");
+
+        d.on_user_final("пожалуйста");
+        assert!(d.user_finalized());
+        assert_eq!(d.utterance().1, "Поставь таймер на 5 секунд. пожалуйста");
+
+        d.on_bot("Хорошо.");
+        d.provider_turn_complete();
+        d.on_user("следующий");
+        assert!(!d.user_finalized());
     }
 }

@@ -293,8 +293,155 @@ impl Call<'_> {
             }
             return Some(self.apply(&a).await);
         }
-        let m = COMMAND.captures(&n)?;
-        let a = plan(&c, m.get(1)?.as_str(), m.get(2)?.as_str(), &self.room)?;
-        Some(self.apply(&a).await)
+        if let Some(m) = COMMAND.captures(&n) {
+            if let Some(a) = plan(&c, m.get(1)?.as_str(), m.get(2)?.as_str(), &self.room) {
+                return Some(self.apply(&a).await);
+            }
+        }
+        let args = plan_intent(&c, text, &self.room)?;
+        Some(self.apply(&args).await)
+    }
+}
+
+pub(crate) fn plan_intent(c: &Catalog, text: &str, speaker_room: &str) -> Option<Args> {
+    use jarvis_home_common::parser::{CoverAction, HomeIntent, parse_intent};
+    match parse_intent(text)? {
+        HomeIntent::Brightness { pct, delta, target, room, everywhere } => {
+            let verb_target = match (room.as_deref(), everywhere) {
+                (Some(r), false) if target != "свет" => format!("{target} в {r}"),
+                (Some(r), false) => format!("свет в {r}"),
+                (_, true) => "весь свет".into(),
+                (None, false) => target,
+            };
+            let base = plan(c, "включи", &verb_target, speaker_room)?;
+            let ids: Vec<String> = base
+                .device_ids
+                .into_iter()
+                .filter(|id| {
+                    c.devices
+                        .iter()
+                        .any(|d| d.id == *id && d.cap("range", "brightness").is_some())
+                })
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            let brightness = pct.map(i64::from).unwrap_or_else(|| {
+                let d = delta.unwrap_or(0) as i64;
+                let cur = c
+                    .devices
+                    .iter()
+                    .find(|dev| dev.id == ids[0])
+                    .and_then(|dev| dev.cap("range", "brightness"))
+                    .and_then(|cap| cap.state["value"].as_f64())
+                    .map(|v| v.round() as i64)
+                    .unwrap_or(if d >= 0 { 50 } else { 75 });
+                (cur + d).clamp(5, 100)
+            });
+            Some(Args {
+                device_ids: ids,
+                brightness,
+                ..Default::default()
+            })
+        }
+        HomeIntent::Cover { action, target, room, everywhere } => {
+            let ids: Vec<String> = if everywhere {
+                c.devices
+                    .iter()
+                    .filter(|d| d.kind.starts_with("devices.types.openable"))
+                    .map(|d| d.id.clone())
+                    .collect()
+            } else {
+                let room_ids: Vec<&str> = match room.as_deref() {
+                    Some(r) => {
+                        let m: Vec<&str> = c
+                            .rooms
+                            .iter()
+                            .filter(|rm| room_match(&rm.name, r))
+                            .map(|rm| rm.id.as_str())
+                            .collect();
+                        if m.len() != 1 {
+                            return None;
+                        }
+                        m
+                    }
+                    None if !speaker_room.is_empty() => c
+                        .rooms
+                        .iter()
+                        .filter(|rm| rm.id == speaker_room || room_match(&rm.name, speaker_room))
+                        .map(|rm| rm.id.as_str())
+                        .collect(),
+                    None => vec![],
+                };
+                let mut openables: Vec<&Device> = c
+                    .devices
+                    .iter()
+                    .filter(|d| {
+                        d.kind.starts_with("devices.types.openable")
+                            && (room_ids.is_empty() || room_ids.contains(&d.room.as_str()))
+                    })
+                    .collect();
+                if target != "шторы" && target != "штора" {
+                    let named: Vec<&Device> = openables
+                        .iter()
+                        .copied()
+                        .filter(|d| norm(&d.name).contains(&norm(&target)))
+                        .collect();
+                    if !named.is_empty() {
+                        openables = named;
+                    }
+                }
+                openables.into_iter().map(|d| d.id.clone()).collect()
+            };
+            if ids.is_empty() {
+                return None;
+            }
+            let mut a = Args {
+                device_ids: ids,
+                ..Default::default()
+            };
+            match action {
+                CoverAction::Open => {
+                    a.on = Some(true);
+                    a.ranges.insert("open".into(), 100.0);
+                }
+                CoverAction::Close => {
+                    a.on = Some(false);
+                    a.ranges.insert("open".into(), 0.0);
+                }
+                CoverAction::Stop => {
+                    a.toggles.insert("pause".into(), true);
+                }
+            }
+            Some(a)
+        }
+        HomeIntent::ClimateTemp { temp_c, target, room } => {
+            let verb_target = match room.as_deref() {
+                Some(r) => format!("{target} в {r}"),
+                None => target,
+            };
+            let base = plan(c, "включи", &verb_target, speaker_room)?;
+            let ids: Vec<String> = base
+                .device_ids
+                .into_iter()
+                .filter(|id| {
+                    c.devices
+                        .iter()
+                        .any(|d| d.id == *id && d.cap("range", "temperature").is_some())
+                })
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            let mut ranges = std::collections::BTreeMap::new();
+            ranges.insert("temperature".into(), f64::from(temp_c));
+            Some(Args {
+                device_ids: ids,
+                on: Some(true),
+                ranges,
+                ..Default::default()
+            })
+        }
+        _ => None,
     }
 }
