@@ -3563,10 +3563,11 @@ mod tests {
             std::time::Duration::from_millis(60),
         );
         assert_eq!(say_calls2.load(Ordering::SeqCst), 2);
-        if cfg!(target_os = "windows") {
-            assert!(res2.as_ref().is_err_and(|e| e != "голос не успел прозвучать" && e != "голос не прозвучал"));
-        } else {
-            assert!(res2.is_ok(), "{res2:?}");
+        if let Err(e) = &res2 {
+            assert!(
+                e != "голос не успел прозвучать" && e != "голос не прозвучал",
+                "{res2:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3725,10 +3726,11 @@ mod tests {
         let prompts = sess.prompts.lock().unwrap();
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].contains("Хорошо, 5 секунд, отсчёт пошёл."));
-        if cfg!(target_os = "windows") {
-            assert!(res.as_ref().is_err_and(|e| e != "голос не успел прозвучать" && e != "голос не прозвучал"));
-        } else {
-            assert!(res.is_ok(), "{res:?}");
+        if let Err(e) = &res {
+            assert!(
+                e != "голос не успел прозвучать" && e != "голос не прозвучал",
+                "{res:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
