@@ -1457,17 +1457,28 @@ if [ -f "$s/mini1-pcm" ]; then
     mv -f "$d/mini1-pcm.new" "$d/mini1-pcm"
 fi
 init=/etc/init.d/S98jarvisd
+if [ -e /etc/init.d/S97quasar ]; then
+    init=/etc/init.d/S96jarvisd
+fi
 manual=0
 if [ ! -f "$init" ]; then
     if mount -o remount,rw /; then
-        tmp=/etc/init.d/.S98jarvisd.$$
+        tmp=$(dirname "$init")/.jarvisd-init.$$
         if [ -d "$init" ] || ! (cp "$s/S98jarvisd" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$init"); then
             rm -f "$tmp" || true
             manual=1
         fi
+        if [ "$init" = /etc/init.d/S96jarvisd ] && [ -f /etc/init.d/S98jarvisd ]; then
+            rm -f /etc/init.d/S98jarvisd || true
+        fi
         mount -o remount,ro /
     else
         manual=1
+    fi
+elif [ "$init" = /etc/init.d/S96jarvisd ] && [ -f /etc/init.d/S98jarvisd ]; then
+    if mount -o remount,rw /; then
+        rm -f /etc/init.d/S98jarvisd || true
+        mount -o remount,ro /
     fi
 fi
 if [ "$manual" = 1 ]; then

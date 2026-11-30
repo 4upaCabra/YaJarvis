@@ -396,6 +396,9 @@ impl Engine {
             None => {
                 self.previews.phase(seq, "connecting", false);
                 let settings = self.store.get();
+                if profile.is_classic() && profile.effective_tts_engine() == "none" {
+                    return Err("Озвучка отключена (выбран режим «Без озвучки»)".into());
+                }
                 let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
                 if !missing.is_empty() {
                     return Err(missing);

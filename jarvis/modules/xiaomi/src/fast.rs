@@ -251,12 +251,12 @@ impl Xiaomi {
         devices: &[Device],
         text: &str,
         speaker_room: &str,
-    ) -> (bool, String) {
+    ) -> (bool, bool, bool, String) {
         if !auth.signed_in() {
-            return (false, String::new());
+            return (false, false, false, String::new());
         }
         let Some(items) = plan(text, devices, speaker_room) else {
-            return (false, String::new());
+            return (false, false, false, String::new());
         };
         let mut failed = 0usize;
         let mut last_msg = String::new();
@@ -274,14 +274,16 @@ impl Xiaomi {
                 }
             }
         }
-        let answer = if failed == 0 {
+        let ok = failed == 0;
+        let silent = ok && !last_msg.starts_with('«');
+        let answer = if ok {
             if last_msg.starts_with('«') { last_msg } else { "Готово.".into() }
         } else if failed >= total {
             "Xiaomi не выполнил команду.".into()
         } else {
             "Часть устройств Xiaomi не ответила.".into()
         };
-        (true, answer)
+        (true, ok, silent, answer)
     }
 }
 

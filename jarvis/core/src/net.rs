@@ -42,6 +42,15 @@ pub async fn get_json(url: &str) -> Result<Value, String> {
         .await
         .map_err(|e| short(&e))?;
     let code = resp.status().as_u16();
+    if code == 403
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        return Err("GitHub ограничил запросы с этого IP (403 rate limit). Подождите или смените IP/VPN".into());
+    }
     if code != 200 {
         return Err(format!("GitHub ответил {code}"));
     }

@@ -1483,6 +1483,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_lua_strips_traceback_and_recovers_after_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Immediately drop first connection so reqwest hits a transport error (mlua adds stack traceback).
+            if let Ok((s1, _)) = listener.accept().await {
+                drop(s1);
+            }
+            // 2. Subsequent connections succeed.
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":true,"result":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-tg-drop-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins/telegram");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let mut manifest: Value =
+            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+        manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
+        std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
+        let source = format!(
+            "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
+            include_str!("../../../../plugins/telegram/main.lua")
+        );
+        std::fs::write(pdir.join("main.lua"), source).unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"SECRET_TOKEN_XYZ","allowed_users":"","poll_interval_s":1})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let err_status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(tg) = host.list().into_iter().find(|p| p["id"] == "telegram")
+                    && let Some(st) = tg["status"].as_str()
+                    && st.starts_with("Нет связи с Telegram:")
+                {
+                    return st.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!err_status.contains("stack traceback"), "{err_status}");
+        assert!(!err_status.contains("SECRET_TOKEN_XYZ"), "{err_status}");
+
+        let ok_status = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if let Some(tg) = host.list().into_iter().find(|p| p["id"] == "telegram")
+                    && let Some(st) = tg["status"].as_str()
+                    && st.starts_with("На связи")
+                {
+                    return st.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ok_status.starts_with("На связи"), "{ok_status}");
+
+        host.stop_all().await;
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn passthrough_command_outcome_works() {
         let src = r#"return {
             command = function(text)

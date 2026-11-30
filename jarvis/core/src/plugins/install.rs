@@ -39,7 +39,7 @@ fn reboot_origin(data_dir: &Path) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     if data_dir == Path::new("/data/opt/jarvisd")
         && unsafe { libc::geteuid() } == 0
-        && Path::new("/etc/init.d/S98jarvisd").is_file()
+        && (Path::new("/etc/init.d/S98jarvisd").is_file() || Path::new("/etc/init.d/S96jarvisd").is_file())
         && Path::new("/sbin/reboot").is_file()
         && Path::new("/system/vendor/quasar/launch.json").is_file()
         && let Some(id) = boot_id()

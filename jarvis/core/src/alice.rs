@@ -542,8 +542,8 @@ pub(crate) fn platformd_maps() -> Vec<String> {
     out
 }
 
-fn skip_mic_restart(model_id: &str, has_hifi_dsp: bool) -> bool {
-    model_id == "street" || has_hifi_dsp
+fn skip_mic_restart(model_id: &str) -> bool {
+    model_id == "street"
 }
 
 /// На Midi/Mini Алиса стартует раньше нас со штатным профилем — микрофона нет, пока её не перезапустить.
@@ -558,10 +558,9 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             return;
         }
         let model_id = crate::hardware::station_model().id;
-        let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();
-        if skip_mic_restart(model_id, has_hifi_dsp) {
+        if skip_mic_restart(model_id) {
             log::info!(
-                "микрофон: на колонке с HiFi-DSP ({model_id}) автоперезапуск Алисы отключён, чтобы не нарушать работу dsp_service"
+                "микрофон: на Станции Стрит автоперезапуск Алисы отключён, чтобы не нарушать работу dsp_service"
             );
             return;
         }
@@ -702,10 +701,11 @@ mod tests {
     }
 
     #[test]
-    fn skip_mic_restart_protects_street_and_hifi_dsp() {
-        assert!(super::skip_mic_restart("street", false));
-        assert!(super::skip_mic_restart("unknown", true));
-        assert!(!super::skip_mic_restart("lite", false));
-        assert!(!super::skip_mic_restart("mini2", false));
+    fn skip_mic_restart_only_protects_street() {
+        assert!(super::skip_mic_restart("street"));
+        assert!(!super::skip_mic_restart("midi"));
+        assert!(!super::skip_mic_restart("lite"));
+        assert!(!super::skip_mic_restart("mini2"));
+        assert!(!super::skip_mic_restart("unknown"));
     }
 }

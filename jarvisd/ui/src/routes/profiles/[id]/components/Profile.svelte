@@ -136,7 +136,8 @@
   volume: initial.volume,
 }} onedit={edit} {previewModels} />
 <ProfileLighting initial={initial.led} previewAvailable={Boolean(S.speaker.leds)}
-  globallyEnabled={S.settings.led?.enabled !== false} onedit={editLighting} />
+  globallyEnabled={S.settings.led?.enabled !== false} ledPatterns={S.speaker.led_patterns}
+  globalStyle={S.settings.led?.style || "builtin"} onedit={editLighting} />
 
 <div class="savebar">
   <button class="btn primary" type="button" id="p-save" disabled={Boolean(working)} onclick={save}>{isNew ? "Создать" : "Сохранить"}</button>

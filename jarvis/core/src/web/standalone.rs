@@ -108,10 +108,11 @@ pub async fn bt_get() -> Json<Value> {
     Json(json!(st))
 }
 
-pub async fn bt_post(Json(v): Json<Value>) -> Response {
+pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("").to_string();
     let name = v["name"].as_str().map(str::to_string);
-    let res = tokio::task::spawn_blocking(move || match action.as_str() {
+    let act_copy = action.clone();
+    let res = tokio::task::spawn_blocking(move || match act_copy.as_str() {
         "pair" | "on" => crate::bluetooth::enable_pairing(name.as_deref()),
         "off" => crate::bluetooth::disable(),
         _ => Err("Неизвестное действие Bluetooth".into()),
@@ -120,6 +121,9 @@ pub async fn bt_post(Json(v): Json<Value>) -> Response {
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(msg) => {
+            if matches!(action.as_str(), "pair" | "on") {
+                app.engine.leds.flash_bluetooth();
+            }
             let st = tokio::task::spawn_blocking(crate::bluetooth::status)
                 .await
                 .unwrap_or_default();

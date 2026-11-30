@@ -120,6 +120,12 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.yandex_token);
     push_secret(&mut set, &s.vless);
+    for sub in &s.vpn_subscriptions {
+        push_secret(&mut set, &sub.url);
+        for node in &sub.nodes {
+            push_secret(&mut set, &node.link);
+        }
+    }
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
 
@@ -336,6 +342,7 @@ pub(crate) struct ReportData {
     pub has_chatgpt: bool,
     pub has_vless: bool,
     pub vless_error: String,
+    pub vpn_subscriptions_count: usize,
     pub vpn_enabled_services: Vec<String>,
     pub initial_audio: Value,
     pub plugins: Value,
@@ -402,6 +409,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "has_grok: {}", data.has_grok);
     let _ = writeln!(out, "has_chatgpt: {}", data.has_chatgpt);
     let _ = writeln!(out, "has_vless: {}", data.has_vless);
+    let _ = writeln!(out, "vpn_subscriptions_count: {}", data.vpn_subscriptions_count);
     if !data.vless_error.is_empty() {
         let _ = writeln!(
             out,
@@ -567,6 +575,7 @@ pub async fn report(State(app): State<App>) -> Response {
         has_chatgpt: crate::settings::has_all(&s.chatgpt, &["refresh", "account"]),
         has_vless: !s.vless.trim().is_empty(),
         vless_error,
+        vpn_subscriptions_count: s.vpn_subscriptions.len(),
         vpn_enabled_services,
         initial_audio: app.engine.initial_audio_diag(),
         plugins: app.plugins.summary(),
@@ -618,6 +627,18 @@ mod tests {
         let mut s = crate::settings::Settings::default();
         s.gemini_key = "AIzaSyExampleKey123456".into();
         s.vless = "vless://uuid-1111@vpn.example.com:443?type=tcp&security=reality#Home".into();
+        s.vpn_subscriptions.push(crate::settings::VpnSubscription {
+            id: "s1".into(),
+            name: "Provider".into(),
+            url: "https://sub.secret-vpn.example/token/abc123def".into(),
+            updated_at: 1,
+            error: String::new(),
+            nodes: vec![crate::settings::VpnSubNode {
+                id: "n1".into(),
+                link: "vless://sub-node-uuid@subnode.example.org:443?type=tcp#SubNode".into(),
+                ..Default::default()
+            }],
+        });
         s.password_hash = "$2b$12$verysecrethashvalue".into();
         s.home_assistant = json!({"url": "http://192.168.1.10:8123", "token": "ha-long-token-987654"});
         s.chatgpt = json!({"email": "user@example.com", "refresh": "rt_secret_refresh_123"});
@@ -639,6 +660,8 @@ mod tests {
         let sample = concat!(
             "ошибка подключения https://x?key=AIzaSyAnother999&a=1 ",
             "link=vless://uuid-1111@vpn.example.com:443?type=tcp&security=reality#Home ",
+            "sub=https://sub.secret-vpn.example/token/abc123def ",
+            "node=vless://sub-node-uuid@subnode.example.org:443?type=tcp#SubNode ",
             "auth Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig ",
             "Cookie: sid=topsecret; theme=dark\n",
             "openai sk-proj-secret123 grok xai-secret999 ",
@@ -651,6 +674,10 @@ mod tests {
             "AIzaSyAnother999",
             "uuid-1111",
             "vpn.example.com",
+            "sub.secret-vpn.example",
+            "abc123def",
+            "sub-node-uuid",
+            "subnode.example.org",
             "eyJhbGciOiJIUzI1NiJ9",
             "topsecret",
             "sk-proj-secret123",
@@ -722,6 +749,7 @@ mod tests {
             has_chatgpt: false,
             has_vless: false,
             vless_error: String::new(),
+            vpn_subscriptions_count: 1,
             vpn_enabled_services: vec!["gemini".into()],
             initial_audio: json!({"status": "ok"}),
             plugins: json!({"installed": ["vpn"], "enabled": ["vpn"]}),
@@ -733,6 +761,7 @@ mod tests {
         let report_text = render_report(&payload, &extras);
         assert!(report_text.contains("[system]"));
         assert!(report_text.contains("[settings]"));
+        assert!(report_text.contains("vpn_subscriptions_count: 1"));
         assert!(report_text.contains("[initial_audio]"));
         assert!(report_text.contains("[plugins]"));
         assert!(report_text.contains("[telemetry]"));

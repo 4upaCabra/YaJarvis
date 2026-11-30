@@ -1,7 +1,7 @@
 {
   "id": "homeassistant",
   "name": "Home Assistant",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
   "kind": "rust",
   "main": "plugin",

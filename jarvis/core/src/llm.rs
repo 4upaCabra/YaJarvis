@@ -80,6 +80,9 @@ pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructi
 
 pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
     let explicit = p.effective_llm_engine();
+    if explicit == "local" {
+        return Err("Локальный режим: текстовая модель отключена".into());
+    }
     if !explicit.is_empty() && !matches!(explicit, "openai" | "live" | "chatgpt" | "gemini" | "grok") {
         return ask_plugin(host, explicit, p.effective_llm_model(), instructions, history, text, tools, &defs).await;
     }

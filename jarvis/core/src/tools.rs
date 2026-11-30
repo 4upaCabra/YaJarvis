@@ -171,6 +171,118 @@ fn match_profile<'a>(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastHomeReply {
+    pub route: &'static str,
+    pub answer: String,
+    pub ok: bool,
+    pub silent: bool,
+}
+
+fn fast_answer_is_error(answer: &str) -> bool {
+    answer.starts_with("Не ")
+        || answer.starts_with("Ошибка")
+        || answer.starts_with("Команда не")
+        || answer.starts_with("Устройство ")
+        || answer.starts_with("Такое ")
+        || answer.starts_with("Сценарий ")
+        || answer.starts_with("Часть ")
+        || answer.starts_with("Xiaomi не")
+}
+
+pub(crate) fn parse_fast_reply(route: &'static str, v: &Value) -> Option<FastHomeReply> {
+    if !v.get("handled").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let answer = as_str(&v["answer"]);
+    let ok = v
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !fast_answer_is_error(&answer));
+    let silent = v
+        .get("silent")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| ok && answer == "Готово.");
+    Some(FastHomeReply {
+        route,
+        answer,
+        ok,
+        silent,
+    })
+}
+
+pub(crate) fn split_compound_home(text: &str) -> Option<(&str, &str)> {
+    const VERBS: &[&str] = &[
+        "включи",
+        "выключи",
+        "погаси",
+        "отключи",
+        "зажги",
+        "запусти",
+        "останови",
+        "сделай",
+        "поставь",
+        "убавь",
+        "прибавь",
+        "увеличь",
+        "уменьши",
+        "открой",
+        "закрой",
+        "отправь",
+        "верни",
+        "переключи",
+        "измени",
+        "смени",
+    ];
+    let mut split_at = None;
+    for (i, ch) in text.char_indices() {
+        if ch == ' ' {
+            let rest = &text[i + 1..];
+            if let Some(next) = rest.chars().next()
+                && (next == 'и' || next == 'И')
+                && rest[next.len_utf8()..].starts_with(' ')
+            {
+                if split_at.is_some() {
+                    return None;
+                }
+                split_at = Some((i, 1 + next.len_utf8() + 1));
+            }
+        }
+    }
+    let (pos, sep_len) = split_at?;
+    let a = text[..pos].trim();
+    let b = text[pos + sep_len..].trim();
+    if a.split_whitespace().count() < 2 || b.split_whitespace().count() < 2 {
+        return None;
+    }
+    let norm_a = fastcmd::strip_lead(&fastcmd::norm_text(a));
+    let norm_b = fastcmd::norm_text(b);
+    let first_a = norm_a.split_whitespace().next()?;
+    let first_b = norm_b.split_whitespace().next()?;
+    (VERBS.contains(&first_a) && VERBS.contains(&first_b)).then_some((a, b))
+}
+
+pub(crate) fn combine_fast_replies(r1: FastHomeReply, r2: FastHomeReply) -> FastHomeReply {
+    let route = if r1.route == r2.route { r1.route } else { "Умный дом" };
+    let ok = r1.ok && r2.ok;
+    let silent = ok && r1.silent && r2.silent;
+    let a1 = r1.answer.trim();
+    let a2 = r2.answer.trim();
+    let answer = if a1.is_empty() {
+        a2.to_string()
+    } else if a2.is_empty() || a1 == a2 {
+        a1.to_string()
+    } else {
+        format!("{a1} {a2}")
+    };
+    FastHomeReply {
+        route,
+        answer,
+        ok,
+        silent,
+    }
+}
+
 impl Tools {
     pub fn new(host: Arc<Host>, store: Store) -> Tools {
         Tools {
@@ -290,7 +402,7 @@ impl Tools {
     }
 
     async fn vendor(&self, ch: &str, op: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-        let mut p = json!({"op": op, "args": args});
+        let mut p = json!({"op": op, "args": args, "room": self.room()});
         if ch == "homeassistant" {
             p["config"] = self.store.with(|s| s.home_assistant.clone());
         }
@@ -312,56 +424,95 @@ impl Tools {
     }
 
     /// Быстрая команда Яндекс Умного дома без модели.
-    pub async fn fast(&self, text: &str) -> Option<String> {
+    pub async fn fast(&self, text: &str) -> Option<FastHomeReply> {
         if !self.has_token() || !self.use_ch("yandex") {
             return None;
         }
         let v = self.yandex("fast", text.into(), Duration::from_secs(6)).await.ok()?;
-        v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"]))
+        parse_fast_reply("Яндекс Умный дом", &v)
     }
 
     /// Smart Life без модели.
-    pub async fn smartlife_fast(&self, text: &str) -> Option<String> {
+    pub async fn smartlife_fast(&self, text: &str) -> Option<FastHomeReply> {
         if !self.ready("smartlife") || !self.use_ch("smartlife") {
             return None;
         }
         match self.vendor("smartlife", "fast", text.into(), Duration::from_secs(6)).await {
-            Err(e) => Some(e),
-            Ok(v) => v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"])),
+            Err(e) => Some(FastHomeReply {
+                route: "Smart Life",
+                answer: e,
+                ok: false,
+                silent: false,
+            }),
+            Ok(v) => parse_fast_reply("Smart Life", &v),
         }
     }
 
     /// Home Assistant без модели.
-    pub async fn ha_fast(&self, text: &str) -> Option<String> {
+    pub async fn ha_fast(&self, text: &str) -> Option<FastHomeReply> {
         if !self.ready("homeassistant") || !self.use_ch("homeassistant") {
             return None;
         }
         let v = self.vendor("homeassistant", "fast", text.into(), Duration::from_secs(6)).await.ok()?;
-        v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"]))
+        parse_fast_reply("Home Assistant", &v)
     }
 
     /// Xiaomi Home без модели.
-    pub async fn xiaomi_fast(&self, text: &str) -> Option<String> {
+    pub async fn xiaomi_fast(&self, text: &str) -> Option<FastHomeReply> {
         if !self.ready("xiaomi") || !self.use_ch("xiaomi") {
             return None;
         }
         let v = self.vendor("xiaomi", "fast", text.into(), Duration::from_secs(6)).await.ok()?;
-        v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"]))
+        parse_fast_reply("Xiaomi Home", &v)
+    }
+
+    async fn fast_local_single(&self, text: &str) -> Option<FastHomeReply> {
+        if let Some(r) = self.ha_fast(text).await {
+            return Some(r);
+        }
+        if let Some(r) = self.smartlife_fast(text).await {
+            return Some(r);
+        }
+        if let Some(r) = self.xiaomi_fast(text).await {
+            return Some(r);
+        }
+        None
+    }
+
+    /// Локальный быстрый путь умного дома без Яндекса/Алисы: HA -> Smart Life -> Xiaomi (+ безопасный split по «и»).
+    pub async fn fast_local_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        if let Some(r) = self.fast_local_single(text).await {
+            return Some(r);
+        }
+        if let Some((a, b)) = split_compound_home(text)
+            && let Some(r1) = self.fast_local_single(a).await
+            && let Some(r2) = self.fast_local_single(b).await
+        {
+            return Some(combine_fast_replies(r1, r2));
+        }
+        None
+    }
+
+    async fn fast_smart_home_single(&self, text: &str) -> Option<FastHomeReply> {
+        if let Some(r) = self.fast_local_single(text).await {
+            return Some(r);
+        }
+        if let Some(r) = self.fast(text).await {
+            return Some(r);
+        }
+        None
     }
 
     /// Последовательный локальный быстрый путь умного дома без LLM: HA -> Smart Life -> Xiaomi -> Яндекс.
-    pub async fn fast_smart_home(&self, text: &str) -> Option<(&'static str, String)> {
-        if let Some(a) = self.ha_fast(text).await {
-            return Some(("Home Assistant", a));
+    pub async fn fast_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        if let Some(r) = self.fast_smart_home_single(text).await {
+            return Some(r);
         }
-        if let Some(a) = self.smartlife_fast(text).await {
-            return Some(("Smart Life", a));
-        }
-        if let Some(a) = self.xiaomi_fast(text).await {
-            return Some(("Xiaomi Home", a));
-        }
-        if let Some(a) = self.fast(text).await {
-            return Some(("Яндекс Умный дом", a));
+        if let Some((a, b)) = split_compound_home(text)
+            && let Some(r1) = self.fast_smart_home_single(a).await
+            && let Some(r2) = self.fast_smart_home_single(b).await
+        {
+            return Some(combine_fast_replies(r1, r2));
         }
         None
     }
@@ -936,5 +1087,50 @@ mod tests {
         assert!(res_no_wake.contains("отмечать нечего"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fast_reply_parsing_and_compound_home_split() {
+        let ok_rep = parse_fast_reply(
+            "Home Assistant",
+            &json!({"handled": true, "ok": true, "silent": true, "answer": "Свет зал: включено."}),
+        )
+        .unwrap();
+        assert_eq!(ok_rep.route, "Home Assistant");
+        assert!(ok_rep.ok && ok_rep.silent);
+
+        let err_rep = parse_fast_reply(
+            "Smart Life",
+            &json!({"handled": true, "answer": "Не получилось: Лампа."}),
+        )
+        .unwrap();
+        assert!(!err_rep.ok && !err_rep.silent);
+
+        assert!(parse_fast_reply("Xiaomi Home", &json!({"handled": false, "answer": ""})).is_none());
+
+        assert_eq!(
+            split_compound_home("выключи свет на кухне и закрой шторы"),
+            Some(("выключи свет на кухне", "закрой шторы"))
+        );
+        assert_eq!(split_compound_home("включи свет на кухне и в спальне"), None);
+        assert_eq!(split_compound_home("включи свет и музыки и закрой шторы"), None);
+
+        let combined = combine_fast_replies(
+            FastHomeReply {
+                route: "Home Assistant",
+                answer: "Готово.".into(),
+                ok: true,
+                silent: true,
+            },
+            FastHomeReply {
+                route: "Smart Life",
+                answer: "Готово.".into(),
+                ok: true,
+                silent: true,
+            },
+        );
+        assert_eq!(combined.route, "Умный дом");
+        assert!(combined.ok && combined.silent);
+        assert_eq!(combined.answer, "Готово.");
     }
 }

@@ -40,7 +40,11 @@ const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts" 
 const textProviders = [
   ["openai", "OpenAI"], ["chatgpt", "ChatGPT по подписке"], ["gemini", "Google Gemini"], ["grok", "xAI Grok"],
 ];
-const defaultTextProvider = ["", "Автовыбор (OpenAI / Gemini / Grok / ChatGPT)"];
+const defaultTextProviders = [
+  ["", "Автовыбор (OpenAI / Gemini / Grok / ChatGPT)"],
+  ["local", "Только команды (без LLM)"],
+];
+const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
 
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
 
@@ -94,8 +98,8 @@ export function brainOptions(state, profile) {
   return {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
-      llm: [defaultTextProvider, ...providerOptions(textProviders, state.text_plugins, profile.llm_engine)],
-      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine),
+      llm: [...defaultTextProviders, ...providerOptions(textProviders, state.text_plugins, profile.llm_engine)],
+      tts: [...providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine), noneTtsProvider],
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },

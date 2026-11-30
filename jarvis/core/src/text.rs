@@ -72,6 +72,9 @@ impl Engine {
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
                 crate::plugins::CommandOutcome::Passthrough => {
+                    if p.is_classic() && p.effective_llm_engine() == "local" {
+                        return Ok("Локальный режим: команда не распознана.".into());
+                    }
                     let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
                     let instructions = format!(
                         "{}{}{}\n{context}",
@@ -114,14 +117,36 @@ impl Engine {
             {
                 return Ok(answer);
             }
+            if (!s.use_home("alice") || s.standalone_no_alice || !crate::speakervol::is_alice_available())
+                && let Some(va) = crate::speakervol::parse_volume_command(command)
+            {
+                return Ok(match va {
+                    crate::speakervol::VolumeAction::Mute(m) => {
+                        let _ = crate::speakervol::set_mute(m);
+                        self.leds.set_muted(m);
+                        if m { "Микрофон выключен.".into() } else { "Микрофон включён.".into() }
+                    }
+                    crate::speakervol::VolumeAction::Set(lvl) => {
+                        let _ = crate::speakervol::set_alice_volume(lvl);
+                        self.leds.flash_volume(lvl);
+                        format!("Громкость {lvl}.")
+                    }
+                    crate::speakervol::VolumeAction::Step(d) => {
+                        let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
+                        let _ = crate::speakervol::set_alice_volume(next);
+                        self.leds.flash_volume(next);
+                        format!("Громкость {next}.")
+                    }
+                });
+            }
             if let Some(answer) = self.tools.ha_vacuum(command).await {
                 return Ok(answer);
             }
-            if let Some((_, answer)) = self.tools.fast_smart_home(command).await {
-                if answer == "Готово." {
+            if let Some(r) = self.tools.fast_smart_home(command).await {
+                if r.ok && r.silent {
                     *iot_sound.lock().unwrap() = Some(command.to_string());
                 }
-                return Ok(answer);
+                return Ok(r.answer);
             }
             if !s.standalone_no_alice
                 && let Some(command) = fastcmd::alice_skill_for(command, s.use_home("yandexmusic"))
@@ -131,6 +156,9 @@ impl Engine {
                     .await
                     .map_err(|e| e.to_string())??;
                 return Ok(answer);
+            }
+            if p.is_classic() && p.effective_llm_engine() == "local" {
+                return Ok("Локальный режим: команда не распознана.".into());
             }
             let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
             let instructions = format!(

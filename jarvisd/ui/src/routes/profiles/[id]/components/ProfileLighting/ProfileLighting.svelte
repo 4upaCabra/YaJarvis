@@ -5,16 +5,23 @@
     ["thinking", "Думает", "огонёк бежит по кругу"],
     ["speaking", "Говорит", "вспыхивает в такт голосу"],
   ];
+  const styleOptions = [
+    ["", "Общий"],
+    ["builtin", "Джарвис"],
+    ["system", "Системные"],
+    ["native", "Как у Алисы"],
+  ];
+  const styleLabels = Object.fromEntries(styleOptions);
 </script>
 
 <script>
   import { onMount, untrack } from "svelte";
   import { api } from "#helpers/core.js";
 
-  let { initial, previewAvailable, globallyEnabled, onedit } = $props();
+  let { initial, previewAvailable, globallyEnabled, ledPatterns = null, globalStyle = "builtin", onedit } = $props();
   const controller = new AbortController();
   const { signal } = controller;
-  let led = $state({ ...untrack(() => initial) });
+  let led = $state({ ...untrack(() => initial), style: untrack(() => initial.style || "") });
   let intensity = $derived(0.35 + 0.65 * led.brightness / 100);
 
   onMount(() => () => controller.abort());
@@ -27,12 +34,22 @@
 
   function preview(mode) {
     if (!previewAvailable) return;
-    void api("POST", "/api/leds/preview", { mode, color: led[mode], brightness: led.brightness }, { signal }).catch(() => {});
+    void api("POST", "/api/leds/preview", {
+      mode,
+      color: led[mode],
+      brightness: led.brightness,
+      style: led.style || globalStyle || "builtin",
+    }, { signal }).catch(() => {});
   }
 
   function chooseColor(mode, color) {
     edit(mode, color);
     preview(mode);
+  }
+
+  function chooseStyle(style) {
+    edit("style", style);
+    preview("listening");
   }
 </script>
 
@@ -68,6 +85,24 @@
         oninput={(event) => edit("brightness", event.currentTarget.valueAsNumber)}
         onchange={() => preview("listening")}>
     </div>
+    {#if ledPatterns?.available || led.style}
+      <div class="f">
+        <span class="lbl">Стиль анимаций</span>
+        <div class="seg" role="group" aria-label="Стиль анимаций ассистента">
+          {#each styleOptions as [id, label] (id)}
+            <button type="button" class:on={led.style === id} aria-pressed={led.style === id}
+              disabled={(id === "system" || id === "native") && !ledPatterns?.available}
+              onclick={() => chooseStyle(id)}>{label}</button>
+          {/each}
+        </div>
+        <small class="muted">
+          {#if led.style === ""}Используется общий стиль из раздела «Колонка» ({styleLabels[globalStyle] || "Джарвис"})
+          {:else if led.style === "native"}Цвета и эффекты из файлов прошивки колонки
+          {:else if led.style === "system"}Паттерны прошивки колонки в цветах этого ассистента
+          {:else}Встроенная анимация Джарвиса{/if}
+        </small>
+      </div>
+    {/if}
     {#if !globallyEnabled}
       <p class="note">Сейчас подсветка выключена для всех — включается на странице «Колонка».</p>
     {/if}

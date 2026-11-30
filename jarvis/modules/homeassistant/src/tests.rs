@@ -511,6 +511,8 @@ async fn fast_handles_lights_brightness_color_covers_climate_and_ignores_unrelat
 
     let r = call_fast("Джарвис, включи свет", "Зал").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     let posts = server.state.posts.lock().unwrap();
     assert_eq!(posts.last().unwrap().0, "light/turn_on");
     assert_eq!(posts.last().unwrap().1["entity_id"], "light.zal_svet");
@@ -518,22 +520,32 @@ async fn fast_handles_lights_brightness_color_covers_climate_and_ignores_unrelat
 
     let r = call_fast("сделай свет на кухне ярче", "Зал").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["entity_id"], "light.kitchen_svet");
 
     let r = call_fast("поставь яркость света в зале 60%", "").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["brightness_pct"], 60);
 
     let r = call_fast("сделай свет в зале синим", "").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["rgb_color"], json!([0, 48, 255]));
 
     let r = call_fast("открой шторы в спальне", "").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     assert_eq!(server.state.posts.lock().unwrap().last().unwrap().0, "cover/open_cover");
 
     let r = call_fast("поставь кондиционер на 23 градуса", "").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     let posts = server.state.posts.lock().unwrap();
     assert_eq!(posts.last().unwrap().0, "climate/set_temperature");
     assert_eq!(posts.last().unwrap().1["temperature"], 23.0);
@@ -541,8 +553,54 @@ async fn fast_handles_lights_brightness_color_covers_climate_and_ignores_unrelat
 
     let r = call_fast("запусти сценарий ночь", "").await.unwrap();
     assert_eq!(r["handled"], true);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["silent"], true);
     assert_eq!(server.state.posts.lock().unwrap().last().unwrap().0, "scene/turn_on");
 
     assert_eq!(call_fast("включи музыку", "Зал").await.unwrap()["handled"], false);
     assert_eq!(call_fast("включи свет в лаборатории", "Зал").await.unwrap()["handled"], false);
+}
+
+#[tokio::test]
+async fn context_keeps_late_switches_and_room_measurements() {
+    let mut entities: Vec<_> = (0..120)
+        .map(|i| entity(&format!("light.test_{i:03}"), "off"))
+        .collect();
+    let mut test_relay = entity("switch.zz_test_relay", "on");
+    test_relay.attributes = json!({"friendly_name":"Тестовое реле"});
+    entities.push(test_relay);
+    let mut temperature = entity("sensor.room_1_temperature", "22.9");
+    temperature.attributes = json!({"friendly_name":"Температура тестовой комнаты","device_class":"temperature","unit_of_measurement":"°C"});
+    entities.push(temperature);
+    let mut humidity = entity("sensor.room_1_humidity", "45");
+    humidity.attributes = json!({"device_class":"humidity","unit_of_measurement":"%"});
+    entities.push(humidity);
+    entities.push(entity("sensor.energy_total", "1000"));
+    let mut climate = entity("climate.room_1", "heat");
+    climate.attributes = json!({"current_temperature":22.9,"temperature":23.5,"current_humidity":45});
+    entities.push(climate);
+    let server = server(entities).await;
+    let ha = HomeAssistant::new().unwrap();
+    let context = ha.request(params(&server,"context",Value::Null,vec![])).await.unwrap();
+    let text = context.as_str().unwrap();
+    assert!(text.contains("switch.zz_test_relay «Тестовое реле»: включено"), "{text}");
+    assert!(text.contains("sensor.room_1_temperature «Температура тестовой комнаты»: 22.9 °C"), "{text}");
+    assert!(text.contains("45 %"), "{text}");
+    assert!(text.contains("текущая температура: 22.9; заданная температура: 23.5; текущая влажность: 45%"), "{text}");
+    assert!(!text.contains("sensor.energy_total"));
+    assert!(server.state.posts.lock().unwrap().is_empty());
+    let status = ha.request(params(&server,"control",json!(r#"{"entity_id":"sensor.room_1_temperature","action":"status"}"#),vec![])).await.unwrap();
+    assert_eq!(status,"Температура тестовой комнаты: 22.9 °C.");
+    assert!(server.state.posts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unavailable_measurements_do_not_invent_readings() {
+    let mut e = entity("climate.test", "unavailable");
+    e.attributes = json!({"current_temperature":24,"temperature":25});
+    assert_eq!(e.state_description(),"недоступно");
+    e.entity_id = "sensor.temperature".into();
+    e.state = "unknown".into();
+    e.attributes = json!({"device_class":"temperature","unit_of_measurement":"°C"});
+    assert_eq!(e.state_description(),"состояние пока неизвестно");
 }

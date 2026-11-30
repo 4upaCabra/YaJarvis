@@ -117,24 +117,28 @@ impl Classic {
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,
             crate::plugins::CommandOutcome::Passthrough => {
-                let history=context.history.lock().unwrap().clone();
-                let (extra,defs)=context.tools.prepare().await;
-                let llm_provider = {
-                    let e = context.profile.effective_llm_engine();
-                    if e.is_empty() { "classic" } else { e }
-                };
-                let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
-                    Ok(r) => r,
-                    Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
-                };
-                close_after = reply.close_dialog && !crate::music::wants_keep_talking(text);
-                if self.generation.load(Ordering::SeqCst)==generation{
-                    let mut h=context.history.lock().unwrap();
-                    h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
-                    h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
-                    if h.len()>12{let drop_n=h.len()-12;h.drain(..drop_n);}
+                if context.profile.is_classic() && context.profile.effective_llm_engine() == "local" {
+                    "Локальный режим: команда не распознана.".to_string()
+                } else {
+                    let history=context.history.lock().unwrap().clone();
+                    let (extra,defs)=context.tools.prepare().await;
+                    let llm_provider = {
+                        let e = context.profile.effective_llm_engine();
+                        if e.is_empty() { "classic" } else { e }
+                    };
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                        Ok(r) => r,
+                        Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    };
+                    close_after = reply.close_dialog && !crate::music::wants_keep_talking(text);
+                    if self.generation.load(Ordering::SeqCst)==generation{
+                        let mut h=context.history.lock().unwrap();
+                        h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
+                        h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
+                        if h.len()>12{let drop_n=h.len()-12;h.drain(..drop_n);}
+                    }
+                    reply.text
                 }
-                reply.text
             }
             crate::plugins::CommandOutcome::None => {
                 if let Some(on) = crate::bluetooth::parse_bt_command(command) {
@@ -150,6 +154,30 @@ impl Classic {
                     })
                 {
                     answer
+                } else if (!context.settings.use_home("alice") || context.settings.standalone_no_alice || !crate::speakervol::is_alice_available())
+                    && let Some(va) = crate::speakervol::parse_volume_command(command)
+                {
+                    let answer = match va {
+                        crate::speakervol::VolumeAction::Mute(m) => {
+                            let _ = crate::speakervol::set_mute(m);
+                            if m { "Микрофон выключен.".to_string() } else { "Микрофон включён.".to_string() }
+                        }
+                        crate::speakervol::VolumeAction::Set(lvl) => {
+                            let _ = crate::speakervol::set_alice_volume(lvl);
+                            format!("Громкость {lvl}.")
+                        }
+                        crate::speakervol::VolumeAction::Step(d) => {
+                            let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
+                            let _ = crate::speakervol::set_alice_volume(next);
+                            format!("Громкость {next}.")
+                        }
+                    };
+                    if self.generation.load(Ordering::SeqCst) == generation {
+                        self.dialog.on_bot(&answer);
+                        self.play_sound(crate::sounds::Sound::Volume, generation).await?;
+                        self.dialog.finish_turn("");
+                    }
+                    return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
                     .then(|| crate::fastcmd::alice_skill_for(command, context.settings.use_home("yandexmusic")))
                     .flatten()
@@ -158,16 +186,18 @@ impl Classic {
                     self.dialog.on_bot("Передал Алисе");self.dialog.finish_turn("");return Ok(());
                 } else if let Some(answer) = context.tools.ha_vacuum(command).await {
                     answer
-                } else if let Some((_, answer)) = context.tools.fast_smart_home(command).await {
-                    if answer == "Готово." {
+                } else if let Some(r) = context.tools.fast_smart_home(command).await {
+                    if r.ok && r.silent {
                         if self.generation.load(Ordering::SeqCst) == generation {
-                            self.dialog.on_bot(&answer);
+                            self.dialog.on_bot(&r.answer);
                             self.play_sound(crate::sounds::iot_sound_for(command), generation).await?;
                             self.dialog.finish_turn("");
                         }
                         return Ok(());
                     }
-                    answer
+                    r.answer
+                } else if context.profile.is_classic() && context.profile.effective_llm_engine() == "local" {
+                    "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
                     let (extra,defs)=context.tools.prepare().await;
@@ -238,6 +268,21 @@ impl Classic {
     }
     async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         let provider=context.profile.effective_tts_engine();
+        if provider == "none" {
+            let ok = !text.starts_with("Не ")
+                && !text.starts_with("Локальный режим")
+                && !text.starts_with("Ошибка");
+            return self
+                .play_sound(
+                    if ok {
+                        crate::sounds::Sound::TurnOn
+                    } else {
+                        crate::sounds::Sound::Error
+                    },
+                    generation,
+                )
+                .await;
+        }
         let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
         let result=match provider {
             "openai"=>{
@@ -479,5 +524,65 @@ fn wav(pcm:&[i16])->Vec<u8>{
         assert!(started);
         assert_eq!(utts.len(), 1);
         assert!(!capture.speaking);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn local_llm_and_none_tts_run_without_cloud_calls() {
+        let dir = std::env::temp_dir().join(format!("jarvis-classic-local-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("my-stt");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({"id":"my-stt","name":"my-stt","version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":["stt"]}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            r#"return {transcribe=function() return {text='неизвестная локальная фраза'} end}"#,
+        ).unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let journal = Arc::new(Journal::default());
+        let profile = Profile {
+            mode: "classic".into(),
+            engine: "classic".into(),
+            stt_engine: "my-stt".into(),
+            llm_engine: "local".into(),
+            tts_engine: "none".into(),
+            ..Default::default()
+        };
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools.clone(),
+            journal.clone(),
+            Settings::default(),
+            profile.clone(),
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        let rx = sess.take_audio().unwrap();
+        let ctx = Context {
+            host: host.clone(),
+            tools,
+            settings: Settings::default(),
+            profile,
+            instructions: "inst".into(),
+            phrase: "Джарвис".into(),
+            history: Mutex::new(Vec::new()),
+            gemini_pool: None,
+            proxy: None,
+        };
+        sess.turn(&ctx, vec![0; 3200], 0).await.unwrap();
+        let pcm = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!pcm.is_empty());
+        let items = journal.items(10);
+        assert!(items.iter().any(|t| t.answer == "Локальный режим: команда не распознана."));
+        sess.close();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

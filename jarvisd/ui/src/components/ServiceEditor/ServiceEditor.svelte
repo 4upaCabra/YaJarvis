@@ -3,6 +3,7 @@
   import AccountSettings from "./AccountSettings.svelte";
   import HomeAssistant from "./HomeAssistant.svelte";
   import KeySettings from "./KeySettings.svelte";
+  import VpnSubscriptions from "./VpnSubscriptions.svelte";
   import VpnSwitch from "./VpnSwitch.svelte";
 
   let { service, state: snapshot, refresh } = $props();
@@ -38,10 +39,14 @@
     {:else if vpn.set}
       <p class="err">{vpn.error || "VPN запускается…"}</p>
     {:else}
-      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Вставьте ссылку vless://… из вашего VPN (3x-ui, Marzban, Hiddify и т. п.).</p>
+      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку vless://… из вашего VPN (3x-ui, Marzban, Hiddify и т. п.).</p>
     {/if}
     {#if vpn.error}<p class="err">{vpn.error}</p>{/if}
-    <textarea id="vless" class="code" placeholder="vless://…" spellcheck="false" aria-label="Ссылка VLESS"></textarea>
+    <VpnSubscriptions state={snapshot} {refresh} />
+    <div class="f">
+      <label for="vless">Отдельная ссылка VLESS вручную</label>
+      <textarea id="vless" class="code" placeholder="vless://…" spellcheck="false" aria-label="Ссылка VLESS"></textarea>
+    </div>
     <div class="row">
       <button type="button" class="btn primary" id="vless-save" onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
       <span class="spacer"></span><button type="button" class="btn" data-net

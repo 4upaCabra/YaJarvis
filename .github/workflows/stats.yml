@@ -1,9 +1,9 @@
 name: Install counter
-# Раз в 6 часов собирает счётчик установок (скачивания файлов релиза «stats») в картинку для README.
+# Раз в 3 часа собирает счётчик установок (скачивания файлов релиза «stats») в картинку для README.
 # Результат лежит в ветке stats-data: stats.svg, badge.json, stats.json.
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 */3 * * *'
   workflow_dispatch:
 permissions:
   contents: write

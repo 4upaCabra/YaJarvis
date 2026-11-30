@@ -34,7 +34,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Home Assistant",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"
@@ -54,7 +54,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Smart Life",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "icon": "home",
       "description": "Устройства и команды Smart Life (Tuya) через облако и домашнюю сеть.",
       "min_core": "0.10.0"
@@ -64,7 +64,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Xiaomi Home",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "icon": "home",
       "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
       "min_core": "0.10.0"
@@ -74,7 +74,7 @@
       "kind": "rust",
       "category": "system",
       "name": "VPN",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "icon": "shield",
       "description": "Подключение по ссылке VLESS для выбранных сервисов.",
       "min_core": "0.10.0"
@@ -104,7 +104,7 @@
       "kind": "lua",
       "category": "assistant",
       "name": "Telegram-бот",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "icon": "voice",
       "description": "Общение с Джарвисом в Telegram текстом и голосовыми сообщениями (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
       "min_core": "0.10.26"

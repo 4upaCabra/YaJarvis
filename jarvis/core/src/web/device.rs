@@ -7,14 +7,16 @@ use crate::led::Mode;
 use crate::wake_profiles::{TUNED_MODEL, TUNED_PREV};
 
 #[derive(Default,Deserialize)]#[serde(default)]
-pub struct Preview{#[serde(alias="Mode")]mode:String,#[serde(alias="Color")]color:String,#[serde(alias="Brightness")]brightness:i64,#[serde(alias="Seconds")]seconds:f64}
+pub struct Preview{#[serde(alias="Mode")]mode:String,#[serde(alias="Color")]color:String,#[serde(alias="Brightness")]brightness:i64,#[serde(alias="Seconds")]seconds:f64,#[serde(alias="Style")]style:String}
 pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
     if !app.engine.leds.available(){return bad("у этой колонки нет подсветки, которой может управлять Джарвис");}
-    let mode=match input.mode.as_str(){"off"=>{app.engine.leds.set(Mode::Off);return ok();},"listening"=>Mode::Listening,"thinking"=>Mode::Thinking,"speaking"=>Mode::Speaking,_=>return bad("неизвестный режим")};
-    let palette=app.store.with(|s|s.led_for());let color=if input.color.len()==7 && input.color.starts_with('#') && input.color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit){input.color}else{match mode{Mode::Listening=>palette.listening,Mode::Thinking=>palette.thinking,_=>palette.speaking}};
+    let mode=match input.mode.as_str(){"off"=>{app.engine.leds.set(Mode::Off);return ok();},"listening"=>Mode::Listening,"thinking"=>Mode::Thinking,"speaking"=>Mode::Speaking,"alarm"=>Mode::Alarm,"error"=>Mode::Error,"bluetooth"=>Mode::Bluetooth,_=>return bad("неизвестный режим")};
+    let palette=app.store.with(|s|s.led_for());
+    let style=match input.style.trim(){""=>None,v if crate::settings::LED_STYLES.contains(&v)=>Some(v),_=>return bad("неизвестный стиль подсветки")};
+    let color=if input.color.len()==7 && input.color.starts_with('#') && input.color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit){input.color}else{match mode{Mode::Listening=>palette.listening,Mode::Thinking=>palette.thinking,Mode::Alarm=>"#ff4000".into(),Mode::Error=>"#ef4444".into(),Mode::Bluetooth=>"#2563eb".into(),_=>palette.speaking}};
     let brightness=if input.brightness>0{input.brightness.min(100)}else{palette.brightness};
     let seconds=if input.seconds.is_finite() && input.seconds>0.0{input.seconds.clamp(0.1,30.0)}else{3.0};
-    app.engine.leds.show(mode,&color,brightness,Duration::from_secs_f64(seconds));ok()
+    app.engine.leds.show_with_style(mode,&color,brightness,style,Duration::from_secs_f64(seconds));ok()
 }
 fn validate(bytes:&[u8])->Result<(),String>{jarvis_dsp::kws::Kws::load(bytes,Box::new(||5)).map(|_|()).map_err(|e|format!("Это не модель слова: {e}"))}
 fn replace(data:&Path,new:Option<&[u8]>)->Result<(),String>{

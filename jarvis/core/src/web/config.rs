@@ -29,6 +29,9 @@ fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
     {
         return Err(invalid("Цвет подсветки — #rrggbb"));
     }
+    if !l.style.is_empty() && !crate::settings::LED_STYLES.contains(&l.style.as_str()) {
+        return Err(invalid("Неизвестный стиль подсветки"));
+    }
     Ok(())
 }
 
@@ -114,10 +117,24 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 out[k][name] = on.clone();
             }
         } else if k == "led" {
-            let enabled = v["enabled"]
-                .as_bool()
-                .ok_or_else(|| invalid("Нужно led.enabled"))?;
-            out[k]["enabled"] = enabled.into();
+            let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
+            let mut updated = false;
+            if let Some(en) = obj.get("enabled") {
+                let enabled = en.as_bool().ok_or_else(|| invalid("led.enabled должен быть true/false"))?;
+                out[k]["enabled"] = enabled.into();
+                updated = true;
+            }
+            if let Some(st) = obj.get("style") {
+                let style = st.as_str().ok_or_else(|| invalid("led.style должен быть строкой"))?.trim();
+                if !style.is_empty() && !crate::settings::LED_STYLES.contains(&style) {
+                    return Err(invalid("Неизвестный стиль подсветки"));
+                }
+                out[k]["style"] = style.into();
+                updated = true;
+            }
+            if !updated {
+                return Err(invalid("Нужно led.enabled или led.style"));
+            }
         } else {
             out[k] = v.clone();
         }
@@ -236,7 +253,7 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         if p.llm_engine.is_empty() && !p.llm_plugin.is_empty() {
             p.llm_engine = p.llm_plugin.clone();
         }
-        if matches!(p.llm_engine.as_str(), "" | "openai" | "chatgpt" | "gemini" | "grok") {
+        if matches!(p.llm_engine.as_str(), "" | "openai" | "chatgpt" | "gemini" | "grok" | "local") {
             p.llm_plugin.clear();
         } else {
             p.llm_plugin = p.llm_engine.clone();
@@ -399,5 +416,10 @@ mod tests {
         assert!(patch_settings(&mut s, &json!({"password_hash":"replace"})).is_err());
         assert!(patch_settings(&mut s, &json!({"timezone":"not-a-timezone"})).is_err());
         assert_eq!(s.timezone, "Europe/Minsk");
+
+        patch_settings(&mut s, &json!({"led":{"style":"system"}})).unwrap();
+        assert_eq!(s.led.style, "system");
+        assert!(patch_settings(&mut s, &json!({"led":{"style":"unknown"}})).is_err());
+        assert_eq!(s.led.style, "system");
     }
 }

@@ -5,10 +5,19 @@ local MAX_MSG_BYTES = 3900
 local poll_timer = nil
 local poll_gen = 0
 local fail_streak = 0
+local last_logged_err = nil
 local last_chat_id_cache = nil
 
 local function trim(s)
   return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function clean_err(e)
+  local s = tostring(e or "")
+  s = s:gsub("[\r\n]+stack traceback:.*$", "")
+  s = s:gsub("/bot[^/%s]+", "/bot***")
+  s = s:gsub("%s+", " ")
+  return trim(s)
 end
 
 local function parse_allowed()
@@ -40,7 +49,7 @@ local function tg_call(token, method, body, timeout_ms)
   end
   local ok_req, res = pcall(jarvis.fetch, api_url(token, method), opts)
   if not ok_req then
-    return nil, tostring(res)
+    return nil, clean_err(res)
   end
   local ok_dec, data = pcall(jarvis.json.decode, res.body)
   if not ok_dec or type(data) ~= "table" then
@@ -139,7 +148,7 @@ local function handle_voice(token, msg)
     timeout_ms = 20000,
   })
   if not ok_dl or not res.ok or type(res.body_base64) ~= "string" or res.body_base64 == "" then
-    return nil, "Не удалось скачать ГС: " .. tostring(not ok_dl and res or ("HTTP " .. tostring(res.status)))
+    return nil, "Не удалось скачать ГС: " .. (not ok_dl and clean_err(res) or ("HTTP " .. tostring(res.status)))
   end
   local fmt = guess_audio_format(file_info.file_path)
   local tr = jarvis.transcribe(res.body_base64, { format = fmt })
@@ -287,15 +296,24 @@ local function poll_once(my_gen)
     q = q .. "&offset=" .. tostring(saved_offset)
   end
 
-  local updates, err = tg_call(token, "getUpdates?" .. q, nil, (poll_timeout + 6) * 1000)
+  local updates, err = tg_call(token, "getUpdates?" .. q, nil, (poll_timeout + 12) * 1000)
   if my_gen ~= poll_gen then
     return
   end
 
   if not updates then
     fail_streak = fail_streak + 1
-    local err_s = tostring(err or "")
+    local err_s = clean_err(err)
     local err_low = string.lower(err_s)
+    local backoff = math.min(30, fail_streak * 3) * 1000
+    local retry_after = tonumber(string.match(err_low, "retry after (%d+)"))
+    if retry_after ~= nil then
+      backoff = math.max(backoff, math.min(60, retry_after + 1) * 1000)
+    end
+    local scheduled = schedule_poll(backoff, my_gen)
+    if not scheduled and (string.find(err_low, "остановлен", 1, true) or string.find(err_low, "прерван", 1, true)) then
+      return
+    end
     if string.find(err_low, "unauthorized", 1, true) or string.find(err_low, "401", 1, true) then
       jarvis.status("Неверный Bot Token (401 Unauthorized)")
     elseif string.find(err_low, "conflict", 1, true) or string.find(err_low, "409", 1, true) then
@@ -303,13 +321,18 @@ local function poll_once(my_gen)
     else
       jarvis.status("Нет связи с Telegram: " .. string.sub(err_s, 1, 110) .. " (проверьте VPN → Плагины)")
     end
-    jarvis.log("ошибка getUpdates: " .. err_s)
-    local backoff = math.min(15, fail_streak * 3) * 1000
-    schedule_poll(backoff, my_gen)
+    if fail_streak == 1 or fail_streak == 3 or (fail_streak % 5 == 0) or err_s ~= last_logged_err then
+      jarvis.log("ошибка getUpdates: " .. err_s)
+      last_logged_err = err_s
+    end
     return
   end
 
+  if fail_streak >= 2 then
+    jarvis.log("связь с Telegram восстановлена")
+  end
   fail_streak = 0
+  last_logged_err = nil
   local allow, _ = parse_allowed()
   jarvis.status(next(allow) == nil and "На связи (укажите Разрешённые ID через /start)" or "На связи")
 
@@ -326,7 +349,7 @@ local function poll_once(my_gen)
       if not too_old then
         local ok_p, perr = pcall(process_message, token, msg)
         if not ok_p then
-          jarvis.log("ошибка обработки сообщения: " .. tostring(perr))
+          jarvis.log("ошибка обработки сообщения: " .. clean_err(perr))
         end
       end
     end
@@ -344,17 +367,23 @@ schedule_poll = function(delay_ms, my_gen)
     poll_timer = nil
   end
   if my_gen ~= poll_gen then
-    return
+    return false
   end
-  poll_timer = jarvis.timers.after(delay_ms, function()
+  local ok_t, tid = pcall(jarvis.timers.after, delay_ms, function()
     poll_timer = nil
     poll_once(my_gen)
   end)
+  if not ok_t then
+    return false
+  end
+  poll_timer = tid
+  return true
 end
 
 local function restart()
   poll_gen = poll_gen + 1
   fail_streak = 0
+  last_logged_err = nil
   if poll_timer ~= nil then
     jarvis.timers.cancel(poll_timer)
     poll_timer = nil

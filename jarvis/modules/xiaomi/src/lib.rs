@@ -161,11 +161,15 @@ impl Xiaomi {
                     "context" => Ok(devices::context(&devices).into()),
                     "fast" => {
                         let cfg = self.host.config().await.unwrap_or(Value::Null);
-                        let speaker_room = cfg["speaker_room"].as_str().unwrap_or("");
-                        let (handled, answer) = self
+                        let speaker_room = params["room"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| cfg["speaker_room"].as_str())
+                            .unwrap_or("");
+                        let (handled, ok, silent, answer) = self
                             .fast(&auth, &devices, params["args"].as_str().unwrap_or(""), speaker_room)
                             .await;
-                        Ok(json!({"handled": handled, "answer": answer}))
+                        Ok(json!({"handled": handled, "ok": ok, "silent": silent, "answer": answer}))
                     }
                     "control" => Ok(self
                         .control(&auth, &devices, &params["args"])

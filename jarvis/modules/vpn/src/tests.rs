@@ -374,3 +374,51 @@ fn stage_errors_include_stage_and_redact_server_host() {
     assert!(!msg.contains("secret-vpn.example.org"));
     assert!(msg.contains("<redacted>"));
 }
+
+#[tokio::test]
+async fn probe_measures_reachability_without_touching_tunnel() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        assert!(Vpn::probe(json!({"link": ""})).await.is_err());
+        assert!(Vpn::probe(json!({"link": "https://not-vless"})).await.is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read VLESS TCP header + HTTP request up to empty line without failing on framing differences.
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 256];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 { break; }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            assert!(req.len() > 20 && req[0] == 0);
+            sock.write_all(&[0, 0]).await.unwrap();
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        });
+        let res = Vpn::probe(json!({
+            "link": format!("vless://{UUID}@127.0.0.1:{port}"),
+            "timeout_ms": 3000
+        }))
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true, "{res:?}");
+        assert_eq!(res["code"], 204);
+        assert_eq!(res["mode"], "vless");
+        assert!(res["ms"].is_u64());
+        server.await.unwrap();
+
+        let closed = Vpn::probe(json!({
+            "link": format!("vless://{UUID}@127.0.0.1:{port}"),
+            "timeout_ms": 4000
+        }))
+        .await
+        .unwrap();
+        assert_eq!(closed["ok"], false);
+        assert_eq!(closed["mode"], "vless");
+        assert!(closed["error"].as_str().is_some_and(|e| e.contains("[tcp]")));
+    })
+    .await
+    .unwrap();
+}

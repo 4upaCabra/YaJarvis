@@ -3,6 +3,14 @@
     ["listening", "Дыхание"],
     ["thinking", "Огонёк по кругу"],
     ["speaking", "Пульс"],
+    ["alarm", "Таймер"],
+    ["error", "Ошибка"],
+    ["bluetooth", "Bluetooth"],
+  ];
+  const styleOptions = [
+    ["builtin", "Джарвис"],
+    ["system", "Системные (свой цвет)"],
+    ["native", "Как у Алисы"],
   ];
   const presets = ["#ffffff", "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#00b4ff", "#3d6bff", "#5a2dff", "#ff2d92"];
   const previewSeconds = 30;
@@ -42,7 +50,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, jelly, toast } from "#helpers/core.js";
-  import { S, reload } from "#state/panelState.js";
+  import { S, reload, speaker } from "#state/panelState.js";
   import styles from "./Lighting.module.css";
 
   const available = S.speaker.leds;
@@ -50,6 +58,9 @@
   const { signal } = controller;
   let enabled = $state(!!S.settings.led?.enabled);
   let saving = $state(false);
+  let style = $state(S.settings.led?.style || "builtin");
+  let savingStyle = $state(false);
+  let ledPatterns = $derived($speaker?.speaker?.led_patterns || S.speaker?.led_patterns || { available: false, names: [], clock_binscled: false });
   let hue = $state(initialHue);
   let saturation = $state(1);
   let brightness = $state(70);
@@ -108,8 +119,29 @@
     }
   }
 
+  async function changeStyle(next) {
+    if (savingStyle || style === next) return;
+    if ((next === "system" || next === "native") && !ledPatterns.available) return;
+    savingStyle = true;
+    try {
+      await api("PUT", "/api/settings", { led: { style: next } });
+      if (signal.aborted) return;
+      style = next;
+      await reload();
+      if (!signal.aborted) {
+        const label = styleOptions.find(([id]) => id === next)?.[1] || next;
+        toast(`Стиль анимаций: ${label}`);
+        preview();
+      }
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      savingStyle = false;
+    }
+  }
+
   function preview(immediate = true) {
-    enqueue({ mode: effect, color, brightness, seconds: previewSeconds }, immediate);
+    enqueue({ mode: effect, color, brightness, seconds: previewSeconds, style }, immediate);
   }
 
   function enqueue(body, immediate) {
@@ -251,6 +283,29 @@
       </div>
 
       <div class={styles.controls}>
+        <div class="f">
+          <span class="lbl">Стиль анимаций</span>
+          <div class="seg" role="group" aria-label="Стиль анимаций">
+            {#each styleOptions as [id, label] (id)}
+              <button type="button" class:on={style === id} aria-pressed={style === id}
+                disabled={savingStyle || ((id === "system" || id === "native") && !ledPatterns.available)}
+                onclick={() => changeStyle(id)}>{label}</button>
+            {/each}
+          </div>
+          {#if ledPatterns.available}
+            <small class="muted">
+              Найдены системные паттерны: {ledPatterns.names.join(", ")}.
+              {#if style === "native"}Используются оригинальные цвета и кадры прошивки.
+              {:else if style === "system"}Форма волн берётся из прошивки в ваших цветах.
+              {:else}Плавная встроенная математическая анимация Джарвиса.{/if}
+            </small>
+          {:else}
+            <small class="muted">
+              Файлы <code>.led</code> в <code>/system/vendor/quasar/ledpatterns</code> не найдены (свои можно положить в <code>/data/opt/jarvisd/ledpatterns</code>).
+              {#if ledPatterns.clock_binscled}Найдены сжатые <code>.binscled.zst</code> анимации циферблата — для кольца пока используется встроенный стиль.{/if}
+            </small>
+          {/if}
+        </div>
         <div class="seg" role="group" aria-label="Эффект подсветки">
           {#each effects as [mode, label] (mode)}
             <button type="button" class:on={effect === mode} aria-pressed={effect === mode}

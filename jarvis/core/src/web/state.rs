@@ -52,7 +52,7 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
 }
 
 /// Разбор ссылки vless://uuid@host:port?type=…&security=…&sni=…#имя — только для показа.
-fn vless_view(link: &str) -> Value {
+pub(crate) fn vless_view(link: &str) -> Value {
     let mut v = json!({"set": !link.is_empty(), "error": Value::Null});
     let Some(rest) = link.strip_prefix("vless://") else { return v };
     let (rest, name) = rest.split_once('#').unwrap_or((rest, ""));
@@ -72,7 +72,7 @@ fn vless_view(link: &str) -> Value {
     v
 }
 
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -212,6 +212,12 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let wake_training = app.plugins.wake_training();
     let training_records = wake_training;
     let wake_word = if wake_training { app.engine.listener.phrase() } else { crate::wake_profiles::DEFAULT_PHRASE.into() };
+    let active_link = s.vless.trim();
+    let vpn_subscriptions: Vec<Value> = s
+        .vpn_subscriptions
+        .iter()
+        .map(|sub| crate::vpn_sub::subscription_view(sub, active_link))
+        .collect();
     let mut out = json!({
         "version": version(),
         "home_plugin": match app.plugins.provider("homeassistant") {
@@ -226,6 +232,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                     "plan": str_of(&s.chatgpt, "plan"), "email": str_of(&s.chatgpt, "email"),
                     "login": chatgpt_login, "chat": super::memory::chat_state(&app), "memory": memory_state(&s,&app.plugins), "limited_until": crate::chatgpt::LIMITED_UNTIL.load(std::sync::atomic::Ordering::Relaxed)},
         "vless": vless,
+        "vpn_subscriptions": vpn_subscriptions,
         "youtube": super::music::youtube_state(&app).await,
         "home_assistant": {"url": str_of(ha, "url"), "configured": crate::settings::has_all(ha, &["url", "token"]),
                            "rooms": ha.get("rooms").cloned().unwrap_or(Value::Null)},
@@ -234,6 +241,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "rooms": Value::Null,
         "update_available": app.updater.available(),
         "speaker": {"model": model.name, "model_id": model.id, "mic": app.engine.mic.online(), "mic_why": app.engine.mic.why(), "leds": app.engine.leds.available(),
+                    "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "uptime_s": app.started.elapsed().as_secs(), "volume": tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1)},
         "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "wake_reply_enabled": s.wake_reply_enabled, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,

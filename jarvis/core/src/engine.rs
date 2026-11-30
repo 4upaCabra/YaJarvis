@@ -707,6 +707,7 @@ pub fn tts_missing(host: &Host, s: &Settings, p: &Profile) -> String {
         return key_missing(host, s, &p.engine);
     }
     match p.effective_tts_engine() {
+        "none" => String::new(),
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
         id => {
@@ -724,6 +725,7 @@ pub fn llm_missing(host: &Host, s: &Settings, p: &Profile) -> String {
         return key_missing(host, s, &p.engine);
     }
     match p.effective_llm_engine() {
+        "local" => String::new(),
         "" => {
             let any = (host.provider("openai").is_ok() && !s.openai_key.is_empty())
                 || (host.provider("gemini").is_ok() && (!s.gemini_key.is_empty() || !s.gemini_keys.is_empty()))
@@ -1109,10 +1111,25 @@ impl Engine {
                 crate::speakervol::voice_step(delta);
             }
             SpotAction::HomeCommand(cmd) => {
-                if let Some((route, answer)) = self.rt.block_on(self.tools.fast_smart_home(cmd)) {
-                    log::info!("Джарвис: «{phrase}» → {route}: {answer} (встроенный распознаватель)");
-                    self.journal.note(route, phrase, &answer);
-                    self.iot_earcon(cmd, answer == "Готово.");
+                if let Some(r) = self.rt.block_on(self.tools.fast_smart_home(cmd)) {
+                    log::info!("Джарвис: «{phrase}» → {}: {} (встроенный распознаватель)", r.route, r.answer);
+                    self.journal.note(r.route, phrase, &r.answer);
+                    if r.ok && r.silent {
+                        self.iot_earcon(cmd, true);
+                    } else if !r.ok {
+                        self.leds.flash_error();
+                        self.iot_earcon(cmd, false);
+                    } else {
+                        let silent_tts = self.store.with(|s| {
+                            let p = s.active_profile();
+                            p.is_classic() && p.effective_tts_engine() == "none"
+                        });
+                        if silent_tts {
+                            self.iot_earcon(cmd, true);
+                        } else {
+                            self.say_text(&r.answer);
+                        }
+                    }
                 }
             }
         }
@@ -1488,6 +1505,7 @@ impl Engine {
         if !self.should_announce_failure(&failure, Instant::now()) {
             return;
         }
+        self.leds.flash_error();
         if !self.store.with(|s| s.voice_error_alice) {
             return;
         }
@@ -2194,7 +2212,16 @@ impl Engine {
         if let Some(on) = crate::bluetooth::parse_bt_command(&cmd) {
             quiet();
             let answer = if on {
-                crate::bluetooth::enable_pairing(None).unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                match crate::bluetooth::enable_pairing(None) {
+                    Ok(msg) => {
+                        self.leds.flash_bluetooth();
+                        msg
+                    }
+                    Err(e) => {
+                        self.leds.flash_error();
+                        format!("Bluetooth: {e}")
+                    }
+                }
             } else {
                 crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
             };
@@ -2247,18 +2274,24 @@ impl Engine {
             return HandleResult::DoneSay(answer);
         }
         let t0 = Instant::now();
-        for (route, res) in [
-            ("Home Assistant", rt.block_on(self.tools.ha_fast(&cmd))),
-            ("Smart Life", rt.block_on(self.tools.smartlife_fast(&cmd))),
-            ("Xiaomi Home", rt.block_on(self.tools.xiaomi_fast(&cmd))),
-        ] {
-            if let Some(answer) = res {
-                quiet();
-                log::info!("Джарвис: «{text}» → {route} ({:.2} с, {from})", t0.elapsed().as_secs_f64());
-                note(route, &answer);
-                self.iot_earcon(&cmd, answer == "Готово.");
+        let active = s_snap.active_profile();
+        let silent_tts = active.is_classic() && active.effective_tts_engine() == "none";
+        if let Some(r) = rt.block_on(self.tools.fast_local_smart_home(&cmd)) {
+            quiet();
+            log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
+            note(r.route, &r.answer);
+            if !r.ok {
+                self.leds.flash_error();
+            }
+            if r.ok && r.silent {
+                self.iot_earcon(&cmd, true);
                 return HandleResult::Done;
             }
+            if silent_tts {
+                self.earcon(r.ok);
+                return HandleResult::Done;
+            }
+            return HandleResult::DoneSay(r.answer);
         }
         if !s_snap.standalone_no_alice {
             // таймеры, будильники, напоминания, музыка — умеет только штатная Алиса; команды умного дома
@@ -2292,13 +2325,23 @@ impl Engine {
             }
         }
         if s_snap.use_home("yandex")
-            && let Some(answer) = rt.block_on(self.tools.fast(&cmd))
+            && let Some(r) = rt.block_on(self.tools.fast(&cmd))
         {
             quiet();
-            log::info!("Джарвис: быстрая команда «{text}» → {answer} (Яндекс {:.2} с, {from})", t0.elapsed().as_secs_f64());
-            note("умный дом (быстро)", &answer);
-            self.iot_earcon(&cmd, answer == "Готово.");
-            return HandleResult::Done;
+            log::info!("Джарвис: быстрая команда «{text}» → {} (Яндекс {:.2} с, {from})", r.answer, t0.elapsed().as_secs_f64());
+            note("умный дом (быстро)", &r.answer);
+            if !r.ok {
+                self.leds.flash_error();
+            }
+            if r.ok && r.silent {
+                self.iot_earcon(&cmd, true);
+                return HandleResult::Done;
+            }
+            if silent_tts {
+                self.earcon(r.ok);
+                return HandleResult::Done;
+            }
+            return HandleResult::DoneSay(r.answer);
         }
         HandleResult::Pass
     }
@@ -2349,6 +2392,11 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let s = self.store.get();
         let p = s.active_profile();
+        if p.is_classic() && p.effective_tts_engine() == "none" {
+            let ok = !text.starts_with("Не ") && !text.starts_with("Локальный режим") && !text.starts_with("Ошибка");
+            self.earcon(ok);
+            return Ok(());
+        }
         if let Some(sample) = self.cached_say_reply(&p, text) {
             return self.play_cached_say(&sample, epoch);
         }

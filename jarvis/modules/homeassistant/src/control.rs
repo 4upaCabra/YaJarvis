@@ -78,7 +78,7 @@ impl Client {
         } else {
             if action == "status" {
                 let e = find(&entity).ok_or("Устройство Home Assistant не найдено.")?;
-                return Ok(format!("{}: {}.", e.name(), state_text(&e.state)));
+                return Ok(format!("{}: {}.", e.name(), e.state_description()));
             }
             service = match (action, domain.as_str()) {
                 ("turn_on" | "turn_off", "light" | "switch" | "fan" | "climate" | "input_boolean" | "media_player") => action,

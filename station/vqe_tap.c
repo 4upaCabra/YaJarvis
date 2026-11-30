@@ -463,40 +463,49 @@ int snd_pcm_hw_params(void *pcm, void *params) {
                 int format = -1, access = -1, dir = 0;
                 if (real_get_channels(params, &channels) == 0
                     && real_get_format(params, &format) == 0
-                    && real_get_rate(params, &rate, &dir) == 0
-                    && alsa_supported(channels, format, rate)) {
-                    if (real_get_access) (void)real_get_access(params, &access);
-                    unsigned int pick = 0;
-                    if (want_alsa_ch >= 0 && (unsigned int)want_alsa_ch < channels) {
-                        pick = (unsigned int)want_alsa_ch;
-                    } else if (channels == 1) {
-                        pick = 0;
-                    } else if (channels >= 7) {
-                        pick = 6;
-                    }
+                    && real_get_rate(params, &rate, &dir) == 0) {
+                    if (alsa_supported(channels, format, rate)) {
+                        if (real_get_access) (void)real_get_access(params, &access);
+                        unsigned int pick = 0;
+                        if (want_alsa_ch >= 0 && (unsigned int)want_alsa_ch < channels) {
+                            pick = (unsigned int)want_alsa_ch;
+                        } else if (channels == 1) {
+                            pick = 0;
+                        } else if (channels >= 7) {
+                            pick = 6;
+                        }
 
-                    lock_alsa();
-                    struct alsa_slot *s = find_slot_locked(pcm, 1);
-                    if (s) {
-                        s->channels = channels;
-                        s->format = format;
-                        s->rate = rate;
-                        s->access = access;
-                        s->pick = pick;
-                        s->pkt_len = 0;
-                        s->decim_sum = 0;
-                        s->decim_cnt = 0;
-                        s->stats_frames = 0;
-                        s->stats_done = 0;
-                        memset(s->ch_peak, 0, sizeof s->ch_peak);
-                        s->configured = 1;
-                    }
-                    unlock_alsa();
+                        lock_alsa();
+                        struct alsa_slot *s = find_slot_locked(pcm, 1);
+                        if (s) {
+                            s->channels = channels;
+                            s->format = format;
+                            s->rate = rate;
+                            s->access = access;
+                            s->pick = pick;
+                            s->pkt_len = 0;
+                            s->decim_sum = 0;
+                            s->decim_cnt = 0;
+                            s->stats_frames = 0;
+                            s->stats_done = 0;
+                            memset(s->ch_peak, 0, sizeof s->ch_peak);
+                            s->configured = 1;
+                        }
+                        unlock_alsa();
 
-                    char line[128];
-                    int n = snprintf(line, sizeof line, "alsa ch=%u fmt=%d rate=%u acc=%d pick=%u\n",
-                                     channels, format, rate, access, pick);
-                    if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                        char line[128];
+                        int n = snprintf(line, sizeof line, "alsa ch=%u fmt=%d rate=%u acc=%d pick=%u\n",
+                                         channels, format, rate, access, pick);
+                        if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                    } else {
+                        static int unsupported_logged;
+                        if (!__atomic_exchange_n(&unsupported_logged, 1, __ATOMIC_ACQ_REL)) {
+                            char line[128];
+                            int n = snprintf(line, sizeof line, "alsa unsupported ch=%u fmt=%d rate=%u\n",
+                                             channels, format, rate);
+                            if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                        }
+                    }
                 }
             }
         }

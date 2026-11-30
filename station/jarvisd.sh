@@ -147,7 +147,7 @@ uninstall)
     touch "$D/disabled"
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null
-    rm -f "$INIT"
+    rm -f "$INIT" /etc/init.d/S96jarvisd
     mount -o remount,ro / 2>/dev/null
     rm -rf "$D" "$RUN"
     sync

@@ -30,6 +30,8 @@ fn default_true() -> bool {
     true
 }
 
+pub const LED_STYLES: &[&str] = &["builtin", "system", "native"];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -38,6 +40,18 @@ pub struct LedSettings {
     pub listening: String,
     pub thinking: String,
     pub speaking: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub style: String,
+}
+
+impl LedSettings {
+    pub fn effective_style(&self) -> &str {
+        if LED_STYLES.contains(&self.style.as_str()) {
+            &self.style
+        } else {
+            "builtin"
+        }
+    }
 }
 
 pub fn default_led() -> LedSettings {
@@ -47,6 +61,7 @@ pub fn default_led() -> LedSettings {
         listening: "#ffffff".into(),
         thinking: "#00b4ff".into(),
         speaking: "#5a2dff".into(),
+        style: String::new(),
     }
 }
 
@@ -213,15 +228,17 @@ impl Profile {
         if self.llm_engine.is_empty() && !self.llm_plugin.is_empty() {
             self.llm_engine = self.llm_plugin.clone();
         }
-        if self.llm_model.is_empty() {
-            self.llm_model = self.backend_model.clone();
-        }
-        if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt") {
+        if self.effective_llm_engine() != "local" {
             if self.llm_model.is_empty() {
-                self.llm_model = BACKEND_MODELS[0].into();
+                self.llm_model = self.backend_model.clone();
             }
-            if !self.llm_model.is_empty() {
-                self.backend_model = self.llm_model.clone();
+            if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt") {
+                if self.llm_model.is_empty() {
+                    self.llm_model = BACKEND_MODELS[0].into();
+                }
+                if !self.llm_model.is_empty() {
+                    self.backend_model = self.llm_model.clone();
+                }
             }
         }
         if self.tts_model.is_empty() {
@@ -293,6 +310,36 @@ pub struct MemorySettings {
     pub model: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnSubNode {
+    pub id: String,
+    pub link: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub network: String,
+    pub security: String,
+    pub sni: String,
+    #[serde(default = "default_true")]
+    pub supported: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnSubscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(deserialize_with = "nd")]
+    pub nodes: Vec<VpnSubNode>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -323,6 +370,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "nd")]
     pub vpn: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
+    pub vpn_subscriptions: Vec<VpnSubscription>,
 
     #[serde(deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
@@ -414,6 +463,7 @@ impl Default for Settings {
             vless: String::new(),
             proxy_yandex: false,
             vpn: BTreeMap::new(),
+            vpn_subscriptions: vec![],
             profiles: vec![Profile {
                 id: "p1".into(),
                 name: "Джарвис".into(),
@@ -561,6 +611,12 @@ impl Settings {
             l.listening = p.listening.clone();
             l.thinking = p.thinking.clone();
             l.speaking = p.speaking.clone();
+            if !p.style.is_empty() {
+                l.style = p.style.clone();
+            }
+        }
+        if l.style.is_empty() {
+            l.style = "builtin".into();
         }
         if self.is_night() {
             l.brightness = l.brightness.min(self.night.bright);
@@ -758,6 +814,12 @@ impl Store {
                 l.listening = p.listening.clone();
                 l.thinking = p.thinking.clone();
                 l.speaking = p.speaking.clone();
+                if !p.style.is_empty() {
+                    l.style = p.style.clone();
+                }
+            }
+            if l.style.is_empty() {
+                l.style = "builtin".into();
             }
             if s.is_night_in(&tz) {
                 l.brightness = l.brightness.min(s.night.bright);

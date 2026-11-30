@@ -1,7 +1,7 @@
 {
   "id": "telegram",
   "name": "Telegram-бот",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Общение с Джарвисом в Telegram: текстовые команды и голосовые сообщения (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
   "author": "YaJarvis",
   "homepage": "https://github.com/newfpv/YaJarvis/tree/main/plugins/telegram",

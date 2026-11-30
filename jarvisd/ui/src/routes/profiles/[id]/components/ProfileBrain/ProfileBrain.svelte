@@ -135,7 +135,7 @@
               {@render options(providers.llm)}
             </select>
           </div>
-          {#if !usesOpenAiModel(profile.llm_engine)}
+          {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
             <div class="f" id="p-llm-custom-box">
               <label for="p-llm-model-custom">Модель (необязательно)</label>
               <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
@@ -143,6 +143,9 @@
             </div>
           {/if}
         </div>
+        {#if profile.llm_engine === "local"}
+          <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
+        {/if}
       </div>
     {:else if engineReady && profile.engine === "eleven_realtime"}
       <div class="eng"><div class="f half">
@@ -228,7 +231,9 @@
             {@render options(providers.tts)}
           </select>
         </div>
-        {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+        {#if profile.tts_engine !== "none"}
+          {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+        {/if}
       </div></div>
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
@@ -237,12 +242,14 @@
         <button class="btn" id="p-el-refresh" type="button" onclick={onrefreshvoices}>Обновить голоса ElevenLabs</button>
       </div>
     {/if}
-    <div class="stack">
-      <label class="sw">
-        <input type="checkbox" id="p-web" checked={profile.web_search} onchange={(e) => onedit({ web_search: e.currentTarget.checked })}>
-        <span class="tr"></span>Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили.")}
-      </label>
-    </div>
+    {#if !(classic && profile.llm_engine === "local")}
+      <div class="stack">
+        <label class="sw">
+          <input type="checkbox" id="p-web" checked={profile.web_search} onchange={(e) => onedit({ web_search: e.currentTarget.checked })}>
+          <span class="tr"></span>Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили.")}
+        </label>
+      </div>
+    {/if}
     {#if classic}
       <div class="grid g2">
         <div class="f">

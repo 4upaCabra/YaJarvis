@@ -91,6 +91,14 @@ fn pick_entities<'a>(
     filtered
 }
 
+fn answer_is_error(res: &str) -> bool {
+    res.starts_with("Не ")
+        || res.starts_with("Команда не")
+        || res.starts_with("Устройство ")
+        || res.starts_with("Такое ")
+        || res.starts_with("Сценарий ")
+}
+
 async fn apply_batch(c: &Client, items: Vec<Value>) -> Value {
     if items.is_empty() {
         return json!({"handled": false, "answer": ""});
@@ -99,21 +107,18 @@ async fn apply_batch(c: &Client, items: Vec<Value>) -> Value {
     let mut last_answer = String::new();
     for args in items {
         let res = c.control(args).await;
-        if res.starts_with("Не ")
-            || res.starts_with("Команда не")
-            || res.starts_with("Устройство ")
-            || res.starts_with("Такое ")
-        {
+        if answer_is_error(&res) {
             failed += 1;
         }
         last_answer = res;
     }
-    let answer = if failed == 0 {
+    let ok = failed == 0;
+    let answer = if ok {
         if last_answer.is_empty() { "Готово.".into() } else { last_answer }
     } else {
         last_answer
     };
-    json!({"handled": true, "answer": answer})
+    json!({"handled": true, "ok": ok, "silent": ok, "answer": answer})
 }
 
 impl Client {
@@ -135,7 +140,8 @@ impl Client {
             let answer = self
                 .control(json!({"entity_id": scene.entity_id, "action": "turn_on"}))
                 .await;
-            return json!({"handled": true, "answer": answer});
+            let ok = !answer_is_error(&answer);
+            return json!({"handled": true, "ok": ok, "silent": ok, "answer": answer});
         }
 
         let Some(intent) = parse_intent(text) else {
@@ -158,7 +164,8 @@ impl Client {
                 let answer = self
                     .control(json!({"entity_id": hits[0].entity_id, "action": "turn_on"}))
                     .await;
-                json!({"handled": true, "answer": answer})
+                let ok = !answer_is_error(&answer);
+                json!({"handled": true, "ok": ok, "silent": ok, "answer": answer})
             }
             HomeIntent::Power { on, target, room, everywhere } => {
                 let picked = pick_entities(
@@ -288,7 +295,8 @@ impl Client {
                     return json!({"handled": false, "answer": ""});
                 }
                 let answer = self.vacuum_command(text).await;
-                json!({"handled": true, "answer": answer})
+                let ok = !answer_is_error(&answer);
+                json!({"handled": true, "ok": ok, "silent": false, "answer": answer})
             }
             HomeIntent::Status { target, room } => {
                 let picked = pick_entities(
@@ -306,7 +314,8 @@ impl Client {
                 let answer = self
                     .control(json!({"entity_id": picked[0].entity_id, "action": "status"}))
                     .await;
-                json!({"handled": true, "answer": answer})
+                let ok = !answer_is_error(&answer);
+                json!({"handled": true, "ok": ok, "silent": false, "answer": answer})
             }
         }
     }

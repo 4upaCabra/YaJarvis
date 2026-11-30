@@ -78,6 +78,78 @@ impl Vpn {
         Ok(Config::parse(raw)?.info())
     }
 
+    /// Measure latency and HTTP reachability through a VLESS node without altering the active tunnel.
+    pub async fn probe(params: Value) -> Result<Value, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let raw = params
+            .get("link")
+            .and_then(Value::as_str)
+            .ok_or("VPN: нужен параметр link")?
+            .trim();
+        if raw.is_empty() {
+            return Err("VPN: пустая ссылка".into());
+        }
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(5000)
+            .clamp(1000, 15000);
+        let config = Arc::new(Config::parse(raw)?);
+        let tls = transport::tls_config(&config)?;
+        let target = protocol::Target {
+            address: protocol::Address::Domain(b"www.gstatic.com".to_vec()),
+            port: 80,
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+            let mut io = transport::dial(&config, tls, &target)
+                .await
+                .map_err(|e| e.to_string())?;
+            io.write_all(
+                b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .map_err(|e| format!("[probe] {e}"))?;
+            io.flush().await.map_err(|e| format!("[probe] {e}"))?;
+            let mut buf = [0u8; 64];
+            let mut n = 0usize;
+            while n < buf.len() {
+                let k = io
+                    .read(&mut buf[n..])
+                    .await
+                    .map_err(|e| format!("[probe] {e}"))?;
+                if k == 0 {
+                    break;
+                }
+                n += k;
+                if buf[..n].windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            let line = std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            line.strip_prefix("HTTP/1.")
+                .and_then(|s| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| "неверный HTTP-ответ через VPN".to_string())
+        })
+        .await;
+        let ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(Ok(code)) if (200..400).contains(&code) => {
+                Ok(json!({"ok": true, "ms": ms, "code": code, "mode": "vless"}))
+            }
+            Ok(Ok(code)) => {
+                Ok(json!({"ok": false, "ms": ms, "code": code, "mode": "vless", "error": format!("ответ HTTP {code}")}))
+            }
+            Ok(Err(error)) => Ok(json!({"ok": false, "ms": ms, "mode": "vless", "error": error})),
+            Err(_) => Ok(json!({"ok": false, "ms": ms, "mode": "vless", "error": "таймаут проверки"})),
+        }
+    }
+
     pub async fn request(&self, params: Value) -> Result<Value, String> {
         let raw = params
             .get("link")

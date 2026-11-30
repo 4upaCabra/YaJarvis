@@ -24,6 +24,7 @@ mod hardware;
 mod jlog;
 mod journal;
 mod led;
+mod led_pattern;
 mod llm;
 mod gemini;
 mod gemini_pool;
@@ -41,6 +42,7 @@ mod tools;
 mod updates;
 mod telemetry;
 mod vpn;
+mod vpn_sub;
 mod vqe_ctl;
 mod wake;
 mod wake_profiles;
@@ -534,7 +536,7 @@ async fn run(f: Flags, store: settings::Store) {
                 let app = app.clone();
                 std::thread::spawn(move || match bluetooth::enable_pairing(None) {
                     Ok(msg) => {
-                        app.engine.leds.show(led::Mode::Thinking, "#2563eb", 70, std::time::Duration::from_secs(4));
+                        app.engine.leds.flash_bluetooth();
                         log::info!("bluetooth: {msg}");
                     }
                     Err(e) => log::info!("bluetooth: {e}"),

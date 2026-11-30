@@ -1,11 +1,19 @@
 use super::{App, bad, ok};
 use crate::{settings::Settings, vpn::Route};
-use axum::{Json, extract::State, http::StatusCode, response::Response};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -190,6 +198,303 @@ pub async fn test_net(State(app): State<App>) -> Response {
     super::reply(StatusCode::OK, Value::Object(out))
 }
 
+fn sanitize_sub_error(err: String, url: &str) -> String {
+    if url.len() >= 6 && err.contains(url) {
+        err.replace(url, "[REDACTED]")
+    } else {
+        err
+    }
+}
+
+pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let custom_name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect::<String>();
+
+    if let Err(e) = crate::vpn_sub::validate_sub_url(url) {
+        return bad(e);
+    }
+
+    let existing = app.store.with(|s| {
+        (
+            s.vpn_subscriptions.len(),
+            s.vpn_subscriptions.iter().any(|sub| sub.url == url),
+        )
+    });
+    if existing.1 {
+        return bad("Эта подписка уже добавлена");
+    }
+    if existing.0 >= crate::vpn_sub::MAX_SUBSCRIPTIONS {
+        return bad(format!(
+            "Можно сохранить не больше {} подписок",
+            crate::vpn_sub::MAX_SUBSCRIPTIONS
+        ));
+    }
+
+    let (default_name, header_title, parsed) = match crate::vpn_sub::fetch_subscription(url, &app.proxy).await {
+        Ok(res) => res,
+        Err(e) => return bad(sanitize_sub_error(e, url)),
+    };
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
+    let name = if !custom_name.is_empty() {
+        custom_name
+    } else if let Some(t) = header_title {
+        t
+    } else {
+        default_name
+    };
+    let sub = crate::settings::VpnSubscription {
+        id: crate::vpn_sub::new_sub_id(),
+        name,
+        url: url.to_string(),
+        updated_at: jiff::Timestamp::now().as_second(),
+        error: String::new(),
+        nodes,
+    };
+    let view = app.store.with(|s| crate::vpn_sub::subscription_view(&sub, s.vless.trim()));
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        if s.vpn_subscriptions.iter().any(|x| x.url == sub.url) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Эта подписка уже добавлена",
+            ));
+        }
+        if s.vpn_subscriptions.len() >= crate::vpn_sub::MAX_SUBSCRIPTIONS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Можно сохранить не больше {} подписок",
+                    crate::vpn_sub::MAX_SUBSCRIPTIONS
+                ),
+            ));
+        }
+        s.vpn_subscriptions.push(sub.clone());
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    super::reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscription": view,
+            "skipped_other": parsed.skipped_other,
+        }),
+    )
+}
+
+pub async fn refresh_subscription(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let Some(sub) = app
+        .store
+        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
+    else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+
+    let (default_name, header_title, parsed) = match crate::vpn_sub::fetch_subscription(&sub.url, &app.proxy).await {
+        Ok(res) => res,
+        Err(e) => {
+            let safe_err = sanitize_sub_error(e, &sub.url);
+            let _ = app.store.update(|s| -> Result<(), std::io::Error> {
+                if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+                    entry.error = safe_err.clone();
+                }
+                Ok(())
+            });
+            return bad(safe_err);
+        }
+    };
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
+    let now = jiff::Timestamp::now().as_second();
+    let mut updated_view = Value::Null;
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let active_link = s.vless.trim().to_string();
+        if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+            entry.nodes = nodes.clone();
+            entry.updated_at = now;
+            entry.error.clear();
+            if (entry.name.is_empty() || entry.name == default_name)
+                && let Some(t) = &header_title
+            {
+                entry.name = t.clone();
+            }
+            updated_view = crate::vpn_sub::subscription_view(entry, &active_link);
+        }
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    super::reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscription": updated_view,
+            "skipped_other": parsed.skipped_other,
+        }),
+    )
+}
+
+pub async fn delete_subscription(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let mut removed = false;
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let before = s.vpn_subscriptions.len();
+        s.vpn_subscriptions.retain(|x| x.id != id);
+        removed = s.vpn_subscriptions.len() < before;
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    if !removed {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    }
+    ok()
+}
+
+pub async fn select_subscription_node(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Response {
+    let node_id = input
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return bad("Нужен параметр node_id");
+    }
+    let found = app.store.with(|s| {
+        s.vpn_subscriptions
+            .iter()
+            .find(|sub| sub.id == id)
+            .and_then(|sub| sub.nodes.iter().find(|n| n.id == node_id).cloned())
+    });
+    let Some(node) = found else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Узел не найден"}));
+    };
+    if !node.supported {
+        let reason = if node.error.is_empty() {
+            "Этот узел не поддерживается плагином VPN".to_string()
+        } else {
+            node.error.clone()
+        };
+        return bad(reason);
+    }
+    match app.proxy.set_link(&app.plugins, &node.link).await {
+        Ok(()) => ok(),
+        Err(e) => bad(sanitize_sub_error(e, &node.link)),
+    }
+}
+
+async fn tcp_latency(host: &str, port: u16, timeout: Duration) -> Value {
+    if host.trim().is_empty() || port == 0 {
+        return json!({"ok": false, "error": "неверный адрес узла"});
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(_)) => json!({"ok": true, "ms": started.elapsed().as_millis() as u64, "mode": "tcp"}),
+        Ok(Err(e)) => json!({"ok": false, "error": format!("TCP: {e}")}),
+        Err(_) => json!({"ok": false, "error": "таймаут"}),
+    }
+}
+
+async fn probe_sub_node(
+    provider: Option<crate::plugins::Runtime>,
+    node: crate::settings::VpnSubNode,
+) -> (String, Value) {
+    if !node.supported {
+        return (
+            node.id,
+            json!({
+                "ok": false,
+                "error": if node.error.is_empty() { "не поддерживается".to_string() } else { node.error },
+            }),
+        );
+    }
+    if let Some(p) = provider {
+        match p
+            .request(
+                "vpn.probe",
+                json!({"link": node.link, "timeout_ms": 5000}),
+                Duration::from_secs(6),
+            )
+            .await
+        {
+            Ok(val) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let mut res = json!({"ok": ok});
+                if let Some(ms) = val.get("ms").and_then(Value::as_u64) {
+                    res["ms"] = json!(ms);
+                }
+                if let Some(mode) = val.get("mode").and_then(Value::as_str) {
+                    res["mode"] = json!(mode);
+                }
+                if let Some(err) = val.get("error").and_then(Value::as_str)
+                    && !err.is_empty()
+                {
+                    res["error"] = json!(sanitize_sub_error(err.to_string(), &node.link));
+                }
+                return (node.id, res);
+            }
+            Err(_) => {}
+        }
+    }
+    let res = tcp_latency(&node.host, node.port, Duration::from_secs(4)).await;
+    (node.id, res)
+}
+
+pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let filter: Option<HashSet<String>> = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("node_ids").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    let Some(sub) = app
+        .store
+        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
+    else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+
+    let targets: Vec<_> = sub
+        .nodes
+        .into_iter()
+        .filter(|n| filter.as_ref().is_none_or(|f| f.contains(&n.id)))
+        .collect();
+    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for node in targets {
+        let permit = sem.clone();
+        let prov = provider.clone();
+        set.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok();
+            probe_sub_node(prov, node).await
+        });
+    }
+    let mut results = Map::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((node_id, res)) = joined {
+            results.insert(node_id, res);
+        }
+    }
+    super::reply(StatusCode::OK, json!({"ok": true, "results": Value::Object(results)}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +670,39 @@ mod tests {
         assert_eq!(server_err["error"], "ответ 500");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_latency_and_probe_sub_node_never_expose_links() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let secret_link = format!(
+            "vless://secret-uuid-999@127.0.0.1:{}?type=tcp&security=none#MyNode",
+            addr.port()
+        );
+        let node = crate::settings::VpnSubNode {
+            id: "node1".into(),
+            link: secret_link.clone(),
+            name: "MyNode".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            network: "tcp".into(),
+            security: "none".into(),
+            sni: String::new(),
+            supported: true,
+            error: String::new(),
+        };
+        let (nid, res) = probe_sub_node(None, node).await;
+        assert_eq!(nid, "node1");
+        assert_eq!(res["ok"], true);
+        assert!(res["ms"].is_u64());
+        assert_eq!(res["mode"], "tcp");
+        assert!(!res.to_string().contains("secret-uuid-999"));
+        assert!(!res.to_string().contains("vless://"));
+        let _ = accept.await;
     }
 }

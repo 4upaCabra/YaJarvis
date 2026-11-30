@@ -37,6 +37,15 @@ impl Default for VoiceOptions {
     }
 }
 
+fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
+    if provider_id == "openai" {
+        // OpenAI Realtime rejects append bursts faster than 1.2x real time.
+        samples_per_tick + samples_per_tick / 6
+    } else {
+        samples_per_tick * 4
+    }
+}
+
 pub struct Voice {
     id: String,
     dialog: Dialog,
@@ -465,7 +474,7 @@ impl Voice {
         // while catching up with speech captured during setup.
         const TICK_MS: u64 = 40;
         const SAMPLES_PER_TICK: usize = crate::audio::MIC_RATE as usize * TICK_MS as usize / 1000;
-        const MAX_SAMPLES_PER_TICK: usize = SAMPLES_PER_TICK * 4;
+        let max_samples_per_tick = max_samples_per_tick(&self.id, SAMPLES_PER_TICK);
         let mut started = already_started.unwrap_or(false);
         let mut tasks = tokio::task::JoinSet::<(String, String, String, Value)>::new();
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
@@ -534,7 +543,7 @@ impl Voice {
                     }
                 },
                 _ = interval.tick(), if started && (!gemini || tools.is_some()) => {
-                    let mut pcm = take_mic(&mut self.pending.lock().unwrap(), MAX_SAMPLES_PER_TICK);
+                    let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
                     if pcm.is_empty() {
                         pcm.resize(SAMPLES_PER_TICK, 0);
                     }
@@ -602,6 +611,14 @@ impl Voice {
                         }
                         if !started {
                             started = true;
+                            if self.id == "openai" {
+                                let max_buf = 4 * crate::audio::MIC_RATE as usize;
+                                let mut pending = self.pending.lock().unwrap();
+                                if pending.len() > max_buf {
+                                    let drop_n = pending.len() - max_buf;
+                                    pending.drain(..drop_n);
+                                }
+                            }
                             let _ = ready.try_send(Ok(()));
                         }
                         continue;
@@ -1006,6 +1023,14 @@ mod tests {
             negotiated_input_rate(&json!({"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}}}}})),
             Some(24_000)
         );
+    }
+
+    #[test]
+    fn openai_pacing_stays_within_realtime_limit() {
+        let per_tick = 16_000 * 40 / 1000;
+        let openai = max_samples_per_tick("openai", per_tick);
+        assert!(openai > per_tick && openai * 10 <= per_tick * 12, "openai={openai}");
+        assert_eq!(max_samples_per_tick("gemini", per_tick), per_tick * 4);
     }
 }
 

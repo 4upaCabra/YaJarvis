@@ -73,6 +73,7 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     rm -f "$out/station-$arch.zip"
     (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
     cp "$stage/jarvisd" "$out/jarvisd-$arch"
+    cp "$tools/vqe_tap-$arch.so" "$out/vqe_tap-$arch.so" 2>/dev/null || true
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')
     printf '%s{"arch":"%s","asset":"jarvisd-%s","modules":[],"bytes":%s}' "$comma" "$arch" "$arch" "$bytes" >> "$manifest"
@@ -92,4 +93,4 @@ done
 tar -czf "$out/THIRD_PARTY_NOTICES.tar.gz" LICENSE LICENSES THIRD_PARTY.md CREDITS.md
 sh scripts/pack-plugins.sh "$out"
 # core_assets contains only names formed from the two known architectures.
-(cd "$out" && sha256sum station-*.zip $core_assets install.* plugin-*.zip rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)
+(cd "$out" && sha256sum station-*.zip $core_assets vqe_tap-*.so install.* plugin-*.zip rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)

@@ -45,6 +45,37 @@ struct Candidate {
     url: String,
     digest: String,
     notes: String,
+    tap: Option<(String, String)>,
+}
+
+fn valid_direct_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && !v.contains("..")
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn detect_userland_in(paths: &[&Path]) -> Option<&'static str> {
+    for candidate in paths {
+        let Ok(mut f) = std::fs::File::open(candidate) else {
+            continue;
+        };
+        let mut hdr = [0u8; 5];
+        if std::io::Read::read_exact(&mut f, &mut hdr).is_ok() && &hdr[..4] == b"\x7fELF" {
+            match hdr[4] {
+                1 => return Some("armhf"),
+                2 => return Some("arm64"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn detect_userland(data: &Path) -> Option<&'static str> {
+    let tap = data.join("vqe_tap.so");
+    detect_userland_in(&[tap.as_path(), Path::new("/system/vendor/quasar/maind")])
 }
 
 #[derive(Default)]
@@ -154,6 +185,29 @@ impl Updater {
         if !plugins::catalog::valid_repo(&repo) {
             return Err("Репозиторий должен быть в формате владелец/имя".into());
         }
+        let userland = detect_userland(&self.data);
+        match self.candidate_api(&repo, &required, userland).await {
+            Ok(candidate) => Ok(candidate),
+            Err(api_err) => {
+                if plugins::catalog::github_api() == "https://api.github.com" {
+                    match candidate_direct_from("https://github.com", &repo, &required, userland).await {
+                        Ok(candidate) => return Ok(candidate),
+                        Err(direct_err) => {
+                            log::debug!("обновление (прямой fallback): {direct_err}");
+                        }
+                    }
+                }
+                Err(api_err)
+            }
+        }
+    }
+
+    async fn candidate_api(
+        &self,
+        repo: &str,
+        required: &[String],
+        userland: Option<&str>,
+    ) -> Result<Candidate, String> {
         let release: Release = serde_json::from_value(
             net::get_json(&format!(
                 "{}/repos/{repo}/releases/latest",
@@ -176,14 +230,18 @@ impl Updater {
         if release.tag_name.trim_start_matches('v') != builds.version {
             return Err("Версия каталога не совпадает с релизом".into());
         }
-        let build = select(&builds.builds, jarvis_station::arch(), &required)
+        let build = select(&builds.builds, jarvis_station::arch(), required)
             .ok_or("В релизе нет сборки ровно с выбранными Rust-модулями")?;
         let catalog = net::download(find("SHA256SUMS")?, 256 << 10).await?;
-        let digest = jarvis_station::checksum(
-            std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?,
-            &build.asset,
-        )
-        .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+        let catalog_str = std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?;
+        let digest = jarvis_station::checksum(catalog_str, &build.asset)
+            .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+        let tap = userland.and_then(|ul| {
+            let name = format!("vqe_tap-{ul}.so");
+            let url = find(&name).ok()?;
+            let sum = jarvis_station::checksum(catalog_str, &name)?;
+            Some((url.into(), sum))
+        });
         Ok(Candidate {
             image: Image {
                 format: IDENTITY.into(),
@@ -199,7 +257,42 @@ impl Updater {
                 .chars()
                 .take(4000)
                 .collect(),
+            tap,
         })
+    }
+
+    async fn update_tap(&self, url: &str, expected_digest: &str) {
+        let target = self.data.join("vqe_tap.so");
+        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+            return;
+        }
+        let Ok(bytes) = net::download(url, 512 << 10).await else {
+            return;
+        };
+        if bytes.len() < 5 || &bytes[..4] != b"\x7fELF" {
+            return;
+        }
+        let part = self.data.join("vqe_tap.so.new");
+        let wrote = (|| -> std::io::Result<()> {
+            std::fs::write(&part, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::File::open(&part)?.sync_all()
+        })();
+        if wrote.is_err() {
+            let _ = std::fs::remove_file(&part);
+            return;
+        }
+        let ok_digest = jarvis_station::sha256(&part).is_ok_and(|got| got == expected_digest);
+        if !ok_digest || std::fs::rename(&part, &target).is_err() {
+            let _ = std::fs::remove_file(&part);
+            return;
+        }
+        let _ = jarvis_station::sync_dir(&self.data);
+        log::info!("микрофон: vqe_tap.so обновлён — перезагрузите колонку, чтобы применить");
     }
 
     pub async fn check(&self) -> Result<(), String> {
@@ -265,6 +358,12 @@ impl Updater {
                 }
                 file.flush().await.map_err(|e| e.to_string())?;
                 drop(file);
+                if module.is_none()
+                    && std::env::var_os("JARVIS_READY_PATH").is_some()
+                    && let Some((tap_url, tap_digest)) = &candidate.tap
+                {
+                    self.update_tap(tap_url, tap_digest).await;
+                }
                 self.stage(&path, Some(&candidate), module).await
             }
             .await;
@@ -422,6 +521,56 @@ impl Updater {
     }
 }
 
+async fn candidate_direct_from(
+    base: &str,
+    repo: &str,
+    required: &[String],
+    userland: Option<&str>,
+) -> Result<Candidate, String> {
+    let base = base.trim_end_matches('/');
+    let manifest = net::download(
+        &format!("{base}/{repo}/releases/latest/download/rust-builds.json"),
+        256 << 10,
+    )
+    .await?;
+    let builds: Builds =
+        serde_json::from_slice(&manifest).map_err(|_| "Некорректный каталог Rust-сборок")?;
+    if !valid_direct_version(&builds.version) {
+        return Err("Некорректная версия каталога".into());
+    }
+    let ver = &builds.version;
+    let build = select(&builds.builds, jarvis_station::arch(), required)
+        .ok_or("В релизе нет сборки ровно с выбранными Rust-модулями")?;
+    let catalog = net::download(
+        &format!("{base}/{repo}/releases/download/v{ver}/SHA256SUMS"),
+        256 << 10,
+    )
+    .await?;
+    let catalog_str = std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?;
+    let digest = jarvis_station::checksum(catalog_str, &build.asset)
+        .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+    let tap = userland.and_then(|ul| {
+        let name = format!("vqe_tap-{ul}.so");
+        let sum = jarvis_station::checksum(catalog_str, &name)?;
+        Some((
+            format!("{base}/{repo}/releases/download/v{ver}/{name}"),
+            sum,
+        ))
+    });
+    Ok(Candidate {
+        image: Image {
+            format: IDENTITY.into(),
+            version: ver.clone(),
+            arch: build.arch.clone(),
+            modules: build.modules.clone(),
+        },
+        url: format!("{base}/{repo}/releases/download/v{ver}/{}", build.asset),
+        digest,
+        notes: String::new(),
+        tap,
+    })
+}
+
 pub(crate) fn same_modules(left: &[String], right: &[String]) -> bool {
     left.len() == right.len()
         && left.iter().all(|id| right.contains(id))
@@ -527,5 +676,78 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_elf_userland_and_validates_versions() {
+        let dir = std::env::temp_dir().join(format!("jarvis-elf-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("vqe_tap.so");
+        std::fs::write(&bin, b"\x7fELF\x01\x01\x01\x00").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), Some("armhf"));
+        std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), Some("arm64"));
+        std::fs::write(&bin, b"not-elf").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), None);
+        assert!(valid_direct_version("0.10.27"));
+        assert!(valid_direct_version("0.10.27-rc1"));
+        assert!(!valid_direct_version("../0.10.27"));
+        assert!(!valid_direct_version("0.10.27/evil"));
+        assert!(!valid_direct_version(""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_fallback_resolves_build_and_tap() {
+        use axum::{Router, routing::get};
+
+        let arch = jarvis_station::arch();
+        let asset = format!("jarvisd-{arch}");
+        let hex_core = "a".repeat(64);
+        let hex_tap = "b".repeat(64);
+        let manifest = json!({
+            "version": "0.10.27",
+            "builds": [{"arch": arch, "asset": asset, "modules": [], "bytes": 1234567}]
+        })
+        .to_string();
+        let sums = format!("{hex_core}  {asset}\n{hex_tap}  vqe_tap-arm64.so\n");
+
+        let app = Router::new()
+            .route(
+                "/newfpv/YaJarvis/releases/latest/download/rust-builds.json",
+                get(move || async move { manifest }),
+            )
+            .route(
+                "/newfpv/YaJarvis/releases/download/v0.10.27/SHA256SUMS",
+                get(move || async move { sums }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let c = candidate_direct_from(
+            &format!("http://{addr}"),
+            "newfpv/YaJarvis",
+            &[],
+            Some("arm64"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.image.version, "0.10.27");
+        assert_eq!(c.digest, hex_core);
+        assert_eq!(
+            c.url,
+            format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/{asset}")
+        );
+        assert_eq!(
+            c.tap,
+            Some((
+                format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/vqe_tap-arm64.so"),
+                hex_tap
+            ))
+        );
+        server.abort();
     }
 }

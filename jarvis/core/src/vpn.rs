@@ -194,7 +194,7 @@ impl Proxy {
 }
 
 /// Включённый плагин с provides "vpn"; официальный «vpn» побеждает.
-fn vpn_provider(host: &Host) -> Result<crate::plugins::Runtime, String> {
+pub(crate) fn vpn_provider(host: &Host) -> Result<crate::plugins::Runtime, String> {
     let g = host.inner.lock().unwrap();
     let dedicated = g.plugins.contains_key("vpn") || g.state.get("vpn").is_some_and(|s| s.removed);
     let mut chosen: Option<&crate::plugins::Plugin> = None;

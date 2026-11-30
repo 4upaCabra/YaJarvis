@@ -1,0 +1,312 @@
+<script>
+  import { api, icon, toast } from "#helpers/core.js";
+  import styles from "./VpnSubscriptions.module.css";
+
+  let { state: snapshot, refresh } = $props();
+
+  let subs = $derived(snapshot.vpn_subscriptions || []);
+  let url = $state("");
+  let name = $state("");
+  let adding = $state(false);
+  let busySub = $state({});
+  let selecting = $state("");
+  let pingResults = $state({});
+  let expanded = $state({});
+  let filters = $state({});
+  let sortLatency = $state({});
+
+  function formatUpdated(ts) {
+    if (!ts) return "";
+    return new Date(ts * 1000).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  function isExpanded(sub) {
+    const nodes = sub.nodes || [];
+    const defaultOpen = subs.length <= 1 && nodes.length <= 12;
+    return expanded[sub.id] ?? defaultOpen;
+  }
+
+  function toggleExpand(sub) {
+    expanded = { ...expanded, [sub.id]: !isExpanded(sub) };
+  }
+
+  function visibleNodes(sub) {
+    const query = (filters[sub.id] || "").trim().toLowerCase();
+    const resMap = pingResults[sub.id] || {};
+    let list = (sub.nodes || []).filter((n) => {
+      if (!query) return true;
+      return [n.name, n.host, n.network, n.security, n.sni]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(query));
+    });
+    if (sortLatency[sub.id] && Object.keys(resMap).length > 0) {
+      list = [...list].sort((a, b) => {
+        if (!a.supported && b.supported) return 1;
+        if (a.supported && !b.supported) return -1;
+        const ra = resMap[a.id];
+        const rb = resMap[b.id];
+        const ma = ra?.ok ? ra.ms : Number.MAX_SAFE_INTEGER;
+        const mb = rb?.ok ? rb.ms : Number.MAX_SAFE_INTEGER;
+        if (ma !== mb) return ma - mb;
+        return 0;
+      });
+    }
+    return list;
+  }
+
+  async function addSubscription(event) {
+    event.preventDefault();
+    if (adding) return;
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) {
+      toast("Вставьте ссылку подписки (http:// или https://)", true);
+      return;
+    }
+    adding = true;
+    try {
+      const res = await api("POST", "/api/vpn/subscriptions", {
+        url: trimmedUrl,
+        name: name.trim(),
+      });
+      url = "";
+      name = "";
+      if (res.subscription?.id) {
+        expanded = { ...expanded, [res.subscription.id]: true };
+      }
+      const skipped = res.skipped_other > 0 ? ` (пропущено других протоколов: ${res.skipped_other})` : "";
+      toast(`Подписка добавлена · узлов: ${res.subscription?.count || 0}${skipped}`);
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      adding = false;
+    }
+  }
+
+  async function refreshSub(sub) {
+    if (busySub[sub.id]) return;
+    busySub = { ...busySub, [sub.id]: "refresh" };
+    try {
+      const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/refresh`, {});
+      const skipped = res.skipped_other > 0 ? ` (пропущено других: ${res.skipped_other})` : "";
+      toast(`Подписка обновлена · узлов: ${res.subscription?.count || 0}${skipped}`);
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+      await refresh();
+    } finally {
+      busySub = { ...busySub, [sub.id]: "" };
+    }
+  }
+
+  async function pingSub(sub) {
+    if (busySub[sub.id]) return;
+    busySub = { ...busySub, [sub.id]: "ping" };
+    expanded = { ...expanded, [sub.id]: true };
+    try {
+      const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/ping`, {});
+      const results = res.results || {};
+      pingResults = { ...pingResults, [sub.id]: results };
+      const entries = Object.values(results);
+      const okCount = entries.filter((x) => x.ok).length;
+      toast(`Проверка завершена: доступно ${okCount} из ${entries.length}`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      busySub = { ...busySub, [sub.id]: "" };
+    }
+  }
+
+  async function removeSub(sub) {
+    if (busySub[sub.id] || !confirm(`Удалить подписку «${sub.name}»?`)) return;
+    busySub = { ...busySub, [sub.id]: "delete" };
+    try {
+      await api("DELETE", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}`);
+      const nextPing = { ...pingResults };
+      delete nextPing[sub.id];
+      pingResults = nextPing;
+      toast("Подписка удалена");
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      busySub = { ...busySub, [sub.id]: "" };
+    }
+  }
+
+  async function selectNode(sub, node) {
+    if (selecting || !node.supported) return;
+    selecting = `${sub.id}:${node.id}`;
+    try {
+      await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/select`, {
+        node_id: node.id,
+      });
+      toast(`Выбран узел: ${node.name || node.host}`);
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      selecting = "";
+    }
+  }
+</script>
+
+<div class={styles.wrap}>
+  <div class={styles.head}>
+    <h3>Подписки по URL</h3>
+    {#if subs.length > 0}
+      <small class="muted">Подписок: {subs.length}</small>
+    {/if}
+  </div>
+
+  <form class={styles.addForm} onsubmit={addSubscription}>
+    <div class={styles.addRow}>
+      <input
+        type="text"
+        bind:value={url}
+        placeholder="https://example.com/sub/…"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        aria-label="URL подписки VPN"
+        disabled={adding}
+      />
+      <input
+        type="text"
+        bind:value={name}
+        maxlength="80"
+        placeholder="Название (необязательно)"
+        autocomplete="off"
+        aria-label="Название подписки"
+        disabled={adding}
+      />
+      <button type="submit" class="btn sm primary" disabled={adding}>
+        {#if adding}<span class="spin"></span>Добавляю…{:else}{@html icon("plus")}Добавить подписку{/if}
+      </button>
+    </div>
+    <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
+  </form>
+
+  {#if subs.length > 0}
+    <div class={styles.list}>
+      {#each subs as sub (sub.id)}
+        {@const open = isExpanded(sub)}
+        {@const nodes = sub.nodes || []}
+        {@const resMap = pingResults[sub.id] || {}}
+        {@const hasPings = Object.keys(resMap).length > 0}
+        {@const filtered = visibleNodes(sub)}
+        {@const busy = busySub[sub.id] || ""}
+        <div class={styles.sub}>
+          <div class={styles.subHead}>
+            <div class={styles.subInfo}>
+              <div class={styles.subTitle}>
+                <b>{sub.name}</b>
+                <span class={styles.pill}>{sub.supported ?? nodes.length} / {sub.count ?? nodes.length} VLESS</span>
+              </div>
+              <small class={styles.subMeta}>
+                {sub.url_masked}{#if sub.updated_at} · обновлено {formatUpdated(sub.updated_at)}{/if}
+              </small>
+            </div>
+            <div class={styles.subActions}>
+              <button type="button" class="btn sm" disabled={Boolean(busy)} onclick={() => refreshSub(sub)}>
+                {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
+              </button>
+              <button type="button" class="btn sm" disabled={Boolean(busy) || !nodes.length} onclick={() => pingSub(sub)}>
+                {#if busy === "ping"}<span class="spin"></span>Проверяю…{:else}Проверить узлы{/if}
+              </button>
+              <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить подписку ${sub.name}`}>
+                {@html icon("trash")}
+              </button>
+            </div>
+          </div>
+
+          {#if sub.error}<p class="err">{sub.error}</p>{/if}
+
+          <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
+            {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
+          </button>
+
+          {#if open}
+            {#if nodes.length > 8 || hasPings}
+              <div class={styles.toolbar}>
+                {#if nodes.length > 8}
+                  <input
+                    type="text"
+                    class={styles.search}
+                    placeholder="Поиск узла по имени, хосту, SNI…"
+                    value={filters[sub.id] || ""}
+                    oninput={(event) => {
+                      filters = { ...filters, [sub.id]: event.currentTarget.value };
+                    }}
+                  />
+                {/if}
+                {#if hasPings}
+                  <button
+                    type="button"
+                    class="btn sm"
+                    class:primary={Boolean(sortLatency[sub.id])}
+                    onclick={() => {
+                      sortLatency = { ...sortLatency, [sub.id]: !sortLatency[sub.id] };
+                    }}
+                  >
+                    По задержке
+                  </button>
+                {/if}
+              </div>
+            {/if}
+
+            <div class={styles.nodes}>
+              {#each filtered as node (node.id)}
+                {@const ping = resMap[node.id]}
+                {@const busySelect = selecting === `${sub.id}:${node.id}`}
+                <div class={[styles.node, { [styles.active]: node.active, [styles.disabled]: !node.supported }]}>
+                  <div class={styles.nodeInfo}>
+                    <div class={styles.nodeTitle}>
+                      <b>{node.name || node.host}</b>
+                      {#if node.active}
+                        <span class={[styles.pill, styles.acc]}>активен</span>
+                      {/if}
+                      {#if !node.supported}
+                        <span class={[styles.pill, styles.warn]}>не поддерживается</span>
+                      {/if}
+                      {#if ping}
+                        {#if ping.ok}
+                          <span class={[styles.pill, styles.ok]}>{ping.ms} мс · {(ping.mode || "tcp").toUpperCase()}</span>
+                        {:else}
+                          <span class={[styles.pill, styles.bad]}>{ping.error || "нет связи"}</span>
+                        {/if}
+                      {/if}
+                    </div>
+                    <small class={styles.nodeMeta}>
+                      {node.host}:{node.port} · {node.network || "tcp"} + {node.security || "none"}{#if node.sni} · {node.sni}{/if}
+                    </small>
+                    {#if !node.supported && node.error}
+                      <span class={styles.nodeErr}>{node.error}</span>
+                    {/if}
+                  </div>
+                  <div class={styles.nodeRight}>
+                    <button
+                      type="button"
+                      class={["btn sm", { primary: !node.active }]}
+                      disabled={!node.supported || node.active || Boolean(selecting)}
+                      onclick={() => selectNode(sub, node)}
+                    >
+                      {#if busySelect}<span class="spin"></span>{:else if node.active}Выбран{:else}Выбрать{/if}
+                    </button>
+                  </div>
+                </div>
+              {:else}
+                <p class="note">Подходящих узлов нет.</p>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+</div>

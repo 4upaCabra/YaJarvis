@@ -208,6 +208,18 @@
     void save(key, () => ({ [key]: value }), value ? onMessage : offMessage);
   }
 
+  function saveNoAlice(value) {
+    if (value && !confirm("Отключить передачу команд Алисе? Таймеры, громкость и умный дом будут работать напрямую на колонке через Джарвис.")) {
+      return;
+    }
+    void enqueue("standalone_no_alice", async () => {
+      await api("POST", "/api/standalone/no-alice", { enabled: value });
+      state = { ...state, settings: { ...settings, standalone_no_alice: value } };
+      await refresh();
+      if (!signal.aborted) toast(value ? "Режим без Алисы включён" : "Алиса снова подключена");
+    });
+  }
+
   function saveService(id, name, value) {
     void save(id, () => ({ home_use: { [id]: value } }), `${name}: ${value ? "используется" : "не используется"}`);
   }
@@ -288,7 +300,8 @@
 {#snippet homeFields()}
   <div class={styles.services}>
     {#each services as [id, name, description, ready] (id)}
-      {@const available = !!ready(state)}
+      {@const disabledByStandalone = id === "alice" && !!settings.standalone_no_alice}
+      {@const available = !!ready(state) && !disabledByStandalone}
       {@const checked = available && settings.home_use?.[id] !== false}
       <label class={["sw hu", { off: !available }]}>
         <input type="checkbox" {checked} disabled={!available || pending.has(id)}
@@ -301,7 +314,7 @@
         <span class="tr"></span>
         <span class="hu-t">
           <b>{name}</b>
-          <small>{description}{#if !available} · <a href="/connections">сначала подключите</a> — тогда галочка включится сама{/if}</small>
+          <small>{description}{#if disabledByStandalone} · отключено режимом «Без Алисы»{:else if !ready(state)} · <a href="/connections">сначала подключите</a> — тогда галочка включится сама{/if}</small>
         </span>
       </label>
     {/each}
@@ -310,6 +323,26 @@
 {@render settingSection("Умный дом и музыка",
   "Через что Джарвис может управлять домом и откуда включать музыку. Можно оставить несколько: быстрые команды сначала пробуют Smart Life по домашней сети, потом Алису, а сложные просьбы модель решает сама теми способами, что здесь включены",
   homeFields)}
+
+{#snippet standaloneFields()}
+  {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
+    saveNoAlice,
+    "Отключает передачу команд штатной Алисе: таймеры, громкость, Bluetooth и умный дом выполняются силами Джарвиса и локальных интеграций.")}
+  {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
+    (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
+    "Джарвис сам ведёт таймеры, будильники и напоминания прямо на колонке, не отдавая их Алисе.")}
+  {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
+    (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
+    "Встроенный распознаватель слушает быстрые команды («включи свет», «закрой шторы») постоянно, даже без вызова Алисы и LLM.")}
+  {#if state.speaker.leds}
+    {@render toggle("Локальные часы на индикаторе", "standalone_clock", !!settings.standalone_clock,
+      (value) => saveToggle("standalone_clock", value, "Локальные часы на индикаторе включены", "Локальные часы на индикаторе выключены"),
+      "На колонках с часами Джарвис сам рисует время в режиме ожидания, даже если Алиса выключена.")}
+  {/if}
+{/snippet}
+{@render settingSection("Автономный режим (без Алисы)",
+  "Работа колонки без штатного ассистента Яндекса: свои таймеры, громкость, часы и офлайн-распознавание команд умного дома",
+  standaloneFields)}
 
 {#snippet locationFields()}
   <div class="f">

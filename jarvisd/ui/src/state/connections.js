@@ -75,7 +75,7 @@ export function connDefs() {
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
       about: "Через VPN идёт только сам Джарвис, Алиса — всегда напрямую. Что именно пускать через VPN — галочки ниже",
       on: Boolean(vpn.set) && !vpn.error, bad: Boolean(vpn.error), need: !vpn.set,
-      state: vpn.set ? (vpn.error ? "ошибка" : vpn.name || vpn.host) : "не задан" },
+      state: vpn.set ? (vpn.error ? "ошибка" : vpn.name || vpn.host) : (S.vpn_subscriptions?.length ? `подписок: ${S.vpn_subscriptions.length}` : "не задан") },
   ];
 }
 

@@ -111,6 +111,52 @@
   animation: pulse .59s ease-in infinite;
 }
 
+.core[data-effect="alarm"] :is(.dot, .glow) {
+  animation: alarm-pulse .42s ease-in-out infinite;
+}
+
+.core[data-effect="error"] :is(.dot, .glow) {
+  animation: error-flash .72s steps(2, end) infinite;
+}
+
+.core[data-effect="bluetooth"] :is(.dot, .glow) {
+  animation: bt-pulse 1.35s ease-in-out infinite;
+}
+
+@keyframes alarm-pulse {
+  0%, 100% {
+    transform: scale(.9);
+    opacity: calc(var(--b) * .25);
+  }
+
+  50% {
+    transform: scale(1.08);
+    opacity: var(--b);
+  }
+}
+
+@keyframes error-flash {
+  0%, 100% {
+    opacity: var(--b);
+  }
+
+  50% {
+    opacity: calc(var(--b) * .12);
+  }
+}
+
+@keyframes bt-pulse {
+  0%, 100% {
+    transform: scale(.93);
+    opacity: calc(var(--b) * .25);
+  }
+
+  50% {
+    transform: scale(1.03);
+    opacity: var(--b);
+  }
+}
+
 @keyframes breathe {
   50% {
     transform: scale(.94);

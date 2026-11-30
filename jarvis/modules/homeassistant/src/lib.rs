@@ -56,6 +56,58 @@ impl Entity {
     fn domain(&self) -> &str {
         self.entity_id.split('.').next().unwrap_or("")
     }
+    fn in_context(&self) -> bool {
+        matches!(
+            self.domain(),
+            "vacuum"
+                | "script"
+                | "scene"
+                | "light"
+                | "switch"
+                | "fan"
+                | "climate"
+                | "cover"
+                | "input_boolean"
+                | "media_player"
+        ) || (self.domain() == "sensor"
+            && matches!(
+                self.attributes["device_class"].as_str(),
+                Some("temperature" | "humidity")
+            ))
+    }
+    pub(crate) fn state_description(&self) -> String {
+        if matches!(self.state.as_str(), "unknown" | "unavailable") {
+            return state_text(&self.state).into();
+        }
+        let mut result = state_text(&self.state).to_string();
+        if self.domain() == "sensor" {
+            if let Some(unit) = self.attributes["unit_of_measurement"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                result += &format!(" {unit}");
+            }
+        } else if self.domain() == "climate" {
+            for (key, label) in [
+                ("current_temperature", "текущая температура"),
+                ("temperature", "заданная температура"),
+                ("current_humidity", "текущая влажность"),
+            ] {
+                if let Some(value) = self.attributes[key].as_f64() {
+                    result += &format!("; {label}: {value}");
+                    if key == "current_humidity" {
+                        result.push('%');
+                    } else if let Some(unit) = self.attributes["temperature_unit"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        result += &format!(" {unit}");
+                    }
+                }
+            }
+        }
+        result
+    }
     fn newer_than(&self, requested: jiff::Timestamp) -> bool {
         [&self.last_updated, &self.last_reported]
             .iter()
@@ -320,18 +372,24 @@ impl Client {
         else {
             return "\nHome Assistant подключён, но сейчас недоступен. Не утверждай, что действия выполнены.".into();
         };
+        const MAX_ENTITIES: usize = 400;
+        const MAX_BYTES: usize = 32_000;
         let mut text="\n\nHome Assistant: используй home_assistant только для entity_id ниже. Уборка комнаты — clean_room и название комнаты; не заменяй её уборкой всей квартиры. Не выдумывай номера комнат.\n".to_string();
-        for e in entities
-            .iter()
-            .filter(|e| {
-                [
-                    "vacuum", "script", "scene", "light", "switch", "fan", "climate", "cover",
-                ]
-                .contains(&e.domain())
-            })
-            .take(80)
-        {
-            text += &format!("{} «{}»: {}\n", e.entity_id, e.name(), e.state);
+        let filtered: Vec<&Entity> = entities.iter().filter(|e| e.in_context()).collect();
+        let mut included = 0usize;
+        for e in &filtered {
+            let line = format!("{} «{}»: {}\n", e.entity_id, e.name(), e.state_description());
+            if included >= MAX_ENTITIES || text.len() + line.len() > MAX_BYTES {
+                break;
+            }
+            text += &line;
+            included += 1;
+        }
+        if included < filtered.len() {
+            text += &format!(
+                "... и ещё {} устройств (список сокращён по лимиту контекста).\n",
+                filtered.len() - included
+            );
         }
         for r in &self.cfg.rooms {
             text += &format!(

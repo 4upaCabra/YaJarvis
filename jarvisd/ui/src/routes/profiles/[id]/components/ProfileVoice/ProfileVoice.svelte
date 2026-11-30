@@ -49,7 +49,8 @@
 
   let classic = $derived(engine === "classic");
   let eleven = $derived(ttsProvider === "elevenlabs");
-  let pluginTts = $derived(classic && !eleven && ttsProvider !== "openai");
+  let noneTts = $derived(classic && ttsProvider === "none");
+  let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai");
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
   let selected = $derived(classic || eleven ? draft.ttsVoice : draft.voice);
   let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
@@ -87,6 +88,9 @@
     }
     if (provider === "elevenlabs") {
       if (elevenVoices === null && !elevenError) void refreshEleven();
+      return;
+    }
+    if (nextEngine === "classic" && provider === "none") {
       return;
     }
     if (nextEngine === "classic" && provider !== "openai") {
@@ -302,6 +306,8 @@
         {:else}
           <p class="note">В аккаунте нет доступных голосов.</p>
         {/if}
+      {:else if noneTts}
+        <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
       {:else if pluginTts}
         {#if !pluginVoicesState || pluginVoicesState.loading}
           <p class="note" role="status">Загружаю голоса плагина…</p>

@@ -47,6 +47,36 @@ pub fn counter_path(data_dir: &Path) -> PathBuf {
     }
 }
 
+fn should_count_version(ver: &str) -> bool {
+    !ver.is_empty() && ver != "dev" && !ver.contains('-')
+}
+
+fn load_state(primary: &Path, fallback: Option<&Path>) -> State {
+    for path in std::iter::once(primary).chain(fallback) {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(st) = serde_json::from_str::<State>(&raw)
+        {
+            return st;
+        }
+    }
+    State::default()
+}
+
+fn save_state(primary: &Path, fallback: Option<&Path>, st: &State) {
+    let Ok(bytes) = serde_json::to_vec(st) else {
+        return;
+    };
+    if let Err(err) = jarvis_station::atomic(primary, &bytes) {
+        log::warn!("счётчик установок: не удалось записать {}: {err}", primary.display());
+        if let Some(alt) = fallback
+            && alt != primary
+            && let Err(alt_err) = jarvis_station::atomic(alt, &bytes)
+        {
+            log::warn!("счётчик установок: не удалось записать {}: {alt_err}", alt.display());
+        }
+    }
+}
+
 async fn ping_url(url: &str) -> Result<bool, String> {
     let mut resp = crate::net::direct()
         .get(url)
@@ -69,11 +99,14 @@ async fn ping_url(url: &str) -> Result<bool, String> {
     }
 }
 
-async fn tick(base_url: &str, path: &Path, model: &str, version: &str) -> bool {
-    let mut st = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<State>(&raw).ok())
-        .unwrap_or_default();
+async fn tick(
+    base_url: &str,
+    path: &Path,
+    fallback: Option<&Path>,
+    model: &str,
+    version: &str,
+) -> bool {
+    let mut st = load_state(path, fallback);
     let mut changed = false;
     let mut failed = false;
 
@@ -105,19 +138,22 @@ async fn tick(base_url: &str, path: &Path, model: &str, version: &str) -> bool {
         }
     }
 
-    if changed && let Ok(bytes) = serde_json::to_vec(&st) {
-        let _ = jarvis_station::atomic(path, &bytes);
+    if changed {
+        save_state(path, fallback, &st);
     }
 
-    !failed
+    !failed && st.new_sent && st.ver == version
 }
 
 pub async fn run(store: Store, data_dir: PathBuf) {
     let ver = crate::version();
-    if ver.is_empty() || ver == "dev" || std::env::var_os("JARVIS_NO_COUNTER").is_some() {
+    if !should_count_version(ver) || std::env::var_os("JARVIS_NO_COUNTER").is_some() {
         return;
     }
     tokio::time::sleep(Duration::from_secs(180)).await;
+    let primary = counter_path(&data_dir);
+    let fallback_path = data_dir.join("counter.json");
+    let fallback = (fallback_path != primary).then_some(fallback_path.as_path());
     loop {
         if store.with(|s| s.no_stats) {
             return;
@@ -131,7 +167,7 @@ pub async fn run(store: Store, data_dir: PathBuf) {
         });
         let base_url = format!("https://github.com/{repo}/releases/download/stats");
         let model = counter_model(crate::hardware::station_model().id);
-        if tick(&base_url, &counter_path(&data_dir), model, ver).await {
+        if tick(&base_url, &primary, fallback, model, ver).await {
             return;
         }
         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
@@ -229,7 +265,7 @@ mod tests {
         std::fs::write(&state_file, r#"{"new":true,"ver":"0.9.70"}"#).unwrap();
 
         let (base, hits) = mock_server(200).await;
-        assert!(tick(&base, &state_file, "lite", "0.10.12").await);
+        assert!(tick(&base, &state_file, None, "lite", "0.10.12").await);
         assert_eq!(*hits.lock().await, vec!["/v0.10.12-lite"]);
 
         let saved: State = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -241,7 +277,7 @@ mod tests {
             }
         );
 
-        assert!(tick(&base, &state_file, "lite", "0.10.12").await);
+        assert!(tick(&base, &state_file, None, "lite", "0.10.12").await);
         assert_eq!(hits.lock().await.len(), 1);
     }
 
@@ -251,7 +287,7 @@ mod tests {
         let state_file = dir.0.join("counter.json");
 
         let (base, hits) = mock_server(500).await;
-        assert!(!tick(&base, &state_file, "mini2", "0.10.12").await);
+        assert!(!tick(&base, &state_file, None, "mini2", "0.10.12").await);
         assert_eq!(*hits.lock().await, vec!["/new-mini2"]);
         assert!(!state_file.exists());
     }
@@ -262,8 +298,26 @@ mod tests {
         let state_file = dir.0.join("counter.json");
 
         let (base, hits) = mock_server(404).await;
-        assert!(tick(&base, &state_file, "midi", "0.10.12").await);
+        assert!(!tick(&base, &state_file, None, "midi", "0.10.12").await);
         assert_eq!(*hits.lock().await, vec!["/new-midi", "/v0.10.12-midi"]);
         assert!(!state_file.exists());
+    }
+
+    #[test]
+    fn filters_dev_and_custom_versions_and_falls_back_on_unwritable_primary() {
+        assert!(should_count_version("0.10.27"));
+        assert!(!should_count_version("dev"));
+        assert!(!should_count_version("0.10.27-test"));
+        assert!(!should_count_version(""));
+
+        let dir = TempDir::new();
+        let missing_primary = dir.0.join("no-such-dir/counter.json");
+        let fallback = dir.0.join("counter.json");
+        let st = State {
+            new_sent: true,
+            ver: "0.10.27".into(),
+        };
+        save_state(&missing_primary, Some(&fallback), &st);
+        assert_eq!(load_state(&missing_primary, Some(&fallback)), st);
     }
 }

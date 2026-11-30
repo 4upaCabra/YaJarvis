@@ -149,7 +149,12 @@ fn resolve_http_client(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(if is_service { 5 } else { 8 }))
-        .timeout(Duration::from_secs(if is_service { 10 } else { 25 }));
+        .timeout(Duration::from_secs(if is_service { 10 } else { 25 }))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .tcp_keepalive(Duration::from_secs(20))
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(8));
     if let Some(socks) = route["socks"].as_str() {
         let address: std::net::SocketAddr = socks.parse().map_err(|_| fail("неверный SOCKS VPN"))?;
         let user = route["user"].as_str().unwrap_or("");
@@ -337,10 +342,10 @@ pub fn install(
             if !matches!(resp_enc,"utf8"|"base64"){return Err(fail("неверный response_encoding"));}
             let headers: BTreeMap<String,String>=options.get("headers").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
             let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &cached_client)?;
-            let result=fetch_runtime.block_on(async {
+            let result: Result<Value, (mlua::Error, bool)>=fetch_runtime.block_on(async {
                 let operation=async {
                     for redirect in 0..=5 {
-                        if !permitted(&url,&allowed){return Err(fail("переход на запрещённый домен"));}
+                        if !permitted(&url,&allowed){return Err((fail("переход на запрещённый домен"),false));}
                         let mut request=client.request(method.clone(),url.clone()).body(raw_body.clone());
                         if let Some(t) = req_timeout {
                             request = request.timeout(t);
@@ -349,33 +354,42 @@ pub fn install(
                             request=request.header("Content-Type",ct);
                         }
                         for (key,value) in &headers {request=request.header(key,value);}
-                        let mut response=request.send().await.map_err(|e|fail(crate::net::short(&e)))?;
+                        let mut response=request.send().await.map_err(|e|(fail(crate::net::short(&e)),true))?;
                         if response.status().is_redirection() {
-                            if redirect==5 || !matches!(method,reqwest::Method::GET|reqwest::Method::HEAD){return Err(fail("HTTP redirect отклонён"));}
-                            let next=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or_else(||fail("redirect без Location"))?;
-                            let next=url.join(next).map_err(fail)?;
-                            if url.scheme()=="https" && next.scheme()!="https" {return Err(fail("небезопасный HTTP redirect"));}
+                            if redirect==5 || !matches!(method,reqwest::Method::GET|reqwest::Method::HEAD){return Err((fail("HTTP redirect отклонён"),false));}
+                            let next=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or_else(||(fail("redirect без Location"),false))?;
+                            let next=url.join(next).map_err(|e|(fail(e),false))?;
+                            if url.scheme()=="https" && next.scheme()!="https" {return Err((fail("небезопасный HTTP redirect"),false));}
                             // Credentials cannot cross origins, even if both hosts are allowed.
-                            if next.origin()!=url.origin() && !headers.is_empty(){return Err(fail("redirect с заголовками на другой домен"));}
+                            if next.origin()!=url.origin() && !headers.is_empty(){return Err((fail("redirect с заголовками на другой домен"),false));}
                             url=next;continue;
                         }
                         let status=response.status().as_u16();let mut bytes=Vec::new();
                         let limit=if resp_enc=="base64" || is_service {4*1024*1024}else{1024*1024};
-                        while let Some(chunk)=response.chunk().await.map_err(|e|fail(crate::net::short(&e)))? {
-                            if bytes.len()+chunk.len()>limit{return Err(fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}));}bytes.extend_from_slice(&chunk);
+                        while let Some(chunk)=response.chunk().await.map_err(|e|(fail(crate::net::short(&e)),true))? {
+                            if bytes.len()+chunk.len()>limit{return Err((fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}),false));}bytes.extend_from_slice(&chunk);
                         }
                         if resp_enc=="base64" {
                             return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body_base64":B64.encode(&bytes)}));
                         }
-                        return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body":String::from_utf8(bytes).map_err(fail)?}));
+                        return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body":String::from_utf8(bytes).map_err(|e|(fail(e),false))?}));
                     }
-                    Err(fail("слишком много redirect"))
+                    Err((fail("слишком много redirect"),false))
                 };
                 tokio::select! {
                     value=operation=>value,
-                    _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(fail("HTTP прерван или превышено время")),
+                    _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err((fail("HTTP прерван или превышено время"),!stop.load(Ordering::Relaxed))),
                 }
             });
+            let result = match result {
+                Ok(v) => Ok(v),
+                Err((e, reset)) => {
+                    if reset {
+                        *cached_client.lock().unwrap() = None;
+                    }
+                    Err(e)
+                }
+            };
             *fetch_cpu.lock().unwrap()+=started.elapsed();
             lua.to_value(&result?)
         })?)?;

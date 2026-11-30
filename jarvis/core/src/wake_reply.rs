@@ -92,6 +92,13 @@ fn count_ready(directory: &Path, profile: &Profile) -> usize {
         .count()
 }
 
+fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
+    if profile.is_classic() && profile.effective_tts_engine() == "none" {
+        return "Озвучка отключена (выбран режим «Без озвучки»)".into();
+    }
+    crate::engine::tts_missing(host, settings, profile)
+}
+
 impl Engine {
     /// Текущий статус кеша и ручной генерации быстрых откликов для активного ассистента.
     pub fn wake_reply_status(&self) -> Value {
@@ -100,7 +107,7 @@ impl Engine {
         let (engine, voice, model, _) = identity(&profile);
         let dir = self.data.join("wake-replies");
         let ready = count_ready(&dir, &profile);
-        let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
+        let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         let running = self.wake_replies.running.load(Ordering::Acquire);
         let id_key = identity_key(&profile);
         let st = self.wake_replies.state.lock().unwrap();
@@ -126,7 +133,7 @@ impl Engine {
     pub fn start_wake_reply_generation(self: &Arc<Self>) -> Result<Value, String> {
         let settings = self.store.get();
         let profile = settings.active_profile();
-        let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
+        let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         if !missing.is_empty() {
             return Err(missing);
         }

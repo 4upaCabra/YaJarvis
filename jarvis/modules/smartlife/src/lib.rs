@@ -275,8 +275,10 @@ impl SmartLife {
             "context" => Ok(self.context().await.into()),
             "control" => Ok(self.control(p["args"].as_str().unwrap_or("")).await.into()),
             "fast" => {
-                let (handled, answer) = self.fast(p["args"].as_str().unwrap_or("")).await;
-                Ok(j!({"handled":handled,"answer":answer}))
+                let room_hint = p["room"].as_str().unwrap_or("");
+                let (handled, ok, silent, answer) =
+                    self.fast(p["args"].as_str().unwrap_or(""), room_hint).await;
+                Ok(j!({"handled": handled, "ok": ok, "silent": silent, "answer": answer}))
             }
             _ => Err("Неизвестная команда Smart Life".into()),
         }
@@ -800,23 +802,24 @@ impl SmartLife {
         }
         s
     }
-    async fn fast(self: &Arc<Self>, text: &str) -> (bool, String) {
+    async fn fast(self: &Arc<Self>, text: &str, room_hint: &str) -> (bool, bool, bool, String) {
         let Ok(config) = self.host.config().await else {
-            return (false, String::new());
+            return (false, false, false, String::new());
         };
         if config["auth"]["refresh_token"]
             .as_str()
             .is_none_or(str::is_empty)
         {
-            return (false, String::new());
+            return (false, false, false, String::new());
         }
-        let picked = fast::plan(
-            text,
-            self.devices(),
-            config["speaker_room"].as_str().unwrap_or(""),
-        );
+        let room = if !room_hint.is_empty() {
+            room_hint
+        } else {
+            config["speaker_room"].as_str().unwrap_or("")
+        };
+        let picked = fast::plan(text, self.devices(), room);
         if picked.is_empty() {
-            return (false, String::new());
+            return (false, false, false, String::new());
         }
         let count = picked.len();
         let mut tasks = tokio::task::JoinSet::new();
@@ -835,9 +838,12 @@ impl SmartLife {
             }
         }
         failed.sort();
+        let ok = failed.is_empty();
         (
             true,
-            if failed.is_empty() {
+            ok,
+            ok,
+            if ok {
                 "Готово.".into()
             } else if failed.len() == count {
                 format!("Не получилось: {}.", failed.join(", "))
