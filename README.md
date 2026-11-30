@@ -14,6 +14,7 @@
   <a href="https://github.com/newfpv/YaJarvis/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/newfpv/YaJarvis/release.yml?style=flat-square&amp;label=build&amp;labelColor=202027" alt="Сборка релиза"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f77b2c?style=flat-square&amp;labelColor=202027" alt="Лицензия MIT"></a>
   <a href="#сколько-колонок-с-джарвисом"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnewfpv%2FYaJarvis%2Fstats-data%2Fbadge.json&amp;style=flat-square" alt="Колонок с Джарвисом"></a>
+  <a href="https://t.me/+xAN2r1SymYY5NTli"><img src="https://img.shields.io/badge/Telegram-%D0%BA%D0%B0%D0%BD%D0%B0%D0%BB-26A5E4?style=flat-square&amp;logo=telegram&amp;logoColor=white&amp;labelColor=202027" alt="Telegram-канал YaJarvis"></a>
 </p>
 
 <p align="center">
@@ -22,6 +23,7 @@
   <a href="docs/FAQ.md"><strong>FAQ и бесплатный старт</strong></a> ·
   <a href="docs/PLUGINS.md"><strong>Вики по плагинам</strong></a> ·
   <a href="#панель-управления"><strong>Панель</strong></a> ·
+  <a href="https://t.me/+xAN2r1SymYY5NTli"><strong>Telegram-канал</strong></a> ·
   <a href="https://github.com/newfpv/YaJarvis/issues"><strong>Обратная связь</strong></a>
 </p>
 
@@ -263,7 +265,7 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 
 ## Поддержать проект и авторы
 
-Если YaJarvis пригодился, поставьте **Star** вверху страницы. О багах и идеях пишите в [Issues](https://github.com/newfpv/YaJarvis/issues) — прикладывайте модель колонки, версию YaJarvis и шаги воспроизведения (предварительно убрав из логов личные токены и ключи).
+Если YaJarvis пригодился, поставьте **Star** вверху страницы. О багах и идеях пишите в [Issues](https://github.com/newfpv/YaJarvis/issues) — прикладывайте модель колонки, версию YaJarvis и шаги воспроизведения (предварительно убрав из логов личные токены и ключи). Новости релизов, обсуждения и помощь в чате — в [Telegram-канале YaJarvis](https://t.me/+xAN2r1SymYY5NTli).
 
 ### Contributors и авторы проектов
 

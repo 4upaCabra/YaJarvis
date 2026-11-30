@@ -9,7 +9,7 @@
 
 <script>
   import { onMount, tick } from "svelte";
-  import { api, copyText, icon, toast } from "#helpers/core.js";
+  import { api, copyText, icon, TELEGRAM_URL, toast } from "#helpers/core.js";
   import { parseLogLine } from "#helpers/logs.js";
   import { getPanel } from "#state/panelContext.js";
   import { showGate } from "#state/panelState.js";
@@ -177,6 +177,7 @@
     </label>
     <button class="btn sm" type="button" onclick={copyLogs}>{@html icon("link")}Скопировать</button>
     <button class="btn sm" type="button" disabled={downloading} onclick={downloadReport}>{@html icon("download")}{downloading ? "Собираю…" : "Отчёт для баг-репорта"}</button>
+    <a class="btn sm" href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">{@html icon("telegram")}Поддержка</a>
   </div>
   <div class={styles.logbox} bind:this={logbox}>
     {#each entries as { time, message, level }}
