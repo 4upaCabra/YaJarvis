@@ -73,7 +73,6 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     rm -f "$out/station-$arch.zip"
     (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
     cp "$stage/jarvisd" "$out/jarvisd-$arch"
-    cp "$tools/vqe_tap-$arch.so" "$out/vqe_tap-$arch.so" 2>/dev/null || true
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')
     printf '%s{"arch":"%s","asset":"jarvisd-%s","modules":[],"bytes":%s}' "$comma" "$arch" "$arch" "$bytes" >> "$manifest"
@@ -87,6 +86,7 @@ if [ -n "${STATION_PLUGIN_IDS:-}" ]; then
     (cd "$out" && sha256sum plugin-*.zip > SHA256SUMS)
     exit
 fi
+cp "$tools/vqe_tap-arm64.so" "$tools/vqe_tap-armhf.so" "$out/"
 for file in install.sh install.ps1; do
     sed "s#__REPO__#$REPO#g" "installer/$file" | tr -d '\r' > "$out/$file"
 done
