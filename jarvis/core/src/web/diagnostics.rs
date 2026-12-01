@@ -308,6 +308,8 @@ pub(crate) struct ReportData {
     pub uptime_s: u64,
     pub mic_online: bool,
     pub mic_why: String,
+    pub mic_seen: String,
+    pub mic_diag: String,
     pub leds_available: bool,
     pub wake_model_ready: bool,
     pub speaker_volume: i64,
@@ -465,6 +467,17 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     }
     let _ = writeln!(out);
 
+    if !data.mic_seen.is_empty() || !data.mic_diag.is_empty() {
+        let _ = writeln!(out, "[mic_tap]");
+        if !data.mic_seen.is_empty() {
+            let _ = writeln!(out, "seen:\n{}", redact_secrets(&data.mic_seen, extra_secrets));
+        }
+        if !data.mic_diag.is_empty() {
+            let _ = writeln!(out, "diag:\n{}", redact_secrets(&data.mic_diag, extra_secrets));
+        }
+        let _ = writeln!(out);
+    }
+
     for (title, lines) in [
         ("[jarvisd.log]", &data.jarvis_log),
         ("[maind.log]", &data.alice_log),
@@ -490,6 +503,14 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     out
 }
 
+fn read_tap_note(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let slice = &bytes[..bytes.len().min(4096)];
+    String::from_utf8_lossy(slice).trim().to_string()
+}
+
 pub async fn report(State(app): State<App>) -> Response {
     let s = app.store.get();
     let extra_secrets = collect_secrets(&s);
@@ -510,23 +531,27 @@ pub async fn report(State(app): State<App>) -> Response {
         .collect();
 
     let data_dir = app.data_dir.clone();
-    let (speaker_volume, free_data_mb, jarvis_log, alice_log, media_log) =
+    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log) =
         tokio::task::spawn_blocking(move || {
             let vol = super::vol();
             let free = crate::plugins::install::free_mb(&data_dir);
+            let tap_seen = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.seen"));
+            let tap_diag = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.diag"));
             let read_tail = |src: &str, max: usize| {
                 tail(&log_path(&data_dir, src), max, "").map_err(|_| "(журнала нет)".to_string())
             };
             (
                 vol,
                 free,
+                tap_seen,
+                tap_diag,
                 read_tail("jarvis", 400),
                 read_tail("alice", 100),
                 read_tail("media", 100),
             )
         })
         .await
-        .unwrap_or((-1, 0, Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into())));
+        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into())));
 
     let payload = ReportData {
         timestamp: jiff::Timestamp::now().to_string(),
@@ -537,6 +562,8 @@ pub async fn report(State(app): State<App>) -> Response {
         uptime_s: app.started.elapsed().as_secs(),
         mic_online: app.engine.mic.online(),
         mic_why: app.engine.mic.why(),
+        mic_seen,
+        mic_diag,
         leds_available: app.engine.leds.available(),
         wake_model_ready: app
             .engine
@@ -715,6 +742,8 @@ mod tests {
             uptime_s: 42,
             mic_online: true,
             mic_why: String::new(),
+            mic_seen: "6 0 160".into(),
+            mic_diag: "init vqe_sym=1 force_alsa=0 alsa=111".into(),
             leds_available: true,
             wake_model_ready: true,
             speaker_volume: 5,
@@ -765,6 +794,7 @@ mod tests {
         assert!(report_text.contains("[initial_audio]"));
         assert!(report_text.contains("[plugins]"));
         assert!(report_text.contains("[telemetry]"));
+        assert!(report_text.contains("[mic_tap]"));
         assert!(report_text.contains("[jarvisd.log]"));
         assert!(report_text.contains("[maind.log]"));
         assert!(report_text.contains("[mediad.log]"));

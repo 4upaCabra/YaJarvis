@@ -58,6 +58,7 @@ static int sock = -1;
 static int raw_sock = -1;
 static volatile int setup_state; /* 0 = не инициализировано, 1 = идёт setup, 2 = готово */
 static volatile int vqe_seen;
+static int active_proc;
 static int has_vqe_symbol;
 static int force_alsa;
 static int want_alsa_ch = -1;
@@ -69,6 +70,7 @@ static socklen_t raw_dest_len;
 static float gain = 1.0f;
 static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" — другой канал на другой прошивке */
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
+static char diag_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static unsigned char seen[16][8];
 
 #define ALSA_SLOTS 8
@@ -80,6 +82,7 @@ static unsigned char seen[16][8];
 struct alsa_slot {
     int active;
     int configured;
+    int promoted;
     void *pcm;
     unsigned int channels;
     int format; /* 2=S16_LE, 10=S32_LE, 14=FLOAT_LE */
@@ -90,6 +93,7 @@ struct alsa_slot {
     size_t pkt_len;
     int64_t decim_sum;
     unsigned int decim_cnt;
+    size_t grace_frames;
     size_t stats_frames;
     int stats_done;
     uint32_t ch_peak[ALSA_MAX_CH];
@@ -106,12 +110,21 @@ static void unlock_alsa(void) {
     __atomic_clear(&alsa_lock, __ATOMIC_RELEASE);
 }
 
-static void append_seen_line(const char *line, size_t len) {
-    if (!seen_path[0] || !line || !len) return;
-    int fd = open(seen_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+static void append_path_line(const char *path, const char *line, size_t len) {
+    if (!path || !path[0] || !line || !len) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    (void)write(fd, line, len);
+    ssize_t written = write(fd, line, len);
+    (void)written;
     close(fd);
+}
+
+static void append_seen_line(const char *line, size_t len) {
+    append_path_line(seen_path, line, len);
+}
+
+static void append_diag_line(const char *line, size_t len) {
+    append_path_line(diag_path, line, len);
 }
 
 /* note_channel — какие каналы VQE вообще приходят: по строке на каждую новую пару в <сокет>.seen.
@@ -133,31 +146,60 @@ static int open_dgram(const char *path, struct sockaddr_un *out_dest, socklen_t 
     return socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 }
 
-static void *alsa_rc4_sym(const char *name) {
-    void *p = dlvsym(RTLD_NEXT, name, "ALSA_0.9.0rc4");
+static void *alsa_sym(const char *name, const char *ver) {
+    void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : NULL;
     return p ? p : dlsym(RTLD_NEXT, name);
 }
 
 static void resolve_alsa_syms(void) {
-    if (!real_pcm_open) real_pcm_open = (alsa_open_fn)dlsym(RTLD_NEXT, "snd_pcm_open");
-    if (!real_hw_params) real_hw_params = (alsa_hw_params_fn)dlsym(RTLD_NEXT, "snd_pcm_hw_params");
-    if (!real_readi) real_readi = (alsa_readi_fn)dlsym(RTLD_NEXT, "snd_pcm_readi");
-    if (!real_readn) real_readn = (alsa_readn_fn)dlsym(RTLD_NEXT, "snd_pcm_readn");
-    if (!real_pcm_close) real_pcm_close = (alsa_close_fn)dlsym(RTLD_NEXT, "snd_pcm_close");
-    if (!real_pcm_stream) real_pcm_stream = (alsa_stream_fn)dlsym(RTLD_NEXT, "snd_pcm_stream");
-    if (!real_get_channels) real_get_channels = (alsa_get_uint_fn)alsa_rc4_sym("snd_pcm_hw_params_get_channels");
-    if (!real_get_format) real_get_format = (alsa_get_int_fn)alsa_rc4_sym("snd_pcm_hw_params_get_format");
-    if (!real_get_rate) real_get_rate = (alsa_get_rate_fn)alsa_rc4_sym("snd_pcm_hw_params_get_rate");
-    if (!real_get_access) real_get_access = (alsa_get_int_fn)alsa_rc4_sym("snd_pcm_hw_params_get_access");
+    if (!real_pcm_open) real_pcm_open = (alsa_open_fn)alsa_sym("snd_pcm_open", "ALSA_0.9");
+    if (!real_hw_params) real_hw_params = (alsa_hw_params_fn)alsa_sym("snd_pcm_hw_params", "ALSA_0.9");
+    if (!real_readi) real_readi = (alsa_readi_fn)alsa_sym("snd_pcm_readi", "ALSA_0.9");
+    if (!real_readn) real_readn = (alsa_readn_fn)alsa_sym("snd_pcm_readn", "ALSA_0.9");
+    if (!real_pcm_close) real_pcm_close = (alsa_close_fn)alsa_sym("snd_pcm_close", "ALSA_0.9");
+    if (!real_pcm_stream) real_pcm_stream = (alsa_stream_fn)alsa_sym("snd_pcm_stream", "ALSA_0.9");
+    if (!real_get_channels) real_get_channels = (alsa_get_uint_fn)alsa_sym("snd_pcm_hw_params_get_channels", "ALSA_0.9.0rc4");
+    if (!real_get_format) real_get_format = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_format", "ALSA_0.9.0rc4");
+    if (!real_get_rate) real_get_rate = (alsa_get_rate_fn)alsa_sym("snd_pcm_hw_params_get_rate", "ALSA_0.9.0rc4");
+    if (!real_get_access) real_get_access = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_access", "ALSA_0.9.0rc4");
+}
+
+static int is_platformd_process(void) {
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 1;
+    buf[n] = '\0';
+    size_t i = 0;
+    size_t len = (size_t)n;
+    while (i < len) {
+        if (strcmp(buf + i, "--platformd") == 0) return 1;
+        i += strlen(buf + i) + 1;
+    }
+    return 0;
 }
 
 static void setup(void) {
+    if (!is_platformd_process()) {
+        active_proc = 0;
+        return;
+    }
+    active_proc = 1;
     const char *path = getenv("JARVIS_MIC_SOCKET");
     if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
-    if (path && *path && strlen(path) < sizeof dest.sun_path) {
-        snprintf(seen_path, sizeof seen_path, "%s.seen", path);
-        unlink(seen_path);
-        sock = open_dgram(path, &dest, &dest_len);
+    if (path && *path) {
+        size_t plen = strlen(path);
+        if (plen < sizeof dest.sun_path) {
+            memcpy(seen_path, path, plen);
+            memcpy(seen_path + plen, ".seen", 6);
+            memcpy(diag_path, path, plen);
+            memcpy(diag_path + plen, ".diag", 6);
+            unlink(seen_path);
+            unlink(diag_path);
+            sock = open_dgram(path, &dest, &dest_len);
+        }
     }
     has_vqe_symbol = dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData") != NULL ? 1 : 0;
     const char *ch = getenv("JARVIS_MIC_CHANNEL");
@@ -192,6 +234,20 @@ static void ensure_setup(void) {
         }
         if (expected == 2) return;
     }
+}
+
+__attribute__((constructor)) static void vqe_tap_ctor(void) {
+    const char *path = getenv("JARVIS_MIC_SOCKET");
+    if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
+    if (!path || !*path) return;
+    ensure_setup();
+    if (!active_proc) return;
+    resolve_alsa_syms();
+    char line[96];
+    int n = snprintf(line, sizeof line, "init vqe_sym=%d force_alsa=%d alsa=%d%d%d\n",
+                     has_vqe_symbol, force_alsa,
+                     real_pcm_open != NULL, real_hw_params != NULL, real_get_channels != NULL);
+    if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
 }
 
 static short clamp_i64_s16(int64_t x) {
@@ -289,9 +345,16 @@ static unsigned int pick_active_channel(const uint32_t *peaks, unsigned int chan
 }
 
 static void capture_alsa(void *pcm, const void *interleaved, const void **noninterleaved, long got_frames) {
-    if (got_frames <= 0 || !pcm) return;
-    if (__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) || (has_vqe_symbol && !force_alsa)) return;
+    if (got_frames <= 0 || !pcm || !active_proc) return;
+    if (__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED)) return;
     if (!interleaved && !noninterleaved) return;
+
+    static int read_logged;
+    if (!__atomic_exchange_n(&read_logged, 1, __ATOMIC_ACQ_REL)) {
+        char line[64];
+        int n = snprintf(line, sizeof line, "alsa read_first frames=%ld\n", got_frames);
+        if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    }
 
     unsigned long total = (unsigned long)got_frames;
     unsigned long off = 0;
@@ -303,6 +366,8 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
         short out_pkts[MAX_BATCH_PKTS][PKT_SAMPLES];
         size_t out_pkt_lens[MAX_BATCH_PKTS];
         size_t out_pkt_cnt = 0;
+        char promote_line[96];
+        size_t promote_len = 0;
         char stats_line[320];
         size_t stats_len = 0;
         char autopick_line[48];
@@ -313,6 +378,22 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
         if (!s || !s->configured) {
             unlock_alsa();
             return;
+        }
+
+        if (!s->promoted) {
+            s->grace_frames += (size_t)chunk;
+            if (s->grace_frames < (size_t)s->rate * 2) {
+                unlock_alsa();
+                off += chunk;
+                continue;
+            }
+            s->promoted = 1;
+            int pn = snprintf(promote_line, sizeof promote_line,
+                              "alsa promoted ch=%u fmt=%d rate=%u pick=%u\n",
+                              s->channels, s->format, s->rate, s->pick);
+            if (pn > 0) {
+                promote_len = (size_t)pn < sizeof promote_line ? (size_t)pn : sizeof promote_line - 1;
+            }
         }
 
         unsigned int channels = s->channels;
@@ -376,6 +457,10 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
         unlock_alsa();
 
         /* Отправка и диагностика — строго без спинлока. */
+        if (promote_len) {
+            append_seen_line(promote_line, promote_len);
+            append_diag_line(promote_line, promote_len);
+        }
         if (stats_len) append_seen_line(stats_line, stats_len);
         if (autopick_len) append_seen_line(autopick_line, autopick_len);
         for (size_t p = 0; p < out_pkt_cnt; p++) {
@@ -399,12 +484,14 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
 
     if (!err && data && *data && frames && *frames > 0 && *frames <= 4096) {
         ensure_setup();
-        __atomic_store_n(&vqe_seen, 1, __ATOMIC_RELAXED);
-        note_channel(kind, index, *frames);
-        if (kind == want_kind && index == want_index) {
-            send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
-        } else if (raw_sock >= 0 && kind == 1 && index == 0) {
-            send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
+        if (active_proc) {
+            __atomic_store_n(&vqe_seen, 1, __ATOMIC_RELAXED);
+            note_channel(kind, index, *frames);
+            if (kind == want_kind && index == want_index) {
+                send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
+            } else if (raw_sock >= 0 && kind == 1 && index == 0) {
+                send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
+            }
         }
     }
     errno = saved;
@@ -424,11 +511,23 @@ int snd_pcm_open(void **pcmp, const char *name, int stream, int mode) {
 
     if (ret == 0 && stream == 1 && pcmp && *pcmp) {
         ensure_setup();
-        if (!__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) && (!has_vqe_symbol || force_alsa)) {
+        if (active_proc && !__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED)) {
             lock_alsa();
             struct alsa_slot *s = find_slot_locked(*pcmp, 1);
-            if (s) s->configured = 0;
+            if (s) {
+                s->configured = 0;
+                s->promoted = 0;
+                s->grace_frames = 0;
+            }
             unlock_alsa();
+
+            static int open_logged;
+            if (__atomic_fetch_add(&open_logged, 1, __ATOMIC_RELAXED) < 16) {
+                char line[128];
+                int n = snprintf(line, sizeof line, "alsa open name=%.64s stream=%d\n",
+                                 name ? name : "", stream);
+                if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+            }
         }
     }
     errno = saved;
@@ -448,7 +547,7 @@ int snd_pcm_hw_params(void *pcm, void *params) {
 
     if (ret == 0 && pcm && params) {
         ensure_setup();
-        if (!__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED) && (!has_vqe_symbol || force_alsa)) {
+        if (active_proc && !__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED)) {
             int tracked = 0;
             lock_alsa();
             tracked = find_slot_locked(pcm, 0) != NULL;
@@ -458,12 +557,13 @@ int snd_pcm_hw_params(void *pcm, void *params) {
                 tracked = 1;
             }
 
-            if (tracked && real_get_channels && real_get_format && real_get_rate) {
+            if (tracked) {
                 unsigned int channels = 0, rate = 0;
                 int format = -1, access = -1, dir = 0;
-                if (real_get_channels(params, &channels) == 0
-                    && real_get_format(params, &format) == 0
-                    && real_get_rate(params, &rate, &dir) == 0) {
+                int rc_ch = real_get_channels ? real_get_channels(params, &channels) : -1;
+                int rc_fmt = real_get_format ? real_get_format(params, &format) : -1;
+                int rc_rate = real_get_rate ? real_get_rate(params, &rate, &dir) : -1;
+                if (rc_ch == 0 && rc_fmt == 0 && rc_rate == 0) {
                     if (alsa_supported(channels, format, rate)) {
                         if (real_get_access) (void)real_get_access(params, &access);
                         unsigned int pick = 0;
@@ -474,6 +574,7 @@ int snd_pcm_hw_params(void *pcm, void *params) {
                         } else if (channels >= 7) {
                             pick = 6;
                         }
+                        int promoted = (!has_vqe_symbol || force_alsa) ? 1 : 0;
 
                         lock_alsa();
                         struct alsa_slot *s = find_slot_locked(pcm, 1);
@@ -483,9 +584,11 @@ int snd_pcm_hw_params(void *pcm, void *params) {
                             s->rate = rate;
                             s->access = access;
                             s->pick = pick;
+                            s->promoted = promoted;
                             s->pkt_len = 0;
                             s->decim_sum = 0;
                             s->decim_cnt = 0;
+                            s->grace_frames = 0;
                             s->stats_frames = 0;
                             s->stats_done = 0;
                             memset(s->ch_peak, 0, sizeof s->ch_peak);
@@ -493,18 +596,35 @@ int snd_pcm_hw_params(void *pcm, void *params) {
                         }
                         unlock_alsa();
 
-                        char line[128];
-                        int n = snprintf(line, sizeof line, "alsa ch=%u fmt=%d rate=%u acc=%d pick=%u\n",
-                                         channels, format, rate, access, pick);
-                        if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                        char dline[144];
+                        int dn = snprintf(dline, sizeof dline,
+                                          "alsa hw ch=%u fmt=%d rate=%u acc=%d pick=%u promoted=%d\n",
+                                          channels, format, rate, access, pick, promoted);
+                        if (dn > 0) append_diag_line(dline, (size_t)dn < sizeof dline ? (size_t)dn : sizeof dline - 1);
+
+                        if (promoted) {
+                            char line[128];
+                            int n = snprintf(line, sizeof line, "alsa ch=%u fmt=%d rate=%u acc=%d pick=%u\n",
+                                             channels, format, rate, access, pick);
+                            if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                        }
                     } else {
                         static int unsupported_logged;
                         if (!__atomic_exchange_n(&unsupported_logged, 1, __ATOMIC_ACQ_REL)) {
                             char line[128];
                             int n = snprintf(line, sizeof line, "alsa unsupported ch=%u fmt=%d rate=%u\n",
                                              channels, format, rate);
-                            if (n > 0) append_seen_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+                            if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
                         }
+                    }
+                } else {
+                    static int hw_err_logged;
+                    if (!__atomic_exchange_n(&hw_err_logged, 1, __ATOMIC_ACQ_REL)) {
+                        char line[128];
+                        int n = snprintf(line, sizeof line, "alsa hw_params_err sym=%d%d%d rc=%d,%d,%d\n",
+                                         real_get_channels != NULL, real_get_format != NULL, real_get_rate != NULL,
+                                         rc_ch, rc_fmt, rc_rate);
+                        if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
                     }
                 }
             }

@@ -7,12 +7,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub const MIC_RATE: u32 = 16000;
@@ -20,7 +20,8 @@ pub const MIC_RATE: u32 = 16000;
 pub type Frame = Arc<[i16]>;
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// Микрофон: датаграммы PCM s16le 16 кГц от vqe_tap.so, раздаются подписчикам.
@@ -68,7 +69,8 @@ impl Mic {
 
     /// Микрофон на связи: кадр был за последние 3 с.
     pub fn online(&self) -> bool {
-        now_ms().saturating_sub(self.seen.load(Ordering::Relaxed)) < 3000
+        let last = self.seen.load(Ordering::Relaxed);
+        last > 0 && now_ms().saturating_sub(last) < 3000
     }
 
     /// Короткое объяснение, почему звук с микрофона ещё не поступает.
@@ -492,6 +494,14 @@ mod tests {
             "перехват загружен, но звук не поступает, попробуйте перезагрузить колонку"
         );
         assert_eq!(why_from_state(false, &[], "lite", false), "");
+    }
+
+    #[test]
+    fn mic_online_tracks_published_frames() {
+        let mic = super::Mic::new(std::path::PathBuf::from("unused.sock"), Box::new(|| 0));
+        assert!(!mic.online());
+        mic.publish(vec![0; 160]);
+        assert!(mic.online());
     }
 }
 
