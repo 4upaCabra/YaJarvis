@@ -50,6 +50,7 @@ pub struct Native {
     chat: bool,
     stt: bool,
     tts: bool,
+    music: bool,
     events: bool,
     stopped: watch::Sender<bool>,
 }
@@ -96,6 +97,7 @@ impl Native {
             chat: entry.chat,
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
+            music: manifest.provides("music"),
             events: manifest.provides("events") || manifest.permissions.iter().any(|p| p == "events"),
             stopped: watch::channel(false).0,
         })
@@ -111,6 +113,10 @@ impl Native {
 
     pub fn supports_tts(&self) -> bool {
         self.tts && !*self.stopped.borrow()
+    }
+
+    pub fn supports_music(&self) -> bool {
+        self.music && !*self.stopped.borrow()
     }
 
     pub async fn request(

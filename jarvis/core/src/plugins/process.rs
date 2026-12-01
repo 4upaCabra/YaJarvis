@@ -59,6 +59,7 @@ pub struct Process {
     chat: bool,
     stt: bool,
     tts: bool,
+    music: bool,
     events: bool,
 }
 
@@ -66,6 +67,7 @@ impl Process {
     pub async fn start(
         manifest: &Manifest,
         dir: &Path,
+        host: std::sync::Weak<super::Host>,
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
@@ -118,6 +120,7 @@ impl Process {
         let (tx, mut calls) = mpsc::channel::<Call>(16);
         let (stop, mut stopped) = watch::channel(false);
         let (alive, running) = watch::channel(true);
+        let exit_manifest = manifest.clone();
         tokio::spawn(async move {
             loop {
                 let call = tokio::select! {
@@ -150,6 +153,11 @@ impl Process {
             }
             let _ = child.kill().await;
             let _ = alive.send(false);
+            if (exit_manifest.provides("music") || exit_manifest.provides("youtube"))
+                && let Some(host) = host.upgrade()
+            {
+                (host.hooks.event)(&exit_manifest, "exit", Value::Null);
+            }
         });
         Ok(Arc::new(Self {
             tx,
@@ -159,6 +167,7 @@ impl Process {
             chat: manifest.provides("llm"),
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
+            music: manifest.provides("music"),
             events: manifest.provides("events") || manifest.permissions.iter().any(|p| p == "events"),
         }))
     }
@@ -174,6 +183,9 @@ impl Process {
     }
     pub fn supports_tts(&self) -> bool {
         self.tts && self.running()
+    }
+    pub fn supports_music(&self) -> bool {
+        self.music && self.running()
     }
     pub fn tools(&self) -> Vec<Value> {
         if self.running() {

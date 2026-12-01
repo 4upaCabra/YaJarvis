@@ -127,7 +127,7 @@ export function musicAct(a, b, { disableControl = true } = {}) {
     return music({ action: "repeat", on: !M.repeat }, control)
       .then((ok) => ok && toast(M.repeat ? "Повтор трека включён" : "Повтор выключен"));
   }
-  if (a === "prev" && M.source !== "yandex") {
+  if (a === "prev" && (!M.source || M.source === "youtube")) {
     const previous = M.history?.[1];
     if (previous) {
       return music({
@@ -356,11 +356,17 @@ export async function setYoutubeLike(id, liked, track = null, btn = null) {
 }
 
 export function artOf(track, big, state = M) {
-  if (!track?.ID) return "";
-  if (state?.source === "yandex") return state.cover || "";
+  if (track?.Art || track?.art) return track.Art || track.art;
+  if (!track?.ID) return state?.cover || "";
+  if (state?.source && state.source !== "youtube") return state.cover || "";
   return `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/${big ? "maxresdefault" : "mqdefault"}.jpg`;
 }
 
 export function musicLink(state = M) {
-  return state?.track?.ID ? state.link || `https://youtu.be/${encodeURIComponent(state.track.ID)}` : "";
+  const url = state?.link || state?.track?.Url || state?.track?.url;
+  if (url) return url;
+  if ((!state?.source || state.source === "youtube") && state?.track?.ID) {
+    return `https://youtu.be/${encodeURIComponent(state.track.ID)}`;
+  }
+  return "";
 }

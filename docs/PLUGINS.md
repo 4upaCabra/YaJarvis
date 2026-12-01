@@ -25,6 +25,8 @@
   - [5.4. Быстрые команды и инструменты LLM (`command` и `tools`)](#54-быстрые-команды-и-инструменты-llm-command-и-tools)
   - [5.5. Своя текстовая модель (`provides: ["llm"]`)](#55-своя-текстовая-модель-provides--llm)
   - [5.6. Свои распознавание и озвучка (`provides: ["stt"]` и `["tts"]`)](#56-свои-распознавание-и-озвучка-provides-stt-и-tts)
+  - [5.6a. События жизненного цикла диалога (`permissions: ["events"]`)](#56a-события-жизненного-цикла-диалога-permissions-events)
+  - [5.6b. Свой музыкальный провайдер (`provides: ["music"]`)](#56b-свой-музыкальный-провайдер-provides-music)
   - [5.7. Готовые шаблоны кода](#57-готовые-шаблоны-кода)
 - [6. Разработка Rust-плагинов (`kind: "rust"` и `kind: "module"`)](#6-разработка-rust-плагинов-kind-rust-и-kind-module)
   - [6.1. Минимальный рабочий шаблон](#61-минимальный-рабочий-шаблон)
@@ -115,7 +117,7 @@
 | `api` | `integer` | **Да** | Версия API плагинов. Сейчас актуальна **`1`**. |
 | `category` | `string` | **Да** | Одна из 9 допустимых категорий (см. таблицу ниже). |
 | `icon` | `string` | Опционально | Имя встроенной иконки панели. Доступные имена: `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`. Любое другое имя молча заменится на `puzzle`. |
-| `provides` | `string[]` | Опционально | Возможности плагина: `"tools"`, `"commands"`, `"events"`, `"llm"`, `"stt"`, `"tts"`. (Значения `"vpn"` и ID официальных систем умного дома разрешены только официальным плагинам.) |
+| `provides` | `string[]` | Опционально | Возможности плагина: `"tools"`, `"commands"`, `"events"`, `"llm"`, `"stt"`, `"tts"`, `"music"`. (Значения `"vpn"`, `"youtube"` и ID официальных систем умного дома разрешены только официальным плагинам.) |
 | `permissions` | `string[]` | Для Lua | Запрашиваемые права: `"tools"`, `"commands"`, `"events"`, `"say"`, `"ask"`, `"transcribe"`, `"network"`, `"storage"`, `"timers"`. |
 | `network_allow` | `string[]` | Если есть `network` | Белый список доменов/origin для `jarvis.fetch`: точный хост (`api.example.com`), origin (`https://api.example.com:8443`) или поддомены (`*.example.com`). |
 | `settings` | `Setting[]` | Опционально | Описание формы настроек, которую панель отрисует автоматически. |
@@ -231,6 +233,8 @@ return {
   transcribe = function(request) ... end,  -- provides: ["stt"]
   speak = function(request) ... end,       -- provides: ["tts"]
   voices = function() ... end,             -- опционально для provides: ["tts"]
+  music = function(request) ... end,       -- provides: ["music"]
+  volume = function(request) ... end,      -- опционально для provides: ["music"]
 }
 ```
 
@@ -279,7 +283,7 @@ return {
 
 - **Один файл без `require`:** модули `package`, `require`, `os`, `io`, `debug`, `coroutine` удалены. Весь код держите в `main.lua` (до 512 КБ), а вместо `os.time()` используйте `math.floor(jarvis.now() / 1000)`.
 - **Кириллица и регистр:** стандартный `string.lower()` не работает с русскими буквами в UTF-8. Всегда используйте `jarvis.norm(s)` или `jarvis.normalize(s)`.
-- **Строгое соответствие `provides` и `permissions`:** если экспортируете `chat`, `transcribe` или `speak`, обязательно укажите `llm`, `stt` или `tts` в `provides` (и наоборот, иначе плагин не запустится). Для `tools` нужно право `"tools"`, для `command` нужно `"commands"`.
+- **Строгое соответствие `provides` и `permissions`:** если экспортируете `chat`, `transcribe`, `speak` или `music`, обязательно укажите `llm`, `stt`, `tts` или `music` в `provides` (и наоборот, иначе плагин не запустится). Для `tools` нужно право `"tools"`, для `command` нужно `"commands"`.
 - **Не перехватывайте чужие фразы в `command(text)`:** избегайте слишком широкого поиска подстроки вроде `text:find("погода")` (он перехватит «переведи слово погода»). Если команда не ваша, возвращайте `nil`.
 - **Короткий текст для озвучки:** ответы `command` и `tools` идут в TTS. Не возвращайте Markdown-разметку, ссылки и эмодзи.
 
@@ -350,6 +354,84 @@ return {
 - `"dialog.speaking_start"` — началось воспроизведение ответа.
 - `"dialog.speaking_end"` — воспроизведение ответа завершилось (`interrupted`: `true`/`false`).
 - `"dialog.ended"` — разговор полностью завершён (`reason`: `"stop"` | `"idle"` | `"alice"` | `"false_wake"` | `"command"` | `"error"`).
+
+### 5.6b. Свой музыкальный провайдер (`provides: ["music"]`)
+
+Начиная с **`min_core: "0.10.28"`**, любой сторонний плагин (`kind: "rust"` или `kind: "lua"`) может подключиться к встроенному музыкальному плееру ядра вместо создания собственных инструментов `play_music` / `music_control` (эти имена зарезервированы в `CORE_TOOLS`).
+
+Когда такой плагин включён:
+- в модели автоматически открываются **`play_music`** (с параметром `source`, если установлено несколько источников, например `youtube` и ваш плагин) и **`music_control`**;
+- работают быстрые голосовые команды без обращения к LLM (`пауза`, `продолжи`, `следующий`, `предыдущий`, `перемотай`, `поставь на повтор`, `лайк`, `что играет`, `выключи музыку`), физическая кнопка паузы и взаимная пауза с Алисой;
+- работают автозакрытие диалога после запуска трека, приглушение громкости во время речи Джарвиса (`volume`) и веб-плеер на главной и на `/player` через `/api/music`.
+
+**Манифест `plugin.json`:**
+- `"category": "media"`, `"provides": ["music"]`, `"min_core": "0.10.28"`.
+
+**Контракт RPC-метода `"music"` (`kind: "rust"`):**
+Ядро вызывает `Plugin::request("music", params)` с JSON:
+```json
+{ "op": "<операция>", "args": { ... } }
+```
+- **Обязательные операции `op`:**
+  - `"play"` (`args = { "query": "..." }`) — найти и сразу запустить воспроизведение (ответ: `{ "value": <Track>, "state": <Remote> }`). **Важно:** воспроизведение звука (например, поток в `aplay -f S16_LE -r 48000 -c 2 -q`) должно запускаться асинхронно в фоне (`tokio::spawn`), а `"play"` обязан сразу вернуть результат (не блокировать вызов до конца трека!).
+  - `"pause"`, `"resume"`, `"stop"` (`args = null`) — поставить на паузу, продолжить, остановить и сбросить состояние (ответ: `{ "value": true, "state": <Remote> }`).
+  - `"state"` (`args = null`) — вернуть текущее состояние `{ "state": <Remote> }` (ядро опрашивает его примерно раз в секунду, пока `active == true`).
+  - `"snapshot"` (`args = null`) — вернуть состояние для веб-панели `{ "value": <Snapshot> }`.
+- **Дополнительные операции `op`** *(рекомендуемые по мере возможностей источника)*:
+  - `"enqueue"` (`args = { "query", "title?", "author?" }`) — добавить в очередь и вернуть `{ "value": <Track>, "state": <Remote> }`.
+  - `"next"`, `"prev"`, `"related"`, `"unqueue"` (`{ "index" }`), `"seek"` (`{ "delta", "abs" }`), `"repeat"` (`{ "on" }`).
+  - `"like"` (`{ "id?", "liked": bool, "title?", "author?" }`), `"play_liked"` (`{ "shuffle": bool, "queue": bool }`), `"play_playlist"` (`{ "id?", "query", "shuffle": bool, "queue": bool }`), `"play_id"` (`{ "id", "title?", "author?" }`).
+  - `"propose"` (`{ "query" }`) / `"respond"` (`{ "text" }`) — если источник не поддерживает интерактивный подбор и вернёт ошибку вида `"неизвестная команда"`, ядро само переключится на обычный `"play"`.
+
+**Таймауты `"music"`:**
+- запуск/поиск (`play`, `play_id`, `play_liked`, `play_playlist`, `enqueue`, `propose`, `related`, `next`, `respond`): **70 с**;
+- лайки/поиск по библиотеке (`like`, `search`, `library`): **30 с**;
+- транспорт и опрос (`pause`, `resume`, `stop`, `seek`, `repeat`, `state`, `snapshot`): **10 с**.
+
+**Форматы объектов `Track`, `Remote` и `Snapshot`:**
+```json
+// Track
+{ "ID": "track_123", "Title": "Группа крови", "Author": "Кино", "Art": "https://...", "Url": "https://..." }
+
+// Remote (поле "state" в ответе "music")
+{
+  "playing": true,
+  "active": true,
+  "paused": false,
+  "repeat": false,
+  "cur": { "ID": "track_123", "Title": "Группа крови", "Author": "Кино" },
+  "pos": 12.0,
+  "status": "Играет «Группа крови»"
+}
+
+// Snapshot (поле "value" для op == "snapshot")
+{
+  "source": "my-music",
+  "source_name": "Моя музыка",
+  "playing": true,
+  "paused": false,
+  "loading": false,
+  "track": { "ID": "track_123", "Title": "Группа крови", "Author": "Кино", "Art": "https://..." },
+  "pos": 12.0,
+  "dur": 240.0,
+  "next": [],
+  "queue": 0,
+  "can_next": true,
+  "can_like": true,
+  "liked": false,
+  "repeat": false,
+  "cover": "https://...",
+  "link": "https://...",
+  "error": ""
+}
+```
+При ошибке возвращайте `{"error": "текст ошибки", "state": <Remote>}` или `Err("текст ошибки".into())`.
+
+**Приглушение звука (`"volume"`):**
+Пока `playing == true`, ядро отправляет RPC-запрос `"volume"` с `{"v": 0.18}` (при активном диалоге) и `{"v": 0.95}` (когда колонка молчит), таймаут **3 с**. Метод опциональный: если плагин вернёт ошибку об отсутствии метода (`unknown`/`unsupported`/`неизвестная`), ядро перестанет отправлять запросы громкости.
+
+**Режим Lua (`kind: "lua"`):**
+Укажите `"provides": ["music"]` и экспортируйте функцию `music(req)` (`req.op`, `req.args`) с опциональной `volume(req)` (`req.v`). Этот вариант удобен для управления внешним плеером по HTTP/API в локальной сети (MPD, Mopidy и т.п.).
 
 ### 5.7. Готовые шаблоны кода
 
@@ -593,6 +675,8 @@ async fn main() -> std::io::Result<()> {
 | `llm.chat` | `{ messages, model, tools }` (как в Lua `chat`) | Строка или `{ text, tool_calls }` | **30 с** |
 | `stt.transcribe` | `{ audio_b64, format, rate, model, language }` | `{ text: "..." }` или строка | **45 с** |
 | `tts.speak` | `{ text, voice, model, language }` | `{ audio: "<base64 PCM16>", rate: 24000 }` | **45 с** |
+| `music` | `{ op, args }` (при `provides: ["music"]`) | `{ value, state }` или `{ error, state }` | **10–70 с** (зависит от `op`) |
+| `volume` | `{ v: 0.18 \| 0.95 }` (ducking во время речи) | `Ok(Value::Null)` (опционально) | **3 с** |
 | `shutdown` | обрабатывается SDK автоматически, вызывается `Plugin::stop()` | завершение процесса | **1 с** |
 
 ### 6.3. Частые грабли Rust-плагинов

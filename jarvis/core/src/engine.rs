@@ -2177,7 +2177,7 @@ impl Engine {
         }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
-                && self.host.provider("youtube").is_ok())
+                && self.host.has_music_provider())
         {
             return HandleResult::Pass;
         }

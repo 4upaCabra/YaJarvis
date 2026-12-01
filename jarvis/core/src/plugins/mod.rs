@@ -406,6 +406,12 @@ impl Runtime {
             #[cfg(feature="lua")]
             Self::Lua(s) if s.supports_service() => s.service(method, params, timeout).await,
             #[cfg(feature="lua")]
+            Self::Lua(s) if method == "music" && s.supports_music() => s.music(params, timeout).await,
+            #[cfg(feature="lua")]
+            Self::Lua(s) if method == "volume" && s.supports_music() => {
+                s.music_volume(params).await.map(|()| Value::Null)
+            }
+            #[cfg(feature="lua")]
             Self::Lua(_)=>Err("Lua-плагин не является провайдером подключения".into()),
         }
     }
@@ -413,6 +419,24 @@ impl Runtime {
         match self {
             _=>self.request(method,params,Duration::from_secs(3)).await.map(|_|()),
         }
+    }
+
+    fn supports_music(&self, manifest: &Manifest) -> bool {
+        match self {
+            Self::Builtin(_) => manifest.provides("youtube") || manifest.provides("music"),
+            Self::Official(n) => {
+                n.running() && (manifest.provides("youtube") || manifest.provides("music"))
+            }
+            Self::Process(n) => n.supports_music(),
+            #[cfg(feature = "native-plugins")]
+            Self::Native(n) => n.supports_music(),
+            #[cfg(feature = "lua")]
+            Self::Lua(s) => s.supports_music(),
+        }
+    }
+
+    fn pushes_music_state(&self) -> bool {
+        matches!(self, Self::Official(_) | Self::Builtin(_))
     }
 
     fn supports_chat(&self) -> bool {
@@ -469,6 +493,14 @@ impl Runtime {
             _ => false,
         }
     }
+}
+
+#[derive(Clone)]
+pub struct MusicProvider {
+    pub id: String,
+    pub name: String,
+    pub runtime: Runtime,
+    pub pushes_state: bool,
 }
 
 pub struct Plugin {
@@ -709,7 +741,7 @@ impl Host {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
             }
-            "rust" => process::Process::start(&m, &dir, (self.hooks.info)(), settings).await.map(Runtime::Process),
+            "rust" => process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process),
             "module" => {
                 #[cfg(feature = "native-plugins")]
                 let custom = native_addon::entries().find(|(manifest, _)| manifest.id == id).map(|(_, entry)| entry);
@@ -751,14 +783,25 @@ impl Host {
     }
 
     pub async fn stop(&self, id: &str) {
-        let rt = {
+        let (rt, music_manifest) = {
             let mut g = self.inner.lock().unwrap();
-            let rt = g.plugins.get_mut(id).and_then(|p| p.rt.take());
+            let (rt, music_manifest) = match g.plugins.get_mut(id) {
+                Some(p) => {
+                    let rt = p.rt.take();
+                    let mm = (p.manifest.provides("music") || p.manifest.provides("youtube"))
+                        .then(|| p.manifest.clone());
+                    (rt, mm)
+                }
+                None => (None, None),
+            };
             self.sync_wake_training(&g);
-            rt
+            (rt, music_manifest)
         };
         if let Some(rt) = rt {
             rt.stop().await;
+            if let Some(manifest) = music_manifest {
+                (self.hooks.event)(&manifest, "exit", Value::Null);
+            }
         }
     }
 
@@ -827,6 +870,41 @@ impl Host {
         let installed = self.inner.lock().unwrap();
         installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_tts))
             .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+    }
+
+    /// Запущенные музыкальные провайдеры (с `provides: ["music"]` или `["youtube"]`).
+    pub fn music_providers(&self) -> Vec<MusicProvider> {
+        let installed = self.inner.lock().unwrap();
+        let mut out: Vec<MusicProvider> = installed
+            .plugins
+            .values()
+            .filter_map(|plugin| {
+                let runtime = plugin.rt.as_ref()?;
+                if !runtime.supports_music(&plugin.manifest) {
+                    return None;
+                }
+                Some(MusicProvider {
+                    id: plugin.manifest.id.clone(),
+                    name: plugin.manifest.name.clone(),
+                    runtime: runtime.clone(),
+                    pushes_state: runtime.pushes_music_state(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.id != "youtube").cmp(&(b.id != "youtube")).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn has_music_provider(&self) -> bool {
+        let installed = self.inner.lock().unwrap();
+        installed
+            .plugins
+            .values()
+            .any(|plugin| plugin.rt.as_ref().is_some_and(|rt| rt.supports_music(&plugin.manifest)))
+    }
+
+    pub fn music_provider(&self, id: &str) -> Option<MusicProvider> {
+        self.music_providers().into_iter().find(|p| p.id == id)
     }
 
     pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {

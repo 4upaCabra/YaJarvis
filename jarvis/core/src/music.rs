@@ -1,8 +1,13 @@
 //! Общий интерфейс музыки. Поиск, аккаунт и декодирование принадлежат модулю-провайдеру.
-use crate::{alice_music::AliceMusic, fastcmd, plugins::Host};
+use crate::{
+    alice_music::AliceMusic,
+    fastcmd,
+    plugins::{Host, MusicProvider},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -23,10 +28,12 @@ pub struct Remote {
 
 pub struct Music {
     state: Mutex<Remote>,
+    active_provider: Mutex<Option<String>>,
     pub alice: Mutex<AliceMusic>,
     button: Mutex<Button>,
     cancel: tokio::sync::watch::Sender<u64>,
     playing_tx: tokio::sync::watch::Sender<bool>,
+    active_tx: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -38,17 +45,156 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            active_provider: Mutex::default(),
             alice: Mutex::default(),
             button: Mutex::default(),
             cancel: tokio::sync::watch::channel(0).0,
             playing_tx: tokio::sync::watch::channel(false).0,
+            active_tx: tokio::sync::watch::channel(false).0,
         }
     }
+}
+
+fn is_unsupported_op(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    [
+        "неизвест",
+        "не поддержив",
+        "unknown",
+        "unsupported",
+        "not implemented",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn normalize_source_token(s: &str) -> String {
+    s.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn matches_requested_source(p: &MusicProvider, requested: &str) -> bool {
+    let raw = requested.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if p.id.eq_ignore_ascii_case(raw) || p.name.to_lowercase() == raw.to_lowercase() {
+        return true;
+    }
+    let norm_req = normalize_source_token(raw);
+    if norm_req.is_empty() {
+        return false;
+    }
+    if p.id == "youtube"
+        && matches!(
+            norm_req.as_str(),
+            "youtube" | "ютуб" | "ютьюб" | "yt" | "youtube music" | "ютуб музыка"
+        )
+    {
+        return true;
+    }
+    let norm_id = normalize_source_token(&p.id);
+    let norm_name = normalize_source_token(&p.name);
+    let alias = if norm_req == "вк" { "vk" } else { norm_req.as_str() };
+    norm_id == norm_req
+        || norm_name == norm_req
+        || (alias.len() >= 2 && (norm_id.contains(alias) || norm_name.contains(alias)))
+}
+
+pub fn match_source_hint(providers: &[MusicProvider], text: &str) -> Option<String> {
+    let padded = format!(
+        " {} ",
+        normalize_source_token(text)
+    );
+    if providers.iter().any(|p| p.id == "youtube")
+        && YOUTUBE_PHRASES
+            .iter()
+            .any(|phrase| padded.contains(&format!(" {phrase} ")))
+    {
+        return Some("youtube".into());
+    }
+    for p in providers {
+        if p.id == "youtube" {
+            continue;
+        }
+        let id_norm = normalize_source_token(&p.id);
+        let name_norm = normalize_source_token(&p.name);
+        let has_vk = id_norm.contains("vk") || name_norm.contains("vk") || name_norm.contains("вк");
+        if has_vk
+            && ["в вк", "на вк", "с вк", "из вк", "через вк", "вконтакте", "vk"]
+                .iter()
+                .any(|kw| padded.contains(&format!(" {kw} ")))
+        {
+            return Some(p.id.clone());
+        }
+        for candidate in [id_norm, name_norm] {
+            if candidate.len() < 2 {
+                continue;
+            }
+            for prep in ["на", "в", "во", "через", "из", "с", "по"] {
+                if padded.contains(&format!(" {prep} {candidate} ")) {
+                    return Some(p.id.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
+    let Some(st) = out.get("state").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    serde_json::from_value(st.clone())
+        .map(Some)
+        .map_err(|e| format!("состояние музыки: {e}"))
+}
+
+fn provider_label(provider: &MusicProvider) -> String {
+    if provider.id == "youtube" {
+        "с YouTube".into()
+    } else {
+        format!("({})", provider.name)
+    }
+}
+
+fn call_timeout_secs(op: &str) -> (u64, bool) {
+    let long = matches!(
+        op,
+        "play"
+            | "play_id"
+            | "play_liked"
+            | "play_playlist"
+            | "enqueue"
+            | "propose"
+            | "related"
+            | "resume_saved"
+            | "respond"
+            | "next"
+    );
+    let timeout = if long {
+        70
+    } else if matches!(
+        op,
+        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like"
+    ) {
+        30
+    } else {
+        10
+    };
+    (timeout, long)
 }
 
 impl Music {
     fn set_remote(&self, next: Remote) {
         let playing = next.playing;
+        let active = next.active;
         *self.state.lock().unwrap() = next;
         let _ = self.playing_tx.send_if_modified(|cur| {
             if *cur == playing {
@@ -58,6 +204,18 @@ impl Music {
                 true
             }
         });
+        let _ = self.active_tx.send_if_modified(|cur| {
+            if *cur == active {
+                false
+            } else {
+                *cur = active;
+                true
+            }
+        });
+    }
+
+    pub fn active_provider_id(&self) -> Option<String> {
+        self.active_provider.lock().unwrap().clone()
     }
 
     pub fn state(&self) -> Remote {
@@ -90,18 +248,87 @@ impl Music {
         tokio::task::spawn_blocking(move || crate::alice::text(&cmd, true)).await.map_err(|e| e.to_string())?
     }
 
+    fn resolve_provider(&self, host: &Host, requested: Option<&str>) -> Result<MusicProvider, String> {
+        let providers = host.music_providers();
+        if providers.is_empty() {
+            return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
+        }
+        if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(exact) = providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(raw) || p.name.to_lowercase() == raw.to_lowercase())
+            {
+                return Ok(exact.clone());
+            }
+            if let Some(matched) = providers.iter().find(|p| matches_requested_source(p, raw)) {
+                return Ok(matched.clone());
+            }
+            let avail: Vec<String> = providers
+                .iter()
+                .map(|p| format!("{} ({})", p.name, p.id))
+                .collect();
+            return Err(format!(
+                "Музыкальный плагин «{raw}» не найден. Доступны: {}",
+                avail.join(", ")
+            ));
+        }
+        let active_id = self.active_provider_id();
+        let is_active = self.state.lock().unwrap().active;
+        if let Some(id) = active_id
+            && is_active
+            && let Some(active) = providers.iter().find(|p| p.id == id)
+        {
+            return Ok(active.clone());
+        }
+        Ok(providers.into_iter().next().unwrap())
+    }
+
     pub async fn transport(&self, host: &Host, op: &str, args: Value) -> Result<(), String> {
-        if self.use_alice() && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related") {
+        self.transport_with_source(host, None, op, args).await
+    }
+
+    pub async fn transport_with_source(
+        &self,
+        host: &Host,
+        source: Option<&str>,
+        op: &str,
+        args: Value,
+    ) -> Result<(), String> {
+        if source.is_none()
+            && self.use_alice()
+            && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related")
+        {
             self.alice_control(op, &args).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(());
         }
-        self.call(host, op, args).await.map(|_| ())
+        let target = self.resolve_provider(host, source)?;
+        let switch_active = matches!(
+            op,
+            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+        );
+        self.call_resolved(host, target, op, args, switch_active)
+            .await
+            .map(|_| ())
     }
 
     pub async fn stop_all(&self, host: &Host) {
         let stop_alice = self.alice.lock().unwrap().active();
-        let _ = tokio::join!(self.call(host, "stop", Value::Null), async {
+        let providers = host.music_providers();
+        let stop_plugins = async {
+            for p in providers {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    p.runtime
+                        .request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3)),
+                )
+                .await;
+            }
+            *self.active_provider.lock().unwrap() = None;
+            self.cancel.send_modify(|n| *n = n.wrapping_add(1));
+            self.set_remote(Remote::default());
+        };
+        let _ = tokio::join!(stop_plugins, async {
             if stop_alice { let _ = self.alice_control("stop", &Value::Null).await; }
         });
     }
@@ -151,147 +378,343 @@ impl Music {
     }
 
     pub fn event(&self, name: &str, data: Value) {
+        self.event_from("youtube", name, data);
+    }
+
+    pub fn event_from(&self, provider_id: &str, name: &str, data: Value) {
         match name {
             "music.state" => {
-                if let Ok(st) = serde_json::from_value(data) {
+                if let Ok(st) = serde_json::from_value::<Remote>(data) {
+                    let mut active = self.active_provider.lock().unwrap();
+                    let cur_active = self.state.lock().unwrap().active;
+                    if active.as_deref().is_some_and(|id| id != provider_id)
+                        && cur_active
+                        && !st.playing
+                        && !st.active
+                    {
+                        return;
+                    }
+                    if st.active || st.playing {
+                        *active = Some(provider_id.to_owned());
+                    } else if active.as_deref() == Some(provider_id) {
+                        *active = None;
+                    }
+                    drop(active);
                     self.set_remote(st);
                 }
             }
             "exit" => {
-                self.cancel.send_modify(|n| *n = n.wrapping_add(1));
-                self.set_remote(Remote::default());
+                let mut active = self.active_provider.lock().unwrap();
+                if active.as_deref().is_none_or(|id| id == provider_id) {
+                    *active = None;
+                    drop(active);
+                    self.cancel.send_modify(|n| *n = n.wrapping_add(1));
+                    self.set_remote(Remote::default());
+                }
             }
             _ => {}
         }
     }
 
+    pub async fn call_provider(
+        &self,
+        host: &Host,
+        provider_id: &str,
+        op: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let target = host.music_provider(provider_id).ok_or_else(|| {
+            format!("Установите и включите плагин «{provider_id}» на странице «Плагины».")
+        })?;
+        let switch_active = matches!(
+            op,
+            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+        );
+        self.call_resolved(host, target, op, args, switch_active).await
+    }
+
     pub async fn call(&self, host: &Host, op: &str, args: Value) -> Result<Value, String> {
+        let target = self.resolve_provider(host, None)?;
+        let switch_active = matches!(
+            op,
+            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+        );
+        self.call_resolved(host, target, op, args, switch_active).await
+    }
+
+    async fn call_resolved(
+        &self,
+        host: &Host,
+        target: MusicProvider,
+        op: &str,
+        args: Value,
+        switch_active: bool,
+    ) -> Result<Value, String> {
         if op == "stop" {
             self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         }
+        if switch_active {
+            let prev_id = self.active_provider_id();
+            if let Some(prev_id) = prev_id
+                && prev_id != target.id
+            {
+                if let Some(prev) = host.music_provider(&prev_id) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        prev.runtime.request(
+                            "music",
+                            json!({"op": "stop", "args": Value::Null}),
+                            Duration::from_secs(3),
+                        ),
+                    )
+                    .await;
+                }
+                *self.active_provider.lock().unwrap() = Some(target.id.clone());
+                self.set_remote(Remote::default());
+            }
+        }
         let mut cancel = self.cancel.subscribe();
-        let provider = host.provider("youtube").map_err(|_| {
-            "Установите и включите модуль музыки YouTube на странице «Плагины».".to_string()
-        })?;
-        let timeout = if [
-            "play",
-            "play_id",
-            "play_liked",
-            "play_playlist",
-            "enqueue",
-            "propose",
-            "related",
-            "resume_saved",
-            "respond",
-            "next",
-        ]
-        .contains(&op)
-        {
-            70
-        } else if matches!(
-            op,
-            "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like"
-        ) {
-            30
-        } else {
-            10
-        };
-        let request = provider.request(
+        let (timeout, cancellable) = call_timeout_secs(op);
+        let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
             Duration::from_secs(timeout),
         );
-        let cancellable = [
-            "play",
-            "play_id",
-            "play_liked",
-            "play_playlist",
-            "enqueue",
-            "propose",
-            "related",
-            "resume_saved",
-            "respond",
-            "next",
-        ]
-        .contains(&op);
         let out = tokio::select! {
             biased;
             _ = cancel.changed(), if cancellable => return Err("операция отменена".into()),
             result = request => result?,
         };
-        if let Some(st) = out.get("state").filter(|v| !v.is_null()) {
-            let st =
-                serde_json::from_value(st.clone()).map_err(|e| format!("состояние музыки: {e}"))?;
-            self.set_remote(st);
-        }
-        if let Some(err) = out
+        let err = out
             .get("error")
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
-        {
-            return Err(err.into());
+            .map(str::to_owned);
+        if let Some(st) = parse_music_response_state(&out)? {
+            let mut active = self.active_provider.lock().unwrap();
+            if st.active || st.playing {
+                *active = Some(target.id.clone());
+            } else if active.as_deref() == Some(target.id.as_str()) {
+                *active = None;
+            }
+            drop(active);
+            self.set_remote(st);
+        } else if err.is_none() {
+            if op == "stop" {
+                let mut active = self.active_provider.lock().unwrap();
+                if active.as_deref().is_none_or(|id| id == target.id) {
+                    *active = None;
+                    drop(active);
+                    self.set_remote(Remote::default());
+                }
+            } else if matches!(
+                op,
+                "play" | "play_id" | "play_liked" | "play_playlist" | "resume_saved"
+            ) {
+                let val = out.get("value").unwrap_or(&out);
+                let track = val.get("track").unwrap_or(val);
+                let synthesized = Remote {
+                    playing: true,
+                    active: true,
+                    paused: false,
+                    cur: track.clone(),
+                    status: format!("Играет «{}»", title(track)),
+                    ..Default::default()
+                };
+                *self.active_provider.lock().unwrap() = Some(target.id.clone());
+                self.set_remote(synthesized);
+            }
+        }
+        if let Some(err) = err {
+            return Err(err);
         }
         Ok(out.get("value").cloned().unwrap_or(Value::Null))
     }
 
+    async fn sync_non_push_state(&self, host: &Host, target: &MusicProvider) -> Result<(), String> {
+        let out = target
+            .runtime
+            .request(
+                "music",
+                json!({"op": "state", "args": Value::Null}),
+                Duration::from_secs(3),
+            )
+            .await?;
+        let was_playing = self.state().playing;
+        let state_val = out.get("state").filter(|v| !v.is_null()).unwrap_or(&out);
+        if let Ok(st) = serde_json::from_value::<Remote>(state_val.clone()) {
+            self.event_from(&target.id, "music.state", json!(st));
+            if !was_playing && st.playing && self.alice.lock().unwrap().playing() {
+                let _ = self.alice_control("pause", &Value::Null).await;
+            }
+            if !st.active && !st.playing && self.active_provider_id().as_deref() == Some(target.id.as_str()) {
+                *self.active_provider.lock().unwrap() = None;
+            }
+        }
+        let _ = host;
+        Ok(())
+    }
+
     pub async fn snapshot(&self, host: &Host) -> Value {
-        let youtube = match self.call(host, "snapshot", Value::Null).await {
-            Ok(v) => v,
-            Err(_) => {
+        let providers = host.music_providers();
+        let sources: Vec<Value> = providers
+            .iter()
+            .map(|p| json!({"id": p.id, "name": p.name}))
+            .collect();
+        let selected = self.resolve_provider(host, None).ok();
+        let mut music = match &selected {
+            Some(target) => match self
+                .call_resolved(host, target.clone(), "snapshot", Value::Null, false)
+                .await
+            {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        if obj
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                        {
+                            obj.insert("source".into(), json!(target.id));
+                        }
+                        if obj
+                            .get("source_name")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                        {
+                            obj.insert("source_name".into(), json!(target.name));
+                        }
+                    }
+                    v
+                }
+                Err(_) => {
+                    let s = self.state();
+                    json!({
+                        "source": target.id,
+                        "source_name": target.name,
+                        "playing": s.playing,
+                        "paused": s.paused,
+                        "repeat": s.repeat,
+                        "track": s.cur,
+                        "pos": s.pos,
+                        "status": s.status,
+                    })
+                }
+            },
+            None => {
                 let s = self.state();
                 json!({"source":"youtube", "playing":s.playing,"paused":s.paused,"repeat":s.repeat,"track":s.cur,"pos":s.pos})
             }
         };
+        if let Some(obj) = music.as_object_mut() {
+            obj.insert("sources".into(), Value::Array(sources.clone()));
+        }
         if self.use_alice() {
             let mut alice = self.alice.lock().unwrap().snapshot();
-            alice["history"] = youtube["history"].clone();
+            alice["history"] = music["history"].clone();
+            alice["sources"] = Value::Array(sources);
             return alice;
         }
-        youtube
+        music
     }
 
     pub async fn play(&self, host: &Host, query: &str, queue: bool) -> String {
+        self.play_with_source(host, query, None, queue).await
+    }
+
+    pub async fn play_with_source(
+        &self,
+        host: &Host,
+        query: &str,
+        source: Option<&str>,
+        queue: bool,
+    ) -> String {
         if let Some(intent) = parse_query_intent(query) {
             return match intent {
-                PlayIntent::Liked { shuffle } => self.play_liked(host, shuffle, queue).await,
+                PlayIntent::Liked { shuffle } => {
+                    self.play_liked_with_source(host, source, shuffle, queue).await
+                }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist(host, &query, shuffle, queue).await
+                    self.play_playlist_with_source(host, source, &query, shuffle, queue)
+                        .await
                 }
             };
         }
+        let provider = match self.resolve_provider(host, source) {
+            Ok(p) => p,
+            Err(e) => return format!("Не получилось: {e}"),
+        };
         let propose = recommendation(query);
+        let mut used_propose = propose && !queue;
+        let op = if queue {
+            "enqueue"
+        } else if used_propose {
+            "propose"
+        } else {
+            "play"
+        };
         let result = self
-            .call(
+            .call_resolved(
                 host,
-                if queue {
-                    "enqueue"
-                } else if propose {
-                    "propose"
-                } else {
-                    "play"
-                },
-                json!({"query":query}),
+                provider.clone(),
+                op,
+                json!({"query": query}),
+                !queue,
             )
             .await;
+        let result = match result {
+            Err(ref err) if used_propose && provider.id != "youtube" && is_unsupported_op(err) => {
+                used_propose = false;
+                self.call_resolved(
+                    host,
+                    provider.clone(),
+                    "play",
+                    json!({"query": query}),
+                    true,
+                )
+                .await
+            }
+            other => other,
+        };
         match result {
             Ok(v) if queue => format!("В очереди: {}.", title(&v)),
-            Ok(Value::String(s)) if propose => format!(
+            Ok(Value::String(s)) if used_propose => format!(
                 "{s} Ролик ещё не включён. Дождись ответа человека и передай его в music_control."
             ),
-            Ok(v) => format!("Включил с YouTube: {}.", title(&v)),
+            Ok(v) => format!("Включил {}: {}.", provider_label(&provider), title(&v)),
             Err(e) => format!("Не получилось: {e}"),
         }
     }
 
     pub async fn play_liked(&self, host: &Host, shuffle: bool, queue: bool) -> String {
+        self.play_liked_with_source(host, None, shuffle, queue).await
+    }
+
+    pub async fn play_liked_with_source(
+        &self,
+        host: &Host,
+        source: Option<&str>,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, source) {
+            Ok(p) => p,
+            Err(e) => return format!("Не получилось: {e}"),
+        };
         let args = json!({"shuffle": shuffle, "queue": queue});
-        match self.call(host, "play_liked", args).await {
+        match self
+            .call_resolved(host, provider.clone(), "play_liked", args, !queue)
+            .await
+        {
             Ok(v) => {
                 let track = v.get("track").unwrap_or(&v);
                 if queue {
                     format!("Добавил понравившиеся в очередь: {}.", title(track))
                 } else {
-                    format!("Включил понравившиеся с YouTube: {}.", title(track))
+                    format!(
+                        "Включил понравившиеся {}: {}.",
+                        provider_label(&provider),
+                        title(track)
+                    )
                 }
             }
             Err(e) => format!("Не получилось: {e}"),
@@ -305,8 +728,27 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
+        self.play_playlist_with_source(host, None, query, shuffle, queue)
+            .await
+    }
+
+    pub async fn play_playlist_with_source(
+        &self,
+        host: &Host,
+        source: Option<&str>,
+        query: &str,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, source) {
+            Ok(p) => p,
+            Err(e) => return format!("Не получилось: {e}"),
+        };
         let args = json!({"query": query, "shuffle": shuffle, "queue": queue});
-        match self.call(host, "play_playlist", args).await {
+        match self
+            .call_resolved(host, provider.clone(), "play_playlist", args, !queue)
+            .await
+        {
             Ok(v) => {
                 let track = v.get("track").unwrap_or(&v);
                 let pl = v
@@ -321,7 +763,11 @@ impl Music {
                         format!("Добавил плейлист «{pl}» в очередь: {}.", title(track))
                     }
                 } else if pl.is_empty() {
-                    format!("Включил плейлист с YouTube: {}.", title(track))
+                    format!(
+                        "Включил плейлист {}: {}.",
+                        provider_label(&provider),
+                        title(track)
+                    )
                 } else {
                     format!("Включил плейлист «{pl}»: {}.", title(track))
                 }
@@ -331,14 +777,21 @@ impl Music {
     }
 
     pub async fn play_intent(&self, host: &Host, text: &str) -> Option<String> {
-        let intent = parse_play_intent(text)?;
-        if host.provider("youtube").is_err() {
+        let providers = host.music_providers();
+        if providers.is_empty() {
             return None;
         }
+        let source = match_source_hint(&providers, text);
+        let stripped_src = strip_source_phrases(text, &providers);
+        let intent = parse_play_intent(&stripped_src)?;
         Some(match intent {
-            PlayIntent::Liked { shuffle } => self.play_liked(host, shuffle, false).await,
+            PlayIntent::Liked { shuffle } => {
+                self.play_liked_with_source(host, source.as_deref(), shuffle, false)
+                    .await
+            }
             PlayIntent::Playlist { query, shuffle } => {
-                self.play_playlist(host, &query, shuffle, false).await
+                self.play_playlist_with_source(host, source.as_deref(), &query, shuffle, false)
+                    .await
             }
         })
     }
@@ -474,6 +927,37 @@ fn remove_whole_phrase(padded: &str, phrase: &str) -> (String, bool) {
     let replaced = padded.replace(&pat, " ");
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     (format!(" {collapsed} "), true)
+}
+
+fn strip_source_phrases(text: &str, providers: &[MusicProvider]) -> String {
+    if wants_keep_talking(text) {
+        return text.to_string();
+    }
+    let mut work = format!(" {} ", fastcmd::norm_text(text));
+    for p in providers {
+        if p.id == "youtube" {
+            continue;
+        }
+        let id_norm = normalize_source_token(&p.id);
+        let name_norm = normalize_source_token(&p.name);
+        let has_vk = id_norm.contains("vk") || name_norm.contains("vk") || name_norm.contains("вк");
+        if has_vk {
+            for kw in ["в вк", "на вк", "с вк", "из вк", "через вк", "вконтакте", "vk"] {
+                let (next, _) = remove_whole_phrase(&work, kw);
+                work = next;
+            }
+        }
+        for candidate in [id_norm, name_norm] {
+            if candidate.len() < 2 {
+                continue;
+            }
+            for prep in ["на", "в", "во", "через", "из", "с", "по"] {
+                let (next, _) = remove_whole_phrase(&work, &format!("{prep} {candidate}"));
+                work = next;
+            }
+        }
+    }
+    work.trim().to_string()
 }
 
 fn clean_play_tokens(normalized: &str) -> (String, bool) {
@@ -774,21 +1258,53 @@ fn amount(w: &str) -> Option<f64> {
 
 pub fn volume_loop(music: Arc<Music>, host: Arc<Host>, duck: impl Fn() -> bool + Send + 'static) {
     tokio::spawn(async move {
-        let mut rx = music.playing_tx.subscribe();
-        let mut last = -1.0;
+        let mut playing_rx = music.playing_tx.subscribe();
+        let mut active_rx = music.active_tx.subscribe();
+        let mut last_vol: Option<(String, f64)> = None;
+        let mut duck_unsupported: HashSet<String> = HashSet::new();
+        let mut state_unsupported: HashSet<String> = HashSet::new();
+        let mut last_state_poll = Instant::now() - Duration::from_secs(10);
         loop {
-            while !*rx.borrow_and_update() {
-                last = -1.0;
-                if rx.changed().await.is_err() {
-                    return;
+            while !*playing_rx.borrow_and_update() && !*active_rx.borrow_and_update() {
+                last_vol = None;
+                tokio::select! {
+                    r = playing_rx.changed() => if r.is_err() { return; },
+                    r = active_rx.changed() => if r.is_err() { return; },
                 }
             }
-            let v = if duck() { 0.18 } else { 0.95 };
-            if v != last
-                && let Ok(n) = host.provider("youtube")
-                && n.notify("volume", json!({"v": v})).await.is_ok()
+            let active_id = music.active_provider_id();
+            let provider = active_id
+                .as_deref()
+                .and_then(|id| host.music_provider(id))
+                .or_else(|| host.music_providers().into_iter().next());
+            if *playing_rx.borrow() {
+                let v = if duck() { 0.18 } else { 0.95 };
+                if let Some(ref p) = provider
+                    && !duck_unsupported.contains(&p.id)
+                    && last_vol.as_ref().is_none_or(|(id, prev)| id != &p.id || *prev != v)
+                {
+                    match p.runtime.notify("volume", json!({"v": v})).await {
+                        Ok(()) => last_vol = Some((p.id.clone(), v)),
+                        Err(err) if is_unsupported_op(&err) => {
+                            duck_unsupported.insert(p.id.clone());
+                        }
+                        Err(_) => {}
+                    }
+                }
+            } else {
+                last_vol = None;
+            }
+            if let Some(ref p) = provider
+                && !p.pushes_state
+                && !state_unsupported.contains(&p.id)
+                && last_state_poll.elapsed() >= Duration::from_secs(1)
             {
-                last = v;
+                last_state_poll = Instant::now();
+                if let Err(err) = music.sync_non_push_state(&host, p).await
+                    && is_unsupported_op(&err)
+                {
+                    state_unsupported.insert(p.id.clone());
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -798,12 +1314,24 @@ pub fn volume_loop(music: Arc<Music>, host: Arc<Host>, duck: impl Fn() -> bool +
 pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
     match tool_name {
         "play_music" => {
-            if let Some(rest) = result
-                .strip_prefix("Включил с YouTube:")
-                .or_else(|| result.strip_prefix("Включил понравившиеся с YouTube:"))
-                .or_else(|| result.strip_prefix("Включил плейлист с YouTube:"))
-            {
-                return Some(rest.trim().trim_end_matches('.').to_string());
+            for prefix in [
+                "Включил с YouTube:",
+                "Включил понравившиеся с YouTube:",
+                "Включил плейлист с YouTube:",
+                "Включил:",
+            ] {
+                if let Some(rest) = result.strip_prefix(prefix) {
+                    return Some(rest.trim().trim_end_matches('.').to_string());
+                }
+            }
+            for prefix in [
+                "Включил (",
+                "Включил понравившиеся (",
+                "Включил плейлист (",
+            ] {
+                if let Some((_, rest)) = result.strip_prefix(prefix).and_then(|s| s.split_once("):")) {
+                    return Some(rest.trim().trim_end_matches('.').to_string());
+                }
             }
             result
                 .strip_prefix("Включил плейлист «")
@@ -1064,5 +1592,39 @@ mod tests {
                 shuffle: false
             })
         );
+    }
+
+    #[test]
+    fn supports_generic_music_titles_source_hints_and_provider_isolation() {
+        assert_eq!(
+            played_music_title("play_music", "Включил (VK Музыка): Цой - Кукушка.").as_deref(),
+            Some("Цой - Кукушка")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил понравившиеся (VK Музыка): Мой трек.").as_deref(),
+            Some("Мой трек")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил плейлист (VK Музыка): Рок.").as_deref(),
+            Some("Рок")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил: Простой трек.").as_deref(),
+            Some("Простой трек")
+        );
+
+        let m = Music::default();
+        m.event_from("youtube", "music.state", json!({"active":true,"playing":true,"status":"YouTube"}));
+        assert_eq!(m.active_provider_id().as_deref(), Some("youtube"));
+        // Idle state update from another provider must not clobber the active provider.
+        m.event_from("vkpymusic", "music.state", json!({"active":false,"playing":false}));
+        assert_eq!(m.active_provider_id().as_deref(), Some("youtube"));
+        assert!(m.state().playing);
+        // Exit of inactive provider is ignored; exit of active provider resets state.
+        m.event_from("vkpymusic", "exit", Value::Null);
+        assert!(m.state().active);
+        m.event_from("youtube", "exit", Value::Null);
+        assert!(!m.state().active);
+        assert_eq!(m.active_provider_id(), None);
     }
 }

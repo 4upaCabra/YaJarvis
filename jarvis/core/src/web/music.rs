@@ -15,6 +15,7 @@ pub async fn get(State(app): State<App>) -> Json<Value> {
 pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("");
     let query = v["query"].as_str().unwrap_or("").trim();
+    let source = v["source"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let (op, args) = match action {
         "play" | "queue" if query.is_empty() => return bad("Что включить?"),
         "play" => ("play", json!({"query":query})),
@@ -89,7 +90,7 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
         }
         _ => return bad("Неизвестная команда"),
     };
-    match app.engine.music.transport(&app.plugins, op, args).await {
+    match app.engine.music.transport_with_source(&app.plugins, source, op, args).await {
         Ok(_) => reply(
             StatusCode::OK,
             app.engine.music.snapshot(&app.plugins).await,
@@ -103,7 +104,7 @@ pub async fn youtube_state(app: &App) -> Value {
     if !plugin {
         return json!({"plugin":false});
     }
-    let mut state = app.engine.music.call(&app.plugins, "account", Value::Null).await
+    let mut state = app.engine.music.call_provider(&app.plugins, "youtube", "account", Value::Null).await
         .unwrap_or_else(|_| json!({}));
     if !state.is_object() {
         state = json!({});
@@ -113,7 +114,7 @@ pub async fn youtube_state(app: &App) -> Value {
 }
 
 async fn youtube_op(app: App, op: &str, args: Value) -> Response {
-    match app.engine.music.call(&app.plugins, op, args).await {
+    match app.engine.music.call_provider(&app.plugins, "youtube", op, args).await {
         Ok(_) => reply(StatusCode::OK, youtube_state(&app).await),
         Err(error) => bad(error),
     }
@@ -146,7 +147,7 @@ pub async fn youtube_library(
     match app
         .engine
         .music
-        .call(&app.plugins, "library", json!({"refresh": refresh}))
+        .call_provider(&app.plugins, "youtube", "library", json!({"refresh": refresh}))
         .await
     {
         Ok(value) => reply(StatusCode::OK, value),
@@ -163,8 +164,9 @@ pub async fn youtube_playlist(
     match app
         .engine
         .music
-        .call(
+        .call_provider(
             &app.plugins,
+            "youtube",
             "playlist_items",
             json!({"id": id, "refresh": refresh}),
         )
@@ -176,7 +178,7 @@ pub async fn youtube_playlist(
 }
 
 pub async fn youtube_like(State(app): State<App>, Json(v): Json<Value>) -> Response {
-    match app.engine.music.call(&app.plugins, "like", v).await {
+    match app.engine.music.call_provider(&app.plugins, "youtube", "like", v).await {
         Ok(value) => reply(
             StatusCode::OK,
             json!({
@@ -203,7 +205,7 @@ pub async fn youtube_search(
         "duration": q.get("duration").map(String::as_str).unwrap_or(""),
         "live": q.get("live").is_some_and(|v| v == "1" || v == "true"),
     });
-    match app.engine.music.call(&app.plugins, "search", args).await {
+    match app.engine.music.call_provider(&app.plugins, "youtube", "search", args).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
     }

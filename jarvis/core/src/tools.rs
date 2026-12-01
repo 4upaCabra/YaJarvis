@@ -15,6 +15,7 @@ fn def(name: &str) -> Value {
     DEFS.get(name).cloned().unwrap_or(Value::Null)
 }
 
+pub type MusicPlayFn = Arc<dyn Fn(String, Option<String>) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFn = Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+Send+Sync>;
 
@@ -44,13 +45,13 @@ impl Drop for VoiceSessionGuard {
 pub struct Tools {
     pub host: Arc<Host>,
     pub store: Store,
-    /// Включить с YouTube (None — нельзя).
-    pub music: Option<MusicFn>,
-    /// Управлять тем, что играет с YouTube.
+    /// Включить музыку через плагин (None — нельзя).
+    pub music: Option<MusicPlayFn>,
+    /// Управлять тем, что играет в плеере.
     pub music_ctl: Option<MusicFn>,
     pub music_fast:Option<MusicFastFn>,
-    /// Добавить в очередь YouTube.
-    pub music_queue: Option<MusicFn>,
+    /// Добавить в очередь музыкального плагина.
+    pub music_queue: Option<MusicPlayFn>,
     /// Отменить незавершённый запуск музыки (например, по тайм-ауту инструмента).
     pub music_cancel: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<()> + Send + Sync>>,
     /// Вызывается после переключения профиля голосом (например, для обновления подсветки).
@@ -633,23 +634,62 @@ impl Tools {
         for (available,name) in [(xiaomi,"xiaomi_home"),(smartlife,"smart_life")] {
             if available{defs.push(def(name));}
         }
-        if self.music.is_some() && self.host.provider("youtube").is_ok() {
+        let music_providers = self.host.music_providers();
+        let has_music = !music_providers.is_empty();
+        let only_youtube = music_providers.len() == 1 && music_providers[0].id == "youtube";
+        if self.music.is_some() && has_music {
             let who = if self.use_ch("yandexmusic") {
-                "Обычную музыку по названию включает Алиса. Но если просят YouTube, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command."
+                if only_youtube {
+                    "Обычную музыку по названию включает Алиса. Но если просят YouTube, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command.".to_string()
+                } else {
+                    "Обычную музыку на Яндексе включает Алиса. Но если просят любой установленный музыкальный плагин, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command.".to_string()
+                }
             } else {
-                "Яндекс Музыка выключена в настройках: любую музыку, песню или радио включай только этим инструментом, сразу, запрос придумай сам, если не назвали."
+                "Яндекс Музыка выключена в настройках: любую музыку, песню или радио включай только этим инструментом, сразу, запрос придумай сам, если не назвали.".to_string()
             };
-            defs.push(json!({"type": "function", "name": "play_music",
-                "description": format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова."),
-                "parameters": {"type": "object", "properties": {
-                    "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «понравившиеся», или «плейлист <название>»"},
-                    "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
-                    "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}},
-                    "required": ["query"]}}));
+            let (desc, props) = if only_youtube {
+                (
+                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова."),
+                    json!({
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «понравившиеся», или «плейлист <название>»"},
+                        "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
+                        "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
+                    }),
+                )
+            } else {
+                let sources_list: Vec<String> = music_providers
+                    .iter()
+                    .map(|p| format!("{} (id: {})", p.name, p.id))
+                    .collect();
+                let ids_list: Vec<&str> = music_providers.iter().map(|p| p.id.as_str()).collect();
+                (
+                    format!(
+                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова.",
+                        sources_list.join(", ")
+                    ),
+                    json!({
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «понравившиеся», или «плейлист <название>»"},
+                        "source": {"type": "string", "description": format!("id источника музыки, если указан конкретный сервис (доступны: {})", ids_list.join(", "))},
+                        "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
+                        "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
+                    }),
+                )
+            };
+            defs.push(json!({
+                "type": "function",
+                "name": "play_music",
+                "description": desc,
+                "parameters": {"type": "object", "properties": props, "required": ["query"]}
+            }));
         }
-        if self.music_ctl.is_some() && self.host.provider("youtube").is_ok() {
+        if self.music_ctl.is_some() && has_music {
+            let desc = if only_youtube {
+                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет."
+            } else {
+                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет."
+            };
             defs.push(json!({"type": "function", "name": "music_control",
-                "description": "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет.",
+                "description": desc,
                 "parameters": {"type": "object", "properties": {
                     "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 2 минуты», «назад на 30 секунд», «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
                     "required": ["command"]}}));
@@ -663,12 +703,15 @@ impl Tools {
         if !self.store.with(|s| s.standalone_no_alice) && self.use_ch("alice") {
             let mut alice_tool = def("alice_command");
             if self.music.is_some()
-                && self.host.provider("youtube").is_ok()
+                && has_music
                 && let Some(desc) = alice_tool.get("description").and_then(Value::as_str)
             {
-                alice_tool["description"] = Value::String(format!(
-                    "{desc} Лайки и плейлисты YouTube не передавай сюда — для них используй play_music."
-                ));
+                let hint = if only_youtube {
+                    "Лайки и плейлисты YouTube не передавай сюда — для них используй play_music."
+                } else {
+                    "Музыку из установленных музыкальных плагинов, лайки и плейлисты не передавай сюда — для них используй play_music."
+                };
+                alice_tool["description"] = Value::String(format!("{desc} {hint}"));
             }
             defs.push(alice_tool);
         }
@@ -714,12 +757,14 @@ impl Tools {
             if q.is_empty() {
                 return "Не понял, что включить.".into();
             }
+            let src = field("source");
+            let source = (!src.is_empty()).then_some(src);
             if a.get("queue").and_then(Value::as_bool) == Some(true)
                 && let Some(mq) = &self.music_queue
             {
-                return mq(q).await;
+                return mq(q, source).await;
             }
-            return m(q).await;
+            return m(q, source).await;
         }
         if name == "music_control"
             && let Some(m) = &self.music_ctl

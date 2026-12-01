@@ -39,7 +39,7 @@
     - есть `command` -> нужен `"commands"` в `permissions`;
     - есть `jarvis.fetch` -> нужен `"network"` в `permissions` и домены в `network_allow` (важно: `*.example.com` НЕ включает корневой `example.com`, при необходимости укажи оба);
     - есть `jarvis.store` -> нужен `"storage"`, `jarvis.timers` -> `"timers"`, `jarvis.say` -> `"say"`;
-    - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
+    - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak`, `"music"` <-> `music` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
 12. **NEVER** перехватывай в `command(text)` слишком широкие подстроки (например `text:find("погода")` перехватит фразу `"переведи слово погода"`). Если фраза не ваша, возвращай `nil` (Lua) или `Ok(Value::Null)` (Rust).
 13. **MUST** возвращать короткий естественный текст для озвучки голосом (без Markdown-разметки, звёздочек, ссылок, таблиц и эмодзи).
 14. **MUST** выбирать `icon` строго из списка 20 встроенных иконок панели (любое другое имя откатывается к `puzzle`).
@@ -99,7 +99,7 @@
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
 - `icon`: строго одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
-- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`. (НЕ указывай `vpn`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
+- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`, `music`. (НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
 - `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
 - `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
 - `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`.
@@ -207,6 +207,7 @@ return {
 - `"llm"` -> `chat(req)`: `req = { messages, model, tools }`; вернуть строку или `{ text = "", tool_calls = { { id = "call_1", name = "...", arguments = "{...}" } } }`.
 - `"stt"` -> `transcribe(req)`: `req = { audio_b64, format = "wav", rate = 16000, model, language }`; вернуть `{ text = "..." }` или строку.
 - `"tts"` -> `speak(req)` (+ опционально `voices()`): `req = { text, voice, model, language }`; вернуть `{ audio = "<base64 PCM16 mono LE>", rate = 16000|24000|48000 }`. `voices()` возвращает `{ { id = "...", name = "...", note = "..." }, ... }`.
+- `"music"` -> `music(req)` (+ опционально `volume(req)`): `req = { op, args }` (подключает `play_music`, `music_control`, голосовое управление и веб-плеер; `min_core: "0.10.28"`). См. раздел `5.6b` в [PLUGINS.md](PLUGINS.md).
 
 ---
 
@@ -244,6 +245,8 @@ strip = true
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |
 | `"tts.speak"` | `{ text, voice, model, language }` | `{ audio, rate }` | **45 с** |
+| `"music"` | `{ op, args }` (`play`, `pause`, `resume`, `stop`, `state`, `snapshot`, `next`, `prev`, `seek`, `enqueue`, `like`, ...) | `{ value, state }` или `{ error, state }` (`play` не блокируется, звук в `tokio::spawn`) | **10–70 с** |
+| `"volume"` | `{ v: 0.18 \| 0.95 }` (приглушение при речи) | `Ok(Value::Null)` (опционально) | **3 с** |
 | `"shutdown"` | вызывает `Plugin::stop(&self)` | выход из процесса | **1 с** |
 
 ### Среда исполнения процесса
@@ -482,7 +485,7 @@ jobs:
    - нет `os`, `io`, `require`, `package`, `debug`, `coroutine`, `load`, `dofile`, `loadfile`, `string.lower` по кириллице;
    - все используемые `jarvis.fetch` / `jarvis.store` / `jarvis.timers` / `jarvis.say` / `tools` / `command` имеют соответствующие права в `permissions`, а все хосты URL есть в `network_allow`;
    - `jarvis.fetch` и `jarvis.json.decode` обёрнуты в `pcall`;
-   - `provides` строго совпадает с экспортами `chat` / `transcribe` / `speak`;
+   - `provides` строго совпадает с экспортами `chat` / `transcribe` / `speak` / `music`;
    - `command(text)` возвращает `nil` на чужие фразы и не перехватывает случайные подстроки.
 3. **Для Rust**:
    - `Plugin::tools()` возвращает **плоский** JSON без вложенного `"function"`;

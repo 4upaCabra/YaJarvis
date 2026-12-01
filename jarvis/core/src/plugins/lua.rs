@@ -30,6 +30,8 @@ pub struct Script {
     stt: bool,
     tts: bool,
     tts_voices: bool,
+    music: bool,
+    volume: bool,
     service: bool,
     events: bool,
     status: Arc<Mutex<String>>,
@@ -45,6 +47,8 @@ struct Capabilities {
     stt: bool,
     tts: bool,
     tts_voices: bool,
+    music: bool,
+    volume: bool,
     service: bool,
     events: bool,
 }
@@ -231,6 +235,11 @@ impl Vm {
             return Err(mlua::Error::external("Для провайдера озвучки нужны provides: [\"tts\"] и функция speak"));
         }
         let tts_voices = tts && exports.get::<Option<Function>>("voices")?.is_some();
+        let music = exports.get::<Option<Function>>("music")?.is_some();
+        if music != m.provides("music") {
+            return Err(mlua::Error::external("Для музыкального провайдера нужны provides: [\"music\"] и функция music"));
+        }
+        let volume = music && exports.get::<Option<Function>>("volume")?.is_some();
         let service = exports.get::<Option<Function>>("service")?.is_some();
         if service
             && !(super::modules::official_lua_service(&m.id)
@@ -257,6 +266,8 @@ impl Vm {
                 stt,
                 tts,
                 tts_voices,
+                music,
+                volume,
                 service,
                 events,
             },
@@ -306,6 +317,14 @@ impl Vm {
             "llm.chat" => {
                 self.budget();
                 self.exports.get::<Function>("chat")?
+            }
+            "music" => {
+                self.budget_for(30);
+                self.exports.get::<Function>("music")?
+            }
+            "music.volume" => {
+                self.budget_for(5);
+                self.exports.get::<Function>("volume")?
             }
             "service" => {
                 self.budget_for(25);
@@ -430,6 +449,8 @@ impl Script {
             stt: caps.stt,
             tts: caps.tts,
             tts_voices: caps.tts_voices,
+            music: caps.music,
+            volume: caps.volume,
             service: caps.service,
             events: caps.events,
             status,
@@ -487,6 +508,29 @@ impl Script {
 
     pub fn supports_tts_voices(&self) -> bool {
         self.tts_voices && !self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_music(&self) -> bool {
+        self.music && !self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub async fn music(&self, params: Value, timeout: Duration) -> Result<Value, String> {
+        if !self.supports_music() {
+            return Err("Музыкальный плагин отключён".into());
+        }
+        self.request_timeout("music", params, timeout).await
+    }
+
+    pub async fn music_volume(&self, params: Value) -> Result<(), String> {
+        if !self.supports_music() {
+            return Err("Музыкальный плагин отключён".into());
+        }
+        if !self.volume {
+            return Ok(());
+        }
+        self.request_timeout("music.volume", params, Duration::from_secs(3))
+            .await
+            .map(|_| ())
     }
 
     pub async fn chat(&self, args: Value) -> Result<Value, String> {
@@ -1602,6 +1646,162 @@ mod tests {
         host.emit_event(json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"}));
         let got = host.call_tool("get_log", "{}").await.unwrap();
         assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn music_lua_plugins_validate_provides_and_route_multiple_sources() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-music-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("plugins/bad-music")).unwrap();
+        std::fs::write(
+            dir.join("plugins/bad-music/plugin.json"),
+            json!({"id":"bad-music","name":"Bad Music","version":"1","kind":"lua","category":"media","main":"main.lua","provides":["music"]}).to_string(),
+        ).unwrap();
+        std::fs::write(dir.join("plugins/bad-music/main.lua"), "return {}").unwrap();
+
+        let make_src = |id: &str| {
+            format!(
+                r#"
+                local playing = false
+                local paused = false
+                local active = false
+                local cur = {{}}
+                local stopped_count = 0
+                local function st()
+                    return {{
+                        playing = playing,
+                        active = active,
+                        paused = paused,
+                        cur = cur,
+                        pos = 0,
+                        status = active and ('Играет «' .. (cur.Title or '') .. '»') or 'Тишина',
+                    }}
+                end
+                return {{
+                    tools = {{{{
+                        name = '{id}_stops',
+                        description = 'read stops',
+                        parameters = {{type='object', properties={{}}}},
+                        handler = function() return tostring(stopped_count) end,
+                    }}}},
+                    music = function(req)
+                        local op = req.op
+                        local args = req.args or {{}}
+                        if op == 'play' then
+                            active = true; playing = true; paused = false
+                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}' }}
+                            return {{ value = cur, state = st() }}
+                        elseif op == 'play_liked' then
+                            active = true; playing = true; paused = false
+                            cur = {{ ID = '{id}-like', Title = 'Любимый трек', Author = '{id}' }}
+                            return {{ value = {{ track = cur }}, state = st() }}
+                        elseif op == 'pause' then
+                            playing = false; paused = true
+                            return {{ value = true, state = st() }}
+                        elseif op == 'stop' then
+                            if active then stopped_count = stopped_count + 1 end
+                            active = false; playing = false; paused = false; cur = {{}}
+                            return {{ value = true, state = st() }}
+                        elseif op == 'snapshot' then
+                            return {{ value = {{ source = '{id}', playing = playing, paused = paused, track = cur, pos = 0, dur = 120 }} }}
+                        elseif op == 'state' then
+                            return {{ state = st() }}
+                        end
+                        return {{ error = 'неизвестная команда плеера', state = st() }}
+                    end,
+                }}
+                "#
+            )
+        };
+
+        for (id, name) in [("alpha", "Alpha Music"), ("beta", "Beta VK Music")] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": name,
+                    "version": "1.0.0",
+                    "kind": "lua",
+                    "category": "media",
+                    "main": "main.lua",
+                    "provides": ["music"],
+                    "permissions": ["tools"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("main.lua"), make_src(id)).unwrap();
+        }
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let bad = host.list().into_iter().find(|p| p["id"] == "bad-music").unwrap();
+        assert_eq!(bad["running"], false);
+        assert!(bad["error"].as_str().unwrap().contains("music"), "{bad}");
+
+        let providers = host.music_providers();
+        let ids: Vec<_> = providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert!(host.has_music_provider());
+
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let music = Arc::new(crate::music::Music::default());
+        let mut tools = crate::tools::Tools::new(host.clone(), store);
+        for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
+            let (m, h) = (music.clone(), host.clone());
+            *target = Some(Arc::new(move |q, src| {
+                let (m, h) = (m.clone(), h.clone());
+                Box::pin(async move { m.play_with_source(&h, &q, src.as_deref(), queue).await })
+            }));
+        }
+        tools.music_ctl = Some({
+            let (m, h) = (music.clone(), host.clone());
+            Arc::new(move |cmd| {
+                let (m, h) = (m.clone(), h.clone());
+                Box::pin(async move { m.control(&h, &cmd).await.unwrap_or_default() })
+            })
+        });
+
+        let defs = tools.definitions().await;
+        let play_def = defs.iter().find(|d| d["name"] == "play_music").expect("play_music must be registered");
+        assert!(play_def["parameters"]["properties"]["source"].is_object());
+        assert!(defs.iter().any(|d| d["name"] == "music_control"));
+
+        let res_beta = tools
+            .call("play_music", r#"{"query":"Кукушка","source":"beta"}"#)
+            .await;
+        assert_eq!(res_beta, "Включил (Beta VK Music): Кукушка.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("beta"));
+        assert!(music.state().playing);
+
+        // Switching to alpha must automatically send stop to beta first.
+        let res_alpha = tools
+            .call("play_music", r#"{"query":"Jazz","source":"alpha"}"#)
+            .await;
+        assert_eq!(res_alpha, "Включил (Alpha Music): Jazz.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
+        assert_eq!(host.call_tool("beta_stops", "{}").await.as_deref(), Some("1"));
+
+        let snap = music.snapshot(&host).await;
+        assert_eq!(snap["source"], "alpha");
+        assert_eq!(snap["source_name"], "Alpha Music");
+        assert_eq!(snap["sources"].as_array().map(Vec::len), Some(2));
+
+        assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
+        assert!(music.state().paused);
+
+        let intent_res = music.play_intent(&host, "включи мои лайки в вк").await.unwrap();
+        assert_eq!(intent_res, "Включил понравившиеся (Beta VK Music): Любимый трек.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("beta"));
+
+        music.stop_all(&host).await;
+        assert!(!music.state().active);
+        assert_eq!(music.active_provider_id(), None);
+
         host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -7,6 +7,7 @@
     clockStr,
     mountPlayback,
     mountVolume,
+    music,
     musicAct,
     musicLink,
     setArt,
@@ -30,11 +31,12 @@
   let track = $derived(state?.track || {});
   let active = $derived(!!(state?.playing || state?.paused));
   let yandex = $derived(state?.source === "yandex");
-  let source = $derived(yandex ? "Яндекс Музыка" : "YouTube");
+  let isYoutube = $derived(!state?.source || state.source === "youtube");
+  let source = $derived(yandex ? "Яндекс Музыка" : state?.source_name || (isYoutube ? "YouTube" : state.source));
   let playback = $derived(active ? (state.paused ? "paused" : "playing") : state?.loading ? "loading" : "idle");
   let title = $derived(active ? track.Title || "…" : playback === "loading" ? "Ищу и включаю…" : "Ничего не играет");
   let artist = $derived(active ? track.Author || source : "Скажите «Джарвис, включи с ютуба …» или попросите Алису");
-  let kicker = $derived(active ? source + (state.paused ? " · пауза" : "") : playback === "loading" ? "YouTube · загрузка" : "Тишина");
+  let kicker = $derived(active ? source + (state.paused ? " · пауза" : "") : playback === "loading" ? `${state?.source_name || "YouTube"} · загрузка` : "Тишина");
   let image = $derived(active ? artOf(track, true, state) : "");
   let fallback = $derived(active ? artOf(track, false, state) : "");
   let link = $derived(active ? musicLink(state) : "");
@@ -43,6 +45,7 @@
   let youtubeSigned = $derived(
     Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)),
   );
+  let canLike = $derived(isYoutube ? youtubeSigned : Boolean(!yandex && state?.can_like));
   let isLiked = $derived(
     Boolean(!yandex && active && track?.ID && (likedSet.has(track.ID) || state?.liked)),
   );
@@ -73,10 +76,19 @@
   }
 
   async function toggleLike(event) {
-    if (pending || !track?.ID || !youtubeSigned) return;
+    if (pending || !track?.ID || !canLike) return;
     pending = true;
     try {
-      await setYoutubeLike(track.ID, !isLiked, track, event.currentTarget);
+      if (isYoutube) {
+        await setYoutubeLike(track.ID, !isLiked, track, event.currentTarget);
+      } else {
+        await music({
+          action: isLiked ? "unlike" : "like",
+          id: track.ID,
+          title: track.Title || "",
+          author: track.Author || "",
+        }, event.currentTarget);
+      }
     } finally {
       pending = false;
     }
@@ -125,10 +137,10 @@
           <button class="cbtn" class:on={!!state?.radio} id="pl-radio" type="button" disabled={pending}
             data-tip="Радио: когда очередь кончится, играть похожее" aria-label="Радио" aria-pressed={!!state?.radio}
             onclick={(event) => control(event, "radio")}>{@html icon("radio")}</button>
-          {#if active && track?.ID}
+          {#if active && track?.ID && (isYoutube || canLike)}
             <button class="cbtn" class:liked={isLiked} id="pl-like" type="button"
-              disabled={pending || !youtubeSigned}
-              data-tip={!youtubeSigned ? "Войдите в аккаунт YouTube в настройках" : isLiked ? "Убрать лайк" : "Поставить лайк"}
+              disabled={pending || !canLike}
+              data-tip={isYoutube && !youtubeSigned ? "Войдите в аккаунт YouTube в настройках" : isLiked ? "Убрать лайк" : "Поставить лайк"}
               aria-label={isLiked ? "Убрать лайк" : "Поставить лайк"} aria-pressed={isLiked}
               onclick={toggleLike}>{@html icon("heart")}</button>
           {/if}
@@ -137,22 +149,22 @@
           <button class="cbtn" type="button" disabled={pending} data-tip="Скопировать ссылку" aria-label="Скопировать ссылку"
             onclick={(event) => control(event, "copy")}>{@html icon("link")}</button>
           <a class="cbtn" href={link} target="_blank" rel="noopener" aria-label="Открыть в браузере"
-            data-tip={yandex ? "Открыть в Яндекс Музыке" : "Открыть на YouTube"}>{@html icon("ext")}</a>
+            data-tip={yandex ? "Открыть в Яндекс Музыке" : isYoutube ? "Открыть на YouTube" : `Открыть (${source})`}>{@html icon("ext")}</a>
         {/if}
       </div>
       <div class={styles.controls}>
         <button class="cbtn" type="button" disabled={!active || pending} data-tip="Выключить" aria-label="Выключить"
           onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
-        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || (!yandex && (state?.history?.length || 0) < 2)}
+        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || (!yandex && isYoutube && (state?.history?.length || 0) < 2)}
           aria-label="Предыдущий" onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
         <button class="cbtn big" id="pl-toggle" type="button" disabled={!active || pending}
           aria-label={playback === "playing" ? "Пауза" : "Продолжить"}
           onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
-        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || (!yandex && !state?.next?.length)}
+        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || (!yandex && isYoutube ? !state?.next?.length : state?.can_next === false)}
           aria-label="Следующий" onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
         <button class="cbtn" class:on={!yandex && !!state?.repeat} id="pl-repeat" type="button"
           disabled={!active || pending || yandex}
-          data-tip={yandex ? "Повтор доступен для YouTube" : state?.repeat ? "Повтор включён: этот трек по кругу" : "Повторять этот трек"}
+          data-tip={yandex ? "Повтор недоступен для Яндекс Музыки" : state?.repeat ? "Повтор включён: этот трек по кругу" : "Повторять этот трек"}
           aria-label="Повтор" aria-pressed={!yandex && !!state?.repeat}
           onclick={(event) => control(event, "repeat")}>{@html icon("repeat")}</button>
       </div>

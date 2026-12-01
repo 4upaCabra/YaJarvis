@@ -299,10 +299,10 @@ async fn run(f: Flags, store: settings::Store) {
                 let engine = engine_cell.clone();
                 Box::new(move |manifest, name, data| {
                     if manifest.id=="chatgpt" && name=="voice.event"{chatgpt::module_voice_event(data.clone());}
-                    if manifest.provides("youtube") {
+                    if manifest.provides("youtube") || manifest.provides("music") {
                         let was_playing = music.state().playing;
                         let next = (name == "music.related_end").then(|| data.as_str().map(str::to_owned)).flatten();
-                        music.event(name, data);
+                        music.event_from(&manifest.id, name, data);
                         if let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
                             if let Some(id) = next {
                                 tokio::spawn(e.offer_next(id));
@@ -420,9 +420,9 @@ async fn run(f: Flags, store: settings::Store) {
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host) = (music.clone(), host.clone());
-        *target = Some(Arc::new(move |q| {
+        *target = Some(Arc::new(move |q, source| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.play(&host, &q, queue).await })
+            Box::pin(async move { music.play_with_source(&host, &q, source.as_deref(), queue).await })
         }));
     }
     tools.music_ctl = Some({

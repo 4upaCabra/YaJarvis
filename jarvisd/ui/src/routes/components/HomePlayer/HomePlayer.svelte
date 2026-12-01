@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
-  import { artOf, clockStr, mountPlayback, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
+  import { artOf, clockStr, mountPlayback, music, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
 
   let state = $state.raw(null);
   let cover = $state();
@@ -16,7 +16,8 @@
   let track = $derived(state?.track || {});
   let active = $derived(!!(state?.playing || state?.paused));
   let yandex = $derived(state?.source === "yandex");
-  let source = $derived(yandex ? "Яндекс Музыка" : "YouTube");
+  let isYoutube = $derived(!state?.source || state.source === "youtube");
+  let source = $derived(yandex ? "Яндекс Музыка" : state?.source_name || (isYoutube ? "YouTube" : state.source));
   let playback = $derived(active ? (state.paused ? "paused" : "playing") : state?.loading ? "loading" : "idle");
   let title = $derived(active ? track.Title || "…" : playback === "loading" ? "Ищу и включаю…" : "Тишина");
   let artist = $derived(active ? track.Author || source : "Включите что-нибудь с YouTube или попросите Алису");
@@ -25,6 +26,7 @@
   let fallback = $derived(active ? artOf(track, false, state) : "");
   let duration = $derived(state?.dur ? clockStr(state.dur) : "");
   let youtubeSigned = $derived(Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)));
+  let canLike = $derived(isYoutube ? youtubeSigned : Boolean(!yandex && state?.can_like));
   let isLiked = $derived(Boolean(!yandex && active && track?.ID && (likedSet.has(track.ID) || state?.liked)));
 
   onMount(() => {
@@ -52,10 +54,19 @@
   }
 
   async function toggleLike(event) {
-    if (pending || !track?.ID || !youtubeSigned) return;
+    if (pending || !track?.ID || !canLike) return;
     pending = "like";
     try {
-      await setYoutubeLike(track.ID, !isLiked, track, event.currentTarget);
+      if (isYoutube) {
+        await setYoutubeLike(track.ID, !isLiked, track, event.currentTarget);
+      } else {
+        await music({
+          action: isLiked ? "unlike" : "like",
+          id: track.ID,
+          title: track.Title || "",
+          author: track.Author || "",
+        }, event.currentTarget);
+      }
     } finally {
       pending = "";
     }
@@ -94,19 +105,19 @@
     <button class="cbtn" type="button" data-m="stop" aria-label="Выключить" disabled={pending === "stop"}
       onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
     <button class="cbtn" type="button" data-m="prev" id="np-prev" aria-label="Предыдущий"
-      disabled={pending === "prev" || (!yandex && (state?.history?.length || 0) < 2)}
+      disabled={pending === "prev" || (!yandex && isYoutube && (state?.history?.length || 0) < 2)}
       onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
     <button class="cbtn big" type="button" data-m="toggle" id="np-toggle" disabled={pending === "toggle"}
       aria-label={state?.paused ? "Продолжить" : "Пауза"}
       onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
     <button class="cbtn" type="button" data-m="next" id="np-next" aria-label="Следующий"
-      disabled={pending === "next" || (!yandex && !state?.next?.length)}
+      disabled={pending === "next" || (!yandex && isYoutube ? !state?.next?.length : state?.can_next === false)}
       onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
-    {#if !yandex && active && track?.ID}
+    {#if !yandex && active && track?.ID && (isYoutube || canLike)}
       <button class="cbtn" class:liked={isLiked} type="button" data-m="like" id="np-like"
         aria-label={isLiked ? "Убрать лайк" : "Поставить лайк"} aria-pressed={isLiked}
-        disabled={pending === "like" || !youtubeSigned}
-        data-tip={!youtubeSigned ? "Войдите в YouTube в настройках" : isLiked ? "Убрать лайк" : "Поставить лайк"}
+        disabled={pending === "like" || !canLike}
+        data-tip={isYoutube && !youtubeSigned ? "Войдите в YouTube в настройках" : isLiked ? "Убрать лайк" : "Поставить лайк"}
         onclick={toggleLike}>{@html icon("heart")}</button>
     {/if}
     <button class="cbtn" type="button" data-m="copy" aria-label="Скопировать ссылку" disabled={pending === "copy"}

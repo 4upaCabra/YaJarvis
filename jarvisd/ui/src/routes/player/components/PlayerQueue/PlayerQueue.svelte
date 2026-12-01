@@ -70,11 +70,12 @@
   }
 
   function isYoutubeTrack(track) {
-    return Boolean(track?.ID && !/^\d+$/.test(track.ID));
+    return Boolean(!yandex && (!state?.source || state.source === "youtube") && track?.ID && !/^\d+$/.test(track.ID));
   }
 
   function thumbnail(track) {
-    return track.ID && !/^\d+$/.test(track.ID) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
+    if (track?.Art || track?.art) return track.Art || track.art;
+    return isYoutubeTrack(track) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
   }
 </script>
 
@@ -137,7 +138,7 @@
     <ul class={styles.list}>
       {#if playing}
         <li class={[styles.row, styles.current]} aria-current="true">
-          <div class={styles.track}>{@render trackInfo(current, (yandex && state.cover) || thumbnail(current), "")}</div>
+          <div class={styles.track}>{@render trackInfo(current, state?.cover || thumbnail(current), "")}</div>
           {#if youtubeSigned && !yandex && isYoutubeTrack(current)}
             {@const curLiked = likedSet.has(current.ID)}
             <button class={["ib", styles.remove, { [styles.keepVisible]: curLiked, liked: curLiked }]} type="button"
