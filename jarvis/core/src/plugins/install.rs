@@ -476,7 +476,13 @@ impl Host {
         };
         let api = super::catalog::github_api();
         let rel_url = format!("{api}/repos/{repo}/releases/latest");
-        let rel = crate::net::get_json(&rel_url).await.map_err(|e| format!("релиз {repo}: {e}"))?;
+        let rel = crate::net::get_json(&rel_url).await.map_err(|e| {
+            if e.contains("404") {
+                format!("у репозитория {repo} ещё нет опубликованного релиза")
+            } else {
+                format!("релиз {repo}: {e}")
+            }
+        })?;
         let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
         let link = names.iter().find_map(|want| {
             assets.iter().find_map(|a| {

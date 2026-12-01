@@ -21,6 +21,21 @@ pub fn direct() -> &'static reqwest::Client {
     })
 }
 
+/// Прямой клиент без редиректов для быстрой проверки релизов в каталоге по заголовку Location.
+pub fn direct_no_redirect() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(8)
+            .build()
+            .expect("http")
+    })
+}
+
 /// Клиент через SOCKS5 туннеля VPN (socks — «127.0.0.1:port»).
 pub fn via_socks(socks: &str, user: &str, pass: &str, timeout: Duration) -> Result<reqwest::Client, String> {
     let proxy = reqwest::Proxy::all(format!("socks5h://{socks}")).map_err(|e| e.to_string())?.basic_auth(user, pass);

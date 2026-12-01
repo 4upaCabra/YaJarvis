@@ -1,5 +1,6 @@
 //! Каталог официальных пакетов и открытых репозиториев из GitHub.
 
+use futures_util::stream::{self, StreamExt};
 use super::{Host, valid_category, valid_id};
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +25,10 @@ fn official_url_at(reference: &str, path: &str) -> String {
 
 pub fn github_api() -> String {
     std::env::var("JARVIS_GITHUB_API").unwrap_or_else(|_| "https://api.github.com".into())
+}
+
+pub fn github_web() -> String {
+    std::env::var("JARVIS_GITHUB_WEB").unwrap_or_else(|_| "https://github.com".into())
 }
 
 pub fn valid_repo(r: &str) -> bool {
@@ -182,27 +187,143 @@ fn community_id(name: &str) -> String {
     lower
 }
 
-async fn fetch_community() -> Result<Vec<Value>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseProbe {
+    Available,
+    Unavailable,
+    Uncertain,
+}
+
+fn parse_release_tag(location: &str) -> Option<&str> {
+    let (_, tail) = location.split_once("/releases/tag/")?;
+    let tag = tail.split(['?', '#']).next()?.trim_end_matches('/');
+    (!tag.is_empty() && !tag.contains('/') && tag != "." && tag != "..").then_some(tag)
+}
+
+async fn probe_release_at(
+    client: &reqwest::Client,
+    web_base: &str,
+    full: &str,
+    arch: &str,
+) -> ReleaseProbe {
+    let base = web_base.trim_end_matches('/');
+    let latest_url = format!("{base}/{full}/releases/latest");
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_secs(6),
+        client.head(&latest_url).send(),
+    )
+    .await
+    else {
+        return ReleaseProbe::Uncertain;
+    };
+    let tag = if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match parse_release_tag(loc) {
+            Some(tag) => tag.to_owned(),
+            None => return ReleaseProbe::Unavailable,
+        }
+    } else if matches!(resp.status().as_u16(), 404 | 410) {
+        return ReleaseProbe::Unavailable;
+    } else {
+        return ReleaseProbe::Uncertain;
+    };
+
+    let candidates = [
+        format!("jarvis-plugin-{arch}.zip"),
+        "jarvis-plugin.zip".to_string(),
+    ];
+    let mut all_not_found = true;
+    for asset in &candidates {
+        let asset_url = format!("{base}/{full}/releases/download/{tag}/{asset}");
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            client.head(&asset_url).send(),
+        )
+        .await
+        else {
+            all_not_found = false;
+            continue;
+        };
+        let status = resp.status();
+        if status.is_success() || status.is_redirection() {
+            return ReleaseProbe::Available;
+        }
+        if !matches!(status.as_u16(), 404 | 410) {
+            all_not_found = false;
+        }
+    }
+    if all_not_found {
+        ReleaseProbe::Unavailable
+    } else {
+        ReleaseProbe::Uncertain
+    }
+}
+
+async fn fetch_community_from(
+    api_base: &str,
+    web_base: &str,
+    arch: &str,
+) -> Result<Vec<Value>, String> {
     let query = format!(
         "{}/search/repositories?per_page=60&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue",
-        github_api()
+        api_base.trim_end_matches('/')
     );
     let response = crate::net::get_json(&query).await?;
     let repos = response["items"]
         .as_array()
         .ok_or("GitHub не вернул список репозиториев")?;
-    Ok(repos.iter().filter_map(|repo| {
-        let full = repo["full_name"].as_str()?;
-        if repo["archived"].as_bool() == Some(true) || full.eq_ignore_ascii_case(crate::DEFAULT_REPO) {
-            return None;
-        }
-        let name = repo["name"].as_str()?;
-        let id = community_id(name);
-        let category = topic_category(repo["topics"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        Some(json!({"id": id, "repo": full, "name": name, "description": repo["description"],
-            "author": repo["owner"]["login"], "stars": repo["stargazers_count"],
-            "updated": repo["pushed_at"], "url": repo["html_url"], "category": category, "official": false}))
-    }).collect())
+    let candidates: Vec<(String, Value)> = repos
+        .iter()
+        .filter_map(|repo| {
+            let full = repo["full_name"].as_str()?;
+            if repo["archived"].as_bool() == Some(true)
+                || full.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+            {
+                return None;
+            }
+            let name = repo["name"].as_str()?;
+            let id = community_id(name);
+            let category =
+                topic_category(repo["topics"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+            Some((
+                full.to_string(),
+                json!({
+                    "id": id,
+                    "repo": full,
+                    "name": name,
+                    "description": repo["description"],
+                    "author": repo["owner"]["login"],
+                    "stars": repo["stargazers_count"],
+                    "updated": repo["pushed_at"],
+                    "url": repo["html_url"],
+                    "category": category,
+                    "official": false
+                }),
+            ))
+        })
+        .collect();
+    let client = crate::net::direct_no_redirect();
+    let probes: Vec<(Value, ReleaseProbe)> = stream::iter(candidates.into_iter().map(
+        |(full, item)| async move {
+            let probe = probe_release_at(client, web_base, &full, arch).await;
+            (item, probe)
+        },
+    ))
+    .buffered(8)
+    .collect()
+    .await;
+    Ok(probes
+        .into_iter()
+        .filter_map(|(item, probe)| (probe != ReleaseProbe::Unavailable).then_some(item))
+        .collect())
+}
+
+async fn fetch_community() -> Result<Vec<Value>, String> {
+    fetch_community_from(&github_api(), &github_web(), super::arch()).await
 }
 
 impl Host {
@@ -301,5 +422,152 @@ mod tests {
         assert_eq!(community_id("yajarvis-zapret"), "zapret");
         assert_eq!(community_id("jarvis-radio"), "radio");
         assert_eq!(community_id("MyPlugin"), "myplugin");
+    }
+
+    #[test]
+    fn parse_release_tag_handles_valid_tags_and_rejects_unreleased_redirects() {
+        assert_eq!(
+            parse_release_tag("https://github.com/Moby812/yajarvis-plugin-zapret2/releases/tag/v2.0.0"),
+            Some("v2.0.0")
+        );
+        assert_eq!(
+            parse_release_tag("https://github.com/a/b/releases/tag/v1.0.0?foo=bar"),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            parse_release_tag("https://github.com/Moby812/yajarvis-plugin-gigachat/releases"),
+            None
+        );
+        assert_eq!(parse_release_tag("https://github.com/a/b/releases/tag/.."), None);
+    }
+
+    #[tokio::test]
+    async fn community_catalog_filters_unreleased_and_incompatible_repos() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let search_body = json!({
+            "items": [
+                {
+                    "full_name": "alice/yajarvis-plugin-arm64only",
+                    "name": "yajarvis-plugin-arm64only",
+                    "description": "arm64 plugin",
+                    "owner": {"login": "alice"},
+                    "stargazers_count": 10,
+                    "pushed_at": "2026-12-01T00:00:00Z",
+                    "html_url": format!("{base}/alice/yajarvis-plugin-arm64only"),
+                    "topics": ["yajarvis-plugin", "yajarvis-assistant"],
+                    "archived": false
+                },
+                {
+                    "full_name": "bob/yajarvis-plugin-lua",
+                    "name": "yajarvis-plugin-lua",
+                    "description": "lua plugin",
+                    "owner": {"login": "bob"},
+                    "stargazers_count": 8,
+                    "pushed_at": "2026-12-01T00:00:00Z",
+                    "html_url": format!("{base}/bob/yajarvis-plugin-lua"),
+                    "topics": ["yajarvis-plugin", "yajarvis-info"],
+                    "archived": false
+                },
+                {
+                    "full_name": "moby/yajarvis-plugin-gigachat",
+                    "name": "yajarvis-plugin-gigachat",
+                    "description": "no release yet",
+                    "owner": {"login": "moby"},
+                    "stargazers_count": 5,
+                    "pushed_at": "2026-12-01T00:00:00Z",
+                    "html_url": format!("{base}/moby/yajarvis-plugin-gigachat"),
+                    "topics": ["yajarvis-plugin", "yajarvis-assistant"],
+                    "archived": false
+                },
+                {
+                    "full_name": "carol/yajarvis-plugin-emptyrel",
+                    "name": "yajarvis-plugin-emptyrel",
+                    "description": "release without zip assets",
+                    "owner": {"login": "carol"},
+                    "stargazers_count": 3,
+                    "pushed_at": "2026-12-01T00:00:00Z",
+                    "html_url": format!("{base}/carol/yajarvis-plugin-emptyrel"),
+                    "topics": ["yajarvis-plugin"],
+                    "archived": false
+                },
+                {
+                    "full_name": "dave/yajarvis-plugin-flaky",
+                    "name": "yajarvis-plugin-flaky",
+                    "description": "transient 503",
+                    "owner": {"login": "dave"},
+                    "stargazers_count": 1,
+                    "pushed_at": "2026-12-01T00:00:00Z",
+                    "html_url": format!("{base}/dave/yajarvis-plugin-flaky"),
+                    "topics": ["yajarvis-plugin"],
+                    "archived": false
+                }
+            ]
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let body = search_body.clone();
+                let base_url = format!("http://{addr}");
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let _method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+
+                    let reply = if path.starts_with("/search/repositories") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path == "/alice/yajarvis-plugin-arm64only/releases/latest" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_url}/alice/yajarvis-plugin-arm64only/releases/tag/v1.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/alice/yajarvis-plugin-arm64only/releases/download/v1.0/jarvis-plugin-arm64.zip" {
+                        "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/arm64.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path == "/bob/yajarvis-plugin-lua/releases/latest" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_url}/bob/yajarvis-plugin-lua/releases/tag/v1.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/bob/yajarvis-plugin-lua/releases/download/v1.2/jarvis-plugin.zip" {
+                        "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/lua.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path == "/moby/yajarvis-plugin-gigachat/releases/latest" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_url}/moby/yajarvis-plugin-gigachat/releases\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/carol/yajarvis-plugin-emptyrel/releases/latest" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_url}/carol/yajarvis-plugin-emptyrel/releases/tag/v0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/dave/yajarvis-plugin-flaky/releases/latest" {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let arm64 = fetch_community_from(&base, &base, "arm64").await.unwrap();
+        let arm64_ids: Vec<_> = arm64.iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(arm64_ids, vec!["arm64only", "lua", "flaky"]);
+        assert!(arm64.iter().all(|x| x.get("version").is_none()));
+
+        let armv7 = fetch_community_from(&base, &base, "armv7").await.unwrap();
+        let armv7_ids: Vec<_> = armv7.iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(armv7_ids, vec!["lua", "flaky"]);
+
+        server.abort();
     }
 }
