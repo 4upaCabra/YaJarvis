@@ -745,7 +745,8 @@ impl Tools {
             && self.ready(ch)
             && (ch != "homeassistant" || self.use_ch(ch))
         {
-            return match self.vendor(ch, "control", args.into(), Duration::from_secs(15)).await {
+            let timeout = Duration::from_secs(if ch == "homeassistant" { 25 } else { 15 });
+            return match self.vendor(ch, "control", args.into(), timeout).await {
                 Ok(v) => as_str(&v),
                 Err(e) => e,
             };
@@ -966,9 +967,16 @@ fn device_matches_command(text: &str, device: &Value) -> bool {
         (&["очистит"], &["air-purifier", "purifier"]),
         (&["чайник"], &["kettle"]),
         (&["штор", "занавес"], &["curtain", "cover", "blind"]),
-        (&["обогрев"], &["heater"]),
+        (&["обогрев", "бойлер", "водонагрев"], &["heater", "water_heater"]),
         (&["вентилятор"], &["fan"]),
         (&["телевизор"], &["television", "media_player"]),
+        (&["комп", "пк"], &["pc_", "computer", "desktop"]),
+        (&["принтер"], &["printer", "bambu", "3d_"]),
+        (&["вайфай", "wi-fi", "wifi", "роутер"], &["wifi", "router", "openwrt", "keenetic", "wan"]),
+        (&["замок", "двер"], &["lock", "door"]),
+        (&["датчик", "температур", "влажност", "мощност", "ватт"], &["sensor", "temperature", "humidity", "power"]),
+        (&["погод"], &["weather"]),
+        (&["сценари", "скрипт"], &["scene", "script"]),
     ];
 
     for (cmd_stems, dev_tokens) in PAIRS {
