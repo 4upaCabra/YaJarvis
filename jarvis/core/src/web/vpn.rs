@@ -220,6 +220,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         .chars()
         .take(80)
         .collect::<String>();
+    let send_hwid = input.get("send_hwid").and_then(Value::as_bool).unwrap_or(false);
 
     if let Err(e) = crate::vpn_sub::validate_sub_url(url) {
         return bad(e);
@@ -241,10 +242,12 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         ));
     }
 
-    let (default_name, header_title, parsed) = match crate::vpn_sub::fetch_subscription(url, &app.proxy).await {
-        Ok(res) => res,
-        Err(e) => return bad(sanitize_sub_error(e, url)),
-    };
+    let headers = send_hwid.then(|| app.store.with(|s| crate::vpn_sub::device_headers(&s.session_key)));
+    let (default_name, header_title, parsed) =
+        match crate::vpn_sub::fetch_subscription(url, &app.proxy, headers.as_ref()).await {
+            Ok(res) => res,
+            Err(e) => return bad(sanitize_sub_error(e, url)),
+        };
     let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
     let name = if !custom_name.is_empty() {
         custom_name
@@ -259,6 +262,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         url: url.to_string(),
         updated_at: jiff::Timestamp::now().as_second(),
         error: String::new(),
+        send_hwid,
         nodes,
     };
     let view = app.store.with(|s| crate::vpn_sub::subscription_view(&sub, s.vless.trim()));
@@ -293,7 +297,16 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
     )
 }
 
-pub async fn refresh_subscription(State(app): State<App>, Path(id): Path<String>) -> Response {
+pub async fn refresh_subscription(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let opt_json = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body).ok()
+    };
     let Some(sub) = app
         .store
         .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
@@ -301,19 +314,29 @@ pub async fn refresh_subscription(State(app): State<App>, Path(id): Path<String>
         return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
     };
 
-    let (default_name, header_title, parsed) = match crate::vpn_sub::fetch_subscription(&sub.url, &app.proxy).await {
-        Ok(res) => res,
-        Err(e) => {
-            let safe_err = sanitize_sub_error(e, &sub.url);
-            let _ = app.store.update(|s| -> Result<(), std::io::Error> {
-                if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
-                    entry.error = safe_err.clone();
-                }
-                Ok(())
-            });
-            return bad(safe_err);
-        }
-    };
+    let req_send_hwid = opt_json
+        .as_ref()
+        .and_then(|v| v.get("send_hwid"))
+        .and_then(Value::as_bool);
+    let send_hwid = req_send_hwid.unwrap_or(sub.send_hwid);
+    let headers = send_hwid.then(|| app.store.with(|s| crate::vpn_sub::device_headers(&s.session_key)));
+    let (default_name, header_title, parsed) =
+        match crate::vpn_sub::fetch_subscription(&sub.url, &app.proxy, headers.as_ref()).await {
+            Ok(res) => res,
+            Err(e) => {
+                let safe_err = sanitize_sub_error(e, &sub.url);
+                let _ = app.store.update(|s| -> Result<(), std::io::Error> {
+                    if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+                        entry.error = safe_err.clone();
+                        if let Some(flag) = req_send_hwid {
+                            entry.send_hwid = flag;
+                        }
+                    }
+                    Ok(())
+                });
+                return bad(safe_err);
+            }
+        };
     let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
     let now = jiff::Timestamp::now().as_second();
     let mut updated_view = Value::Null;
@@ -323,6 +346,7 @@ pub async fn refresh_subscription(State(app): State<App>, Path(id): Path<String>
             entry.nodes = nodes.clone();
             entry.updated_at = now;
             entry.error.clear();
+            entry.send_hwid = send_hwid;
             if (entry.name.is_empty() || entry.name == default_name)
                 && let Some(t) = &header_title
             {

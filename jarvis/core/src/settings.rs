@@ -336,6 +336,8 @@ pub struct VpnSubscription {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    #[serde(default)]
+    pub send_hwid: bool,
     #[serde(deserialize_with = "nd")]
     pub nodes: Vec<VpnSubNode>,
 }

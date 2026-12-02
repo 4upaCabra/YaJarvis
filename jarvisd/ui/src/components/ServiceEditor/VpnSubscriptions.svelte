@@ -7,6 +7,7 @@
   let subs = $derived(snapshot.vpn_subscriptions || []);
   let url = $state("");
   let name = $state("");
+  let sendHwid = $state(false);
   let adding = $state(false);
   let busySub = $state({});
   let selecting = $state("");
@@ -72,9 +73,11 @@
       const res = await api("POST", "/api/vpn/subscriptions", {
         url: trimmedUrl,
         name: name.trim(),
+        send_hwid: sendHwid,
       });
       url = "";
       name = "";
+      sendHwid = false;
       if (res.subscription?.id) {
         expanded = { ...expanded, [res.subscription.id]: true };
       }
@@ -88,13 +91,15 @@
     }
   }
 
-  async function refreshSub(sub) {
+  async function refreshSub(sub, sendHwidOverride = null) {
     if (busySub[sub.id]) return;
     busySub = { ...busySub, [sub.id]: "refresh" };
     try {
-      const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/refresh`, {});
+      const body = sendHwidOverride === null ? {} : { send_hwid: sendHwidOverride };
+      const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/refresh`, body);
       const skipped = res.skipped_other > 0 ? ` (пропущено других: ${res.skipped_other})` : "";
-      toast(`Подписка обновлена · узлов: ${res.subscription?.count || 0}${skipped}`);
+      const verb = sendHwidOverride === null ? "Подписка обновлена" : `HWID ${sendHwidOverride ? "включён" : "выключен"}`;
+      toast(`${verb} · узлов: ${res.subscription?.count || 0}${skipped}`);
       await refresh();
     } catch (error) {
       toast(error.message, true);
@@ -189,6 +194,10 @@
         {#if adding}<span class="spin"></span>Добавляю…{:else}{@html icon("plus")}Добавить подписку{/if}
       </button>
     </div>
+    <label class={styles.hwidRow}>
+      <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
+      <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
+    </label>
     <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
   </form>
 
@@ -227,9 +236,20 @@
 
           {#if sub.error}<p class="err">{sub.error}</p>{/if}
 
-          <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
-            {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
-          </button>
+          <div class={styles.subFoot}>
+            <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
+              {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
+            </button>
+            <label class={styles.hwidToggle}>
+              <input
+                type="checkbox"
+                checked={Boolean(sub.send_hwid)}
+                disabled={Boolean(busy)}
+                onchange={() => refreshSub(sub, !sub.send_hwid)}
+              />
+              <span>Отправлять HWID</span>
+            </label>
+          </div>
 
           {#if open}
             {#if nodes.length > 8 || hasPings}

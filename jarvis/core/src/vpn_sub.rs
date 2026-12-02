@@ -22,6 +22,86 @@ pub struct ParsedSubscription {
     pub skipped_other: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubHeaders {
+    pub hwid: String,
+    pub device_os: String,
+    pub ver_os: String,
+    pub device_model: String,
+    pub app_version: String,
+}
+
+/// Детерминированный хеш идентификатора колонки, чтобы не отдавать наружу сырой serial/MAC.
+pub fn compute_hwid(seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"yajarvis-vpn-hwid-v1:");
+    h.update(seed.trim().as_bytes());
+    hex::encode(h.finalize())[..32].to_string()
+}
+
+pub fn ascii_device_model(model_id: &str) -> &'static str {
+    match model_id {
+        "mini3pro" => "Yandex Station Mini 3 Pro",
+        "mini3" => "Yandex Station Mini 3",
+        "midi" => "Yandex Station Midi",
+        "station3" => "Yandex Station 3",
+        "lite2" => "Yandex Station Lite 2",
+        "street" => "Yandex Station Street",
+        "fiero" => "Fiero Hi",
+        "mini2" => "Yandex Station Mini 2",
+        "station2" => "Yandex Station 2",
+        "max" => "Yandex Station Max",
+        "station1" => "Yandex Station",
+        "hub" => "Yandex Smart Hub",
+        "lite" => "Yandex Station Lite",
+        "mini1" => "Yandex Station Mini",
+        "jbl" => "JBL Link",
+        _ => "Yandex Station",
+    }
+}
+
+fn read_device_seed() -> Option<String> {
+    for path in [
+        "/etc/machine-id",
+        "/var/lib/dbus/machine-id",
+        "/proc/device-tree/serial-number",
+        "/sys/class/net/wlan0/address",
+        "/sys/class/net/eth0/address",
+    ] {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let cleaned = raw.replace('\0', "").trim().to_string();
+        if !cleaned.is_empty() && cleaned != "00:00:00:00:00:00" {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn read_os_version() -> String {
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        && let Some(tok) = raw.split_whitespace().next()
+    {
+        let clean: String = tok.chars().filter(|c| c.is_ascii_graphic()).take(64).collect();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    std::env::consts::ARCH.to_string()
+}
+
+pub fn device_headers(session_key: &str) -> SubHeaders {
+    let seed = read_device_seed().unwrap_or_else(|| session_key.to_string());
+    SubHeaders {
+        hwid: compute_hwid(&seed),
+        device_os: "Linux".into(),
+        ver_os: read_os_version(),
+        device_model: ascii_device_model(crate::hardware::station_model().id).into(),
+        app_version: crate::version().into(),
+    }
+}
+
 pub fn validate_sub_url(raw: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
@@ -203,7 +283,7 @@ fn build_client(tunnel: Option<&crate::vpn::Tunnel>) -> Result<reqwest::Client, 
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("YaJarvis/1.0")
+        .user_agent(format!("YaJarvis/{}", crate::version()))
         .connect_timeout(Duration::from_secs(8))
         .timeout(FETCH_TIMEOUT);
     if let Some(t) = tunnel {
@@ -215,9 +295,28 @@ fn build_client(tunnel: Option<&crate::vpn::Tunnel>) -> Result<reqwest::Client, 
     builder.build().map_err(|e| format!("HTTP-клиент: {e}"))
 }
 
-async fn send_fetch(client: &reqwest::Client, url: &reqwest::Url) -> Result<(Option<String>, Vec<u8>), (bool, String)> {
-    let mut resp = client
-        .get(url.clone())
+async fn send_fetch(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    headers: Option<&SubHeaders>,
+) -> Result<(Option<String>, Vec<u8>), (bool, String)> {
+    let mut req = client.get(url.clone());
+    if let Some(h) = headers {
+        for (name, val) in [
+            ("x-hwid", h.hwid.as_str()),
+            ("x-device-os", h.device_os.as_str()),
+            ("x-ver-os", h.ver_os.as_str()),
+            ("x-device-model", h.device_model.as_str()),
+            ("x-app-version", h.app_version.as_str()),
+        ] {
+            if !val.is_empty()
+                && let Ok(hv) = reqwest::header::HeaderValue::from_str(val)
+            {
+                req = req.header(name, hv);
+            }
+        }
+    }
+    let mut resp = req
         .send()
         .await
         .map_err(|e| (e.is_connect() || e.is_timeout(), crate::net::short(&e.without_url())))?;
@@ -247,16 +346,17 @@ async fn send_fetch(client: &reqwest::Client, url: &reqwest::Url) -> Result<(Opt
 pub async fn fetch_subscription(
     raw_url: &str,
     proxy: &crate::vpn::Proxy,
+    headers: Option<&SubHeaders>,
 ) -> Result<(String, Option<String>, ParsedSubscription), String> {
     let url = validate_sub_url(raw_url)?;
     let default_name = url.host_str().unwrap_or("VPN подписка").to_string();
     let direct = build_client(None)?;
-    let (title, body) = match send_fetch(&direct, &url).await {
+    let (title, body) = match send_fetch(&direct, &url, headers).await {
         Ok(res) => res,
         Err((retryable, err)) => {
             if retryable && let crate::vpn::Route::Tunnel(t) = proxy.route("") {
                 let tunneled = build_client(Some(&t))?;
-                send_fetch(&tunneled, &url).await.map_err(|(_, e2)| e2)?
+                send_fetch(&tunneled, &url, headers).await.map_err(|(_, e2)| e2)?
             } else {
                 return Err(err);
             }
@@ -332,6 +432,7 @@ pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &s
         "url_masked": mask_sub_url(&sub.url),
         "updated_at": sub.updated_at,
         "error": sub.error,
+        "send_hwid": sub.send_hwid,
         "count": sub.nodes.len(),
         "supported": supported,
         "nodes": nodes,
@@ -391,15 +492,25 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
     #[tokio::test]
     async fn fetches_and_parses_subscription_from_http_server() {
         use axum::{Router, http::HeaderMap, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
         let body = STANDARD.encode(
             b"vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?type=tcp&security=tls#Berlin\n\
               vless://00112233-4455-6677-8899-aabbccddeeff@vpn2.example.org:8443?type=ws&security=tls#Finland\n",
         );
+        let saw_hwid = Arc::new(AtomicBool::new(false));
+        let saw_hwid_srv = saw_hwid.clone();
         let app = Router::new().route(
             "/sub/tok",
-            get(move || {
+            get(move |req_headers: HeaderMap| {
                 let body = body.clone();
+                let saw_hwid_srv = saw_hwid_srv.clone();
                 async move {
+                    if req_headers.contains_key("x-hwid") {
+                        saw_hwid_srv.store(true, Ordering::SeqCst);
+                    }
                     let mut h = HeaderMap::new();
                     h.insert(
                         "profile-title",
@@ -423,14 +534,100 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
         let proxy = crate::vpn::Proxy::new(store);
 
         let (def_name, title, parsed) =
-            fetch_subscription(&format!("http://{addr}/sub/tok"), &proxy)
+            fetch_subscription(&format!("http://{addr}/sub/tok"), &proxy, None)
                 .await
                 .unwrap();
         assert_eq!(def_name, "127.0.0.1");
         assert_eq!(title.as_deref(), Some("FastVPN"));
         assert_eq!(parsed.links.len(), 2);
+        assert!(!saw_hwid.load(Ordering::SeqCst));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fetches_subscription_with_hwid_headers_when_enabled() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        use std::sync::{Arc, Mutex};
+        let body = STANDARD.encode(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?type=tcp&security=tls#Node1\n",
+        );
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured_srv = captured.clone();
+        let app = Router::new().route(
+            "/sub/hwid",
+            get(move |req_headers: HeaderMap| {
+                let body = body.clone();
+                let captured_srv = captured_srv.clone();
+                async move {
+                    let mut got = captured_srv.lock().unwrap();
+                    for name in ["x-hwid", "x-device-os", "x-ver-os", "x-device-model", "x-app-version"] {
+                        if let Some(val) = req_headers.get(name).and_then(|v| v.to_str().ok()) {
+                            got.push((name.to_string(), val.to_string()));
+                        }
+                    }
+                    body
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-sub-hwid-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let proxy = crate::vpn::Proxy::new(store);
+        let headers = SubHeaders {
+            hwid: compute_hwid("unit-test-seed"),
+            device_os: "Linux".into(),
+            ver_os: "5.15.0".into(),
+            device_model: "Yandex Station Midi".into(),
+            app_version: "0.10.27".into(),
+        };
+
+        let (_, _, parsed) =
+            fetch_subscription(&format!("http://{addr}/sub/hwid"), &proxy, Some(&headers))
+                .await
+                .unwrap();
+        assert_eq!(parsed.links.len(), 1);
+        let got = captured.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                ("x-hwid".into(), headers.hwid),
+                ("x-device-os".into(), "Linux".into()),
+                ("x-ver-os".into(), "5.15.0".into()),
+                ("x-device-model".into(), "Yandex Station Midi".into()),
+                ("x-app-version".into(), "0.10.27".into()),
+            ]
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hwid_is_deterministic_hashed_and_device_models_are_ascii() {
+        let a = compute_hwid("raw-serial-12345");
+        let b = compute_hwid("  raw-serial-12345 \n");
+        let c = compute_hwid("other-serial");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f')));
+        assert!(!a.contains("raw-serial-12345"));
+
+        for id in [
+            "mini3pro", "mini3", "midi", "station3", "lite2", "street", "fiero",
+            "mini2", "station2", "max", "station1", "hub", "lite", "mini1", "jbl", "unknown",
+        ] {
+            let model = ascii_device_model(id);
+            assert!(!model.is_empty());
+            assert!(model.chars().all(|ch| ch.is_ascii() && !ch.is_control()));
+        }
     }
 }
