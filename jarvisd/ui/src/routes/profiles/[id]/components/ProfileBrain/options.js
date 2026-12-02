@@ -58,12 +58,13 @@ function optionsWithCurrent(options, current, label = current) {
   return [...items];
 }
 
-function providerOptions(builtins, plugins = [], current) {
+function providerOptions(builtins, plugins = [], current, { prefix = [], suffix = [] } = {}) {
   const options = builtins.flatMap(([id, name]) => {
     if (voiceEnabled(id)) return [[id, name]];
     return current === id ? [[id, `${name} (отключён)`]] : [];
   });
-  return optionsWithCurrent([...options, ...plugins.map(({ id, name }) => [id, name])], current, `${current} (отключён)`);
+  const base = [...prefix, ...options, ...plugins.map(({ id, name }) => [id, name]), ...suffix];
+  return optionsWithCurrent(base, current, `${current} (отключён)`);
 }
 
 function modelOptions(models, defaults, provider, current) {
@@ -98,8 +99,8 @@ export function brainOptions(state, profile) {
   return {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
-      llm: [...defaultTextProviders, ...providerOptions(textProviders, state.text_plugins, profile.llm_engine)],
-      tts: [...providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine), noneTtsProvider],
+      llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
+      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },
