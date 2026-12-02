@@ -345,6 +345,15 @@ pub fn loud(pcm: &[i16]) -> bool {
     pcm.iter().any(|&v| !(-600..=600).contains(&v))
 }
 
+const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
+
+/// Можно ли завершить фазу speaking: провайдер (например, Gemini Live) стримит длинный ответ
+/// быстрее реального времени, поэтому тихий PCM-чанк не должен сбрасывать speaking и playback_ends_at,
+/// пока в очереди aplay ещё есть непроизнесённый звук.
+fn playback_drained(playback_ends_at: Option<Instant>, now: Instant) -> bool {
+    playback_ends_at.is_none_or(|end| now >= end + PLAYBACK_TAIL_GRACE)
+}
+
 pub(crate) struct InputActivity {
     background: f32,
     sustained: u32,
@@ -1847,17 +1856,19 @@ impl Engine {
                             last_voice = Some(Instant::now());
                         }
                         self.leds.level(peak(&pcm) / 9000.0);
-                        if is_loud != speaking {
-                            speaking = !speaking;
-                            if speaking {
-                                self.leds.set(Mode::Speaking);
-                                events.speaking_start();
-                            } else {
+                        if is_loud && !speaking {
+                            speaking = true;
+                            self.leds.set(Mode::Speaking);
+                            events.speaking_start();
+                        } else if !is_loud && speaking {
+                            let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
+                            if drained {
                                 {
                                     let mut st = self.st.lock().unwrap();
                                     st.playback_started_at = None;
                                     st.playback_ends_at = None;
                                 }
+                                speaking = false;
                                 x.dialog().touch();
                                 self.leds.set(Mode::Listening);
                                 events.speaking_end(false);
@@ -1897,8 +1908,11 @@ impl Engine {
                 } else {
                     Duration::from_millis(800)
                 };
-                let done_speaking = last_voice.is_some_and(|t| t >= armed && t.elapsed() >= wait);
-                if done_speaking || armed.elapsed() >= Duration::from_secs(8) {
+                let done_speaking = !speaking && last_voice.is_some_and(|t| t >= armed && t.elapsed() >= wait);
+                if done_speaking
+                    || (!speaking && armed.elapsed() >= Duration::from_secs(8))
+                    || armed.elapsed() >= Duration::from_secs(20)
+                {
                     log::info!("разговор: завершён после подтверждения инструмента");
                     events.ended("command");
                     self.player.finish(Duration::from_secs(3));
@@ -1912,7 +1926,7 @@ impl Engine {
             }
             tick = Instant::now();
             if speaking
-                && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + Duration::from_millis(250))
+                && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + PLAYBACK_TAIL_GRACE)
             {
                 let mut st = self.st.lock().unwrap();
                 st.playback_started_at = None;
@@ -3920,5 +3934,16 @@ mod tests {
         );
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quiet_chunk_does_not_end_speaking_while_buffered_playback_is_pending() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(super::playback_drained(None, now));
+        assert!(!super::playback_drained(Some(now + Duration::from_secs(10)), now));
+        assert!(!super::playback_drained(Some(now - Duration::from_millis(100)), now));
+        assert!(super::playback_drained(Some(now - super::PLAYBACK_TAIL_GRACE), now));
+        assert!(super::playback_drained(Some(now - Duration::from_secs(1)), now));
     }
 }
