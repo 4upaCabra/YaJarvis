@@ -381,14 +381,14 @@ async fn run(f: Flags, store: settings::Store) {
         let l = led::Leds::new(Box::new(move || st.led_for()));
         let st_clock = store.clone();
         l.set_clock_source(Box::new(move || {
-            st_clock.with(|s| {
-                if s.standalone_clock || s.standalone_no_alice {
-                    let now = s.now();
-                    Some((now.hour() as u8, now.minute() as u8))
-                } else {
-                    None
-                }
-            })
+            let local_clock = st_clock.with(|s| s.standalone_clock || s.standalone_no_alice);
+            // Режим без Алисы вступает в силу при запуске. Пока работает штатный
+            // platformd, он продолжает рисовать часы и должен сохранять управление.
+            if !local_clock || alice::platformd_running() {
+                return None;
+            }
+            let now = st_clock.with(|s| s.now());
+            Some((now.hour() as u8, now.minute() as u8))
         }));
         l
     };

@@ -524,22 +524,29 @@ fn misses_tap(mounts: &str, maps: &[String]) -> bool {
     mounts.contains(&format!(" {LAUNCH} ")) && !maps.is_empty() && !maps.iter().any(|m| m.contains("vqe_tap"))
 }
 
+fn is_platformd(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|&byte| byte == 0);
+    let executable = args.next().and_then(|path| path.rsplit(|&byte| byte == b'/').next());
+    executable == Some(b"maind") && args.any(|arg| arg == b"--platformd")
+}
+
+fn platformd_processes() -> impl Iterator<Item = std::path::PathBuf> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        let path = entry.path();
+        if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let cmd = std::fs::read(path.join("cmdline")).ok()?;
+        is_platformd(&cmd).then_some(path)
+    })
+}
+
+pub(crate) fn platformd_running() -> bool {
+    platformd_processes().next().is_some()
+}
+
 pub(crate) fn platformd_maps() -> Vec<String> {
-    let mut out = vec![];
-    for d in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let p = d.path();
-        if !p.file_name().is_some_and(|n| n.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
-            continue;
-        }
-        let Ok(cmd) = std::fs::read(p.join("cmdline")) else { continue };
-        let cmd = String::from_utf8_lossy(&cmd);
-        if cmd.contains("maind") && cmd.contains("--platformd")
-            && let Ok(m) = std::fs::read_to_string(p.join("maps"))
-        {
-            out.push(m);
-        }
-    }
-    out
+    platformd_processes().filter_map(|path| std::fs::read_to_string(path.join("maps")).ok()).collect()
 }
 
 fn skip_mic_restart(model_id: &str) -> bool {
@@ -597,6 +604,13 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn platformd_match_requires_the_stock_daemon_and_exact_argument() {
+        assert!(is_platformd(b"/system/vendor/quasar/maind\0--platformd\0"));
+        assert!(!is_platformd(b"/system/vendor/quasar/maind\0--mediad\0"));
+        assert!(!is_platformd(b"/bin/sh\0-c\0maind --platformd\0"));
+    }
 
     fn make_event_frame(tag: u64, event_code: u64) -> Vec<u8> {
         let mut ev = vec![];
