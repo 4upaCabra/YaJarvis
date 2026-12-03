@@ -182,6 +182,11 @@ pub fn claim_step(dir: i64) -> bool {
     true
 }
 
+/// Шаг от штатного распознавателя: запоминаем, чтобы расшифровка той же фразы не шагнула второй раз.
+pub fn note_step(dir: i64) {
+    *LAST_STEP.lock().unwrap() = Some((dir.signum(), Instant::now()));
+}
+
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
     let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);

@@ -330,8 +330,6 @@ pub struct Engine {
     cmds: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     /// Быстрые фразы-активаторы: сеанс Vosk после слова и кеш фраз из сценариев HA.
     phrase_spot: Mutex<Option<crate::phrasespot::Spot>>,
-    /// «Громче» от штатного споттера ждёт, не придёт ли следом «тише».
-    louder_pending: Mutex<Option<Instant>>,
     phrases: crate::phrasespot::Phrases,
     last_error_notice: Mutex<Option<(String, Instant)>>,
     error_speaking: AtomicBool,
@@ -834,7 +832,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(),
-            phrase_spot: Default::default(), louder_pending: Default::default(), phrases: Default::default(),
+            phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), error_speaking: AtomicBool::new(false),
             initial_audio: Mutex::default(),
             noise: Mutex::new(jarvis_dsp::audio::AmbientNoise::new()),
@@ -1262,30 +1260,10 @@ impl Engine {
                 let _ = self.rt.block_on(self.music.transport(&self.host, op, serde_json::Value::Null));
             }
             SpotAction::SpeakerVolume(dir) => {
-                // У штатной модели порог «громче» втрое ниже «тише»: в начале «тише» она часто
-                // сначала выдаёт «громче». Поэтому «тише» — сразу, а «громче» ждёт 0,45 с: пришло
-                // «тише» — значит говорили «тише».
-                if dir < 0 {
-                    *self.louder_pending.lock().unwrap() = None;
-                    log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
-                    self.apply_volume_step(-1);
-                } else {
-                    let mark = Instant::now();
-                    *self.louder_pending.lock().unwrap() = Some(mark);
-                    let e = self.clone();
-                    let phrase = phrase.to_string();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(450));
-                        let mut pending = e.louder_pending.lock().unwrap();
-                        if *pending != Some(mark) {
-                            return; // перебило «тише»
-                        }
-                        *pending = None;
-                        drop(pending);
-                        log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
-                        e.apply_volume_step(1);
-                    });
-                }
+                // колонка услышала — делаем, без проверок
+                log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
+                crate::speakervol::note_step(dir);
+                self.apply_volume_step(dir);
             }
             SpotAction::HomeCommand(cmd) => {
                 if let Some(matched) = self.match_ha_phrase(cmd) {
@@ -1328,9 +1306,6 @@ impl Engine {
 
     /// Шаг громкости колонки голосом: через Алису, если она есть, иначе напрямую, со щелчком.
     fn apply_volume_step(&self, delta: i64) {
-        if !crate::speakervol::claim_step(delta) {
-            return;
-        }
         if crate::speakervol::is_alice_available() {
             let next = (crate::speakervol::speaker_volume().unwrap_or(5) + delta).clamp(0, 10);
             crate::speakervol::voice_step(delta);
