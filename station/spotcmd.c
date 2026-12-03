@@ -178,7 +178,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d)\n", model, rate, n);
 
     short in[160], out[160 * MAXCH];
-    long long last = 0, prev_in = 0;
+    /* Пауза 1,2 с — для одного и того же слова. Разные слова проходят: у модели «громче» порог
+     * втрое ниже «тише», и ложное «громче» в начале «тише» не должно глушить само «тише». */
+    char last_ph[8][32] = {{0}};
+    long long last_t[8] = {0};
+    long long prev_in = 0;
     for (;;) {
         size_t got = fread(in, sizeof(short), 160, stdin);
         if (got == 0) break;
@@ -203,9 +207,20 @@ int main(int argc, char **argv) {
             const char *ph = sp_phrase(sp, &err);
             failed("фраза", err);
             long long t = now_ms();
-            if (t - last < 1200) continue; /* одно слово — одно срабатывание */
-            last = t;
-            printf("HIT %s\n", ph ? ph : "");
+            const char *name = ph ? ph : "";
+            int slot = -1, oldest = 0;
+            for (int i = 0; i < 8; i++) {
+                if (strncmp(last_ph[i], name, sizeof last_ph[i] - 1) == 0) { slot = i; break; }
+                if (last_t[i] < last_t[oldest]) oldest = i;
+            }
+            if (slot >= 0 && t - last_t[slot] < 1200) continue; /* одно слово — одно срабатывание */
+            if (slot < 0) {
+                slot = oldest;
+                strncpy(last_ph[slot], name, sizeof last_ph[slot] - 1);
+                last_ph[slot][sizeof last_ph[slot] - 1] = 0;
+            }
+            last_t[slot] = t;
+            printf("HIT %s\n", name);
         }
     }
     return 0;

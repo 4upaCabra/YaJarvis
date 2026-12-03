@@ -75,37 +75,7 @@ impl Plugin {
     }
 }
 
-/// Переслушать короткий кусок (слово штатного споттера) через Vosk: +1 — «громче», −1 — «тише».
-/// Штатная модель колонки путает их (у «громче» порог втрое ниже), Vosk — нет.
-pub async fn recognize_volume(plugin: &Plugin, pcm: &[i16], rate: usize) -> Option<i64> {
-    let reply = plugin
-        .call(
-            "recognize",
-            serde_json::json!({
-                "pcm": pcm_b64(pcm),
-                "rate": rate,
-                "phrases": ["тише", "потише", "громче", "погромче", "сделай тише", "сделай громче"],
-            }),
-        )
-        .await
-        .ok()?;
-    volume_direction(reply["text"].as_str().unwrap_or(""))
-}
-
-/// Направление по распознанному тексту; оба слова сразу или ни одного — None.
-pub fn volume_direction(text: &str) -> Option<i64> {
-    let t = norm(text);
-    let words: Vec<&str> = t.split_whitespace().collect();
-    let down = words.iter().any(|w| *w == "тише" || *w == "потише");
-    let up = words.iter().any(|w| *w == "громче" || *w == "погромче");
-    match (up, down) {
-        (true, false) => Some(1),
-        (false, true) => Some(-1),
-        _ => None,
-    }
-}
-
-pub fn pcm_b64(pcm: &[i16]) -> String {
+fn pcm_b64(pcm: &[i16]) -> String {
     let mut bytes = Vec::with_capacity(pcm.len() * 2);
     for s in pcm {
         bytes.extend_from_slice(&s.to_le_bytes());
@@ -190,10 +160,6 @@ mod tests {
     fn phrases_are_normalized_like_vosk() {
         assert_eq!(norm("Включи пылесос!"), "включи пылесос");
         assert_eq!(norm("Ёлка,  зажгись"), "елка зажгись");
-        assert_eq!(volume_direction("сделай тише"), Some(-1));
-        assert_eq!(volume_direction("[unk] погромче"), Some(1));
-        assert_eq!(volume_direction("громче тише"), None);
-        assert_eq!(volume_direction("[unk]"), None);
         assert_eq!(pcm_b64(&[1, -1]), "AQD//w==");
     }
 }
