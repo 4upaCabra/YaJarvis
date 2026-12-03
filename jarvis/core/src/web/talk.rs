@@ -67,13 +67,17 @@ pub async fn stop(State(app): State<App>) -> Response {
 }
 
 /// Громкость колонки 0..10 из панели.
-pub async fn volume(body: axum::body::Bytes) -> Response {
-    let Some(lvl) = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("level").or(v.get("Level")).and_then(|x| x.as_i64())) else {
+pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response {
+    let input: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let Some(lvl) = input.get("level").or(input.get("Level")).and_then(|v| v.as_i64()) else {
         return super::bad("пустой запрос");
     };
     let lvl = lvl.clamp(0, 10);
     match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(lvl)).await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => reply(StatusCode::OK, json!({"volume": lvl})),
+        Ok(()) => {
+            if input["button"] == true { app.engine.volume_button_feedback(lvl); }
+            reply(StatusCode::OK, json!({"volume": lvl}))
+        }
         Err(e) => super::bad(e),
     }
 }

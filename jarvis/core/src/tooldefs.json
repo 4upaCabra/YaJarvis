@@ -42,7 +42,7 @@
   "type": "function"
  },
  "home_assistant": {
-  "description": "Полное управление умным домом Home Assistant: свет (яркость, цвет, эффекты), климат и кондиционер (режимы, температура, вентилятор, обдув), шторы, замки, кнопки, селекты, числа, пылесос (включая уборку одной или нескольких комнат), любой скрипт и сервис, поиск устройств, полные атрибуты, история/статистика и Jinja2-шаблоны. При вопросе о датчиках/принтере/сети, которых нет в списке контекста, сначала вызови search или render_template.",
+  "description": "Полное управление умным домом Home Assistant: свет (яркость, цвет, эффекты), климат и кондиционер (режимы, температура, вентилятор, обдув), шторы, замки, кнопки, селекты, числа, пылесос (включая уборку одной или нескольких комнат), календарь и списки дел, любой скрипт и сервис, поиск устройств, полные атрибуты, история/статистика и Jinja2-шаблоны. Сценарии создаются прямо в Home Assistant: create_scene запоминает состояние устройств, create_script сохраняет последовательность действий, create_automation срабатывает сама по времени, солнцу или датчику; trigger запускает автоматизацию сейчас. Чтобы выключить пылесос, используй stop для vacuum, при неоднозначности уточни устройство. При вопросе о датчиках/принтере/сети, которых нет в списке контекста, сначала вызови search или render_template.",
   "name": "home_assistant",
   "parameters": {
    "properties": {
@@ -69,6 +69,10 @@
       "return_to_base",
       "locate",
       "clean_room",
+      "create_scene",
+      "create_script",
+      "create_automation",
+      "trigger",
       "media_control",
       "call_service",
       "search",
@@ -179,6 +183,42 @@
     "service": {
      "description": "имя сервиса в формате domain.service для call_service",
      "type": "string"
+    },
+    "name": {
+     "description": "Название нового скрипта или автоматизации для create_script / create_automation",
+     "type": "string"
+    },
+    "steps": {
+     "description": "Действия для create_script / create_automation по порядку: {service: \"light.turn_on\", entity_id: \"light.x\" или список, data: {...}} либо пауза {delay: \"00:05:00\"}",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "triggers": {
+     "description": "Когда запускать автоматизацию: {time: \"07:30\"}, {sun: \"sunset\" | \"sunrise\", offset: \"-00:30\"}, {entity_id, to, from, for: \"00:02:00\"} или фразы-активаторы {phrases: [\"включи пылесос\", \"начни уборку\"]} (до 10 вариантов, Джарвис запустит сценарий сразу, как услышит фразу)",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "conditions": {
+     "description": "Дополнительные условия автоматизации: {weekdays: [\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"]}, {after: \"22:00\", before: \"06:00\"} или {entity_id, state}",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "scene_name": {
+     "description": "Имя новой постоянной сцены HA для create_scene. Сохранение не запускает сцену.",
+     "type": "string"
+    },
+    "scene_entities": {
+     "description": "Целевые состояния устройств новой сцены. Найди реальные entity_id через search.",
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "entity_id": {"type": "string"},
+       "state": {"type": "string"},
+       "attributes": {"type": "object", "description": "Дополнительные атрибуты, например brightness или rgb_color"}
+      },
+      "required": ["entity_id", "state"]
+     }
     },
     "swing_mode": {
      "description": "режим качания жалюзи кондиционера для set_climate",

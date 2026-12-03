@@ -114,7 +114,7 @@ pub fn strip_lead(text: &str) -> String {
     while words.last().is_some_and(|w| *w == "пожалуйста") {
         words.pop();
     }
-    words.join(" ")
+    words.join(" ").replace("пылес ос", "пылесос")
 }
 
 pub fn stems(text: &str) -> Vec<String> {

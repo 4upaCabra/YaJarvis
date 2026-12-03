@@ -155,6 +155,38 @@ pub fn selected_live_models(profile: &Profile) -> Vec<String> {
     out
 }
 
+/// Текстовая модель (generateContent) для живой модели: чат, Telegram и мост HA работают
+/// текстом, а живые модели умеют только голос.
+pub fn text_model_for(live: &str) -> &'static str {
+    if live.starts_with("gemini-3.8") {
+        "gemini-3.8-flash"
+    } else if live.starts_with("gemini-3.1") {
+        "gemini-3.1-flash-lite"
+    } else if live.starts_with("gemini-2.5") {
+        "gemini-2.5-flash"
+    } else {
+        crate::llm::GEMINI_TEXT_MODEL
+    }
+}
+
+/// Живая модель (bidi) или текстовая: у первых в имени live или native-audio.
+pub fn is_live_model(model: &str) -> bool {
+    model.contains("-live") || model.contains("native-audio")
+}
+
+/// Текстовые модели по галочкам профиля, по порядку и без повторов. Снятая галочка —
+/// модель не используется и в текстовом чате.
+pub fn text_models(profile: &Profile) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for live in selected_live_models(profile) {
+        let text = text_model_for(&live).to_string();
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 /// Ключи Gemini из настроек (если `gemini_keys` пуст, используем одиночный `gemini_key`).
 pub fn effective_keys(keys: &[String], active_key: &str) -> Vec<String> {
     let mut out: Vec<String> = keys
@@ -923,5 +955,21 @@ mod tests {
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live"]);
         p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.1-flash-live-preview".into()];
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+}
+
+#[cfg(test)]
+mod text_model_tests {
+    use super::*;
+
+    #[test]
+    fn text_chat_uses_only_checked_models() {
+        let mut p = Profile::default();
+        p.gemini_models = vec!["gemini-3.1-flash-live-preview".into(), "gemini-2.5-flash-native-audio-preview-12-2025".into()];
+        assert_eq!(text_models(&p), ["gemini-3.1-flash-lite", "gemini-2.5-flash"]);
+        p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.8-live-extended-thinking".into()];
+        assert_eq!(text_models(&p), ["gemini-3.8-flash"]);
+        assert!(is_live_model("gemini-3.8-live") && is_live_model("gemini-2.5-flash-native-audio-latest"));
+        assert!(!is_live_model("gemini-3.8-flash"));
     }
 }

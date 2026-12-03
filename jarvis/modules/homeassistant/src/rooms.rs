@@ -120,7 +120,7 @@ impl Client {
             return;
         };
         let same = |e: &&Entity| devices.get(&e.entity_id) == Some(device);
-        let mut action = "stop_working";
+        let mut action = None;
         for e in entities
             .iter()
             .filter(same)
@@ -129,11 +129,12 @@ impl Client {
             let state: Value = serde_json::from_str(&e.state).unwrap_or_default();
             match state["mode"].as_i64() {
                 Some(0) => return,
-                Some(1) => action = "stop_dry",
-                Some(3) => action = "stop_mop_wash",
+                Some(1) => action = Some("stop_dry"),
+                Some(3) => action = Some("stop_mop_wash"),
                 _ => {}
             }
         }
+        let Some(action) = action else { return };
         for e in entities
             .iter()
             .filter(same)

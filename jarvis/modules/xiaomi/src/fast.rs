@@ -34,7 +34,8 @@ fn find_prop<'a>(d: &'a Device, exact: &[&str], suffix: &str) -> Option<&'a str>
     }
     d.props
         .iter()
-        .find(|p| p.access.contains('w') && p.name.ends_with(suffix))
+        .find(|p| p.access.contains('w') && p.name.ends_with(suffix)
+            && (suffix != ".on" || p.name.strip_suffix(".on") == Some(d.kind.as_str())))
         .map(|p| p.name.as_str())
 }
 
@@ -334,6 +335,18 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn vacuum_stop_never_writes_child_lock() {
+        let mut robot = sample_devices().pop().unwrap();
+        robot.name = "Робик".into();
+        robot.props.push(Property { name: "physical-controls-locked.on".into(), access: "rw".into(), ..Default::default() });
+        robot.actions.push(Action { name: "vacuum.stop-sweeping".into(), ..Default::default() });
+        let devices = [robot];
+        let stop = plan("выключи пылесос", &devices, "").unwrap();
+        assert_eq!(stop[0].1, vec![("do", "vacuum.stop-sweeping".into(), json!([]))]);
+        assert!(plan("выключи Робик", &devices, "").is_none());
     }
 
     #[test]

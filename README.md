@@ -20,6 +20,7 @@
 <p align="center">
   <a href="https://github.com/newfpv/YaJarvis/releases/latest"><strong>Скачать</strong></a> ·
   <a href="#установка"><strong>Установка</strong></a> ·
+  <a href="https://github.com/newfpv/YaJarvis/wiki"><strong>Вики</strong></a> ·
   <a href="docs/FAQ.md"><strong>FAQ и бесплатный старт</strong></a> ·
   <a href="docs/PLUGINS.md"><strong>Вики по плагинам</strong></a> ·
   <a href="#панель-управления"><strong>Панель</strong></a> ·
@@ -254,7 +255,9 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 
 | Раздел | О чём внутри |
 | :--- | :--- |
+| **[GitHub Wiki (все разделы)](https://github.com/newfpv/YaJarvis/wiki)** | Полная документация: [быстрый старт и бесплатные AI](https://github.com/newfpv/YaJarvis/wiki/Quick-Start), [ключи](https://github.com/newfpv/YaJarvis/wiki/Keys-and-Providers), [Умный дом и Home Assistant](https://github.com/newfpv/YaJarvis/wiki/Smart-Home-and-Home-Assistant), [Быстрые фразы Vosk](https://github.com/newfpv/YaJarvis/wiki/Fast-Phrases-Vosk), [мост HA → Джарвис](https://github.com/newfpv/YaJarvis/wiki/Home-Assistant-Bridge) |
 | **[FAQ и бесплатный старт](docs/FAQ.md)** | Бесплатные способы (Gemini Live, пулы ключей, ElevenLabs, OpenRouter `:free`), ChatGPT Plus vs Go/Free, получение ключей, VPN, удаление, сброс пароля |
+| **[Home Assistant → Джарвис](docs/HOME-ASSISTANT.md)** | Громкость колонки и голоса, готовые YAML-пакеты и команды моста `/api/ha/*` |
 | **[Вики по плагинам](docs/PLUGINS.md)** · **[Для AI-агентов](docs/PLUGIN-AGENT.md)** | Каталог 10 официальных плагинов, манифест `plugin.json`, категории, разрешения, Lua 5.4 API, Rust SDK, шаблоны GitHub Actions и публикация в каталог |
 | **[Справочник Lua API](docs/LUA.md)** | Компактная шпаргалка по методам `jarvis.*`, `chat`, `transcribe`, `speak` и лимитам песочницы |
 | **[Rust-пакеты и модули](docs/NATIVE-PLUGINS.md)** · **[Официальные пакеты](docs/RUST-MODULES.md)** | Создание бинарных плагинов на `jarvis-plugin-sdk` и встраивание модулей в ядро |

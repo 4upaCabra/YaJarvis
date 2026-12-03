@@ -4,6 +4,7 @@
 
 mod alice;
 mod alice_music;
+mod phrasespot;
 mod launchpatch;
 mod audio;
 mod bio;
@@ -466,11 +467,28 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let e_weak = Arc::downgrade(&engine);
         let tm_ring = timers.clone();
+        let e_prep = Arc::downgrade(&engine);
+        timers.set_on_reminder(Box::new(move |item| {
+            let e_prep = e_prep.clone();
+            std::thread::Builder::new()
+                .name("reminder-tts".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    if let Some(e) = e_prep.upgrade() {
+                        e.prepare_reminder(&item);
+                    }
+                })
+                .ok();
+        }));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {
                 log::info!("таймер/будильник сработал: {:?} «{}»", item.kind, item.label);
                 let Some(e) = e_weak.upgrade() else { return };
+                if item.kind == timers::Kind::Reminder {
+                    e.remind(&item);
+                    return;
+                }
                 while tm_ring.is_ringing() && e.talking() {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -527,9 +545,8 @@ async fn run(f: Flags, store: settings::Store) {
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
                 if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    let next = (speakervol::speaker_volume().unwrap_or(5) + delta).clamp(0, 10);
-                    let _ = speakervol::set_alice_volume(next);
-                    app.engine.leds.flash_volume(next);
+                    let next = speakervol::step_volume(delta);
+                    app.engine.volume_button_feedback(next);
                 }
             }
             buttons::ButtonAction::BluetoothPair => {

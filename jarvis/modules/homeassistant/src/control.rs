@@ -14,7 +14,7 @@ fn encode_iso_for_query(ts: &str) -> String {
     ts.replace(':', "%3A").replace('+', "%2B")
 }
 
-fn is_blocked_service(domain: &str, svc: &str) -> bool {
+pub(crate) fn is_blocked_service(domain: &str, svc: &str) -> bool {
     matches!(
         domain,
         "hassio" | "backup" | "shell_command" | "python_script" | "pyscript" | "rest_command"
@@ -62,12 +62,15 @@ impl Client {
         }
     }
 
-    async fn try_control(&self, args: Value) -> Result<String, String> {
+    pub(super) async fn try_control(&self, args: Value) -> Result<String, String> {
         let a = args.as_object().ok_or("Не понял команду Home Assistant.")?;
         let get = |key: &str| a.get(key).and_then(Value::as_str).unwrap_or("").trim();
         let action = get("action");
 
         match action {
+            "create_scene" => return self.create_scene(&args).await,
+            "create_script" => return self.create_script(&args).await,
+            "create_automation" => return self.create_automation(&args).await,
             "search" => return self.action_search(a).await,
             "get_state" => return self.action_get_state(get("entity_id")).await,
             "history" => return self.action_history(a).await,
@@ -78,7 +81,6 @@ impl Client {
         }
 
         let entity = get("entity_id").to_string();
-        let room = get("room");
         let area_arg = get("area");
 
         // Area-level turn_on / turn_off / toggle without specific entity_id
@@ -94,6 +96,11 @@ impl Client {
                 d if valid_entity(&format!("{d}.x")) => d,
                 _ => return Err("Неверный domain.".into()),
             };
+            if svc_domain == "light" {
+                if let Some(done) = self.area_lights(&area_id, area_arg, action).await? {
+                    return Ok(done);
+                }
+            }
             self.service(svc_domain, action, json!({"area_id": area_id}))
                 .await
                 .map_err(|e| format!("Команда не выполнена: {e}"))?;
@@ -121,9 +128,9 @@ impl Client {
         }
         let e = find(&entity)
             .ok_or("Устройство или сценарий Home Assistant не найден. Обнови подключение.")?;
-        if e.state == "unavailable" {
-            return Err(format!("Устройство «{}» сейчас недоступно.", e.name()));
-        }
+        // «Недоступно» в HA часто мигает на секунду (потерянный пакет опроса), а само
+        // устройство в сети. Команду всё равно отправляем, недоступность называем, только если она не прошла.
+        let unavailable = (e.state == "unavailable").then(|| e.name().to_string());
         let domain = entity.split('.').next().unwrap_or("").to_string();
 
         if action == "set_climate" {
@@ -211,6 +218,9 @@ impl Client {
                 ("script", "turn_on")
             }
             ("turn_on", "scene") => ("scene", "turn_on"),
+            ("trigger", "automation") => ("automation", "trigger"),
+            ("turn_off", "vacuum") => ("vacuum", "stop"),
+            ("turn_on", "vacuum") => ("vacuum", "start"),
             ("start" | "pause" | "stop" | "return_to_base" | "locate", "vacuum") => {
                 ("vacuum", action)
             }
@@ -261,23 +271,15 @@ impl Client {
             }
         }
 
-        if domain == "vacuum" && action == "stop" {
-            let _ = self.service("vacuum", "pause", data.clone()).await;
-            // Робот останавливается и при недоступном реестре базы.
-            self.service("vacuum", "stop", data.clone()).await?;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.stop_base(&entity, &entities),
-            )
-            .await;
-            let _ = self.service("vacuum", "pause", data.clone()).await;
-        }
-        self.service(svc_domain, service, data)
-            .await
-            .map_err(|e| format!("Команда не выполнена: {e}"))?;
+        self.service(svc_domain, service, data).await.map_err(|e| match &unavailable {
+            Some(name) => format!("Устройство «{name}» сейчас недоступно: {e}"),
+            None => format!("Команда не выполнена: {e}"),
+        })?;
         self.cache.lock().unwrap().fetched = None;
 
-        let _ = room;
+        if domain == "vacuum" && service == "stop" {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.stop_base(&entity, &entities)).await;
+        }
         if [
             "vacuum",
             "light",
@@ -295,7 +297,7 @@ impl Client {
             let wait = async {
                 loop {
                     if let Ok(current) = self.state(&entity).await {
-                        let matched = match action {
+                        let matched = match service {
                             "start" => current.state == "cleaning",
                             "pause" => current.state == "paused",
                             "stop" => {
@@ -716,6 +718,40 @@ impl Client {
         ))
     }
 
+    /// «Свет в комнате» по нашему пониманию света: настенные клавиши без комнаты в HA,
+    /// ручные комнаты и типы со страницы «Умный дом», без дисплеев и подсветок приборов.
+    /// None — в комнате нет света, пусть решает сам HA по area_id.
+    async fn area_lights(&self, area_id: &str, area_name: &str, action: &str) -> Result<Option<String>, String> {
+        let entities = self.catalog(false).await?;
+        let targets: Vec<&Entity> = {
+            let st = self.ws.state.read().unwrap();
+            entities
+                .iter()
+                .filter(|e| {
+                    !self.is_excluded(e)
+                        && fast::is_lighting(e)
+                        && self.area_of(&st, &e.entity_id).is_some_and(|a| a.area_id == area_id)
+                })
+                .collect()
+        };
+        let targets = fast::prefer_main_light(targets, action != "turn_off");
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let mut by_domain: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for e in &targets {
+            by_domain.entry(e.domain()).or_default().push(e.entity_id.as_str());
+        }
+        for (domain, ids) in by_domain {
+            self.service(domain, action, json!({"entity_id": ids}))
+                .await
+                .map_err(|e| format!("Команда не выполнена: {e}"))?;
+        }
+        self.cache.lock().unwrap().fetched = None;
+        let names: Vec<&str> = targets.iter().map(|e| e.name()).collect();
+        Ok(Some(format!("Свет в комнате «{area_name}»: {} ({action}).", names.join(", "))))
+    }
+
     async fn action_search(
         &self,
         a: &serde_json::Map<String, Value>,
@@ -741,7 +777,7 @@ impl Client {
             if !domain_filter.is_empty() && e.domain() != domain_filter {
                 continue;
             }
-            let area = st.area_for_entity(&e.entity_id);
+            let area = self.area_of(&st, &e.entity_id);
             if !area_filter.is_empty() {
                 let area_hit = area.is_some_and(|ar| {
                     target_area_id.as_deref() == Some(ar.area_id.as_str())

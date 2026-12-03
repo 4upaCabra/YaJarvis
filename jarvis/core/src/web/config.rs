@@ -209,6 +209,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.tts_engine = p.tts_engine.trim().into();
     p.llm_plugin = p.llm_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
+    if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
+        p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
+    }
     p.llm_model = p.llm_model.trim().into();
     p.tts_model = p.tts_model.trim().into();
     for (id, msg) in [

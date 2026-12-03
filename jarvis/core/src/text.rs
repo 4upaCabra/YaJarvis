@@ -28,7 +28,7 @@ impl Engine {
         let command = command.as_str();
         if fastcmd::is_stop(command) {
             let e = self.clone();
-            let all = !self.talking() && fastcmd::is_stop_all(command);
+            let all = fastcmd::is_stop_all(command);
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
                     e.stop("написали стоп")
@@ -430,11 +430,7 @@ async fn stt_cloud(
     configured_model: &str,
     language: Option<&str>,
 ) -> Result<String, String> {
-    let model = if configured_model.trim().is_empty() {
-        if id == "openai" { "gpt-4o-mini-transcribe" } else { "scribe_v2" }
-    } else {
-        configured_model.trim()
-    };
+    let model = crate::settings::batch_stt_model(id, configured_model);
     let response = host
         .provider(id)?
         .request(

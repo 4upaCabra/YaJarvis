@@ -364,6 +364,19 @@
     <div class="f">
       <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}<b id="p-vol-v" class="val">{draft.volume}%</b></label>
       <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
+      {#if initial.elevenOutput}
+        <label class="sw">
+          <input type="checkbox" checked={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}
+            onchange={(event) => {
+              draft.elevenVolumeBoost = event.currentTarget.checked;
+              onedit({ eleven_volume_boost: draft.elevenVolumeBoost });
+            }}>
+          <span class="tr"></span>Усиление ElevenLabs ×2
+        </label>
+        {#if draft.elevenVolumeBoost ?? initial.elevenVolumeBoost}
+          <small>Громкость с усилением: {draft.volume * 2}% до ночного ограничения.</small>
+        {/if}
+      {/if}
     </div>
   </div>
 </section>

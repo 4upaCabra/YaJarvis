@@ -17,6 +17,7 @@ homeassistant = ["dep:jarvis-homeassistant"]
 yandexhome = ["dep:jarvis-yandexhome"]
 smartlife = ["dep:jarvis-smartlife", "dep:jarvis-home-common"]
 xiaomi = ["dep:jarvis-xiaomi", "dep:jarvis-home-common"]
+vosk = ["dep:jarvis-vosk"]
 training = ["dep:jarvis-wake-train", "dep:flate2", "dep:zip", "dep:base64", "dep:getrandom", "dep:libc", "dep:reqwest", "dep:jiff"]
 
 [dependencies]
@@ -31,6 +32,7 @@ jarvis-smartlife = { path = "../modules/smartlife", optional = true }
 jarvis-xiaomi = { path = "../modules/xiaomi", optional = true }
 jarvis-home-common = { path = "../modules/home-common", optional = true }
 jarvis-wake-train = { path = "../modules/wake-train", optional = true }
+jarvis-vosk = { path = "../modules/vosk", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["sink", "std"] }
 serde.workspace = true
 serde_json.workspace = true

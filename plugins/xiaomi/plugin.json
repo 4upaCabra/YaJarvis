@@ -1,7 +1,7 @@
 {
   "id": "xiaomi",
   "name": "Xiaomi Home",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
   "kind": "rust",
   "main": "plugin",

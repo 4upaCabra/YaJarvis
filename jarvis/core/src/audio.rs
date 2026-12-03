@@ -165,6 +165,7 @@ struct Playing {
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
 pub struct Player {
     cur: Mutex<Option<Playing>>,
+    generation: AtomicU64,
     mini1_pcm: Option<PathBuf>,
     /// 0..100, читается на каждом куске.
     pub volume: Box<dyn Fn() -> i64 + Send + Sync>,
@@ -176,7 +177,7 @@ impl Player {
     pub fn new(data: &Path, volume: Box<dyn Fn() -> i64 + Send + Sync>, trim: Box<dyn Fn() -> f64 + Send + Sync>) -> Arc<Player> {
         let helper = data.join("mini1-pcm");
         let mini1_pcm = helper.is_file().then_some(helper);
-        Arc::new(Player { cur: Mutex::default(), mini1_pcm, volume, trim })
+        Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), mini1_pcm, volume, trim })
     }
 
     pub fn playing(&self) -> bool {
@@ -186,6 +187,7 @@ impl Player {
     /// Открыть плеер; rate — частота PCM (моно s16le).
     pub fn start(&self, rate: usize) -> std::io::Result<()> {
         self.stop(true);
+        let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let mut cmd = if let Some(helper) = &self.mini1_pcm {
             let mut cmd = Command::new(helper);
@@ -217,7 +219,14 @@ impl Player {
         let stdin = child.stdin.take().unwrap();
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx))?;
-        *self.cur.lock().unwrap() = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, shaped: Vec::new(), up_buf: Vec::new() });
+        let mut current = self.cur.lock().unwrap();
+        if self.generation.load(Ordering::Acquire) != generation {
+            drop(tx);
+            interrupt(&child);
+            thread::spawn(move || { let _ = wait_child(&mut child, Duration::from_secs(2), || false); });
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, shaped: Vec::new(), up_buf: Vec::new() });
         Ok(())
     }
 
@@ -283,16 +292,21 @@ impl Player {
     }
 
     pub fn finish_checked(&self, timeout: Duration) -> std::io::Result<()> {
-        let Some(mut p) = self.cur.lock().unwrap().take() else {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
+        let (mut p, generation) = {
+            let mut current = self.cur.lock().unwrap();
+            let Some(p) = current.take() else {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
+            };
+            (p, self.generation.load(Ordering::Acquire))
         };
+        let cancelled = || self.generation.load(Ordering::Acquire) != generation;
         p.queue.take();
         let start = Instant::now();
         let pump = p.pump;
-        while !pump.is_finished() && start.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(20));
+        while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(10));
         }
-        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)))?;
+        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
         if !status.success() {
             return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
         }
@@ -302,14 +316,33 @@ impl Player {
         pump.join().map_err(|_| std::io::Error::other("поток вывода завершился аварийно"))?
     }
 
+    /// Незамедлительно остановить звук. Ожидание aplay идёт в фоне.
+    pub fn interrupt_now(&self) {
+        let playing = {
+            let mut current = self.cur.lock().unwrap();
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            current.take()
+        };
+        if let Some(mut p) = playing {
+            p.queue.take();
+            interrupt(&p.child);
+            thread::spawn(move || { let _ = wait_child(&mut p.child, Duration::from_secs(2), || false); });
+        }
+    }
+
     /// Оборвать сразу (now) или дать доиграть буфер ALSA.
     pub fn stop(&self, now: bool) {
-        let Some(mut p) = self.cur.lock().unwrap().take() else { return };
+        let playing = {
+            let mut current = self.cur.lock().unwrap();
+            if now { self.generation.fetch_add(1, Ordering::AcqRel); }
+            current.take()
+        };
+        let Some(mut p) = playing else { return };
         p.queue.take();
         if now {
             interrupt(&p.child);
         }
-        let _ = wait_child(&mut p.child, Duration::from_secs(2));
+        let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
     }
 }
 
@@ -349,9 +382,14 @@ fn interrupt(child: &Child) {
     let _ = child;
 }
 
-fn wait_child(child: &mut Child, timeout: Duration) -> std::io::Result<std::process::ExitStatus> {
+fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool) -> std::io::Result<std::process::ExitStatus> {
     let t0 = Instant::now();
     loop {
+        if cancelled() {
+            interrupt(child);
+            let _ = wait_child_after_interrupt(child);
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         if let Some(status) = child.try_wait()? {
             log_aplay_exit(child, status);
             return Ok(status);
@@ -367,8 +405,17 @@ fn wait_child(child: &mut Child, timeout: Duration) -> std::io::Result<std::proc
             }
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "проигрыватель не завершился вовремя"));
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if child.try_wait()?.is_some() { return Ok(()); }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    child.wait().map(|_| ())
 }
 
 /// Отправить WAV (16 кГц моно) в сокет микрофона кусками по 10 мс в реальном времени — для проверки на колонке.

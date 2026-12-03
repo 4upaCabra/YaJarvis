@@ -1,0 +1,16 @@
+name: Jarvis Vosk
+version: "1.0.0"
+slug: jarvis_vosk
+description: Быстрые фразы для YaJarvis — локальное распознавание фраз-активаторов (Vosk, русский)
+url: https://github.com/newfpv/YaJarvis/tree/main/jarvis-vosk
+arch:
+  - aarch64
+  - amd64
+  - armv7
+startup: application
+boot: auto
+init: false
+ports:
+  2700/tcp: 2700
+ports_description:
+  2700/tcp: Vosk для колонки с Джарвисом

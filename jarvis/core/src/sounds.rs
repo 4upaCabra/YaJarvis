@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::path::Path;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const NATIVE_RATE: usize = 48_000;
@@ -23,6 +24,8 @@ pub enum Sound {
     Error,
     Volume,
     Timer,
+    /// Звук уведомления Алисы: им начинается напоминание.
+    Notification,
     #[allow(dead_code)]
     BtOn,
     #[allow(dead_code)]
@@ -37,10 +40,103 @@ impl Sound {
             Sound::Error => &[],
             Sound::Volume => &["volume_sound.opus"],
             Sound::Timer => &["timer.opus"],
+            Sound::Notification => &["notification_sound.opus"],
             Sound::BtOn => &["bluetooth_turning_on_jingle.opus"],
             Sound::BtOff => &["bluetooth_turning_off_jingle.opus"],
         }
     }
+}
+
+const SCENARIO_SOUNDS: &[(&str, &str, Sound)] = &[
+    ("on", "Включение", Sound::TurnOn),
+    ("off", "Выключение", Sound::TurnOff),
+    ("notification", "Уведомление", Sound::Notification),
+    ("timer", "Таймер", Sound::Timer),
+    ("volume", "Громкость", Sound::Volume),
+    ("bluetooth_on", "Подключение Bluetooth", Sound::BtOn),
+    ("bluetooth_off", "Отключение Bluetooth", Sound::BtOff),
+    ("error", "Ошибка", Sound::Error),
+];
+pub const UPLOAD_MAX: usize = 128 * 1024;
+
+pub fn scenario_volume(input: &Value) -> u8 {
+    if input["use_current_volume"] == true { 100 }
+    else { input["volume"].as_u64().unwrap_or(100).min(100) as u8 }
+}
+const MAX_CUSTOM_SOUNDS: usize = 12;
+static SOUND_UPLOAD: Mutex<()> = Mutex::new(());
+
+fn custom_id(id: &str) -> bool {
+    id.len() == 19 && id.starts_with("custom_") && id[7..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn scenario_sounds(data: &Path) -> Vec<Value> {
+    let mut list: Vec<_> = SCENARIO_SOUNDS.iter().map(|(id, name, _)| {
+        json!({"id": id, "name": name, "custom": false})
+    }).collect();
+    if let Ok(files) = std::fs::read_dir(data.join("scenario-sounds")) {
+        let mut custom: Vec<_> = files.flatten().filter_map(|file| {
+            let fname = file.file_name();
+            let id = fname.to_str()?.strip_suffix(".opus")?;
+            if !custom_id(id) { return None; }
+            let name = std::fs::read_to_string(file.path().with_extension("name")).ok()?;
+            Some((name, id.to_string()))
+        }).collect();
+        custom.sort();
+        list.extend(custom.into_iter().map(|(name, id)| json!({"id": id,"name": name,"custom": true})));
+    }
+    list
+}
+
+fn decode_custom(bytes: &[u8]) -> Result<DecodedSound, String> {
+    let decoded = decode_opus(bytes, NATIVE_RATE, Some(5))
+        .map_err(|why| format!("Нужен файл Ogg Opus до 5 секунд: {why}"))?;
+    if decoded.pcm.len() > NATIVE_RATE * 5 {
+        return Err("Сигнал должен длиться не более 5 секунд.".into());
+    }
+    Ok(decoded)
+}
+
+pub fn save_scenario_sound(data: &Path, name: &str, bytes: &[u8]) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err("Введите название звука до 80 символов.".into());
+    }
+    if bytes.is_empty() || bytes.len() > UPLOAD_MAX { return Err("Размер звука до 128 КиБ.".into()); }
+    decode_custom(bytes)?;
+    let _guard = SOUND_UPLOAD.lock().unwrap();
+    let dir = data.join("scenario-sounds");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "opus")).count() >= MAX_CUSTOM_SOUNDS
+    { return Err("Можно хранить до 12 своих сигналов.".into()); }
+    let id = format!("custom_{}", crate::settings::rand_hex(6));
+    let path = dir.join(format!("{id}.opus"));
+    crate::settings::write_atomic(&path, bytes, 0o600).map_err(|e| e.to_string())?;
+    if let Err(e) = crate::settings::write_atomic(&path.with_extension("name"), name.as_bytes(), 0o600) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    Ok(json!({"id": id, "name": name, "custom": true}))
+}
+
+pub fn delete_scenario_sound(data: &Path, id: &str) -> Result<(), String> {
+    if !custom_id(id) { return Err("Можно удалить только загруженный сигнал.".into()); }
+    let _guard = SOUND_UPLOAD.lock().unwrap();
+    let path = data.join("scenario-sounds").join(format!("{id}.opus"));
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(path.with_extension("name"));
+    Ok(())
+}
+
+pub fn scenario_sound(data: &Path, id: &str) -> Result<Arc<DecodedSound>, String> {
+    if let Some((_, _, kind)) = SCENARIO_SOUNDS.iter().find(|(key, _, _)| *key == id) {
+        return Ok(load(*kind, NATIVE_RATE));
+    }
+    if !custom_id(id) { return Err("Звук не найден.".into()); }
+    let bytes = std::fs::read(data.join("scenario-sounds").join(format!("{id}.opus")))
+        .map_err(|_| "Загруженный звук не найден.")?;
+    Ok(Arc::new(decode_custom(&bytes)?))
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +284,10 @@ fn parse_opus_head(pkt: &[u8]) -> Result<OpusHead, String> {
 /// Декодирует контейнер Ogg Opus (RFC 7845) в моно `i16` на частоте `target_rate`
 /// (поддерживаются стандартные частоты Opus: 8000/12000/16000/24000/48000, иначе 48000).
 pub fn decode_ogg_opus(data: &[u8], target_rate: usize) -> Result<DecodedSound, String> {
+    decode_opus(data, target_rate, None)
+}
+
+fn decode_opus(data: &[u8], target_rate: usize, max_seconds: Option<usize>) -> Result<DecodedSound, String> {
     let rate = normalize_opus_rate(target_rate);
     let mut pos = 0usize;
     let mut target_serial: Option<u32> = None;
@@ -252,6 +352,9 @@ pub fn decode_ogg_opus(data: &[u8], target_rate: usize) -> Result<DecodedSound, 
                 } else if !pkt.is_empty() {
                     let ch = head.as_ref().unwrap().channels;
                     let n = dec.as_mut().unwrap().decode(&pkt, &mut frame_buf, MAX_FRAME_PER_CH)?;
+                    if max_seconds.is_some_and(|seconds| pcm.len() + n > rate * seconds + MAX_FRAME_PER_CH) {
+                        return Err("Сигнал должен длиться не более 5 секунд.".into());
+                    }
                     if ch == 1 {
                         pcm.extend_from_slice(&frame_buf[..n]);
                     } else {
@@ -499,6 +602,21 @@ mod tests {
         assert_eq!(d24.rate, 24_000);
         assert_eq!(d24.pcm.len(), 12_000);
         assert!(d24.pcm.iter().map(|v| v.abs()).max().unwrap_or(0) > 1_000);
+    }
+
+    #[test]
+    fn scenario_upload_keeps_compressed_opus_and_can_remove_it() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sounds-{}", crate::settings::rand_hex(6)));
+        let ogg = build_test_ogg_opus(312, 24_000);
+        assert!(save_scenario_sound(&dir, "Bad format", b"wav").is_err());
+        let sound = save_scenario_sound(&dir, "Дверь", &ogg).unwrap();
+        let id = sound["id"].as_str().unwrap();
+        assert_eq!(scenario_sound(&dir, id).unwrap().pcm.len(), 24_000);
+        assert_eq!(std::fs::read(dir.join("scenario-sounds").join(format!("{id}.opus"))).unwrap(), ogg);
+        assert!(scenario_sounds(&dir).iter().any(|entry| entry == &sound));
+        delete_scenario_sound(&dir, id).unwrap();
+        assert!(scenario_sound(&dir, id).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

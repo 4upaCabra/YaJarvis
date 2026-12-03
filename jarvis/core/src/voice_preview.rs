@@ -23,7 +23,7 @@ pub(super) const WAKE_REPLY_INSTRUCTIONS: &str =
     "Ты записываешь короткие голосовые отклики на обращение. На каждый пришедший текст сразу коротко, живо и дословно произнеси вслух ровно эту фразу (даже если это одно слово или междометие вроде «Да?», «М?», «Хм?»). Ничего не добавляй, не комментируй и не задавай вопросов.";
 const MAGIC: &[u8; 4] = b"YVP1";
 const HEADER: usize = 12;
-const MAX_SECONDS: usize = 10;
+const MAX_SECONDS: usize = 20;
 const MAX_FILE: usize = HEADER + 2 * 48_000 * MAX_SECONDS;
 const CACHE_BUDGET: u64 = 4 << 20;
 
@@ -634,7 +634,7 @@ pub(super) fn capture_phrase(
         }
         if last_audio.is_some() {
             if sample.pcm.len() + pcm.len() > sample.rate * MAX_SECONDS {
-                return Err("Проба голоса длиннее 10 секунд".into());
+                return Err("Фраза длиннее 20 секунд".into());
             }
             sample.pcm.extend(pcm);
         }
@@ -701,7 +701,12 @@ fn sample_name_inner(profile: &Profile, phrase: &str, version: Option<&str>) -> 
     format!("{}.pcm", hex::encode(Sha256::digest(data)))
 }
 
-pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
+pub(super) fn prune_keeping(
+    directory: &Path,
+    newest: &Path,
+    keep: &std::collections::HashSet<std::ffi::OsString>,
+    budget: u64,
+) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -713,18 +718,24 @@ pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
             if !info.is_file() || path.extension()? != "pcm" {
                 return None;
             }
-            Some((path == newest, info.modified().ok()?, info.len(), path))
+            let pinned = path == newest
+                || path.file_name().is_some_and(|name| keep.contains(name));
+            Some((pinned, info.modified().ok()?, info.len(), path))
         })
         .collect();
     files.sort_unstable();
-    let mut kept = 0;
-    for (_, _, size, path) in files.into_iter().rev() {
-        if kept + size <= budget {
-            kept += size;
+    let mut kept = 0u64;
+    for (pinned, _, size, path) in files.into_iter().rev() {
+        if pinned || kept + size <= budget {
+            kept = kept.saturating_add(size);
         } else if fs::remove_file(path).is_err() {
-            kept += size;
+            kept = kept.saturating_add(size);
         }
     }
+}
+
+pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
+    prune_keeping(directory, newest, &std::collections::HashSet::new(), budget);
 }
 
 #[cfg(test)]

@@ -523,6 +523,29 @@ impl Tools {
             && self.vendor("homeassistant", "alive", Value::Null, Duration::from_secs(2)).await.ok().and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
+    /// Сценарии HA с фразами-активаторами: [{entity_id, name, phrases}].
+    pub async fn ha_phrases(&self, force: bool) -> Result<Value, String> {
+        if !self.ready("homeassistant") {
+            return Err("Home Assistant не подключён".into());
+        }
+        self.vendor("homeassistant", "phrases", json!(force), Duration::from_secs(20)).await
+    }
+
+    pub async fn ha_local_phrases(&self) -> Result<Value, String> {
+        if !self.ready("homeassistant") { return Ok(json!([])); }
+        self.vendor("homeassistant", "local_phrases", Value::Null, Duration::from_secs(4)).await
+    }
+
+    pub async fn ha_sounds(&self, target: &str) -> Result<Value, String> {
+        self.vendor("homeassistant", "sounds", target.into(), Duration::from_secs(2)).await
+    }
+
+    /// Выполнить фразу-активатор: Home Assistant сам запустит сценарий с этим предложением.
+    pub async fn ha_run_phrase(&self, phrase: &str) -> Result<(String, bool), String> {
+        let v = self.vendor("homeassistant", "run_phrase", phrase.into(), Duration::from_secs(8)).await?;
+        Ok((v["speech"].as_str().unwrap_or("").to_string(), v["feedback"] == true))
+    }
+
     /// Пылесос в Home Assistant — быстрым путём, без модели.
     pub async fn ha_vacuum(&self, text: &str) -> Option<String> {
         if !self.ready("homeassistant") || !self.use_ch("homeassistant") {
@@ -858,7 +881,13 @@ impl Tools {
             && let Some(tm) = &self.timers
         {
             let now = self.store.with(|s| s.now());
-            return tm.handle_tool(&a, &now);
+            let reply = tm.handle_tool(&a, &now);
+            // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
+            if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
+                self.request_close_after_reply();
+                return "Напоминание сохранено. Коротко подтверди (например «Хорошо, напомню»), разговор закроется после ответа.".into();
+            }
+            return reply;
         }
         if name == "bluetooth" {
             return match field("action").as_str() {

@@ -102,6 +102,7 @@
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`, `music`. (НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
 - `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
 - `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
+- `tls_roots` (для Lua с `network`, необязательно): `["russian_trusted"]`, если API работает на сертификате Минцифры (GigaChat `ngw.devices.sberbank.ru`, `gigachat.devices.sberbank.ru` и другие сервисы Сбера). Без него `jarvis.fetch` ответит ошибкой сертификата. Других значений нет, проверку TLS отключить нельзя.
 - `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`.
 
 ---

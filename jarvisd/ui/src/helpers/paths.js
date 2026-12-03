@@ -1,4 +1,4 @@
-const LEGACY_PAGES = new Set(["characters", "charts", "logs", "memory", "player", "security", "speaker", "training"]);
+const LEGACY_PAGES = new Set(["characters", "charts", "home-assistant", "logs", "memory", "player", "security", "speaker", "training"]);
 
 export function profilePath(id) {
   return "/profiles/" + encodeURIComponent(id);

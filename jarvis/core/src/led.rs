@@ -99,6 +99,46 @@ fn color_idx(name: &str) -> usize {
     }
 }
 
+const VOLUME_FRAME_INTERVAL: Duration = Duration::from_millis(20);
+const VOLUME_TRANSITION: Duration = Duration::from_millis(220);
+const VOLUME_FADE_START: Duration = Duration::from_millis(1200);
+const VOLUME_END: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy)]
+struct VolumeFlash {
+    from: f64,
+    to: f64,
+    from_opacity: f64,
+    started: Instant,
+}
+
+impl VolumeFlash {
+    fn new(level: i64, previous: Option<Self>, now: Instant) -> Self {
+        let to = level.clamp(0, 10) as f64;
+        let (from, from_opacity) = previous.and_then(|flash| flash.sample(now)).unwrap_or((to, 0.0));
+        Self { from, to, from_opacity, started: now }
+    }
+
+    fn sample(self, now: Instant) -> Option<(f64, f64)> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= VOLUME_END {
+            return None;
+        }
+        let ease = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let blend = ease(elapsed.as_secs_f64() / VOLUME_TRANSITION.as_secs_f64());
+        let fade = ease(
+            elapsed.saturating_sub(VOLUME_FADE_START).as_secs_f64()
+                / (VOLUME_END - VOLUME_FADE_START).as_secs_f64(),
+        );
+        let level = self.from + (self.to - self.from) * blend;
+        let opacity = (self.from_opacity + (1.0 - self.from_opacity) * blend) * (1.0 - fade);
+        Some((level, opacity))
+    }
+}
+
 struct St {
     palette: Palette,
     matrix: ColorMatrix,
@@ -112,6 +152,7 @@ struct St {
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
+    idle_overlay: Option<Vec<i64>>,
     mode: Mode,
     until: Option<Instant>,
     groups: usize,
@@ -125,7 +166,7 @@ struct St {
     phase: Mode,
     doa: Option<(f64, Instant)>,
     muted: bool,
-    vol_flash: Option<(i64, Instant)>,
+    vol_flash: Option<VolumeFlash>,
     clock_fn: Option<ClockSource>,
 }
 
@@ -481,43 +522,57 @@ impl St {
         }
     }
 
+    fn begin_idle_overlay(&mut self) {
+        if self.mode == Mode::Off && self.idle_overlay.is_none() {
+            self.idle_overlay = Some(self.chans.iter().map(|c| read_int(&c.path)).collect());
+            self.take_triggers();
+        }
+    }
+
+    fn finish_idle_overlay(&mut self) {
+        if let Some(saved) = self.idle_overlay.take() {
+            for (c, value) in self.chans.iter_mut().zip(saved) {
+                write(&c.path, if c.trig.is_empty() { value.max(0) } else { 0 });
+                c.last = -1;
+            }
+            self.restore_triggers();
+        }
+    }
+
     fn frame(&mut self) {
-        if let Some((lvl, at)) = self.vol_flash {
-            if at.elapsed() < Duration::from_millis(1500) {
-                let lvl = lvl.clamp(0, 10);
-                let n = self.groups.max(1);
-                if self.effective_style() != "builtin"
-                    && let Some(pat) = self.catalog.volume.as_ref()
-                {
-                    let sampled = pat.sample_volume_step(lvl, n);
-                    for c in &mut self.chans {
-                        let rgb = sampled[c.group % sampled.len()];
-                        let (mr, mg, mb) = self.matrix.apply(rgb[0], rgb[1], rgb[2]);
-                        let chan_val = match c.color_idx {
-                            0 => mr,
-                            1 => mg,
-                            2 => mb,
-                            _ => mr.min(mg).min(mb),
-                        };
-                        let v = gamma_brightness(chan_val * self.bright_k.clamp(0.15, 0.85), c.max);
-                        if v != c.last {
-                            write(&c.path, v);
-                            c.last = v;
-                        }
-                    }
-                    return;
-                }
-                let lit = ((lvl as f64 / 10.0) * n as f64).round() as usize;
+        if self.vol_flash.is_some() || self.muted { self.begin_idle_overlay(); }
+        if let Some(flash) = self.vol_flash {
+            if let Some((level, opacity)) = flash.sample(Instant::now()) {
+                let groups = self.groups.max(1);
+                let pattern = (self.effective_style() != "builtin")
+                    .then(|| self.catalog.volume.as_ref())
+                    .flatten()
+                    .map(|pattern| pattern.sample_volume_level(level, groups));
+                let progress = ((level - 1.0) / 9.0).clamp(0.0, 1.0);
+                let red = (progress * 2.0).min(1.0);
+                let green = ((1.0 - progress) * 2.0).min(1.0);
+                let (r, g, b) = self.matrix.apply(red, green, 0.0);
+                let fill = level * groups as f64 / 10.0;
+                let brightness = opacity * self.bright_k.clamp(0.15, 0.85);
                 for c in &mut self.chans {
-                    let on = c.group < lit;
-                    let v = if on && matches!(c.color.as_str(), "white" | "blue") {
-                        gamma_brightness(0.65, c.max)
+                    let intensity = if level <= 0.0 {
+                        0.0
+                    } else if let Some(frames) = &pattern {
+                        let [a, b, d] = frames[c.group % frames.len()];
+                        a.max(b).max(d)
                     } else {
-                        0
+                        (fill - c.group as f64).clamp(0.0, 1.0)
                     };
-                    if v != c.last {
-                        write(&c.path, v);
-                        c.last = v;
+                    let chan = match c.color_idx {
+                        0 => r,
+                        1 => g,
+                        2 => b,
+                        _ => 1.0,
+                    };
+                    let value = gamma_brightness(chan * intensity * brightness, c.max);
+                    if value != c.last {
+                        write(&c.path, value);
+                        c.last = value;
                     }
                 }
                 return;
@@ -537,6 +592,7 @@ impl St {
                     }
                 }
             }
+            if !self.muted { self.finish_idle_overlay(); }
             if !self.clock.is_empty()
                 && let Some(cb) = &self.clock_fn
                 && let Some((hh, mm)) = cb()
@@ -700,6 +756,7 @@ impl Leds {
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
+                idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
                 groups: groups.len(),
@@ -733,7 +790,7 @@ impl Leds {
                         if st.mode == Mode::Off {
                             if st.vol_flash.is_some() {
                                 st.frame();
-                                let (guard, _) = inner.wake.wait_timeout(st, Duration::from_millis(100)).unwrap();
+                                let (guard, _) = inner.wake.wait_timeout(st, VOLUME_FRAME_INTERVAL).unwrap();
                                 st = guard;
                                 continue;
                             }
@@ -753,7 +810,12 @@ impl Leds {
                             st = inner.st.lock().unwrap();
                             continue;
                         }
-                        let (guard, _) = inner.wake.wait_timeout(st, Duration::from_millis(40)).unwrap();
+                        let interval = if st.vol_flash.is_some() {
+                            VOLUME_FRAME_INTERVAL
+                        } else {
+                            Duration::from_millis(40)
+                        };
+                        let (guard, _) = inner.wake.wait_timeout(st, interval).unwrap();
                         st = guard;
                     }
                 })
@@ -799,7 +861,7 @@ impl Leds {
 
     pub fn flash_volume(&self, lvl: i64) {
         let mut st = self.inner.st.lock().unwrap();
-        st.vol_flash = Some((lvl.clamp(0, 10), Instant::now()));
+        st.vol_flash = Some(VolumeFlash::new(lvl, st.vol_flash, Instant::now()));
         st.frame();
         self.inner.wake.notify_one();
     }
@@ -937,6 +999,7 @@ impl Inner {
             return;
         }
         if st.mode == Mode::Off {
+            st.finish_idle_overlay();
             let paths: Vec<PathBuf> = st.chans.iter().chain(st.clock.iter()).map(|c| c.path.clone()).collect();
             for p in paths {
                 let v = read_int(&p);
@@ -983,15 +1046,33 @@ impl Inner {
             Mode::Thinking | Mode::Speaking | Mode::Alarm => Some(Instant::now() + Duration::from_secs(600)),
             Mode::Off => None,
         };
-        if mode != Mode::Off {
-            self.wake.notify_one();
-        }
+        self.wake.notify_one();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_retargets_from_current_frame_and_fades() {
+        let now = Instant::now();
+        let initial = VolumeFlash::new(1, None, now);
+        assert_eq!(initial.sample(now), Some((1.0, 0.0)));
+        let settled = now + VOLUME_TRANSITION;
+        let upward = VolumeFlash::new(10, Some(initial), settled);
+        let middle = settled + VOLUME_TRANSITION / 2;
+        assert_eq!(upward.sample(middle), Some((5.5, 1.0)));
+
+        let downward = VolumeFlash::new(1, Some(upward), middle);
+        assert_eq!(downward.sample(middle), upward.sample(middle));
+        assert_eq!(downward.sample(middle + VOLUME_TRANSITION), Some((1.0, 1.0)));
+        let fading = middle + (VOLUME_FADE_START + VOLUME_END) / 2;
+        assert_eq!(downward.sample(fading), Some((1.0, 0.5)));
+        let again = VolumeFlash::new(10, Some(downward), fading);
+        assert_eq!(again.sample(fading), downward.sample(fading));
+        assert_eq!(downward.sample(middle + VOLUME_END), None);
+    }
 
     #[test]
     fn colors() {
@@ -1110,6 +1191,7 @@ mod tests {
                 clock: vec![],
                 clock_one_based: false,
                 saved: HashMap::new(),
+                idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
                 groups: 2,
@@ -1130,6 +1212,19 @@ mod tests {
             source: Box::new(crate::settings::default_led),
         };
 
+        {
+            let mut state = inner.st.lock().unwrap();
+            state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_TRANSITION));
+            state.frame();
+            assert_ne!(read_int(&plain_led.join("brightness")), 12);
+            state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_END));
+            state.frame();
+            assert_eq!(read_int(&plain_led.join("brightness")), 12);
+            assert!(state.idle_overlay.is_none());
+            assert_eq!(std::fs::read_to_string(trig_led.join("trigger")).unwrap(), "ledfb-logo");
+            // sysfs shows the selected trigger in brackets, unlike this test file.
+            std::fs::write(trig_led.join("trigger"), "none [ledfb-logo]").unwrap();
+        }
         inner.set_inner(Mode::Listening, false);
         assert_eq!(std::fs::read_to_string(trig_led.join("trigger")).unwrap(), "none");
         inner.set_inner(Mode::Off, false);
@@ -1171,6 +1266,7 @@ mod tests {
                     clock: vec![],
                     clock_one_based: false,
                     saved: HashMap::new(),
+                idle_overlay: None,
                     mode: Mode::Off,
                     until: None,
                     groups: 1,
@@ -1262,6 +1358,7 @@ mod tests {
             clock: vec![],
             clock_one_based: false,
             saved: HashMap::new(),
+                idle_overlay: None,
             mode: Mode::Thinking,
             until: None,
             groups: 2,
@@ -1295,7 +1392,7 @@ mod tests {
         assert!(read_int(&led1_dir.join("brightness")) > 200);
 
         // volume.led drives step 5 (middle frame: group 0 lit, group 1 off).
-        st_sys.vol_flash = Some((5, Instant::now()));
+        st_sys.vol_flash = Some(VolumeFlash::new(5, None, Instant::now() - VOLUME_TRANSITION));
         st_sys.frame();
         assert!(read_int(&led0_dir.join("brightness")) > 100);
         assert_eq!(read_int(&led1_dir.join("brightness")), 0);

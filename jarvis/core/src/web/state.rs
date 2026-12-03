@@ -239,6 +239,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
             "configured": crate::settings::has_all(ha, &["url", "token"]),
             "insecure_tls": ha.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false),
             "rooms": ha.get("rooms").cloned().unwrap_or(Value::Null),
+            "default_vacuum": str_of(ha, "default_vacuum"),
+            "exclude_entities": ha.get("exclude_entities").cloned().unwrap_or(Value::Null),
             "aliases": ha.get("aliases").cloned().unwrap_or(Value::Null),
             "bridge_token_set": !s.ha_bridge_token.is_empty(),
             "bridge_token_tail": mask(&s.ha_bridge_token),

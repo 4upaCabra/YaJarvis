@@ -138,6 +138,8 @@ pub struct Profile {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
     pub volume: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eleven_volume_boost: Option<bool>,
     pub city: String,
     pub timezone: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,6 +152,12 @@ pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astr
 pub const ELEVEN_DEFAULT_MODEL: &str = "eleven_flash_v2_5";
 
 impl Profile {
+    pub fn eleven_volume_multiplier(&self) -> i64 {
+        if self.eleven_volume_boost.unwrap_or(true)
+            && (self.engine == "eleven_realtime" || (self.is_classic() && self.effective_tts_engine() == "elevenlabs"))
+        { 2 } else { 1 }
+    }
+
     pub fn is_classic(&self) -> bool {
         self.engine != "eleven_realtime"
             && (self.mode == "classic" || self.engine == "elevenlabs" || self.engine == "classic")
@@ -342,12 +350,63 @@ pub struct VpnSubscription {
     pub nodes: Vec<VpnSubNode>,
 }
 
+pub const DEFAULT_HA_PHRASE_VOLUME: i64 = 6;
+fn default_ha_phrase_volume() -> i64 { DEFAULT_HA_PHRASE_VOLUME }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HaPhrase {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cache_file: String,
+    #[serde(default = "default_ha_phrase_volume")]
+    pub volume: i64,
+    pub chime: bool,
+    #[serde(default = "default_true")]
+    pub respect_night: bool,
+}
+
+impl Default for HaPhrase {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            text: String::new(),
+            profile_id: String::new(),
+            cache_file: String::new(),
+            volume: DEFAULT_HA_PHRASE_VOLUME,
+            chime: false,
+            respect_night: true,
+        }
+    }
+}
+
+/// Модель распознавания для запроса «целая фраза». Realtime-модели ElevenLabs (scribe_*_realtime,
+/// scribe_*_live) так не работают и дают 400, поэтому для них берём обычную scribe_v2 (#60).
+pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
+    let m = configured.trim();
+    if engine == "elevenlabs" && (m.is_empty() || m.contains("realtime") || m.ends_with("_live")) {
+        return "scribe_v2";
+    }
+    if m.is_empty() {
+        return if engine == "openai" { "gpt-4o-mini-transcribe" } else { "" };
+    }
+    m
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub home_assistant: Value,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
+    pub ha_sound_target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
+    pub ha_phrases: Vec<HaPhrase>,
     pub password_hash: String,
     pub session_key: String,
 
@@ -452,6 +511,8 @@ impl Default for Settings {
         Settings {
             home_assistant: Value::Object(Map::new()),
             ha_bridge_token: String::new(),
+            ha_sound_target: String::new(),
+            ha_phrases: vec![],
             password_hash: String::new(),
             session_key: rand_hex(32),
             openai_key: String::new(),
@@ -563,6 +624,19 @@ impl Settings {
             .unwrap_or_else(|| Settings::default().profiles.remove(0))
     }
 
+    /// Найти профиль по ID или названию (без учёта регистра); пустой запрос = активный профиль.
+    pub fn find_profile(&self, query: &str) -> Option<Profile> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Some(self.active_profile());
+        }
+        if let Some(p) = self.profiles.iter().find(|p| p.id == q) {
+            return Some(p.clone());
+        }
+        let q_low = q.to_lowercase();
+        self.profiles.iter().find(|p| p.name.to_lowercase() == q_low).cloned()
+    }
+
     /// Если у активного профиля ещё не выбран голосовой движок, выбрать только что подключённый.
     pub fn auto_select_engine(&mut self, service: &str) {
         let engine = match service {
@@ -635,6 +709,7 @@ impl Settings {
         if pv > 0 {
             v = pv;
         }
+        v *= self.active_profile_ref().map_or(1, Profile::eleven_volume_multiplier);
         if self.is_night_in(tz) {
             v = v.min(self.night.voice);
         }
@@ -1105,5 +1180,39 @@ mod tests {
         assert_eq!(cp.effective_llm_model(), "gemini-3.8-flash");
         assert_eq!(cp.effective_tts_engine(), "my-tts");
         assert_eq!(cp.tts_model, "");
+    }
+
+    #[test]
+    fn ha_phrase_defaults_to_volume_6_and_find_profile_works() {
+        let ph = HaPhrase::default();
+        assert_eq!(ph.volume, DEFAULT_HA_PHRASE_VOLUME);
+        assert_eq!(ph.volume, 6);
+        assert!(ph.respect_night);
+        assert!(!ph.chime);
+
+        let mut s = Settings::default();
+        s.profiles.push(Profile {
+            id: "pc1d".into(),
+            name: "ElevenLabs".into(),
+            ..Default::default()
+        });
+        assert_eq!(s.find_profile("").unwrap().id, "p1");
+        assert_eq!(s.find_profile("pc1d").unwrap().name, "ElevenLabs");
+        assert_eq!(s.find_profile("elevenlabs").unwrap().id, "pc1d");
+        assert!(s.find_profile("missing").is_none());
+    }
+}
+
+#[cfg(test)]
+mod stt_model_tests {
+    #[test]
+    fn realtime_scribe_models_fall_back_to_batch_model() {
+        use super::batch_stt_model as m;
+        assert_eq!(m("elevenlabs", "scribe_v2_realtime"), "scribe_v2");
+        assert_eq!(m("elevenlabs", "scribe_v3_live"), "scribe_v2");
+        assert_eq!(m("elevenlabs", ""), "scribe_v2");
+        assert_eq!(m("elevenlabs", "scribe_v3"), "scribe_v3");
+        assert_eq!(m("openai", ""), "gpt-4o-mini-transcribe");
+        assert_eq!(m("openai", " whisper-1 "), "whisper-1");
     }
 }

@@ -18,6 +18,9 @@ struct Fake {
     entities: Arc<Mutex<Vec<Entity>>>,
     posts: Arc<Mutex<Vec<(String, Value)>>>,
     devices: Arc<Mutex<BTreeMap<String, String>>>,
+    automations: Arc<Mutex<BTreeMap<String, Value>>>,
+    deletes: Arc<Mutex<Vec<String>>>,
+    conv_calls: Arc<Mutex<Vec<String>>>,
     reject: bool,
     ack: Arc<AtomicBool>,
 }
@@ -167,6 +170,68 @@ async fn history_handler(Path(_ts): Path<String>, h: HeaderMap) -> Response {
     ]]))
     .into_response()
 }
+async fn save_scene(State(s): State<Fake>, Path(key): Path<String>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+    s.posts.lock().unwrap().push((key, v.clone()));
+    let mut scene = entity("scene.evening", "unknown");
+    scene.attributes = json!({"friendly_name": v["name"]});
+    s.entities.lock().unwrap().push(scene);
+    Json(json!({"result":"ok"})).into_response()
+}
+async fn get_config(State(s): State<Fake>, Path((kind, key)): Path<(String, String)>, h: HeaderMap) -> Response {
+    if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+    if kind != "automation" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match s.automations.lock().unwrap().get(&key).cloned() {
+        Some(cfg) => Json(cfg).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+async fn delete_config(State(s): State<Fake>, Path((kind, key)): Path<(String, String)>, h: HeaderMap) -> Response {
+    if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+    if kind != "automation" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let removed = s.automations.lock().unwrap().remove(&key).is_some();
+    if !removed {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    s.deletes.lock().unwrap().push(key.clone());
+    s.entities.lock().unwrap().retain(|e| e.attributes["id"].as_str() != Some(key.as_str()));
+    Json(json!({"result":"ok"})).into_response()
+}
+async fn conversation_process(State(s): State<Fake>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+    let text = v["text"].as_str().unwrap_or("").to_string();
+    s.conv_calls.lock().unwrap().push(text.clone());
+    Json(json!({
+        "response": {
+            "response_type": "action_done",
+            "speech": {"plain": {"speech": format!("Запущено: {text}")}}
+        }
+    }))
+    .into_response()
+}
+async fn save_config(State(s): State<Fake>, Path((kind, key)): Path<(String, String)>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+    s.posts.lock().unwrap().push((format!("{kind}:{key}"), v.clone()));
+    if kind == "automation" {
+        s.automations.lock().unwrap().insert(key.clone(), v.clone());
+    }
+    let mut entities = s.entities.lock().unwrap();
+    if let Some(existing) = entities.iter_mut().find(|e| {
+        e.domain() == kind && (e.attributes["id"].as_str() == Some(key.as_str()) || e.entity_id == format!("{kind}.{key}"))
+    }) {
+        existing.attributes["friendly_name"] = v["alias"].clone();
+        existing.attributes["id"] = json!(key);
+    } else {
+        let mut e = entity(&format!("{kind}.{key}"), if kind == "automation" { "on" } else { "off" });
+        e.attributes = json!({"friendly_name": v["alias"], "id": key});
+        entities.push(e);
+    }
+    Json(json!({"result":"ok"})).into_response()
+}
 async fn services_handler(h: HeaderMap) -> Response {
     if !auth(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -186,6 +251,9 @@ async fn server(entities: Vec<Entity>) -> Server {
         entities: Arc::new(Mutex::new(entities)),
         posts: Arc::default(),
         devices: Arc::default(),
+        automations: Arc::default(),
+        deletes: Arc::default(),
+        conv_calls: Arc::default(),
         reject: false,
         ack: Arc::new(AtomicBool::new(true)),
     };
@@ -193,6 +261,9 @@ async fn server(entities: Vec<Entity>) -> Server {
         .route("/api/states", get(states))
         .route("/api/states/{id}", get(self::state))
         .route("/api/services", get(services_handler))
+        .route("/api/conversation/process", post(conversation_process))
+        .route("/api/config/scene/config/{id}", post(save_scene))
+        .route("/api/config/{kind}/config/{id}", get(get_config).post(save_config).delete(delete_config))
         .route("/api/services/{domain}/{action}", post(service))
         .route("/api/template", post(template_handler))
         .route("/api/history/period/{ts}", get(history_handler))
@@ -220,6 +291,38 @@ fn binding() -> Room {
         result_entity: "sensor.result".into(),
         service_data: Value::Null,
     }
+}
+
+#[tokio::test]
+async fn scene_is_saved_then_discovered_and_run_separately() {
+    let server = server(vec![entity("light.desk", "off")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let scene = json!({"action":"create_scene","scene_name":"Вечер","scene_entities":[
+        {"entity_id":"light.desk","state":"on","attributes":{"brightness":64}}
+    ]});
+    let answer = ha.request(params(&server, "control", json!(scene.to_string()), vec![])).await.unwrap();
+    assert!(answer.as_str().unwrap().contains("сохранена"));
+    let list = ha.request(params(&server, "catalog", json!(true), vec![])).await.unwrap();
+    assert!(list.as_array().unwrap().iter().any(|e| e["entity_id"] == "scene.evening"));
+    assert!(ha.request(params(&server, "create_scene", scene, vec![])).await.is_err());
+    assert!(ha.request(params(&server, "run_scene", json!("light.desk"), vec![])).await.is_err());
+    ha.request(params(&server, "run_scene", json!("scene.evening"), vec![])).await.unwrap();
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[0].0.starts_with("jarvis_"));
+    assert_eq!(posts[0].1, json!({"name":"Вечер","entities":{"light.desk":{"state":"on","brightness":64}}}));
+    assert_eq!(posts[1].0, "scene/turn_on");
+}
+
+#[tokio::test]
+async fn stop_targets_only_the_cleaning_robot_even_with_child_lock_and_another_vacuum() {
+    let server = server(vec![entity("vacuum.cleaner", "cleaning"), entity("vacuum.second", "docked"),
+        entity("switch.cleaner_child_lock", "on"), entity("button.cleaner_stop_working_a_1", "unknown")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let reply = ha.request(params(&server, "fast", json!("Джарвис, выключи пылес ос"), vec![])).await.unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(server.state.posts.lock().unwrap().as_slice(),
+        &[("vacuum/stop".into(), json!({"entity_id":"vacuum.cleaner"}))]);
 }
 
 #[test]
@@ -470,7 +573,8 @@ async fn stops_robot_and_only_its_own_washing_base() {
             .iter()
             .any(|(_, v)| v["entity_id"] == "button.other_stop_mop_wash_a_1")
     );
-    assert_eq!(posts.last().unwrap().0, "vacuum/stop");
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0].0, "vacuum/stop");
 }
 #[tokio::test]
 async fn validates_config_and_preserves_token_only_for_same_server() {
@@ -628,6 +732,25 @@ async fn context_keeps_late_switches_and_room_measurements() {
     let status = ha.request(params(&server,"control",json!(r#"{"entity_id":"sensor.room_1_temperature","action":"status"}"#),vec![])).await.unwrap();
     assert_eq!(status,"Температура тестовой комнаты: 22.9 °C.");
     assert!(server.state.posts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn calendars_and_todo_lists_reach_the_model() {
+    let mut cal = entity("calendar.family", "off");
+    cal.attributes = json!({"friendly_name":"Семья","message":"Стоматолог","start_time":"2026-12-03 18:00:00","end_time":"2026-12-03 19:00:00"});
+    assert!(cal.in_context());
+    assert_eq!(cal.state_description(), "ближайшее событие «Стоматолог» в 2026-12-03 18:00");
+    cal.state = "on".into();
+    assert_eq!(cal.state_description(), "сейчас идёт «Стоматолог» до 2026-12-03 19:00");
+    cal.attributes = json!({"friendly_name":"Семья"});
+    cal.state = "off".into();
+    assert_eq!(cal.state_description(), "ближайших событий нет");
+    let todo = entity("todo.shopping", "3");
+    assert!(todo.in_context());
+    assert_eq!(todo.state_description(), "незавершённых дел: 3");
+    let mut status = entity("sensor.router_status", "online");
+    status.attributes = json!({"friendly_name":"Роутер"});
+    assert!(status.in_context(), "текстовые *_status датчики остаются в контексте");
 }
 
 #[test]
@@ -828,6 +951,17 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
     // Fast-path by alias + area
     let f = ha.request(json!({"op": "fast", "config": cfg, "args": "включи стол в зале", "room": ""})).await.unwrap();
     assert_eq!(f["handled"], true, "{f}");
+
+    let target = "abcdef123456abcdef123456";
+    for address in ["112233445566112233445566", target] {
+        let _ = tx.send(json!({"type":"event","event":{
+            "event_type":"yajarvis_sound","data":{"target":address,"sound":"on","volume":40}
+        }}).to_string());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sounds = ha.request(json!({"op":"sounds","config":cfg,"args":target})).await.unwrap();
+    assert_eq!(sounds, json!([{"target":target,"sound":"on","volume":40}]));
+    assert_eq!(ha.request(json!({"op":"sounds","config":cfg,"args":target})).await.unwrap(), json!([]));
 
     // Context groups under [Зал]
     let ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();
@@ -1150,4 +1284,455 @@ async fn live_ws_handles_device_registry_update_and_empty_area_list() {
 
     ha.stop();
     task.abort();
+}
+
+#[tokio::test]
+async fn jarvis_creates_scripts_and_automations_in_home_assistant() {
+    let mut door = entity("binary_sensor.door", "off");
+    door.attributes = json!({"friendly_name":"Дверь","device_class":"door"});
+    let server = server(vec![entity("light.hall", "off"), door, entity("switch.boiler", "off")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let control = |v: Value| params(&server, "control", json!(v.to_string()), vec![]);
+
+    let script = json!({"action":"create_script","name":"Кино","steps":[
+        {"service":"light.turn_off","entity_id":"light.hall"},
+        {"delay":"0:00:05"},
+        {"service":"switch.turn_on","entity_id":["switch.boiler"],"data":{}}
+    ]});
+    let reply = ha.request(control(script.clone())).await.unwrap();
+    assert!(reply.as_str().unwrap().contains("Скрипт «Кино» сохранён"), "{reply}");
+    // Повтор с тем же именем перезаписывает тот же скрипт, а не плодит копии.
+    ha.request(control(script)).await.unwrap();
+
+    let auto = json!({"action":"create_automation","name":"Свет при входе","triggers":[
+        {"entity_id":"binary_sensor.door","to":"on"},{"sun":"sunset","offset":"-00:30"}
+    ],"conditions":[{"weekdays":["mon","fri"]},{"after":"18:00"}],
+    "steps":[{"service":"light.turn_on","entity_id":"light.hall","data":{"brightness_pct":60}}]});
+    let reply = ha.request(control(auto)).await.unwrap();
+    assert!(reply.as_str().unwrap().contains("сохранена и включена"), "{reply}");
+
+    for bad in [
+        json!({"action":"create_script","name":"Плохо","steps":[{"service":"shell_command.rm","entity_id":"light.hall"}]}),
+        json!({"action":"create_script","name":"Нет такого","steps":[{"service":"light.turn_on","entity_id":"light.nope"}]}),
+        json!({"action":"create_automation","name":"Без триггера","triggers":[],"steps":[{"delay":"00:00:01"}]}),
+        json!({"action":"create_automation","name":"Кривое время","triggers":[{"time":"25:00"}],"steps":[{"delay":"00:00:01"}]}),
+    ] {
+        let reply = ha.request(control(bad.clone())).await.unwrap();
+        assert!(!reply.as_str().unwrap().contains("сохран"), "{bad} → {reply}");
+    }
+
+    let posts = server.state.posts.lock().unwrap().clone();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[0].0, posts[1].0, "одно имя — один ключ");
+    assert!(posts[0].0.starts_with("script:jarvis_"));
+    assert_eq!(posts[0].1["sequence"], json!([
+        {"action":"light.turn_off","target":{"entity_id":"light.hall"}},
+        {"delay":"00:00:05"},
+        {"action":"switch.turn_on","target":{"entity_id":["switch.boiler"]}}
+    ]));
+    assert!(posts[2].0.starts_with("automation:jarvis_"));
+    let a = &posts[2].1;
+    assert_eq!(a["id"].as_str(), posts[2].0.strip_prefix("automation:"));
+    assert_eq!(a["triggers"], json!([
+        {"trigger":"state","entity_id":"binary_sensor.door","to":"on"},
+        {"trigger":"sun","event":"sunset","offset":"-00:30:00"}
+    ]));
+    assert_eq!(a["conditions"], json!([
+        {"condition":"time","weekday":["mon","fri"]},{"condition":"time","after":"18:00:00"}
+    ]));
+    assert_eq!(a["actions"][0]["data"], json!({"brightness_pct":60}));
+}
+
+#[tokio::test]
+async fn panel_lists_cards_and_runs_only_safe_buttons() {
+    let mut auto = entity("automation.night", "on");
+    auto.attributes = json!({"friendly_name":"Ночь","last_triggered":"2026-12-01T22:00:00Z","entity_picture":"/x.png"});
+    let server = server(vec![entity("light.hall", "off"), auto]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let mut p = params(&server, "panel", Value::Null, vec![]);
+    p["config"]["exclude_entities"] = json!(["light.hall"]);
+    let panel = ha.request(p).await.unwrap();
+    let cards = panel["entities"].as_array().unwrap();
+    let night = cards.iter().find(|c| c["entity_id"] == "automation.night").unwrap();
+    assert_eq!(night["attributes"], json!({"friendly_name":"Ночь","last_triggered":"2026-12-01T22:00:00Z"}));
+    assert_eq!(night["excluded"], false);
+    assert_eq!(cards.iter().find(|c| c["entity_id"] == "light.hall").unwrap()["excluded"], true);
+
+    let press = |action: &str, id: &str| params(&server, "panel_control", json!({"action":action,"entity_id":id}), vec![]);
+    ha.request(press("toggle", "light.hall")).await.unwrap();
+    ha.request(press("trigger", "automation.night")).await.unwrap();
+    assert!(ha.request(press("call_service", "light.hall")).await.is_err());
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts[0].0, "light/toggle");
+    assert_eq!(posts[1].0, "automation/trigger");
+}
+
+#[tokio::test]
+async fn turn_on_light_in_hall_means_wall_switches_not_lamp_features() {
+    let named = |id: &str, state: &str, name: &str| {
+        let mut e = entity(id, state);
+        e.attributes = json!({"friendly_name": name});
+        e
+    };
+    let server = server(vec![
+        named("light.konditsioner_displei", "on", "Кондиционер Дисплей"),
+        named("switch.gostinaia_lampa_ne_bespokoit", "off", "Лампа Не беспокоить"),
+        named("light.gostinaia_lampa", "off", "Лампа"),
+        named("light.shliuz", "off", "Подсветка стол"),
+        named("switch.deerma_humidifier_jsq_led", "on", "deerma.humidifier.jsq Светодиод"),
+        named("switch.kamera_ir_lamp", "on", "Камера ИК подсветка"),
+        named("switch.shliuz_vykliuchatel_1", "off", "Выключатель зал Выключатель 1"),
+        named("switch.shliuz_vykliuchatel_2", "off", "Выключатель зал Выключатель 2"),
+        named("switch.shliuz_vykliuchatel_1_3", "off", "Выключатель кухня Выключатель 1"),
+    ])
+    .await;
+    let ha = HomeAssistant::new().unwrap();
+    let mut p = params(&server, "fast", json!("включи свет"), vec![]);
+    p["room"] = json!("Зал");
+    let reply = ha.request(p).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let touched: Vec<String> = server.state.posts.lock().unwrap().iter().map(|(s, v)| format!("{s} {}", v["entity_id"].as_str().unwrap_or(""))).collect();
+    assert_eq!(touched, ["switch/turn_on switch.shliuz_vykliuchatel_1", "switch/turn_on switch.shliuz_vykliuchatel_2"]);
+
+    server.state.posts.lock().unwrap().clear();
+    let mut p = params(&server, "fast", json!("включи весь свет"), vec![]);
+    p["room"] = json!("Зал");
+    ha.request(p).await.unwrap();
+    let mut touched: Vec<String> = server.state.posts.lock().unwrap().iter().map(|(_, v)| v["entity_id"].as_str().unwrap_or("").to_string()).collect();
+    touched.sort();
+    assert_eq!(touched, ["light.gostinaia_lampa", "light.shliuz", "switch.shliuz_vykliuchatel_1", "switch.shliuz_vykliuchatel_1_3", "switch.shliuz_vykliuchatel_2"],
+        "весь свет — без дисплея кондиционера, светодиода увлажнителя, ИК камеры и «не беспокоить»");
+}
+
+#[tokio::test]
+async fn device_settings_rename_retype_and_hide() {
+    let named = |id: &str, state: &str, name: &str| {
+        let mut e = entity(id, state);
+        e.attributes = json!({"friendly_name": name});
+        e
+    };
+    let server = server(vec![
+        named("light.gostinaia_lampa", "off", "Лампа"),
+        named("light.konditsioner_displei", "on", "Кондиционер Дисплей"),
+        named("switch.shliuz_vykliuchatel_1", "off", "Выключатель зал Выключатель 1"),
+        named("switch.shliuz_vykliuchatel_2", "off", "Выключатель зал Выключатель 2"),
+    ])
+    .await;
+    let ha = HomeAssistant::new().unwrap();
+
+    // Правка со страницы: модуль возвращает новые настройки, токен не трогает.
+    let base = json!({"url": server.url, "token": "test-token"});
+    let edit = |cfg: Value, args: Value| json!({"op": "device.update", "config": cfg, "args": args});
+    let cfg = ha.request(edit(base.clone(), json!({"entity_id": "light.gostinaia_lampa", "name": "Торшер зал", "kind": "main_light"}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "switch.shliuz_vykliuchatel_2", "kind": "device", "hidden": false}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "light.konditsioner_displei", "hidden": true}))).await.unwrap();
+    assert_eq!(cfg["token"], "test-token");
+    assert_eq!(cfg["devices"]["light.gostinaia_lampa"]["kind"], "main_light");
+    assert_eq!(cfg["exclude_entities"], json!(["light.konditsioner_displei"]));
+    assert!(ha.request(edit(cfg.clone(), json!({"entity_id": "light.gostinaia_lampa", "kind": "lamp"}))).await.is_err());
+    let reset = ha.request(edit(cfg.clone(), json!({"entity_id": "switch.shliuz_vykliuchatel_2", "kind": ""}))).await.unwrap();
+    assert!(reset["devices"].get("switch.shliuz_vykliuchatel_2").is_none(), "пустая правка удаляется");
+
+    // «Включи свет» слушается ручных типов: торшер стал основным светом, вторая клавиша — не свет.
+    let mut p = json!({"op": "fast", "config": cfg.clone(), "args": "включи свет", "room": "Зал"});
+    let reply = ha.request(p.take()).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut touched: Vec<String> = server.state.posts.lock().unwrap().iter().map(|(s, v)| format!("{s} {}", v["entity_id"].as_str().unwrap_or(""))).collect();
+    touched.sort();
+    assert_eq!(touched, ["light/turn_on light.gostinaia_lampa", "switch/turn_on switch.shliuz_vykliuchatel_1"]);
+
+    // Страница видит и новое, и исходное имя, и тип по умолчанию.
+    let panel = ha.request(json!({"op": "panel", "config": cfg})).await.unwrap();
+    let card = |id: &str| panel["entities"].as_array().unwrap().iter().find(|c| c["entity_id"] == id).unwrap().clone();
+    let lamp = card("light.gostinaia_lampa");
+    assert_eq!((lamp["name"].as_str(), lamp["ha_name"].as_str(), lamp["kind"].as_str(), lamp["auto_kind"].as_str()),
+        (Some("Торшер зал"), Some("Лампа"), Some("main_light"), Some("light")));
+    assert_eq!(card("light.konditsioner_displei")["auto_kind"], "device");
+    assert_eq!(card("light.konditsioner_displei")["excluded"], true);
+    assert_eq!(card("switch.shliuz_vykliuchatel_1")["auto_kind"], "main_light");
+}
+
+#[tokio::test]
+async fn corridor_light_alias_hits_only_bound_switch_and_skips_hidden() {
+    let named = |id: &str, state: &str, name: &str| {
+        let mut e = entity(id, state);
+        e.attributes = json!({"friendly_name": name});
+        e
+    };
+    let server = server(vec![
+        named("switch.shliuz_vykliuchatel_1_2", "off", "Выключатель коридор Выключатель 1"),
+        named("switch.shliuz_vykliuchatel_2_2", "off", "Выключатель коридор Выключатель 2"),
+        named("switch.shliuz_vykliuchatel_3_2", "off", "Выключатель коридор Выключатель 3"),
+        named("light.secret_corridor", "off", "Ночник коридор"),
+        named("vacuum.mijia_5", "docked", "Mijia 5"),
+    ])
+    .await;
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({
+        "url": server.url,
+        "token": "test-token",
+        "exclude_entities": ["light.secret_corridor", "switch.shliuz_vykliuchatel_2_2"],
+        "aliases": [
+            {"name": "свет в коридоре", "entity_id": "switch.shliuz_vykliuchatel_3_2", "area": "Коридор"}
+        ]
+    });
+
+    // Алиас «свет в коридоре» должен включать ровно одну нужную клавишу, а не все 3 клавиши коридора.
+    let reply = ha
+        .request(json!({"op": "fast", "config": cfg, "args": "включи свет в коридоре", "room": "Зал"}))
+        .await
+        .unwrap();
+    assert_eq!(reply["handled"], true, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let touched: Vec<String> = server
+        .state
+        .posts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, v)| format!("{s} {}", v["entity_id"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(touched, ["switch/turn_on switch.shliuz_vykliuchatel_3_2"]);
+
+    // «Весь свет» не должен трогать скрытые устройства из exclude_entities.
+    server.state.posts.lock().unwrap().clear();
+    let all_reply = ha
+        .request(json!({"op": "fast", "config": cfg, "args": "включи весь свет", "room": "Зал"}))
+        .await
+        .unwrap();
+    assert_eq!(all_reply["ok"], true, "{all_reply}");
+    let mut touched_all: Vec<String> = server
+        .state
+        .posts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, v)| v["entity_id"].as_str().unwrap_or("").to_string())
+        .collect();
+    touched_all.sort();
+    assert_eq!(
+        touched_all,
+        ["switch.shliuz_vykliuchatel_1_2", "switch.shliuz_vykliuchatel_3_2"]
+    );
+}
+
+#[tokio::test]
+async fn custom_phrase_automations_fire_via_fast_path_including_oov_and_yo() {
+    let mut auto = entity("automation.custom_phrases", "on");
+    auto.attributes = json!({"friendly_name": "Мои фразы", "id": "1234"});
+    let server = server(vec![auto, entity("light.hall", "off")]).await;
+    server.state.automations.lock().unwrap().insert(
+        "1234".into(),
+        json!({
+            "id": "1234",
+            "alias": "Мои фразы",
+            "triggers": [
+                {"trigger": "conversation", "command": ["подрочи хуй", "я ушёл"]}
+            ],
+            "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}}]
+        }),
+    );
+
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": server.url, "token": "test-token"});
+
+    let r1 = ha
+        .request(json!({"op": "fast", "config": cfg, "args": "Джарвис, подрочи хуй", "room": ""}))
+        .await
+        .unwrap();
+    assert_eq!(r1["handled"], true, "{r1}");
+    assert_eq!(r1["ok"], true, "{r1}");
+
+    // «ё» при произнесении как «е» («я ушел») находит оригинальную фразу «я ушёл» для HA Assist.
+    let r2 = ha
+        .request(json!({"op": "fast", "config": cfg, "args": "я ушел", "room": ""}))
+        .await
+        .unwrap();
+    assert_eq!(r2["handled"], true, "{r2}");
+    assert_eq!(r2["ok"], true, "{r2}");
+
+    let calls = server.state.conv_calls.lock().unwrap().clone();
+    assert_eq!(calls, ["подрочи хуй", "я ушёл"]);
+}
+
+#[tokio::test]
+async fn visual_automation_roundtrips_and_conditions_and_speaker_sound() {
+    let server = server(vec![entity("binary_sensor.door", "off"), entity("person.owner", "not_home")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let config = json!({"url":server.url,"token":"test-token"});
+    let created = ha.request(json!({"op":"save_automation","config":config,"args":{
+        "name":"Дверь закрыта и никого нет",
+        "all_states":true,
+        "conditions":[{"entity_id":"binary_sensor.door","state":"off"},{"entity_id":"person.owner","state":"not_home"}],
+        "steps":[{"sound":"notification","volume":40,"sound_target":"abcdef123456abcdef123456"}]
+    }})).await.unwrap();
+    let saved = server.state.automations.lock().unwrap()[created["id"].as_str().unwrap()].clone();
+    assert_eq!(saved["triggers"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["conditions"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["actions"][0]["event"], "yajarvis_sound");
+    assert_eq!(saved["actions"][0]["event_data"]["volume"], 40);
+    let list = ha.request(json!({"op":"automations","config":config})).await.unwrap();
+    assert_eq!(list[0]["editable_visual"], true);
+    assert_eq!(list[0]["triggers"][0]["kind"], "all_states");
+    assert_eq!(list[0]["steps"][0], json!({"kind":"sound","sound":"notification","volume":40}));
+}
+
+#[tokio::test]
+async fn jarvis_rules_keep_conditions_and_actions_after_restart() {
+    let mock = server(vec![entity("light.hall", "off")]).await;
+    let port = mock.url.rsplit(':').next().unwrap();
+    let dir = std::env::temp_dir().join(format!("yajarvis-rules-{}-{port}", std::process::id()));
+    let config = json!({"url":mock.url,"token":"test-token"});
+    let created = {
+        let ha = HomeAssistant::with_rules_dir(dir.clone()).unwrap();
+        ha.request(json!({"op":"save_automation","config":config,"args":{
+            "name":"Свет в коридоре",
+            "triggers":[{"phrases":["включи свет в коридоре"]}],
+            "conditions":[{"entity_id":"light.hall","state":"off"}],
+            "steps":[
+                {"service":"light.turn_on","entity_id":"light.hall"},
+                {"sound":"notification","volume":40,"use_current_volume":true,"sound_target":"abcdef123456abcdef123456"}
+            ]
+        }})).await.unwrap()
+    };
+    let restarted = HomeAssistant::with_rules_dir(dir.clone()).unwrap();
+    let index = restarted.request(json!({"op":"local_phrases","config":config})).await.unwrap();
+    assert_eq!(index[0]["phrases"], json!(["включи свет в коридоре"]));
+    let local = restarted.request(json!({"op":"automations","config":config,"args":{"local_only":true}})).await.unwrap();
+    assert_eq!(local[0]["id"], created["id"]);
+    assert_eq!(local[0]["conditions"][0]["entity_id"], "light.hall");
+    assert_eq!(local[0]["steps"][0]["service"], "light.turn_on");
+    assert_eq!(local[0]["steps"][1]["use_current_volume"], true);
+
+    restarted.request(json!({"op":"run_phrase","config":config,"args":"включи свет в коридоре"})).await.unwrap();
+    assert_eq!(mock.state.posts.lock().unwrap().last().unwrap().0,"automation/trigger");
+    restarted.request(json!({"op":"delete_automation","config":config,"args":created["id"]})).await.unwrap();
+    drop(restarted);
+    let restarted = HomeAssistant::with_rules_dir(dir.clone()).unwrap();
+    let local = restarted.request(json!({"op":"automations","config":config,"args":{"local_only":true}})).await.unwrap();
+    assert_eq!(local, json!([]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn jarvis_phrase_runs_saved_automation_with_conditions() {
+    let server = server(vec![entity("light.hall", "off")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let config = json!({"url":server.url,"token":"test-token"});
+    ha.request(json!({"op":"save_automation","config":config,"args":{
+        "name":"Свет в коридоре",
+        "triggers":[{"phrases":["включи свет в коридоре"]}],
+        "conditions":[{"entity_id":"light.hall","state":"off"}],
+        "steps":[{"service":"light.turn_on","entity_id":"light.hall"}]
+    }})).await.unwrap();
+    ha.request(json!({"op":"run_phrase","config":config,"args":"включи свет в коридоре"})).await.unwrap();
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts.last().unwrap().0,"automation/trigger");
+    assert_eq!(posts.last().unwrap().1["skip_condition"],false);
+    assert!(server.state.conv_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn visual_automations_list_save_edit_delete_and_protect_complex_if_blocks() {
+    let mut simple = entity("automation.morning", "on");
+    simple.attributes = json!({"friendly_name": "Утро", "id": "auto_morning"});
+    let mut complex = entity("automation.away", "on");
+    complex.attributes = json!({"friendly_name": "Сложный уход", "id": "auto_complex"});
+
+    let mut lamp = entity("light.hall", "off");
+    lamp.attributes = json!({"friendly_name": "Люстра зал"});
+    let mut door = entity("binary_sensor.door", "off");
+    door.attributes = json!({"friendly_name": "Входная дверь", "device_class": "door"});
+
+    let server = server(vec![simple, complex, lamp, door]).await;
+    {
+        let mut autos = server.state.automations.lock().unwrap();
+        autos.insert(
+            "auto_morning".into(),
+            json!({
+                "id": "auto_morning",
+                "alias": "Утро",
+                "triggers": [{"trigger": "time", "at": "07:30:00"}],
+                "conditions": [{"condition": "time", "weekday": ["mon", "fri"]}],
+                "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}, "data": {"brightness_pct": 80}}]
+            }),
+        );
+        autos.insert(
+            "auto_complex".into(),
+            json!({
+                "id": "auto_complex",
+                "alias": "Сложный уход",
+                "triggers": [{"trigger": "state", "entity_id": "binary_sensor.door", "from": "off", "to": "on"}],
+                "conditions": [],
+                "actions": [{
+                    "if": [{"condition": "state", "entity_id": "light.hall", "state": "on"}],
+                    "then": [{"action": "light.turn_off", "target": {"entity_id": "light.hall"}}]
+                }]
+            }),
+        );
+    }
+
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": server.url, "token": "test-token", "exclude_entities": ["light.hall"]});
+
+    // 1. Чтение списка: простая редактируема визуально, сложная с if/then защищена.
+    let list = ha.request(json!({"op": "automations", "config": cfg})).await.unwrap();
+    let arr = list.as_array().unwrap();
+    let m = arr.iter().find(|x| x["id"] == "auto_morning").unwrap();
+    let c = arr.iter().find(|x| x["id"] == "auto_complex").unwrap();
+    assert_eq!(m["editable_visual"], true, "{m}");
+    assert_eq!(m["triggers"][0], json!({"kind": "time", "at": "07:30"}));
+    assert_eq!(m["steps"][0]["service"], "light.turn_on");
+    assert_eq!(c["editable"], true);
+    assert_eq!(c["editable_visual"], false, "{c}");
+
+    // 2. Создание нового сценария «ЕСЛИ → ТО» (даже со скрытой от голоса сущностью из панели).
+    let created = ha
+        .request(json!({
+            "op": "save_automation",
+            "config": cfg,
+            "args": {
+                "name": "Кино дома",
+                "triggers": [{"phrases": ["включи кино", "я смотрю кино"]}],
+                "steps": [
+                    {"service": "light.turn_on", "entity_id": "light.hall", "data": {"brightness_pct": 30}},
+                    {"delay": "00:00:05"},
+                    {"service": "light.turn_off", "entity_id": "light.hall"}
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], true, "{created}");
+    let created_id = created["id"].as_str().unwrap().to_string();
+    assert!(created_id.starts_with("jarvis_"));
+
+    // 3. Редактирование существующей автоматизации по её id с переименованием.
+    let edited = ha
+        .request(json!({
+            "op": "save_automation",
+            "config": cfg,
+            "args": {
+                "id": created_id,
+                "name": "Кино вечер",
+                "triggers": [{"phrases": ["погнали кино"]}],
+                "steps": [{"service": "light.turn_off", "entity_id": "light.hall"}]
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(edited["id"], created["id"]);
+    assert_eq!(edited["name"], "Кино вечер");
+    assert_eq!(
+        server.state.automations.lock().unwrap()[created["id"].as_str().unwrap()]["alias"],
+        "Кино вечер"
+    );
+
+    // 4. Удаление автоматизации по id.
+    let deleted = ha
+        .request(json!({"op": "delete_automation", "config": cfg, "args": created["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(server.state.deletes.lock().unwrap().as_slice(), [created["id"].as_str().unwrap()]);
 }

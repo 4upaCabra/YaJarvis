@@ -34,10 +34,20 @@
       "kind": "rust",
       "category": "home",
       "name": "Home Assistant",
-      "version": "1.0.2",
+      "version": "1.2.0",
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"
+    },
+    {
+      "id": "vosk",
+      "kind": "rust",
+      "category": "home",
+      "name": "Быстрые фразы (Vosk)",
+      "version": "1.0.0",
+      "icon": "mic",
+      "description": "«Джарвис, включи пылесос» — сценарий Home Assistant запускается сразу, не дожидаясь ИИ. Фразы слушает Vosk у вас дома.",
+      "min_core": "0.10.29"
     },
     {
       "id": "yandexhome",
@@ -64,7 +74,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Xiaomi Home",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "icon": "home",
       "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
       "min_core": "0.10.0"

@@ -66,6 +66,7 @@
     <nav class="nav" id="nav">
       <a href="/" data-page="home" class:on={page === "home"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/></svg>Главная</a>
       <a href="/player" data-page="player" class:on={page === "player"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
+      <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Умный дом</a>
       <div class="nav-group">Ассистенты {@html tip("Ассистент — набор настроек: голос, модель, характер. Активный отвечает на «Джарвис». Перетаскивайте, чтобы поменять порядок.")}</div>
       <div id="profiles" class="profiles">
         {#each profiles as profile (profile.id)}

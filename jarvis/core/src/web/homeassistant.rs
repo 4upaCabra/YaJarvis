@@ -1,6 +1,6 @@
 //! Совместимость прежней панели. Проверка подключения и команды выполняются выбранным модулем.
 use super::{App, bad, ok, reply};
-use axum::{Json, extract::State, http::StatusCode, response::Response};
+use axum::{Json, extract::{Path, State}, http::StatusCode, response::Response};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -27,6 +27,189 @@ pub async fn get(State(app): State<App>) -> Response {
         Err(e) => bad(e),
     }
 }
+pub async fn create_scene(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    match call(&app, "create_scene", config, json!({"args": input})).await {
+        Ok(message) => reply(StatusCode::OK, json!({"message": message})),
+        Err(e) => bad(e),
+    }
+}
+/// Окно «Home Assistant» в панели: карточки с комнатами.
+pub async fn panel(State(app): State<App>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&config, &["url", "token"]) {
+        return reply(StatusCode::OK, json!({"entities": [], "areas": [], "live": false}));
+    }
+    match call(&app, "panel", config, Value::Null).await {
+        Ok(v) => reply(StatusCode::OK, v),
+        Err(e) => bad(e),
+    }
+}
+/// Кнопка на карточке: включить, выключить, запустить сценарий, отправить пылесос на базу…
+pub async fn control(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    let mut args = json!({"entity_id": input["entity_id"], "action": input["action"]});
+    for key in ["brightness_pct", "temperature", "position"] {
+        if input[key].is_number() {
+            args[key] = input[key].clone();
+        }
+    }
+    match call(&app, "panel_control", config, json!({"args": args})).await {
+        Ok(message) => reply(StatusCode::OK, json!({"message": message})),
+        Err(e) => bad(e),
+    }
+}
+/// Правка одного устройства со страницы «Умный дом»: скрыть, имя, комната, тип.
+/// Модуль проверяет и возвращает новые настройки, ядро сохраняет их без токена в ответе.
+pub async fn device(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let before = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&before, &["url", "token"]) {
+        return bad("Сначала подключи Home Assistant");
+    }
+    let updated = match call(&app, "device.update", before.clone(), json!({"args": input})).await {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    match app.store.update(|s| -> Result<(), std::io::Error> {
+        if s.home_assistant != before {
+            return Err(std::io::Error::other("Настройки изменились; повтори"));
+        }
+        s.home_assistant = updated;
+        Ok(())
+    }) {
+        Ok(()) => ok(),
+        Err(e) => bad(e.to_string()),
+    }
+}
+/// Плагин «Быстрые фразы»: установлен ли, найден ли сервер Vosk.
+async fn vosk_state(app: &App, op: &str) -> Value {
+    match app.engine.phrase_plugin() {
+        None => json!({"installed": app.plugins.provider("vosk").is_ok()}),
+        Some(plugin) => {
+            let mut v = plugin.call(op, Value::Null).await.unwrap_or_else(|e| json!({"ok": false, "error": e}));
+            v["installed"] = true.into();
+            v
+        }
+    }
+}
+
+/// Раздел «Активаторы»: сценарии с голосовыми фразами.
+pub async fn phrases(State(app): State<App>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&config, &["url", "token"]) {
+        return reply(StatusCode::OK, json!({"scenarios": []}));
+    }
+    match call(&app, "phrases", config, Value::Null).await {
+        Ok(v) => reply(StatusCode::OK, json!({"scenarios": v})),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn vosk_status(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, json!({"vosk": vosk_state(&app, "status").await}))
+}
+
+/// Поискать Vosk-сервер в домашней сети заново.
+pub async fn vosk_discover(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, json!({"vosk": vosk_state(&app, "discover").await}))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AutomationQuery {
+    local: Option<bool>,
+}
+
+/// Список сценариев-автоматизаций для визуального конструктора «ЕСЛИ → ТО».
+pub async fn automations(State(app): State<App>, axum::extract::Query(query): axum::extract::Query<AutomationQuery>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&config, &["url", "token"]) {
+        return reply(StatusCode::OK, json!({"automations": [], "rooms": []}));
+    }
+    let rooms = config["rooms"].clone();
+    match call(&app, "automations", config, json!({"local_only": query.local.unwrap_or(false)})).await {
+        Ok(list) => reply(StatusCode::OK, json!({"automations": list, "rooms": rooms})),
+        Err(e) => bad(e),
+    }
+}
+
+/// Создать или обновить автоматизацию из панели и сразу обновить быстрые фразы.
+pub async fn save_automation(State(app): State<App>, Json(mut input): Json<Value>) -> Response {
+    if input["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s.get("sound").is_some())) {
+        let sounds = crate::sounds::scenario_sounds(&app.data_dir);
+        for id in input["steps"].as_array().into_iter().flatten().filter_map(|s| s.get("sound")) {
+            if !sounds.iter().any(|s| s["id"] == *id) { return bad("Выберите сигнал колонки."); }
+        }
+        if let Err(e) = app.store.update(|s| -> std::io::Result<()> {
+            if s.ha_sound_target.is_empty() { s.ha_sound_target = crate::settings::rand_hex(12); }
+            Ok(())
+        }) { return bad(e.to_string()); }
+        let target = app.store.with(|s| s.ha_sound_target.clone());
+        for step in input["steps"].as_array_mut().into_iter().flatten() {
+            if step.get("sound").is_some() { step["sound_target"] = target.clone().into(); }
+        }
+    }
+    let config = app.store.with(|s| s.home_assistant.clone());
+    match call(&app, "save_automation", config, json!({"args": input})).await {
+        Ok(v) => {
+            let added: Vec<String> = input["triggers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| t["phrases"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            app.engine.add_local_phrases(&added);
+            app.engine.refresh_phrases(true);
+            app.engine.refresh_phrases_delayed(Duration::from_secs(3));
+            reply(StatusCode::OK, v)
+        }
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn sounds(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, json!({"sounds": crate::sounds::scenario_sounds(&app.data_dir)}))
+}
+#[derive(serde::Deserialize)]
+pub struct SoundName { name: String }
+pub async fn upload_sound(
+    State(app): State<App>, axum::extract::Query(query): axum::extract::Query<SoundName>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    match tokio::task::spawn_blocking(move || crate::sounds::save_scenario_sound(&app.data_dir, &query.name, &bytes)).await {
+        Ok(Ok(sound)) => reply(StatusCode::OK, sound),
+        Ok(Err(msg)) => bad(msg),
+        Err(e) => bad(e.to_string()),
+    }
+}
+pub async fn delete_sound(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match crate::sounds::delete_scenario_sound(&app.data_dir, &id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+pub async fn play_sound(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let Some(id) = input["sound"].as_str().map(str::to_string) else { return bad("Выберите сигнал."); };
+    let volume = crate::sounds::scenario_volume(&input);
+    match tokio::task::spawn_blocking(move || app.engine.play_scenario_sound(&id, volume)).await {
+        Ok(Ok(())) => ok(),
+        Ok(Err(msg)) => bad(msg),
+        Err(e) => bad(e.to_string()),
+    }
+}
+/// Удалить автоматизацию по её config id и сразу обновить быстрые фразы.
+pub async fn delete_automation(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    match call(&app, "delete_automation", config, json!({"args": id})).await {
+        Ok(v) => {
+            app.engine.refresh_phrases(true);
+            app.engine.refresh_phrases_delayed(Duration::from_secs(2));
+            reply(StatusCode::OK, v)
+        }
+        Err(e) => bad(e),
+    }
+}
 pub async fn rooms(State(app): State<App>) -> Response {
     let config = app.store.with(|s| s.home_assistant.clone());
     match call(&app, "rooms", config, Value::Null).await {
@@ -41,6 +224,8 @@ fn view(config: &Value, bridge_token: &str) -> Value {
         "insecure_tls": config["insecure_tls"].as_bool().unwrap_or(false),
         "rooms": config["rooms"],
         "aliases": config["aliases"],
+        "default_vacuum": config["default_vacuum"],
+        "exclude_entities": config["exclude_entities"],
         "bridge_token_set": !bridge_token.is_empty(),
         "bridge_token_tail": super::state::mask(bridge_token),
     })

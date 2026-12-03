@@ -134,6 +134,8 @@
   voice: initial.voice, ttsVoice: initial.tts_voice,
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
   volume: initial.volume,
+  elevenVolumeBoost: initial.eleven_volume_boost ?? true,
+  elevenOutput: profile.engine === "eleven_realtime" || ttsProvider === "elevenlabs",
 }} onedit={edit} {previewModels} />
 <ProfileLighting initial={initial.led} previewAvailable={Boolean(S.speaker.leds)}
   globallyEnabled={S.settings.led?.enabled !== false} ledPatterns={S.speaker.led_patterns}

@@ -135,8 +135,7 @@ fn native_handled(dir: i64, hit_ms: i64) -> bool {
 /// ночной режим и громкость голоса ассистента не меняются.
 pub fn voice_step(dir: i64) {
     if !is_alice_available() {
-        let level = speaker_volume().unwrap_or(5);
-        let _ = set_direct_volume((level + dir).clamp(0, 10));
+        step_volume(dir);
         return;
     }
     let hit_ms = jiff::Timestamp::now().as_millisecond();
@@ -164,6 +163,33 @@ pub fn voice_step(dir: i64) {
             log::info!("громкость: {e}");
         }
     });
+}
+
+static LAST_STEP: LazyLock<Mutex<Option<(i64, Instant)>>> = LazyLock::new(Mutex::default);
+
+/// Одно «громче» слышат двое: встроенный распознаватель колонки и расшифровка фразы в разговоре.
+/// Шаг в ту же сторону в пределах 2,5 с считаем повтором той же команды.
+pub fn claim_step(dir: i64) -> bool {
+    let mut last = LAST_STEP.lock().unwrap();
+    let now = Instant::now();
+    if let Some((d, at)) = *last
+        && d == dir.signum()
+        && now.saturating_duration_since(at) < Duration::from_millis(2500)
+    {
+        return false;
+    }
+    *last = Some((dir.signum(), now));
+    true
+}
+
+/// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
+pub fn step_volume(dir: i64) -> i64 {
+    let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
+    if let Err(e) = set_alice_volume(next) {
+        log::info!("громкость: {e}");
+    }
+    log::info!("громкость колонки: {next}");
+    next
 }
 
 pub fn update_live_volume(level_0_10: f64) {

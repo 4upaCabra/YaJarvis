@@ -99,10 +99,15 @@ impl Client {
             .iter()
             .filter(|e| n.contains(&norm(e.name())))
             .collect();
+        let active: Vec<_> = vacuums.iter().filter(|e| matches!(e.state.as_str(), "cleaning" | "returning")).collect();
         let entity = if vacuums.len() == 1 {
             vacuums[0].entity_id.as_str()
         } else if matching.len() == 1 {
             matching[0].entity_id.as_str()
+        } else if matching.is_empty() && vacuums.iter().any(|e| e.entity_id == self.cfg.default_vacuum) {
+            &self.cfg.default_vacuum
+        } else if matching.is_empty() && active.len() == 1 && action == "stop" {
+            active[0].entity_id.as_str()
         } else {
             ""
         };

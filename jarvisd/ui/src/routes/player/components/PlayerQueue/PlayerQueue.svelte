@@ -16,6 +16,10 @@
   let queued = $derived(state?.queue || 0);
   let next = $derived(yandex ? [] : state?.next || []);
   let history = $derived((state?.history || []).filter((track) => !(playing && !yandex && track.ID === current.ID)).slice(0, 12));
+  // Источник для поля «Что включить»: YouTube или музыкальный плагин (#58). Пусто — как решит ядро.
+  let sources = $derived(state?.sources || []);
+  let source = $state("");
+  let sourceName = $derived(sources.find((s) => s.id === source)?.name || "");
   let youtubeSigned = $derived(Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)));
 
   onMount(() => {
@@ -44,7 +48,8 @@
     if (!text) return;
     const addToQueue = event.submitter?.value === "queue";
     void run(async () => {
-      const ok = addToQueue ? await music({ action: "queue", query: text }) : await playMusicQuery(text);
+      const via = source ? { source } : {};
+      const ok = addToQueue ? await music({ action: "queue", query: text, ...via }) : await playMusicQuery(text, source);
       if (!ok || disposed) return;
       query = "";
       if (addToQueue) toast("Добавлено в очередь");
@@ -124,9 +129,15 @@
     {/if}
   </div>
   <form class={styles.form} onsubmit={submit}>
+    {#if sources.length > 1}
+      <select class="src" aria-label="Где искать" bind:value={source} disabled={busy}>
+        <option value="">Источник: авто</option>
+        {#each sources as s (s.id)}<option value={s.id}>{s.name || s.id}</option>{/each}
+      </select>
+    {/if}
     <label class={styles.field}>
       {@html icon("search")}
-      <input type="text" placeholder="Название или ссылка на YouTube" autocomplete="off"
+      <input type="text" placeholder={sourceName && source !== "youtube" ? `Что включить в «${sourceName}»` : "Название или ссылка на YouTube"} autocomplete="off"
         aria-label="Что включить" bind:value={query} readonly={busy}>
     </label>
     <button class="cbtn" type="submit" value="play" disabled={busy || !query.trim()}

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -59,9 +59,24 @@ struct State {
     ringing: Option<(Item, Instant)>,
 }
 
+pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
+
 pub struct Timers {
     path: PathBuf,
     st: Mutex<State>,
+    on_reminder: OnceLock<OnReminder>,
+}
+
+/// Что Джарвис скажет, когда придёт время напоминания.
+pub fn reminder_speech(label: &str) -> String {
+    let label = label.trim().trim_end_matches(['.', '!']);
+    if label.is_empty() {
+        "Напоминаю: пора, вы просили напомнить.".into()
+    } else {
+        let mut chars = label.chars();
+        let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+        format!("Напоминаю: {first}{}.", chars.as_str())
+    }
 }
 
 impl Timers {
@@ -74,7 +89,18 @@ impl Timers {
         Arc::new(Self {
             path,
             st: Mutex::new(State { items, ringing: None }),
+            on_reminder: OnceLock::new(),
         })
+    }
+
+    /// Новое напоминание: ядро заранее озвучивает его текст, чтобы в срок сказать сразу.
+    pub fn set_on_reminder(&self, f: OnReminder) {
+        let _ = self.on_reminder.set(f);
+    }
+
+    /// Напоминание ещё ждёт своего времени (не удалено и не сработало).
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.st.lock().unwrap().items.iter().any(|i| i.id == id)
     }
 
     fn save_items(&self, items: &[Item]) {
@@ -113,10 +139,17 @@ impl Timers {
             repeat_days,
             enabled: true,
         };
-        let mut st = self.st.lock().unwrap();
-        st.items.push(item.clone());
-        st.items.sort_by_key(|i| i.fire_at);
-        self.save_items(&st.items);
+        {
+            let mut st = self.st.lock().unwrap();
+            st.items.push(item.clone());
+            st.items.sort_by_key(|i| i.fire_at);
+            self.save_items(&st.items);
+        }
+        if item.kind == Kind::Reminder
+            && let Some(f) = self.on_reminder.get()
+        {
+            f(item.clone());
+        }
         item
     }
 

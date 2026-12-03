@@ -138,7 +138,15 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_allow: Vec<String>,
+    /// Дополнительные корневые сертификаты для jarvis.fetch этого плагина. Пока только
+    /// "russian_trusted" — корень Минцифры (GigaChat, Сбер, Госуслуги). Остальным плагинам и
+    /// самому ядру он не доверяется.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tls_roots: Vec<String>,
 }
+
+/// Корни, которые плагин может запросить в tls_roots.
+pub const TLS_ROOTS: &[&str] = &["russian_trusted"];
 
 fn is_zero(v: &i64) -> bool {
     *v == 0
@@ -192,6 +200,9 @@ impl Manifest {
         }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
+        }
+        if let Some(root) = self.tls_roots.iter().find(|r| !TLS_ROOTS.contains(&r.as_str())) {
+            return Err(format!("tls_roots: неизвестный корень «{root}», доступен только russian_trusted"));
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -353,6 +364,22 @@ impl Runtime {
     }
     pub async fn command(&self, text: &str) -> Option<String> {
         self.command_outcome(text).await.into_option()
+    }
+    /// Как command_outcome, плюс `state` из ответа: музыкальный плагин сообщает, что включил сам (#58).
+    pub async fn command_outcome_state(&self, text: &str) -> (CommandOutcome, Option<Value>) {
+        let raw = match self {
+            Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            _ => return (self.command_outcome(text).await, None),
+        };
+        match raw {
+            Some(v) => {
+                let state = v.get("state").filter(|s| s.is_object()).cloned();
+                (parse_command_value(v), state)
+            }
+            None => (CommandOutcome::None, None),
+        }
     }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
@@ -1035,25 +1062,34 @@ impl Host {
     }
 
     pub async fn command_outcome(&self, text: &str, skip_id: Option<&str>) -> CommandOutcome {
-        let running: Vec<Runtime> = {
+        self.command_outcome_detail(text, skip_id).await.0
+    }
+
+    /// Быстрая команда плагинов и кто её выполнил: (id плагина, его `state`, если прислал).
+    pub async fn command_outcome_detail(
+        &self,
+        text: &str,
+        skip_id: Option<&str>,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone().map(|rt| (id.clone(), rt))).flatten())
                 .collect()
         };
         let mut passthrough = false;
-        for rt in running {
-            match rt.command_outcome(text).await {
-                CommandOutcome::Handled(a) => return CommandOutcome::Handled(a),
-                CommandOutcome::Passthrough => passthrough = true,
-                CommandOutcome::None => {}
+        for (id, rt) in running {
+            match rt.command_outcome_state(text).await {
+                (CommandOutcome::Handled(a), state) => return (CommandOutcome::Handled(a), Some((id, state))),
+                (CommandOutcome::Passthrough, _) => passthrough = true,
+                (CommandOutcome::None, _) => {}
             }
         }
         if passthrough {
-            CommandOutcome::Passthrough
+            (CommandOutcome::Passthrough, None)
         } else {
-            CommandOutcome::None
+            (CommandOutcome::None, None)
         }
     }
 
@@ -1137,6 +1173,11 @@ impl Host {
     }
 
     /// Сохранить настройки плагина. Пустой пароль — оставить прежний (панель не видит ключи целиком).
+    /// Настройки плагина с умолчаниями из манифеста (официальным плагинам ядро передаёт их в запросах).
+    pub fn settings(&self, id: &str) -> Map<String, Value> {
+        self.inner.lock().unwrap().settings_of(id)
+    }
+
     pub fn set_settings(&self, id: &str, input: &Map<String, Value>) -> Result<(), String> {
         let (settings, rt) = {
             let mut g = self.inner.lock().unwrap();
@@ -1366,6 +1407,24 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_roots_accept_only_the_known_root() {
+        let mut m = Manifest {
+            id: "gigachat".into(),
+            name: "GigaChat".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "assistant".into(),
+            tls_roots: vec!["russian_trusted".into()],
+            ..Default::default()
+        };
+        assert_eq!(m.validate(), Ok(()));
+        m.tls_roots = vec!["any".into()];
+        assert!(m.validate().unwrap_err().contains("tls_roots"));
+        let parsed: Manifest = serde_json::from_value(json!({"id":"x1","tls_roots":["russian_trusted"]})).unwrap();
+        assert_eq!(parsed.tls_roots, ["russian_trusted"]);
+    }
 
     #[test]
     fn ids_and_versions() {

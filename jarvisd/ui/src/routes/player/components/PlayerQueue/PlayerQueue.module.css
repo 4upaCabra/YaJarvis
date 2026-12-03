@@ -174,3 +174,14 @@ button.track:not(:disabled) {
     transition: none;
   }
 }
+
+.form:has(:global(select.src)) {
+  grid-template-columns: minmax(0, 150px) minmax(0, 1fr) auto auto;
+}
+
+.form :global(select.src) {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  font-size: 13px;
+}

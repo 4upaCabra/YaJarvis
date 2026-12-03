@@ -126,8 +126,14 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
     };
     let provider=host.provider(id)?;let key=configured(s,id);
     let requested = p.effective_llm_model();
+    // Gemini: явная текстовая модель профиля или текстовые пары к отмеченным живым моделям
+    let gemini_models: Vec<String> = if requested.starts_with("gemini-") && !crate::gemini_pool::is_live_model(requested) {
+        vec![requested.to_string()]
+    } else {
+        crate::gemini_pool::text_models(p)
+    };
     let model=match id {
-        "gemini"=>if requested.starts_with("gemini-"){requested}else{GEMINI_TEXT_MODEL},
+        "gemini"=>gemini_models.first().map(String::as_str).unwrap_or(GEMINI_TEXT_MODEL),
         "grok"=>if requested.starts_with("grok-"){requested}else{"grok-4-1-fast-non-reasoning"},
         _=>if requested.is_empty(){crate::settings::BACKEND_MODELS[0]}else{requested},
     };
@@ -155,28 +161,28 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
             let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
             let all_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);
             if let Some(pool) = gemini_pool {
-                let cands = pool.candidates(&all_keys, &s.gemini_key, &[model.to_string()], crate::gemini_pool::now_unix());
+                let cands = pool.candidates(&all_keys, &s.gemini_key, &gemini_models, crate::gemini_pool::now_unix());
                 if cands.is_empty() {
-                    let f = pool.all_exhausted_failure(&all_keys, &[model.to_string()], crate::gemini_pool::now_unix(), &tz);
+                    let f = pool.all_exhausted_failure(&all_keys, &gemini_models, crate::gemini_pool::now_unix(), &tz);
                     log::warn!("Gemini (текст): {} | Что делать: {}", f.detail, f.action);
                     return Err(f.detail);
                 }
                 let mut reply = None;
                 for (i, cand) in cands.iter().enumerate() {
-                    match provider.request(id, json!({"op":"text","key":&cand.key,"model":model,"body":body}), Duration::from_secs(60)).await {
+                    match provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await {
                         Ok(val) => {
-                            pool.record_success(&cand.key, model);
+                            pool.record_success(&cand.key, &cand.model);
                             reply = Some(val);
                             break;
                         }
                         Err(err) => {
                             let failure = crate::voice_error::classify("gemini", crate::voice_error::Stage::Connect, &err, None, false);
-                            if let Some(ev) = pool.record_failure(&cand.key, cand.key_index, model, &failure, crate::gemini_pool::now_unix(), &tz) {
+                            if let Some(ev) = pool.record_failure(&cand.key, cand.key_index, &cand.model, &failure, crate::gemini_pool::now_unix(), &tz) {
                                 if let Some(next) = cands.get(i + 1) {
-                                    log::warn!("Gemini (текст): {}. Переключаюсь на ключ #{} ({}).", ev.summary, next.key_index + 1, next.tail);
+                                    log::warn!("Gemini (текст): {}. Переключаюсь на ключ #{} ({}, {}).", ev.summary, next.key_index + 1, next.tail, next.model);
                                     continue;
                                 }
-                                let final_f = pool.all_exhausted_failure(&all_keys, &[model.to_string()], crate::gemini_pool::now_unix(), &tz);
+                                let final_f = pool.all_exhausted_failure(&all_keys, &gemini_models, crate::gemini_pool::now_unix(), &tz);
                                 log::warn!("Gemini (текст): {} | Что делать: {}", final_f.detail, final_f.action);
                                 return Err(final_f.detail);
                             }

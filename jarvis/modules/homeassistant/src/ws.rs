@@ -26,6 +26,19 @@ pub(crate) struct EntityMeta {
     pub aliases: Vec<String>,
     pub hidden_by: Option<String>,
     pub disabled_by: Option<String>,
+    /// «config» или «diagnostic»: настройка или служебный датчик устройства, а не само устройство.
+    pub entity_category: Option<String>,
+}
+
+/// Устройство из реестра HA: у Zigbee это один физический прибор (по IEEE-адресу), у Wi-Fi —
+/// по MAC или серийнику. Одинаковые розетки — разные устройства.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeviceInfo {
+    pub name: String,
+    pub manufacturer: String,
+    pub model: String,
+    /// Шлюз или мост, через который ходит устройство (у самого шлюза пусто).
+    pub via: String,
 }
 
 #[derive(Default)]
@@ -34,9 +47,11 @@ pub(crate) struct LiveState {
     pub entities: BTreeMap<String, Entity>,
     pub areas: BTreeMap<String, AreaInfo>,
     pub devices_area: BTreeMap<String, String>,
+    pub devices: BTreeMap<String, DeviceInfo>,
     pub entity_meta: BTreeMap<String, EntityMeta>,
     pub script_fields: BTreeMap<String, Vec<String>>,
     pub last_event: Option<Instant>,
+    pub sounds: std::collections::VecDeque<(Instant, Value)>,
 }
 
 impl LiveState {
@@ -376,6 +391,7 @@ async fn sync_once(
         (6, "subscribe_events", json!({"event_type": "area_registry_updated"})),
         (7, "subscribe_events", json!({"event_type": "entity_registry_updated"})),
         (8, "subscribe_events", json!({"event_type": "device_registry_updated"})),
+        (9, "subscribe_events", json!({"event_type": "yajarvis_sound"})),
     ];
     for (id, kind, extra) in initial {
         let mut msg = json!({"id": id, "type": kind});
@@ -401,7 +417,7 @@ async fn sync_once(
         });
     }
 
-    let mut next_id = 9u64;
+    let mut next_id = 10u64;
     let mut got_states = false;
     let mut sub_ok = false;
     let mut was_ready = false;
@@ -512,6 +528,16 @@ async fn sync_once(
                             pending_refresh.insert(rid, RegistryKind::Entity);
                             let _ = send_json(&mut ws, json!({"id": rid, "type": "config/entity_registry/list"})).await;
                         }
+                        "yajarvis_sound" => {
+                            let data = &mut v["event"]["data"];
+                            if data["target"].as_str().is_some_and(|s| s.len() == 24)
+                                && data["sound"].as_str().is_some_and(|s| s.len() <= 32)
+                            {
+                                let mut st = state.write().unwrap();
+                                if st.sounds.len() >= 16 { st.sounds.pop_front(); }
+                                st.sounds.push_back((Instant::now(), data.take()));
+                            }
+                        }
                         "device_registry_updated" => {
                             let rid = next_id;
                             next_id += 1;
@@ -563,7 +589,16 @@ fn apply_device_registry(state: &Arc<RwLock<LiveState>>, val: Value) {
     };
     let mut st = state.write().unwrap();
     st.devices_area.clear();
+    st.devices.clear();
     for row in rows {
+        if let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) {
+            let text = |k: &str| row[k].as_str().unwrap_or("").trim().to_string();
+            let name = Some(text("name_by_user")).filter(|s| !s.is_empty()).unwrap_or_else(|| text("name"));
+            st.devices.insert(
+                id.to_string(),
+                DeviceInfo { name, manufacturer: text("manufacturer"), model: text("model"), via: text("via_device_id") },
+            );
+        }
         if let (Some(id), Some(area_id)) = (row["id"].as_str(), row["area_id"].as_str())
             && !id.is_empty()
             && !area_id.is_empty()

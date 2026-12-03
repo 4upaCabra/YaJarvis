@@ -255,8 +255,8 @@ export function refreshVolume() {
   for (const listener of volumeListeners) listener(level);
 }
 
-export function setVolume(level) {
-  const request = { level };
+export function setVolume(level, button = false) {
+  const request = { level, button };
   pendingVolume = request;
   refreshVolume();
   clearTimeout(volumeTimer);
@@ -302,8 +302,8 @@ export async function playMusicAction(body) {
   return ok;
 }
 
-export async function playMusicQuery(query) {
-  return playMusicAction({ action: "play", query });
+export async function playMusicQuery(query, source = "") {
+  return playMusicAction(source ? { action: "play", query, source } : { action: "play", query });
 }
 
 export function youtubeLibrary(refresh = false) {

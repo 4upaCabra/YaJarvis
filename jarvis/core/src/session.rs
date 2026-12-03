@@ -66,6 +66,7 @@ pub struct Dialog {
     close_requested: AtomicBool,
     close_after_reply: AtomicBool,
     stop_requested: AtomicBool,
+    stop_all_requested: AtomicBool,
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу"];
@@ -88,6 +89,7 @@ impl Dialog {
             close_requested: AtomicBool::new(false),
             close_after_reply: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            stop_all_requested: AtomicBool::new(false),
         }
     }
 
@@ -115,6 +117,14 @@ impl Dialog {
     /// Было ли завершение запрошено командой «стоп».
     pub fn stop_requested(&self) -> bool {
         self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn request_stop_all(&self) {
+        self.stop_all_requested.store(true, Ordering::Release);
+    }
+
+    pub fn take_stop_all(&self) -> bool {
+        self.stop_all_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn is_turn_complete(&self) -> bool {

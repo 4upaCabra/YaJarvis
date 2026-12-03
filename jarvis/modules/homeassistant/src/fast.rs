@@ -1,8 +1,12 @@
 use super::*;
 use jarvis_home_common::parser::{
     CoverAction, HomeIntent, hex_to_rgb, is_cover_word, is_generic_light,
-    parse_intent, room_matches, stems, subset_stems,
+    parse_intent, room_matches, same_stem, stems, subset_stems,
 };
+
+fn stems_equal(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_stem(x, y))
+}
 
 fn entity_room_hits(client: &Client, e: &Entity, room_query: &str) -> bool {
     if room_matches(e.name(), room_query) {
@@ -56,21 +60,37 @@ fn pick_entities<'a>(
 ) -> Vec<&'a Entity> {
     let candidates: Vec<&Entity> = entities
         .iter()
-        .filter(|e| allowed_domains.contains(&e.domain()) && e.state != "unavailable")
+        .filter(|e| allowed_domains.contains(&e.domain()) && e.state != "unavailable" && !client.is_excluded(e))
         .collect();
+    if !everywhere {
+        let full_phrase = match room {
+            Some(r) => format!("{target} {r}"),
+            None => target.to_string(),
+        };
+        let full_q = stems(&full_phrase);
+        if !full_q.is_empty() {
+            let mut alias_hits: Vec<&Entity> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for e in &candidates {
+                let hit = client.cfg.aliases.iter().any(|alias| {
+                    alias.entity_id == e.entity_id && stems_equal(&stems(&alias.name), &full_q)
+                });
+                if hit && seen.insert(e.entity_id.as_str()) {
+                    alias_hits.push(*e);
+                }
+            }
+            if !alias_hits.is_empty() {
+                return alias_hits;
+            }
+        }
+    }
     let generic_light = is_generic_light(target) || everywhere;
     let generic_cover = is_cover_word(target) && stems(target).len() <= 1;
 
     let mut filtered: Vec<&Entity> = if generic_light {
         candidates
             .into_iter()
-            .filter(|e| {
-                e.domain() == "light"
-                    || (e.domain() == "switch"
-                        && ["свет", "ламп", "люстр", "лент"]
-                            .iter()
-                            .any(|w| norm(e.name()).contains(w)))
-            })
+            .filter(|e| is_lighting(e))
             .collect()
     } else if generic_cover {
         candidates
@@ -99,7 +119,7 @@ fn pick_entities<'a>(
                 let ns = stems(e.name());
                 if ns == q {
                     exact.push(*e);
-                } else if subset_stems(&q, &ns) {
+                } else if !is_noisy_sub_switch(e) && subset_stems(&q, &ns) {
                     partial.push(*e);
                 }
             }
@@ -110,9 +130,10 @@ fn pick_entities<'a>(
         }
     };
 
+    let main_light = generic_light && !everywhere;
     if let Some(r) = room {
         filtered.retain(|e| entity_room_hits(client, e, r));
-        return filtered;
+        return prefer_main_light(filtered, main_light);
     }
     if !everywhere && !speaker_room.is_empty() && filtered.len() > 1 {
         let in_room: Vec<&Entity> = filtered
@@ -121,10 +142,76 @@ fn pick_entities<'a>(
             .filter(|e| entity_room_hits(client, e, speaker_room))
             .collect();
         if !in_room.is_empty() {
-            return in_room;
+            return prefer_main_light(in_room, main_light);
         }
     }
-    filtered
+    prefer_main_light(filtered, main_light)
+}
+
+/// Настенный выключатель (обычно Zigbee-клавиша на люстру) — это «свет» в комнате.
+fn is_wall_switch(e: &Entity) -> bool {
+    e.domain() == "switch" && norm(e.name()).contains("выключател")
+}
+
+/// Основной свет комнаты: то, что включается на «включи свет». Пользователь может отметить
+/// его сам на странице «Умный дом», иначе это настенные выключатели.
+fn is_main_light(e: &Entity) -> bool {
+    match e.kind() {
+        "main_light" => true,
+        "" => is_wall_switch(e),
+        _ => false,
+    }
+}
+
+/// Тип, который Джарвис определил бы сам, без ручной правки: main_light, light или device.
+pub(crate) fn auto_kind(e: &Entity) -> &'static str {
+    if is_wall_switch(e) && auto_lighting(e) {
+        "main_light"
+    } else if auto_lighting(e) {
+        "light"
+    } else {
+        "device"
+    }
+}
+
+/// Что считается светом на «включи свет». Ручной тип со страницы «Умный дом» главнее.
+pub(crate) fn is_lighting(e: &Entity) -> bool {
+    match e.kind() {
+        "main_light" | "light" => true,
+        "device" => false,
+        _ => auto_lighting(e),
+    }
+}
+
+/// Не свет: служебные переключатели устройств («Лампа Не беспокоить», «Светодиод»
+/// увлажнителя, ИК-подсветка камеры) и подсветки чужих приборов (дисплей кондиционера,
+/// камера 3D-принтера).
+fn auto_lighting(e: &Entity) -> bool {
+    const FEATURE_LIGHTS: &[&str] = &["_displei", "_display", "_chamber_light", "_indicator", "_backlight", "_ir_lamp"];
+    if FEATURE_LIGHTS.iter().any(|s| e.entity_id.contains(s)) {
+        return false;
+    }
+    match e.domain() {
+        "light" => true,
+        "switch" => {
+            let n = norm(e.name());
+            !is_noisy_sub_switch(e)
+                && !e.entity_id.ends_with("_led")
+                && !e.entity_id.contains("_buzzer")
+                && !n.contains("светодиод")
+                && (is_wall_switch(e) || ["свет", "ламп", "люстр", "лент"].iter().any(|w| n.contains(w)))
+        }
+        _ => false,
+    }
+}
+
+/// «Включи свет» в комнате с основным светом (люстра, настенные клавиши) — это он, а не
+/// торшер с ночником. «Весь свет» по-прежнему включает всё.
+pub(crate) fn prefer_main_light(list: Vec<&Entity>, main_light: bool) -> Vec<&Entity> {
+    if main_light && list.iter().any(|e| is_main_light(e)) {
+        return list.into_iter().filter(|e| is_main_light(e)).collect();
+    }
+    list
 }
 
 fn pick_with_fallback<'a>(
@@ -154,7 +241,7 @@ fn pick_domain_fallback<'a>(
 ) -> Vec<&'a Entity> {
     let mut cands: Vec<&Entity> = entities
         .iter()
-        .filter(|e| e.domain() == domain && e.state != "unavailable")
+        .filter(|e| e.domain() == domain && e.state != "unavailable" && !client.is_excluded(e))
         .collect();
     if let Some(r) = room {
         cands.retain(|e| entity_room_hits(client, e, r));
@@ -212,13 +299,14 @@ impl Client {
             return json!({"handled": false, "answer": ""});
         };
 
-        // Проверка прямого совпадения со сценой / скриптом или псевдонимом скрипта (например "Я дома")
+        // Проверка прямого совпадения со сценой / скриптом, псевдонимом или фразой-активатором автоматизации
         let bare_text = bare(text);
+        let norm_text = norm(text);
         if let Some(alias) = self.cfg.aliases.iter().find(|a| {
             !norm(&a.name).is_empty()
                 && norm(&a.name) == bare_text
                 && a.entity_id.split('.').next().is_some_and(|d| matches!(d, "scene" | "script"))
-        }) && entities.iter().any(|e| e.entity_id == alias.entity_id)
+        }) && entities.iter().any(|e| e.entity_id == alias.entity_id && !self.is_excluded(e))
         {
             let answer = self
                 .control(json!({"entity_id": alias.entity_id, "action": "turn_on"}))
@@ -228,6 +316,7 @@ impl Client {
         }
         if let Some(scene) = entities.iter().find(|e| {
             matches!(e.domain(), "scene" | "script")
+                && !self.is_excluded(e)
                 && !norm(e.name()).is_empty()
                 && norm(e.name()) == bare_text
         }) {
@@ -236,6 +325,26 @@ impl Client {
                 .await;
             let ok = !answer_is_error(&answer);
             return json!({"handled": true, "ok": ok, "silent": ok, "answer": answer});
+        }
+        if let Ok(Value::Array(scenarios)) = self.phrases(false).await {
+            for sc in &scenarios {
+                if let Some(phrases) = sc["phrases"].as_array()
+                    && let Some(phrase) = phrases.iter().filter_map(Value::as_str).find(|p| {
+                        let pn = norm(p);
+                        !pn.is_empty() && (pn == bare_text || pn == norm_text)
+                    })
+                {
+                    return match self.run_phrase(phrase).await {
+                        Ok(v) => {
+                            let speech = v["speech"].as_str().unwrap_or("").trim().to_string();
+                            let silent = speech.is_empty();
+                            let answer = if silent { "Готово.".into() } else { speech };
+                            json!({"handled": true, "ok": true, "silent": silent, "answer": answer})
+                        }
+                        Err(err) => json!({"handled": true, "ok": false, "silent": false, "answer": err}),
+                    };
+                }
+            }
         }
 
         let Some(intent) = parse_intent(text) else {

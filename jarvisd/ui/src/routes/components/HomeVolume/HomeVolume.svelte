@@ -17,7 +17,7 @@
     button.classList.add("k-pop");
     if (level === null) return;
     const next = Motion.clamp(level + delta, 0, 10);
-    if (next !== level) setVolume(next);
+    if (next !== level) setVolume(next, true);
   }
 </script>
 

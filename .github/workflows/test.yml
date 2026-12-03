@@ -34,7 +34,8 @@ jobs:
       - name: Check clean setup and official plugin lifecycle
         shell: bash
         run: |
-          export JARVIS_VERSION=0.10.0
+          # новее min_core любого официального плагина, чтобы каждый реально запускался
+          export JARVIS_VERSION=0.99.0
           export JARVIS_PLUGIN_ASSETS=http://127.0.0.1:18079
           cd jarvis
           cargo build --locked -p jarvis -p jarvis-official-plugin --all-features

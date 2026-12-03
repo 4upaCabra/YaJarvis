@@ -1,6 +1,6 @@
 # Private runtime data, credentials and recordings
 devdata/
-home-assistant/
+/home-assistant/
 .env
 .env.*
 *.env

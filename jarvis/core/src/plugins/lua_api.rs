@@ -120,11 +120,26 @@ fn permitted(url: &reqwest::Url, allowed: &[String]) -> bool {
                 .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
     })
 }
+/// Корневой сертификат Минцифры (Russian Trusted Root CA, SHA-256 D2:6D:2D:02…:8E:CF:31).
+/// Его нет в списке Mozilla, поэтому без него не открываются GigaChat и другие сервисы Сбера.
+const RUSSIAN_TRUSTED_ROOT: &[u8] = include_bytes!("../../certs/russian_trusted_root_ca.pem");
+
+fn extra_roots(names: &[String]) -> mlua::Result<Vec<reqwest::Certificate>> {
+    names
+        .iter()
+        .map(|name| match name.as_str() {
+            "russian_trusted" => reqwest::Certificate::from_pem(RUSSIAN_TRUSTED_ROOT).map_err(fail),
+            other => Err(fail(format!("неизвестный корень сертификатов «{other}»"))),
+        })
+        .collect()
+}
+
 fn resolve_http_client(
     host: &Weak<Host>,
     runtime: &tokio::runtime::Handle,
     plugin_id: &str,
     is_service: bool,
+    tls_roots: &[String],
     cached_client: &Mutex<Option<(Value, reqwest::Client)>>,
 ) -> mlua::Result<reqwest::Client> {
     let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
@@ -155,6 +170,9 @@ fn resolve_http_client(
         .tcp_keepalive(Duration::from_secs(20))
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(8));
+    for root in extra_roots(tls_roots)? {
+        builder = builder.add_root_certificate(root);
+    }
     if let Some(socks) = route["socks"].as_str() {
         let address: std::net::SocketAddr = socks.parse().map_err(|_| fail("неверный SOCKS VPN"))?;
         let user = route["user"].as_str().unwrap_or("");
@@ -288,6 +306,7 @@ pub fn install(
         let allowed = m.network_allow.clone();
         let stop = stopped.clone();
         let plugin_id = m.id.clone();
+        let tls_roots = m.tls_roots.clone();
         let is_service = super::super::modules::official_lua_service(&m.id)
             && host.upgrade().is_some_and(|h| h.official(&m.id));
         let cached_client: Arc<Mutex<Option<(Value, reqwest::Client)>>> = Arc::new(Mutex::new(None));
@@ -296,10 +315,11 @@ pub fn install(
             let runtime = runtime.clone();
             let plugin_id = plugin_id.clone();
             let cached_client = cached_client.clone();
+            let tls_roots = tls_roots.clone();
             api.set(
                 "network_check",
                 lua.create_function(move |_, ()| {
-                    resolve_http_client(&host, &runtime, &plugin_id, true, &cached_client)?;
+                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &cached_client)?;
                     Ok(true)
                 })?,
             )?;
@@ -341,7 +361,7 @@ pub fn install(
             let resp_enc=options.get("response_encoding").and_then(Value::as_str).unwrap_or("utf8");
             if !matches!(resp_enc,"utf8"|"base64"){return Err(fail("неверный response_encoding"));}
             let headers: BTreeMap<String,String>=options.get("headers").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
-            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &cached_client)?;
+            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &tls_roots, &cached_client)?;
             let result: Result<Value, (mlua::Error, bool)>=fetch_runtime.block_on(async {
                 let operation=async {
                     for redirect in 0..=5 {
@@ -551,4 +571,16 @@ fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
         return Err(fail("хранилище больше 256 КБ"));
     }
     serde_json::from_slice(&bytes).map_err(fail)
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn russian_root_is_embedded_and_parses() {
+        assert_eq!(extra_roots(&["russian_trusted".into()]).unwrap().len(), 1);
+        assert!(extra_roots(&[]).unwrap().is_empty());
+        assert!(extra_roots(&["other".into()]).is_err());
+    }
 }

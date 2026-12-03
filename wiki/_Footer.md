@@ -1,0 +1,1 @@
+[Репозиторий YaJarvis](https://github.com/newfpv/YaJarvis) · [Релизы](https://github.com/newfpv/YaJarvis/releases) · [GitHub Issues](https://github.com/newfpv/YaJarvis/issues) · [Telegram-канал](https://t.me/+xAN2r1SymYY5NTli)

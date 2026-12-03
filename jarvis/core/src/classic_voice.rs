@@ -74,7 +74,7 @@ impl Classic {
         let response=match stt {
             "openai"|"elevenlabs"=>{
                 let key=if stt=="openai"{&context.settings.openai_key}else{&context.settings.elevenlabs_key};
-                let model=if context.profile.stt_model.is_empty(){if stt=="openai"{"gpt-4o-mini-transcribe"}else{"scribe_v2"}}else{&context.profile.stt_model};
+                let model=crate::settings::batch_stt_model(stt,&context.profile.stt_model);
                 match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { log::warn!("классический STT ({stt}): {e}"); self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); return Err(e); }
@@ -91,7 +91,14 @@ impl Classic {
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
         if crate::fastcmd::is_stop(command){
-            self.dialog.annotate("стоп","");self.dialog.finish_turn("");self.dialog.request_stop();self.close();return Ok(());
+            if crate::fastcmd::is_stop_all(command) {
+                self.dialog.request_stop_all();
+            }
+            self.dialog.annotate("стоп", "");
+            self.dialog.finish_turn("");
+            self.dialog.request_stop();
+            self.close();
+            return Ok(());
         }
         crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
         if context.tools.store.with(|s| s.profiles.len() > 1)

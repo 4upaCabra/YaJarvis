@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "official-plugin", "modules/homeassistant", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common", "modules/smartlife", "modules/xiaomi", "modules/youtube", "modules/wake-train"]
+members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "official-plugin", "modules/homeassistant", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common", "modules/smartlife", "modules/xiaomi", "modules/youtube", "modules/wake-train", "modules/vosk"]
 default-members = ["core", "dsp"]
 exclude = ["vendor/reality-tls"]
 
 [workspace.package]
-version = "0.10.28"
+version = "0.10.29"
 edition = "2024"
 license = "MIT"
 

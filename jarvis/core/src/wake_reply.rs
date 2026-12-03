@@ -322,21 +322,43 @@ impl Engine {
         let mut skipped = 0usize;
         let mut consecutive_timeouts = 0usize;
         let mut last_skip_err = String::new();
+        // Бесплатный ElevenLabs держит один ответ на разговор: следующую фразу в ту же сессию
+        // он отклоняет («Conversation already has an active response»). Поэтому каждая фраза — в
+        // своей сессии, а предыдущую закрываем и даём серверу её отпустить.
+        let fresh_session = profile.engine.starts_with("eleven");
         let pacing = if profile.engine == "gemini" {
             Duration::from_millis(750)
+        } else if fresh_session {
+            Duration::from_millis(900)
         } else {
             Duration::from_millis(150)
         };
+        let wait = |d: Duration| -> Result<(), (String, String)> {
+            let wait_until = Instant::now() + d;
+            while Instant::now() < wait_until {
+                if cancelled() {
+                    return Err(("cancelled".into(), INTERRUPTED.into()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        let mut retried = false;
+        let mut reopen = false; // сессия уже закрыта, перед фразой открыть новую
         let result = (|| {
-            for (idx, (phrase, path)) in pending.iter().enumerate() {
-                if idx > 0 {
-                    let wait_until = Instant::now() + pacing;
-                    while Instant::now() < wait_until {
-                        if cancelled() {
-                            return Err(("cancelled".into(), INTERRUPTED.into()));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
+            let mut idx = 0usize;
+            while idx < pending.len() {
+                let (phrase, path) = &pending[idx];
+                if idx > 0 && !reopen {
+                    if fresh_session {
+                        session.close();
+                        reopen = true;
                     }
+                    wait(pacing)?;
+                }
+                if reopen {
+                    (session, output) = self.open_wake_reply_session(&settings, profile, cancelled)?;
+                    reopen = false;
                 }
                 let sample = match voice_preview::capture_phrase(
                     &*session,
@@ -352,6 +374,15 @@ impl Engine {
                             return Err(("cancelled".into(), INTERRUPTED.into()));
                         }
                         if let Some(failure) = session.last_failure() {
+                            let busy = failure.detail.contains("already has an active response");
+                            if busy && !retried {
+                                log::info!("Отклики на активацию: сервер ещё занят прошлой фразой, повторяю «{phrase}»");
+                                retried = true;
+                                session.close();
+                                wait(Duration::from_millis(2500))?;
+                                reopen = true;
+                                continue;
+                            }
                             return Err((failure.code().to_string(), failure.detail));
                         }
                         consecutive_timeouts += 1;
@@ -364,14 +395,13 @@ impl Engine {
                         if consecutive_timeouts >= 3 {
                             return Err(("generate".into(), err));
                         }
-                        if idx + 1 < pending.len() {
-                            (session, output) =
-                                self.open_wake_reply_session(&settings, profile, cancelled)?;
-                        }
+                        reopen = idx + 1 < pending.len();
+                        idx += 1;
                         continue;
                     }
                 };
                 consecutive_timeouts = 0;
+                retried = false;
                 if short_enough(&sample) {
                     recorded += 1;
                     crate::settings::write_atomic(path, &sample.encode(), 0o600)
@@ -386,6 +416,7 @@ impl Engine {
                         MAX_REPLY.as_millis()
                     );
                 }
+                idx += 1;
             }
             if recorded == 0 && skipped > 0 {
                 return Err(("generate".into(), last_skip_err));

@@ -314,20 +314,15 @@ impl Music {
 
     pub async fn stop_all(&self, host: &Host) {
         let stop_alice = self.alice.lock().unwrap().active();
+        self.cancel.send_modify(|n| *n = n.wrapping_add(1));
+        *self.active_provider.lock().unwrap() = None;
+        self.set_remote(Remote::default());
         let providers = host.music_providers();
-        let stop_plugins = async {
-            for p in providers {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    p.runtime
-                        .request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3)),
-                )
+        let stop_plugins = futures_util::future::join_all(providers.into_iter().map(|p| async move {
+            let _ = p.runtime
+                .request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3))
                 .await;
-            }
-            *self.active_provider.lock().unwrap() = None;
-            self.cancel.send_modify(|n| *n = n.wrapping_add(1));
-            self.set_remote(Remote::default());
-        };
+        }));
         let _ = tokio::join!(stop_plugins, async {
             if stop_alice { let _ = self.alice_control("stop", &Value::Null).await; }
         });
@@ -529,6 +524,46 @@ impl Music {
             return Err(err);
         }
         Ok(out.get("value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Плагин выполнил быструю команду сам (или его включили с телефона и он сообщил в ответе).
+    /// Если он играет — поступаем как после своего play: прежний источник останавливаем, Алису
+    /// ставим на паузу и следим за плагином, чтобы работали карточка, «пауза» и приглушение.
+    pub async fn adopt_from_command(&self, host: &Host, provider_id: &str, state: Option<Value>) {
+        let Some(target) = host.music_provider(provider_id) else { return };
+        let st = match state {
+            Some(v) => serde_json::from_value::<Remote>(v).ok(),
+            None => {
+                let out = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    target.runtime.request("music", json!({"op": "state", "args": Value::Null}), Duration::from_secs(3)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                out.and_then(|out| {
+                    let v = out.get("state").filter(|v| !v.is_null()).unwrap_or(&out).clone();
+                    serde_json::from_value::<Remote>(v).ok()
+                })
+            }
+        };
+        let Some(st) = st.filter(|st| st.active || st.playing) else { return };
+        let prev = self.active_provider_id();
+        if let Some(prev) = prev.filter(|p| p != provider_id)
+            && let Some(old) = host.music_provider(&prev)
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                old.runtime.request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3)),
+            )
+            .await;
+        }
+        *self.active_provider.lock().unwrap() = Some(provider_id.to_owned());
+        if st.playing && self.alice.lock().unwrap().playing() {
+            let _ = self.alice_control("pause", &Value::Null).await;
+        }
+        log::info!("музыка: источник «{provider_id}» включил музыку сам — слежу за ним");
+        self.set_remote(st);
     }
 
     async fn sync_non_push_state(&self, host: &Host, target: &MusicProvider) -> Result<(), String> {

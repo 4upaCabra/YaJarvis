@@ -77,7 +77,8 @@ def lifecycle(data, ids):
             if attempt == 59:
                 raise
             time.sleep(0.15)
-    assert health["ready"] and health["version"] == "0.10.0" and not health["modules"], health
+    expected = os.environ.get("JARVIS_VERSION", "0.10.0")
+    assert health["ready"] and health["version"] == expected and not health["modules"], health
     assert request("/api/setup", "POST", {"password": "test setup password"})["ok"]
     state = request("/api/state")
     assert not state["settings"]["onboarded"] and not state["settings"]["wake_training"]

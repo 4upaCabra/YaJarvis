@@ -310,11 +310,19 @@ impl LedPattern {
         )
     }
 
-    pub fn sample_volume_step(&self, level_0_10: i64, out_groups: usize) -> Vec<[f64; 3]> {
-        let lvl = level_0_10.clamp(0, 10) as f64 / 10.0;
-        let max_idx = self.frames.len().saturating_sub(1);
-        let idx = (lvl * max_idx as f64).round() as usize;
-        resample_groups(&self.frames[idx.min(max_idx)].leds, out_groups)
+    pub fn sample_volume_level(&self, level: f64, out_groups: usize) -> Vec<[f64; 3]> {
+        let position = level.clamp(0.0, 10.0) / 10.0 * self.frames.len().saturating_sub(1) as f64;
+        let lower = position.floor() as usize;
+        let upper = position.ceil() as usize;
+        let mut frame = resample_groups(&self.frames[lower].leds, out_groups);
+        if lower != upper {
+            let blend = position.fract();
+            let next = resample_groups(&self.frames[upper].leds, out_groups);
+            for (rgb, target) in frame.iter_mut().zip(next) {
+                *rgb = lerp_rgb(*rgb, target, blend);
+            }
+        }
+        frame
     }
 }
 
@@ -476,8 +484,8 @@ ff0000 ff0000 ff0000 60
         let s = cat.get(Mode::Listening).unwrap().sample(0, 3).unwrap();
         assert!((s[0][0] - 1.0).abs() < 1e-6);
 
-        let v0 = cat.volume.as_ref().unwrap().sample_volume_step(0, 3);
-        let v10 = cat.volume.as_ref().unwrap().sample_volume_step(10, 3);
+        let v0 = cat.volume.as_ref().unwrap().sample_volume_level(0.0, 3);
+        let v10 = cat.volume.as_ref().unwrap().sample_volume_level(10.0, 3);
         assert!(v0[0][1] > 0.9 && v0[0][0] < 0.1);
         assert!(v10[0][0] > 0.9 && v10[0][1] < 0.1);
 

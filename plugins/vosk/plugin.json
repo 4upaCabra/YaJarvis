@@ -1,0 +1,26 @@
+{
+  "id": "vosk",
+  "name": "Быстрые фразы (Vosk)",
+  "version": "1.0.0",
+  "description": "«Джарвис, включи пылесос» — сценарий Home Assistant запускается сразу, не дожидаясь ИИ. Фразы слушает Vosk у вас дома.",
+  "kind": "rust",
+  "main": "plugin",
+  "api": 1,
+  "category": "home",
+  "icon": "mic",
+  "provides": [
+    "vosk"
+  ],
+  "settings": [
+    {
+      "key": "url",
+      "label": "Адрес Vosk-сервера",
+      "type": "text",
+      "default": "",
+      "hint": "Пусто — Джарвис сам найдёт сервер в домашней сети. Иначе ws://адрес:2700"
+    }
+  ],
+  "author": "YaJarvis",
+  "homepage": "https://github.com/newfpv/YaJarvis/tree/main/plugins/vosk",
+  "min_core": "0.10.29"
+}
