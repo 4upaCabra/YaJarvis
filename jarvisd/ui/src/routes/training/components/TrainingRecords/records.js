@@ -20,10 +20,12 @@ export const clipTriggerSec = (clip, duration = 0) => {
   }
   return duration > 0 ? Math.max(0, duration - 0.12) : 0;
 };
+/** На сколько раньше срабатывания начинать прослушивание: срабатывание приходится на конец слова. */
+export const CLIP_LEAD_SEC = 1.5;
 export const clipStartSec = (clip, duration = 0) => {
   if (!(duration >= 0.6)) return 0;
   const trigger = clipTriggerSec(clip, duration);
-  return Math.max(0, Math.min(Math.max(0, duration - 0.35), trigger - 0.5));
+  return Math.max(0, Math.min(Math.max(0, duration - 0.35), trigger - CLIP_LEAD_SEC));
 };
 export const clipSec = ({ size }) => Math.max(0, (size - 44) / 32000);
 export const needsReview = ({ reviewed, kind }) => !reviewed && kind !== "bg";

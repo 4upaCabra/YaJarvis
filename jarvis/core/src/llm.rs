@@ -148,7 +148,7 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
     messages.push(json!({"role":"user","content":text}));
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
-        let body=match id {
+        let mut body=match id {
             "gemini"=>{
                 let declarations=crate::gemini::declarations(&defs);
                 let mut body=json!({"contents":contents,"systemInstruction":{"parts":[{"text":instructions}]}});
@@ -168,8 +168,20 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                     return Err(f.detail);
                 }
                 let mut reply = None;
+                if crate::gemini::search_blocked(model) {
+                    crate::gemini::strip_search(&mut body);
+                }
                 for (i, cand) in cands.iter().enumerate() {
-                    match provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await {
+                    let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await;
+                    // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
+                    if let Err(err) = &sent
+                        && crate::gemini::is_quota_error(err)
+                        && crate::gemini::strip_search(&mut body)
+                    {
+                        crate::gemini::block_search(&cand.model);
+                        sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await;
+                    }
+                    match sent {
                         Ok(val) => {
                             pool.record_success(&cand.key, &cand.model);
                             reply = Some(val);

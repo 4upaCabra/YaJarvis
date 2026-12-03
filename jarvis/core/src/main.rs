@@ -513,7 +513,7 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
-        music::volume_loop(music, host.clone(), move || e.upgrade().is_some_and(|e| e.talking() || e.player.playing()));
+        music::volume_loop(music, host.clone(), move || e.upgrade().is_some_and(|e| e.ducks_music()));
     }
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);

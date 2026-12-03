@@ -10,6 +10,7 @@
   import { onMount, untrack } from "svelte";
   import { icon } from "#helpers/core.js";
   import {
+    CLIP_LEAD_SEC,
     clipProb,
     clipStartSec,
     clipTriggerMs,
@@ -39,9 +40,10 @@
   let triggerSec = $derived(clipTriggerSec(clip, duration));
   let startSec = $derived(clipStartSec(clip, duration));
   let triggerPct = $derived(duration > 0 ? Math.max(0, Math.min(99.5, (triggerSec / duration) * 100)) : 0);
-  let zoneStartSec = $derived(duration > 0 ? Math.max(0, triggerSec - 0.5) : 0);
+  // выделение: от старта прослушивания до конца записи
+  let zoneStartSec = $derived(duration > 0 ? startSec : 0);
   let zoneLeftPct = $derived(duration > 0 ? (zoneStartSec / duration) * 100 : 0);
-  let zoneWidthPct = $derived(duration > 0 ? Math.max(0, Math.min(100, (triggerSec / duration) * 100) - zoneLeftPct) : 0);
+  let zoneWidthPct = $derived(duration > 0 ? Math.max(0, 100 - zoneLeftPct) : 0);
 
   onMount(() => {
     const media = audio;
@@ -191,7 +193,7 @@
   </div>
   {#if startSec > 0.05}
     <div class={styles.metaRow}>
-      <span class="muted">Старт с {startSec.toFixed(1)} с (за 0.5 с до триггера)</span>
+      <span class="muted">Старт с {startSec.toFixed(1)} с (за {CLIP_LEAD_SEC} с до триггера)</span>
       <button class="btn sm ghost" type="button" onclick={playFromZero}>Сначала (0.0 с)</button>
     </div>
   {/if}

@@ -311,11 +311,13 @@ impl Voice {
         }
 
         let total = candidates.len();
-        for (attempt_idx, cand) in candidates.iter().enumerate() {
+        'cand: for (attempt_idx, cand) in candidates.iter().enumerate() {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
             let next_cand = candidates.get(attempt_idx + 1);
+            let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
+            loop {
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
                 Ok(s) => s,
                 Err(err) => {
@@ -332,7 +334,7 @@ impl Voice {
                     {
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
-                            continue;
+                            continue 'cand;
                         }
                         let final_failure = if attempt_idx + 1 >= total {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
@@ -354,7 +356,7 @@ impl Voice {
                 &format!("{instructions}\n{context}"),
                 &settings.language,
                 &defs,
-                tools.is_some() && p.web_search,
+                search,
             );
             let mut socket = socket;
             if let Err(err) = send(&mut socket, start).await {
@@ -408,6 +410,12 @@ impl Voice {
                         .await;
                 }
                 Err((ws_code, err_msg)) => {
+                    // квоту съел поиск Google, а не модель: тот же ключ и модель, но без поиска
+                    if search && crate::gemini::is_quota_error(&err_msg) {
+                        crate::gemini::block_search(&cand.model);
+                        search = false;
+                        continue;
+                    }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
                     if let Some(pool) = &opts.gemini_pool
                         && let Some(ev) = pool.record_failure(
@@ -421,7 +429,7 @@ impl Voice {
                     {
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
-                            continue;
+                            continue 'cand;
                         }
                         let final_failure = if attempt_idx + 1 >= total {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
@@ -435,6 +443,7 @@ impl Voice {
                     self.set_failure(failure);
                     return Err(err_msg);
                 }
+            }
             }
         }
 

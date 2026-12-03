@@ -27,6 +27,8 @@ use std::{
 };
 
 const RATE: usize = 16000;
+/// Фразы, которые Vosk ловит после «Джарвис» и без сценария: их выполняет быстрый путь умного дома.
+const BUILTIN_PHRASES: &[&str] = &["включи свет", "выключи свет", "включи весь свет", "выключи весь свет"];
 pub(crate) const INTERRUPTED: &str = "озвучку прервали";
 #[path="text.rs"]
 mod text;
@@ -1307,6 +1309,16 @@ impl Engine {
     pub fn actively_talking(&self) -> bool {
         let st = self.st.lock().unwrap();
         (st.busy && !st.aborted) || st.live.is_some()
+    }
+
+    /// Приглушать ли музыку. Прерванный разговор (быстрая фраза, «стоп») музыку не держит,
+    /// даже пока сессия ещё закрывается: громкость возвращается сразу после щелчка.
+    pub fn ducks_music(&self) -> bool {
+        let talking = {
+            let st = self.st.lock().unwrap();
+            !st.aborted && (st.busy || st.live.is_some())
+        };
+        talking || self.saying.load(Ordering::Relaxed) || self.player.playing()
     }
 
     /// Начать разговор (по слову, по кнопке в настройках).
@@ -3373,11 +3385,16 @@ impl Engine {
             *self.phrase_spot.lock().unwrap() = None;
             return;
         };
-        let phrases = self.phrases.list.lock().unwrap().clone();
-        self.refresh_phrases(phrases.is_empty());
-        if phrases.is_empty() {
-            return;
+        let scenario = self.phrases.list.lock().unwrap().clone();
+        self.refresh_phrases(scenario.is_empty());
+        // свои сценарии + встроенные «включи/выключи свет», которые умный дом выполнит без модели
+        let mut merged: Vec<String> = scenario.iter().cloned().collect();
+        for b in BUILTIN_PHRASES {
+            if !merged.iter().any(|p| crate::phrasespot::norm(p) == *b) {
+                merged.push((*b).to_string());
+            }
         }
+        let phrases = Arc::new(merged);
         let w = Arc::downgrade(self);
         let spot = crate::phrasespot::start(
             &self.rt,
@@ -3413,6 +3430,29 @@ impl Engine {
         if self.speech_epoch.load(Ordering::SeqCst) != epoch { return; }
         *self.phrase_spot.lock().unwrap() = None;
         let t0 = Instant::now();
+        let key = crate::phrasespot::norm(phrase);
+        let in_scenario = self.phrases.list.lock().unwrap().iter().any(|p| crate::phrasespot::norm(p) == key);
+        if !in_scenario && BUILTIN_PHRASES.contains(&key.as_str()) {
+            // встроенная фраза: тот же быстрый путь умного дома, что и без слова, комната — колонки
+            match self.rt.block_on(self.tools.fast_smart_home(&key)) {
+                Some(r) => {
+                    log::info!("Джарвис: «{phrase}» → {}, быстрая фраза ({:.2} с): {}", r.route, t0.elapsed().as_secs_f64(), r.answer);
+                    self.journal.note(r.route, phrase, &r.answer);
+                    if !r.ok {
+                        self.leds.flash_error();
+                    }
+                    self.iot_earcon(&key, r.ok);
+                }
+                None => {
+                    log::info!("Джарвис: «{phrase}» — умный дом не разобрал команду");
+                    self.iot_earcon(&key, false);
+                }
+            }
+            if self.speech_epoch.load(Ordering::Acquire) == epoch && !self.saying.load(Ordering::Relaxed) {
+                self.leds.set(Mode::Off);
+            }
+            return;
+        }
         match self.rt.block_on(self.tools.ha_run_phrase(phrase)) {
             Ok((speech, feedback)) => {
                 log::info!(
@@ -3561,7 +3601,8 @@ fn classify_spot_command_with(
         return SpotAction::DismissTimer;
     }
     if !talking {
-        if allow_home && !music_playing {
+        // свет без слова «Джарвис» работает и при музыке: со словом команду разбирает модель или Vosk
+        if allow_home {
             if has("включи свет") {
                 return SpotAction::HomeCommand("включи свет");
             }
@@ -4166,7 +4207,9 @@ mod tests {
 
         // Офлайн-режим умного дома
         assert_eq!(classify_spot_command_with("включи свет", false, false, false, false, true), SpotAction::HomeCommand("включи свет"));
-        assert_eq!(classify_spot_command_with("выключи свет", false, false, true, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command_with("выключи свет", false, false, true, false, true), SpotAction::HomeCommand("выключи свет"));
+        // во время разговора («Джарвис, выключи свет») встроенный распознаватель не вмешивается
+        assert_eq!(classify_spot_command_with("выключи свет", true, false, false, false, true), SpotAction::Ignore);
     }
 
     #[tokio::test]

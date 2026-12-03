@@ -1,4 +1,44 @@
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+/// Модели, у которых поиск Google не пускают на этом тарифе. На бесплатном ключе новые живые
+/// модели (3.8 Live, 3.1 Flash Live) с googleSearch сразу отвечают «exceeded your current quota»,
+/// а без поиска работают. Тогда разговор открываем без поиска и не считаем ключ исчерпанным.
+static SEARCH_BLOCKED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+const SEARCH_RETRY: Duration = Duration::from_secs(12 * 3600);
+
+pub(crate) fn search_blocked(model: &str) -> bool {
+    SEARCH_BLOCKED.lock().unwrap().get(model).is_some_and(|at| at.elapsed() < SEARCH_RETRY)
+}
+
+pub(crate) fn block_search(model: &str) {
+    SEARCH_BLOCKED.lock().unwrap().insert(model.to_string(), Instant::now());
+    log::info!("Gemini: на {model} поиск в интернете недоступен по квоте — отвечаю без него (YouTube, музыка и дом работают)");
+}
+
+/// Отказ по квоте/тарифу (а не сеть или ключ).
+pub(crate) fn is_quota_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("exceeded your current quota") || m.contains("resource_exhausted") || m.contains("check your plan")
+}
+
+/// Убрать googleSearch из списка инструментов запроса, оставив функции (YouTube, дом и т. д.).
+pub(crate) fn strip_search(body: &mut Value) -> bool {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return false };
+    let before = tools.len();
+    tools.retain(|t| t.get("googleSearch").is_none());
+    let removed = tools.len() != before;
+    if tools.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("tools");
+    }
+    removed
+}
 
 pub(crate) fn declarations(tools: &[Value]) -> Vec<Value> {
     tools
@@ -88,6 +128,11 @@ mod tests {
         assert_eq!(functions[0]["parametersJsonSchema"], schema);
         assert!(functions[0].get("parameters").is_none());
         assert_eq!(setup["setup"]["tools"][1], json!({"googleSearch": {}}));
+        let mut body = json!({"tools": [{"functionDeclarations": []}, {"googleSearch": {}}]});
+        assert!(strip_search(&mut body));
+        assert_eq!(body["tools"], json!([{"functionDeclarations": []}]));
+        assert!(is_quota_error("You exceeded your current quota, please check your plan and billing details"));
+        assert!(!is_quota_error("API key not valid"));
         assert_eq!(setup["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 750);
         assert!(
