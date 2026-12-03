@@ -211,6 +211,7 @@ impl Vosk {
             "start" => self.start(&p).await,
             "audio" => self.audio(&p).await,
             "finish" => self.finish(&p).await,
+            "recognize" => self.recognize(&p).await,
             "status" => Ok(self.status(&p, false).await),
             "discover" => Ok(self.status(&p, true).await),
             "settings.validate" => {
@@ -455,6 +456,57 @@ impl Vosk {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, s| s.started.elapsed() < SESSION_LIMIT + Duration::from_secs(5));
         sessions.get(&id).map(|s| (s.tx.clone(), s.hit.clone(), s.debug.clone()))
+    }
+
+    /// Разовое распознавание короткого куска (до 4 с) по маленькому словарю: ядро так
+    /// переслушивает «тише/громче», которые штатный споттер колонки путает.
+    async fn recognize(&self, p: &Value) -> Result<Value, String> {
+        let pcm = base64::engine::general_purpose::STANDARD
+            .decode(p["pcm"].as_str().unwrap_or(""))
+            .map_err(|_| "pcm — base64".to_string())?;
+        let rate = p["rate"].as_u64().filter(|r| (8000..=48000).contains(r)).unwrap_or(16000);
+        if pcm.is_empty() || pcm.len() as u64 > rate * 2 * 4 {
+            return Err("Нужно от 0 до 4 секунд звука".into());
+        }
+        let phrases: Vec<String> = p["phrases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean_for_vosk)
+            .filter(|s| !s.is_empty())
+            .take(32)
+            .collect();
+        let (url, _) = self.server(p, false).await?;
+        let run = async {
+            let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| e.to_string())?;
+            let (mut sink, mut stream) = ws.split();
+            let mut config = json!({"config": {"sample_rate": rate}});
+            if !phrases.is_empty() {
+                config["config"]["phrase_list"] = json!(phrases);
+            }
+            sink.send(Message::Text(config.to_string().into())).await.map_err(|e| e.to_string())?;
+            for chunk in pcm.chunks(8000) {
+                sink.send(Message::Binary(chunk.to_vec().into())).await.map_err(|e| e.to_string())?;
+            }
+            sink.send(Message::Text(r#"{"eof":1}"#.into())).await.map_err(|e| e.to_string())?;
+            let mut texts: Vec<String> = Vec::new();
+            let mut words: Vec<Value> = Vec::new();
+            while let Some(Ok(m)) = stream.next().await {
+                let Message::Text(t) = m else { continue };
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                if let Some(text) = v["text"].as_str() {
+                    if !text.trim().is_empty() {
+                        texts.push(text.trim().to_string());
+                    }
+                    words.extend(v["result"].as_array().cloned().unwrap_or_default());
+                }
+            }
+            // сервер закрывает соединение после финального результата на eof
+            let _ = sink.close().await;
+            Ok::<Value, String>(json!({"text": texts.join(" "), "words": words}))
+        };
+        tokio::time::timeout(Duration::from_secs(4), run).await.map_err(|_| "Vosk не ответил вовремя".to_string())?
     }
 
     async fn audio(&self, p: &Value) -> Result<Value, String> {

@@ -28,7 +28,10 @@ use std::{
 
 const RATE: usize = 16000;
 /// Фразы, которые Vosk ловит после «Джарвис» и без сценария: их выполняет быстрый путь умного дома.
-const BUILTIN_PHRASES: &[&str] = &["включи свет", "выключи свет", "включи весь свет", "выключи весь свет"];
+const BUILTIN_PHRASES: &[&str] = &[
+    "включи свет", "выключи свет", "включи весь свет", "выключи весь свет",
+    "тише", "потише", "сделай тише", "громче", "погромче", "сделай громче",
+];
 pub(crate) const INTERRUPTED: &str = "озвучку прервали";
 #[path="text.rs"]
 mod text;
@@ -1222,7 +1225,7 @@ impl Engine {
     }
 
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
-    fn on_command(&self, phrase: &str) {
+    fn on_command(self: &Arc<Self>, phrase: &str) {
         let talking = self.talking();
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
         match classify_spot_command_with(
@@ -1259,17 +1262,29 @@ impl Engine {
                 log::info!("Джарвис: «{phrase}» — музыка: {op} (встроенный распознаватель)");
                 let _ = self.rt.block_on(self.music.transport(&self.host, op, serde_json::Value::Null));
             }
-            SpotAction::SpeakerVolume(delta) => {
-                if !crate::speakervol::claim_step(delta) {
-                    return;
-                }
-                log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
-                if crate::speakervol::is_alice_available() {
-                    let next = (crate::speakervol::speaker_volume().unwrap_or(5) + delta).clamp(0, 10);
-                    crate::speakervol::voice_step(delta);
-                    self.leds.flash_volume(next);
-                } else {
-                    self.volume_button_feedback(crate::speakervol::step_volume(delta));
+            SpotAction::SpeakerVolume(hint) => {
+                // штатная модель путает «тише» с «громче»: направление решает Vosk по последним 1,6 с
+                match self.phrase_plugin() {
+                    Some(plugin) => {
+                        let clip = self.recent_input(RATE * 16 / 10);
+                        let e = self.clone();
+                        let phrase = phrase.to_string();
+                        std::thread::spawn(move || {
+                            match e.rt.block_on(crate::phrasespot::recognize_volume(&plugin, &clip, RATE)) {
+                                Some(dir) => {
+                                    log::info!("Джарвис: «{}» — громкость колонки (подтвердил Vosk)", if dir > 0 { "громче" } else { "тише" });
+                                    e.apply_volume_step(dir);
+                                }
+                                None => log::info!("Джарвис: распознаватель услышал «{phrase}», Vosk не подтвердил — громкость не трогаю"),
+                            }
+                        });
+                    }
+                    // без Vosk — как у Алисы: только пока играет музыка
+                    None if self.music_playing() => {
+                        log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
+                        self.apply_volume_step(hint);
+                    }
+                    None => {}
                 }
             }
             SpotAction::HomeCommand(cmd) => {
@@ -1309,6 +1324,27 @@ impl Engine {
     pub fn actively_talking(&self) -> bool {
         let st = self.st.lock().unwrap();
         (st.busy && !st.aborted) || st.live.is_some()
+    }
+
+    /// Шаг громкости колонки голосом: через Алису, если она есть, иначе напрямую, со щелчком.
+    fn apply_volume_step(&self, delta: i64) {
+        if !crate::speakervol::claim_step(delta) {
+            return;
+        }
+        if crate::speakervol::is_alice_available() {
+            let next = (crate::speakervol::speaker_volume().unwrap_or(5) + delta).clamp(0, 10);
+            crate::speakervol::voice_step(delta);
+            self.leds.flash_volume(next);
+        } else {
+            self.volume_button_feedback(crate::speakervol::step_volume(delta));
+        }
+    }
+
+    /// Последние samples отсчётов микрофона (кольцо ~3 с).
+    fn recent_input(&self, samples: usize) -> Vec<i16> {
+        let st = self.st.lock().unwrap();
+        let skip = st.ring.len().saturating_sub(samples);
+        st.ring.iter().skip(skip).copied().collect()
     }
 
     /// Приглушать ли музыку. Прерванный разговор (быстрая фраза, «стоп») музыку не держит,
@@ -3432,6 +3468,14 @@ impl Engine {
         let t0 = Instant::now();
         let key = crate::phrasespot::norm(phrase);
         let in_scenario = self.phrases.list.lock().unwrap().iter().any(|p| crate::phrasespot::norm(p) == key);
+        if !in_scenario && let Some(dir) = crate::phrasespot::volume_direction(&key) {
+            log::info!("Джарвис: «{phrase}» — громкость колонки (быстрая фраза)");
+            self.apply_volume_step(dir);
+            if self.speech_epoch.load(Ordering::Acquire) == epoch && !self.saying.load(Ordering::Relaxed) {
+                self.leds.set(Mode::Off);
+            }
+            return;
+        }
         if !in_scenario && BUILTIN_PHRASES.contains(&key.as_str()) {
             // встроенная фраза: тот же быстрый путь умного дома, что и без слова, комната — колонки
             match self.rt.block_on(self.tools.fast_smart_home(&key)) {
@@ -3610,6 +3654,13 @@ fn classify_spot_command_with(
                 return SpotAction::HomeCommand("выключи свет");
             }
         }
+        // «громче/тише» без слова — и при музыке, и без неё; направление потом проверит Vosk
+        if has("громче") {
+            return SpotAction::SpeakerVolume(1);
+        }
+        if has("тише") {
+            return SpotAction::SpeakerVolume(-1);
+        }
         if music_playing {
             if has("пауза") {
                 return SpotAction::MusicTransport("pause");
@@ -3647,12 +3698,8 @@ fn classify_spot_command_with(
         SpotAction::EndChat
     } else if has("пауза") {
         SpotAction::StopSpeaking
-    } else if has("громче") {
-        // как у Алисы: «Джарвис, громче» — громкость колонки, а не только голоса ассистента
-        SpotAction::SpeakerVolume(1)
-    } else if has("тише") {
-        SpotAction::SpeakerVolume(-1)
     } else {
+        // «Джарвис, тише/громче» в разговоре ловят Vosk и расшифровка фразы: штатный споттер их путает
         SpotAction::Ignore
     }
 }
@@ -4203,7 +4250,10 @@ mod tests {
         // Во время разговора
         assert_eq!(classify_spot_command("хватит", true, false, false), SpotAction::EndChat);
         assert_eq!(classify_spot_command("пауза", true, true, false), SpotAction::StopSpeaking);
-        assert_eq!(classify_spot_command("громче", true, true, false), SpotAction::SpeakerVolume(1));
+        // в разговоре «громче/тише» штатного споттера не трогаем: его модель путает их, решают Vosk и расшифровка
+        assert_eq!(classify_spot_command("громче", true, true, false), SpotAction::Ignore);
+        // без слова и без музыки «тише» тоже идёт на проверку Vosk
+        assert_eq!(classify_spot_command("тише", false, false, false), SpotAction::SpeakerVolume(-1));
 
         // Офлайн-режим умного дома
         assert_eq!(classify_spot_command_with("включи свет", false, false, false, false, true), SpotAction::HomeCommand("включи свет"));
