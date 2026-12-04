@@ -359,6 +359,10 @@ impl Music {
             let youtube = self.state.lock().unwrap();
             let alice = self.alice.lock().unwrap();
             let mut button = self.button.lock().unwrap();
+            // одно нажатие приходит дважды: с кнопки и строкой «Toggle play/pause» из журнала Алисы (#63)
+            if button.at.is_some_and(|at| at.elapsed() < Duration::from_millis(1000)) {
+                return;
+            }
             if youtube.playing {
                 button.at = Some(Instant::now());
                 button.youtube_pause = true;
@@ -430,6 +434,14 @@ impl Music {
 
     pub async fn call(&self, host: &Host, op: &str, args: Value) -> Result<Value, String> {
         let target = self.resolve_provider(host, None)?;
+        if op == "resume" {
+            // «Алиса, продолжи»: её плеер продолжит и свой трек — его старт в ближайшие секунды
+            // побочный, гасим его, а не нашу музыку (#63)
+            let mut button = self.button.lock().unwrap();
+            if button.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1000)) {
+                button.at = Some(Instant::now());
+            }
+        }
         let switch_active = matches!(
             op,
             "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
@@ -486,14 +498,19 @@ impl Music {
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
         if let Some(st) = parse_music_response_state(&out)? {
+            let plays_now = self.state.lock().unwrap().active;
             let mut active = self.active_provider.lock().unwrap();
-            if st.active || st.playing {
-                *active = Some(target.id.clone());
-            } else if active.as_deref() == Some(target.id.as_str()) {
-                *active = None;
+            // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
+            let other_plays = plays_now && active.as_deref().is_some_and(|id| id != target.id);
+            if !(other_plays && !st.active && !st.playing) {
+                if st.active || st.playing {
+                    *active = Some(target.id.clone());
+                } else if active.as_deref() == Some(target.id.as_str()) {
+                    *active = None;
+                }
+                drop(active);
+                self.set_remote(st);
             }
-            drop(active);
-            self.set_remote(st);
         } else if err.is_none() {
             if op == "stop" {
                 let mut active = self.active_provider.lock().unwrap();

@@ -243,6 +243,10 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     p.gemini_models = clean_gemini_models;
+    p.voice_fallback = p.voice_fallback.trim().into();
+    if p.voice_fallback.len() > 64 || !p.voice_fallback.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        return bad("Некорректный запасной голос");
+    }
     if p.mode != "classic" && p.engine == "gemini" {
         if !p.gemini_models.is_empty() {
             p.live_model = p.gemini_models[0].clone();

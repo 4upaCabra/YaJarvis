@@ -131,7 +131,7 @@
 <ProfileBrain bind:this={brain} {initial} {profile} {engines} {ttsProvider} {engineReady}
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />
 <ProfileVoice bind:this={voice} initial={{
-  voice: initial.voice, ttsVoice: initial.tts_voice,
+  voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
   volume: initial.volume,
   elevenVolumeBoost: initial.eleven_volume_boost ?? true,

@@ -353,6 +353,7 @@ impl Voice {
             let start = crate::gemini::live_setup(
                 &cand.model,
                 voice,
+                &p.voice_fallback,
                 &format!("{instructions}\n{context}"),
                 &settings.language,
                 &defs,

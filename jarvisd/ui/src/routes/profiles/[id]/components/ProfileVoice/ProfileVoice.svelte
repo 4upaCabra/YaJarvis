@@ -2,6 +2,9 @@
   const defaultVoices = { openai: "cedar", gemini: "Charon", chatgpt: "cove", grok: "rex" };
   const groupKeys = { gemini: "gemini_voice_groups", chatgpt: "chatgpt_voice_groups", grok: "grok_voice_groups" };
   const manualPreview = Symbol();
+  const fallbackPreview = Symbol();
+  // Голоса каталога Gemini 4 (с дефисом в ID) старые модели не знают.
+  const isCatalogVoice = (id) => String(id || "").includes("-");
 
   function voiceGroups(state, engine) {
     return state[groupKeys[engine] || "voice_groups"] || [];
@@ -57,6 +60,13 @@
     name: group.name,
     items: group.voices.map((item) => ({ id: item.ID, name: item.name || item.ID, note: item.Note })),
   })));
+  let gemini = $derived(engine === "gemini");
+  let fallbackVoices = $derived(gemini
+    ? voiceGroups(S, "gemini").flatMap((group) => group.voices).filter((item) => !isCatalogVoice(item.ID))
+    : []);
+  // Как ядро: свой запасной голос, иначе основной, а русский — похожим классическим.
+  let fallbackVoice = $derived(draft.voiceFallback
+    || (isCatalogVoice(draft.voice) ? (String(draft.voice).includes("podcaster") ? "Sulafat" : "Charon") : draft.voice || "Charon"));
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
   onMount(() => () => {
@@ -155,7 +165,7 @@
     }
   }
 
-  async function preview(id, trigger = id, label = id) {
+  async function preview(id, trigger = id, label = id, override = {}) {
     previewRequest?.abort();
     previewProgressToast?.clear();
     clearInterval(previewTimer);
@@ -186,7 +196,7 @@
         finally { polling = false; }
       };
       previewTimer = setInterval(poll, 450);
-      const response = await api("POST", "/api/preview", { voice: id, engine, ...previewModels(engine) }, { signal: request.signal });
+      const response = await api("POST", "/api/preview", { voice: id, engine, ...previewModels(engine), ...override }, { signal: request.signal });
       if (previewRequest === request && !response.interrupted) {
         notice.finish(response.cached ? "Образец из кеша прозвучал на колонке" : "Голос записан в кеш и прозвучал на колонке");
       }
@@ -246,6 +256,12 @@
     } finally {
       savingVoice = false;
     }
+  }
+
+  function chooseFallback(id) {
+    if ((draft.voiceFallback || "") === id) return;
+    draft.voiceFallback = id;
+    onedit({ voice_fallback: id });
   }
 
   function changeVolume(event) {
@@ -327,6 +343,29 @@
         {/each}
       {/if}
     </div>
+    {#if ready && gemini}
+      <div class="row">
+        <div class="f half">
+          <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+          <select id="p-voice-fallback" value={draft.voiceFallback || ""} onchange={(event) => chooseFallback(event.currentTarget.value)}>
+            <option value="">{isCatalogVoice(draft.voice) ? `Похожий на основной (${fallbackVoice})` : "Тот же, что основной"}</option>
+            {#each fallbackVoices as item (item.ID)}
+              <option value={item.ID}>{item.name || item.ID}{item.Note ? " — " + item.Note : ""}</option>
+            {/each}
+          </select>
+        </div>
+        <button class="btn" type="button" aria-busy={previewVoice === fallbackPreview}
+          disabled={previewVoice === fallbackPreview}
+          onclick={() => preview(fallbackVoice, fallbackPreview, fallbackVoice, { live_model: "gemini-3.8-live" })}>
+          {#if previewVoice === fallbackPreview && previewPhase === "playing"}
+            <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
+          {:else if previewVoice === fallbackPreview}
+            <span class={styles.spinner} aria-hidden="true"></span>
+          {/if}
+          Послушать
+        </button>
+      </div>
+    {/if}
     {#if ready && pluginTts}
       <div id="p-tts-voice-box" class="row">
         <div class="f half">

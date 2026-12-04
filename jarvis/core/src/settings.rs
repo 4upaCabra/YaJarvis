@@ -117,6 +117,9 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,
     pub voice: String,
+    /// Голос на старых моделях Gemini (3.x, 2.5), когда у Gemini 4 кончился лимит. Пусто — тот же.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub voice_fallback: String,
     pub backend_model: String,
     pub effort: String,
     pub priority: bool,
@@ -461,6 +464,8 @@ pub struct Settings {
     pub city: String,
     pub timezone: String,
     pub place_moved: bool,
+    /// Gemini 4 Live уже добавлена в профили (одна миграция: если потом сняли галочку — не трогаем).
+    pub gemini4_added: bool,
     pub speaker_room: String,
     pub volume: i64,
     pub vol_scale: i64,
@@ -564,6 +569,7 @@ impl Default for Settings {
             city: String::new(),
             timezone: "UTC".into(),
             place_moved: false,
+            gemini4_added: false,
             speaker_room: String::new(),
             volume: 40,
             vol_scale: 0,
@@ -1050,6 +1056,13 @@ fn migrate(s: &mut Settings) -> bool {
     for p in &mut s.profiles {
         p.fill_defaults(vol, &city, &tz, &led);
     }
+    if !s.gemini4_added {
+        for p in &mut s.profiles {
+            add_gemini4(p);
+        }
+        s.gemini4_added = true;
+        dirty = true;
+    }
     if s.vol_scale < 2 {
         // новая шкала громкости голоса: прежние 100% стали 50%, звучит так же, а выше — запас ×2
         s.volume = (s.volume / 2).max(5);
@@ -1061,6 +1074,24 @@ fn migrate(s: &mut Settings) -> bool {
         dirty = true;
     }
     dirty
+}
+
+/// Поставить Gemini 4 Live первой среди моделей Gemini профиля (прежние остаются запасными).
+fn add_gemini4(p: &mut Profile) {
+    const V4: &str = crate::gemini_pool::DEFAULT_LIVE_MODEL;
+    let gemini = p.engine == "gemini" && !p.is_classic();
+    if p.gemini_models.is_empty() {
+        if !gemini {
+            return;
+        }
+        let old = p.live_model.trim();
+        p.gemini_models = if old.is_empty() || old == V4 { vec![V4.into()] } else { vec![V4.into(), old.into()] };
+    } else if !p.gemini_models.iter().any(|m| m == V4) {
+        p.gemini_models.insert(0, V4.into());
+    }
+    if gemini {
+        p.live_model = V4.into();
+    }
 }
 
 /// Записать файл атомарно: временный файл рядом, потом rename.
@@ -1138,6 +1169,26 @@ mod tests {
         assert_eq!(v["volume"], 33);
         assert_eq!(v["profiles"][0]["volume"], 30);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini4_added_once_in_front() {
+        let mut s = Settings::default();
+        s.profiles = vec![
+            Profile { engine: "gemini".into(), mode: "live".into(), live_model: "gemini-3.8-live".into(),
+                gemini_models: vec!["gemini-3.8-live".into(), "gemini-3.1-flash-live-preview".into()], ..Default::default() },
+            Profile { engine: "gemini".into(), mode: "live".into(), live_model: "gemini-3.8-live".into(), ..Default::default() },
+            Profile { engine: "chatgpt".into(), mode: "live".into(), ..Default::default() },
+        ];
+        assert!(migrate(&mut s));
+        assert_eq!(s.profiles[0].gemini_models, ["gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+        assert_eq!(s.profiles[0].live_model, "gemini-4-live");
+        assert_eq!(s.profiles[1].gemini_models, ["gemini-4-live", "gemini-3.8-live"]);
+        assert!(s.profiles[2].gemini_models.is_empty());
+        // сняли галочку — повторно не добавляем
+        s.profiles[0].gemini_models.remove(0);
+        migrate(&mut s);
+        assert_eq!(s.profiles[0].gemini_models, ["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
     }
 
     #[test]

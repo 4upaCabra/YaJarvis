@@ -67,9 +67,14 @@ pub(crate) fn is_catalog_voice(voice: &str) -> bool {
     voice.contains('-')
 }
 
-/// Голос для модели: голос каталога на старой модели заменяем похожим классическим.
-pub(crate) fn voice_for_model<'a>(model: &str, voice: &'a str) -> &'a str {
-    if has_voice_catalog(model) || !is_catalog_voice(voice) {
+/// Голос для модели. На старых моделях — запасной голос профиля, а без него голос каталога
+/// заменяем похожим классическим.
+pub(crate) fn voice_for_model<'a>(model: &str, voice: &'a str, fallback: &'a str) -> &'a str {
+    if has_voice_catalog(model) {
+        voice
+    } else if !fallback.trim().is_empty() && !is_catalog_voice(fallback) {
+        fallback.trim()
+    } else if !is_catalog_voice(voice) {
         voice
     } else if voice.contains("podcaster") {
         "Sulafat"
@@ -78,8 +83,9 @@ pub(crate) fn voice_for_model<'a>(model: &str, voice: &'a str) -> &'a str {
     }
 }
 
-pub(crate) fn live_setup(model: &str, voice: &str, instructions: &str, language: &str, tools: &[Value], web_search: bool) -> Value {
-    let voice = voice_for_model(model, voice);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instructions: &str, language: &str, tools: &[Value], web_search: bool) -> Value {
+    let voice = voice_for_model(model, voice, fallback_voice);
     let mut setup = json!({
         "model": format!("models/{model}"),
         "generationConfig": {
@@ -140,6 +146,7 @@ mod tests {
         let setup = live_setup(
             "model",
             "voice",
+            "",
             "instructions",
             "ru",
             &[
@@ -163,27 +170,30 @@ mod tests {
         assert_eq!(setup["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 750);
         assert!(
-            live_setup("model", "voice", "instructions", "", &[], false)["setup"]
+            live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]
                 .get("tools")
                 .is_none()
         );
         assert_eq!(
-            live_setup("model", "voice", "instructions", "", &[], false)["setup"]["inputAudioTranscription"],
+            live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]["inputAudioTranscription"],
             json!({}),
         );
     }
 
     #[test]
     fn russian_catalog_voices_only_on_gemini_4() {
-        let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "i", "ru", &[], false);
+        let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "Kore", "i", "ru", &[], false);
         let speech = &v4["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");
         assert_eq!(speech["languageCode"], "ru-RU");
-        let old = live_setup("gemini-3.8-live", "ru-ru-concierge-1", "i", "ru", &[], false);
+        let old = live_setup("gemini-3.8-live", "ru-ru-concierge-1", "", "i", "ru", &[], false);
         let speech = &old["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Charon");
         assert!(speech.get("languageCode").is_none());
-        assert_eq!(voice_for_model("gemini-3.1-flash-live-preview", "ru-ru-podcaster-1"), "Sulafat");
-        assert_eq!(voice_for_model("gemini-3.8-live", "Kore"), "Kore");
+        assert_eq!(voice_for_model("gemini-3.1-flash-live-preview", "ru-ru-podcaster-1", ""), "Sulafat");
+        assert_eq!(voice_for_model("gemini-3.8-live", "Kore", ""), "Kore");
+        assert_eq!(voice_for_model("gemini-3.8-live", "ru-ru-podcaster-1", "Puck"), "Puck");
+        assert_eq!(voice_for_model("gemini-3.8-live", "Kore", "Puck"), "Puck");
+        assert_eq!(voice_for_model("gemini-4-live", "Kore", "Puck"), "Kore");
     }
 }

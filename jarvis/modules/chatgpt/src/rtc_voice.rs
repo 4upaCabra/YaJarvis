@@ -847,6 +847,7 @@ impl RtcVoice {
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
             let mut dc_opened=false;
             let mut logged_ready=false;
+            let mut user_deltas=false;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
             loop{tokio::select!{
@@ -878,10 +879,16 @@ impl RtcVoice {
                                 }
                             },
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
-                            "session.input_transcript.delta"|"input_transcript.delta"=>emit(&services,&event_id,"user",text.into()).await,
+                            "session.input_transcript.delta"|"input_transcript.delta"=>{user_deltas=true;emit(&services,&event_id,"user",text.into()).await},
                             "session.input_transcript.added"|"input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>{
                                 let final_text = event["item"]["text"].as_str().or_else(||event["transcript"].as_str()).or_else(||event["delta"].as_str()).unwrap_or("");
-                                emit_user_final(&services,&event_id,final_text).await;
+                                // GPT-Live присылает речь только кусками `added` по ~200 мс, слово может
+                                // разорваться между ними. Без дельт это не итог, а очередной кусок: склеиваем как есть (#66).
+                                if user_deltas || kind.starts_with("conversation.") {
+                                    emit_user_final(&services,&event_id,final_text).await;
+                                } else if !final_text.is_empty() {
+                                    emit(&services,&event_id,"user",final_text.into()).await;
+                                }
                             },
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{

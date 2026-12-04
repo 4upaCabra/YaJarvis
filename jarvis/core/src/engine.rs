@@ -2238,7 +2238,11 @@ impl Engine {
                 let command = fastcmd::command_for_phrase(&text, &self.listener.phrase());
                 let is_stop = fastcmd::is_stop(&command);
                 let question = fastcmd::clarification(&command);
-                let schedule = if question.is_some() { fastcmd::AliceSchedule::Pending } else { fastcmd::alice_schedule(&command) };
+                let schedule = if question.is_some() || (!is_stop && fastcmd::unfinished(&command)) {
+                    fastcmd::AliceSchedule::Pending
+                } else {
+                    fastcmd::alice_schedule(&command)
+                };
                 if id != pre_checked || text != pre_checked_text {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);

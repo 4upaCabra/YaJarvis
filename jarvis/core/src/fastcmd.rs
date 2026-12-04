@@ -102,6 +102,23 @@ pub enum AliceSchedule {
     Ready,
 }
 
+/// Фраза явно не договорена: кончается предлогом, союзом, «кто/что», «моё» или голым глаголом
+/// с хвостом («перемотай», «включи»). Распознавание на этом месте часто просто отстаёт (#62),
+/// поэтому быстрые команды ядра и плагинов ждут продолжения, как недоговорённый таймер.
+pub fn unfinished(text: &str) -> bool {
+    let bare = strip_lead(&norm_text(text));
+    let Some(last) = bare.split_whitespace().next_back() else { return false };
+    matches!(
+        last,
+        "на" | "в" | "во" | "с" | "со" | "к" | "ко" | "по" | "из" | "от" | "до" | "за" | "для" | "про" | "через"
+            | "под" | "над" | "о" | "об" | "у" | "при" | "без" | "и" | "а" | "но" | "или" | "кто" | "что" | "чего"
+            | "какой" | "какую" | "какое" | "мое" | "мой" | "моя" | "мою" | "мои" | "моих" | "свою" | "свой" | "эту" | "этот"
+    ) || matches!(
+        bare.as_str(),
+        "включи" | "поставь" | "найди" | "перемотай" | "перемотай вперед" | "перемотай назад" | "промотай" | "отмотай"
+    )
+}
+
 pub fn alice_schedule(text: &str) -> AliceSchedule {
     let bare = strip_lead(&norm_text(text));
     classify_schedule(&bare)
@@ -358,6 +375,9 @@ mod tests {
             "поставь таймер на 5", "напомни через два", "будильник на",
         ] {
             assert_eq!(alice_schedule(partial), AliceSchedule::Pending, "{partial}");
+            assert!(!unfinished("стоп") && !unfinished("включи кто там на саундклауд"));
+            assert!(unfinished("Джарвис, включи кто") && unfinished("включи моё") && unfinished("перемотай"));
+            assert!(unfinished("включи русский рэп на"));
             assert!(alice_skill(partial).is_none(), "{partial}");
         }
         for complete in [
