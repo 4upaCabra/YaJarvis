@@ -265,11 +265,20 @@ impl Request {
         } else {
             self.voice
         };
+        // Русские голоса есть только у Gemini 4 — пробу ими делаем на ней, чтобы был слышен сам голос.
+        let live_model = if engine == "gemini"
+            && crate::gemini::is_catalog_voice(&voice)
+            && !crate::gemini::has_voice_catalog(&self.live_model)
+        {
+            "gemini-4-live".into()
+        } else {
+            self.live_model
+        };
         Ok(Profile {
             mode: "live".into(),
             tts_voice: voice.clone(),
             tts_model: self.tts_model,
-            live_model: self.live_model,
+            live_model,
             web_search: false,
             engine,
             voice,

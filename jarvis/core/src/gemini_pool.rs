@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const DEFAULT_LIVE_MODEL: &str = "gemini-3.8-live";
+pub const DEFAULT_LIVE_MODEL: &str = "gemini-4-live";
 const SUSPECTED_COOLDOWN_S: i64 = 90;
 const SUSPECTED_ESCALATION_WINDOW_S: i64 = 15 * 60;
 const MODEL_UNAVAILABLE_COOLDOWN_S: i64 = 10 * 60;

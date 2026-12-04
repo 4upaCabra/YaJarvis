@@ -217,6 +217,7 @@ fn all_keys_prepositional(n: usize) -> String {
 
 fn spoken_model_name(id: &str) -> &'static str {
     match id {
+        "gemini-4-live" => "Джемини 4",
         "gemini-3.8-live" => "Джемини 3.8",
         "gemini-3.8-live-extended-thinking" => "Джемини 3.8 думающей",
         "gemini-3.1-flash-live-preview" => "Джемини 3.1 Флеш",
