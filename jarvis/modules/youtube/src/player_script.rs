@@ -20,7 +20,17 @@ const MAX_SOLVER_HEAP: usize = 16 << 20;
 const MAX_CACHE_BYTES: usize = 2 << 20;
 const MAX_CACHE_UNPACKED: usize = 6 << 20;
 const JS_TIMEOUT: Duration = Duration::from_secs(180);
-const SOLVER_LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const SOLVER_LOAD_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Сборка решателя плеера занимает процессор на десятки секунд. На слабых колонках она не должна
+/// отнимать время у разговора и у распознавателя «стоп», поэтому поток идёт с самым низким приоритетом.
+fn background_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS as _, tid, 19);
+    }
+}
 const DISK_VERIFY_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -240,6 +250,41 @@ fn disk_cache_fresh(path: &Path) -> bool {
         .is_some_and(|age| age < DISK_VERIFY_TTL)
 }
 
+/// YouTube отдаёт вперемешку два плеера (старый и новый) — с одним файлом кэша почти каждый
+/// перезапуск разбирал плеер заново: ~67 с полной загрузки процессора колонки. Держим и прошлый.
+fn prev_cache_path(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("player-cache.json.gz");
+    path.with_file_name(format!("prev-{name}"))
+}
+
+/// Прошлый плеер лежит в запасном файле: меняем файлы местами, чтобы основной снова был нужным.
+fn promote_prev_cache(path: &Path, id: &str) -> bool {
+    let prev = prev_cache_path(path);
+    if !read_disk_cache(&prev).is_some_and(|cached| cached.id == id) {
+        return false;
+    }
+    let swap = path.with_file_name("swap-player-cache.tmp");
+    let _ = fs::remove_file(&swap);
+    let had_main = fs::rename(path, &swap).is_ok();
+    if fs::rename(&prev, path).is_err() {
+        if had_main {
+            let _ = fs::rename(&swap, path);
+        }
+        return false;
+    }
+    if had_main {
+        let _ = fs::rename(&swap, &prev);
+    }
+    true
+}
+
+/// Перед записью нового плеера прежний основной кэш (другой версии) уходит в запасной файл.
+fn keep_previous_cache(path: &Path, new_id: &str) {
+    if read_disk_cache(path).is_some_and(|cached| cached.id != new_id) {
+        let _ = fs::rename(path, prev_cache_path(path));
+    }
+}
+
 fn write_disk_cache(path: &Path, entry: &CachedPlayer) {
     let Ok(json) = serde_json::to_vec(entry) else {
         return;
@@ -281,6 +326,7 @@ fn spawn_from_chunks(
         .name("youtube-script-cache".into())
         .stack_size(3 << 20)
         .spawn(move || {
+            background_priority();
             let _ = send.send(Prepared::from_chunks(timestamp, &chunks));
         })
         .is_err()
@@ -493,7 +539,7 @@ async fn load_script(
                 return Ok(ScriptLoad::Compiled(cached.id, Arc::new(prepared)));
             }
             Err(error) => {
-                log::debug!("YouTube: кэш плеера повреждён ({error}), пересобираю");
+                log::warn!("YouTube: кэш плеера повреждён ({error}), пересобираю");
                 let _ = fs::remove_file(path);
             }
         }
@@ -525,6 +571,12 @@ async fn load_script(
     }
     // Check if disk cache already holds this exact player ID (e.g. after reboot or idle eviction).
     if let Some(path) = cache_path.as_deref()
+        && !read_disk_cache(path).is_some_and(|cached| cached.id == id)
+        && promote_prev_cache(path, &id)
+    {
+        log::info!("YouTube: плеер {id} найден в запасном кэше");
+    }
+    if let Some(path) = cache_path.as_deref()
         && let Some(cached) = read_disk_cache(path)
         && cached.id == id
     {
@@ -545,7 +597,7 @@ async fn load_script(
                 return Ok(ScriptLoad::Compiled(id, Arc::new(prepared)));
             }
             Err(error) => {
-                log::debug!("YouTube: кэш плеера {id} повреждён ({error}), пересобираю");
+                log::warn!("YouTube: кэш плеера {id} повреждён ({error}), пересобираю");
                 let _ = fs::remove_file(path);
             }
         }
@@ -566,6 +618,7 @@ async fn load_script(
         .name("youtube-script".into())
         .stack_size(8 << 20)
         .spawn(move || {
+            background_priority();
             let parsed = Prepared::extract_chunks(source).and_then(|(ts, chunks)| {
                 let prepared = Prepared::from_chunks(ts, &chunks)?;
                 Ok((ts, chunks, prepared))
@@ -587,6 +640,7 @@ async fn load_script(
         }
     };
     if let Some(path) = cache_path.as_deref() {
+        keep_previous_cache(path, &id);
         write_disk_cache(
             path,
             &CachedPlayer {
@@ -789,6 +843,27 @@ mod tests {
         let cached = spawn_call(scripts.clone(), calls.clone(), entered, release).await.unwrap().unwrap();
         assert_eq!(cached.timestamp, 12345);
         assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[test]
+    fn previous_player_cache_is_kept_and_promoted() {
+        let dir = std::env::temp_dir().join(format!("jarvis-yt-prev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("player-cache.json.gz");
+        let entry = |id: &str| CachedPlayer { id: id.into(), timestamp: 1, chunks: vec!["x".into()] };
+        write_disk_cache(&path, &entry("aaaaaaaa"));
+        keep_previous_cache(&path, "bbbbbbbb");
+        write_disk_cache(&path, &entry("bbbbbbbb"));
+        assert_eq!(read_disk_cache(&path).unwrap().id, "bbbbbbbb");
+        assert_eq!(read_disk_cache(&prev_cache_path(&path)).unwrap().id, "aaaaaaaa");
+        assert!(promote_prev_cache(&path, "aaaaaaaa"));
+        assert_eq!(read_disk_cache(&path).unwrap().id, "aaaaaaaa");
+        assert_eq!(read_disk_cache(&prev_cache_path(&path)).unwrap().id, "bbbbbbbb");
+        assert!(!promote_prev_cache(&path, "cccccccc"));
+        keep_previous_cache(&path, "aaaaaaaa");
+        assert_eq!(read_disk_cache(&path).unwrap().id, "aaaaaaaa");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

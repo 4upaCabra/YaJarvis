@@ -7,7 +7,7 @@ use axum::{Json, extract::State};
 use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 
-fn catalog() -> &'static Map<String, Value> {
+pub(super) fn catalog() -> &'static Map<String, Value> {
     static C: OnceLock<Map<String, Value>> = OnceLock::new();
     C.get_or_init(|| serde_json::from_str(include_str!("../catalog.json")).expect("catalog.json"))
 }
@@ -253,14 +253,14 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "uptime_s": app.started.elapsed().as_secs(), "volume": tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1)},
-        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "wake_reply_enabled": s.wake_reply_enabled, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
+        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "wake_reply_enabled": s.wake_reply_enabled, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
                      "mic_gain_db": s.mic_gain_db, "smart_volume": s.smart_volume, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
                      "timezone": s.timezone, "volume": s.volume, "lan_only": s.lan_only, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
                      "offline_home_commands": s.offline_home_commands, "standalone_clock": s.standalone_clock,
-                     "bio_enabled": s.bio_enabled, "counteractivation_enabled": s.counteractivation_enabled,
+                     "bio_enabled": s.bio_enabled, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
         "standalone": {"vqe_socket": crate::vqe_ctl::is_standalone_vqe(), "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing()},
         "wake_replies": app.engine.wake_reply_status(),

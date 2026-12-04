@@ -95,6 +95,8 @@ pub struct ChatGptSession {
     done: (Mutex<bool>, Condvar),
     created:Instant,
     first_audio:AtomicBool,
+    /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
+    turn:Mutex<TurnTiming>,
     last_input: Mutex<Option<Instant>>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -131,7 +133,7 @@ impl ChatGptSession {
             cancelled: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
-            created:Instant::now(),first_audio:AtomicBool::new(false),last_input:Mutex::default(),
+            created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
@@ -324,6 +326,13 @@ impl Session for ChatGptSession {
     }
 }
 
+#[derive(Default)]
+struct TurnTiming {
+    user_at: Option<Instant>,
+    bot_at: Option<Instant>,
+    voice_logged: bool,
+}
+
 /// Событие голосовой сессии от плагина chatgpt.
 pub fn module_voice_event(p: Value) {
     let id = p.get("id").or(p.get("ID")).and_then(Value::as_str).unwrap_or("");
@@ -336,10 +345,36 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => s.dialog.heard_input(Instant::now()),
-        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => s.dialog.on_user_final(text),
+        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
+            *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
+            s.dialog.on_user_final(text)
+        }
         "user" => s.dialog.on_user(text),
-        "bot" => s.dialog.on_bot(text),
+        "bot" => {
+            {
+                let mut turn = s.turn.lock().unwrap();
+                if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
+                    turn.bot_at = Some(Instant::now());
+                }
+            }
+            s.dialog.on_bot(text)
+        }
         "heard" => {
+            {
+                // Текст ответа и голос идут разными путями (канал событий и RTP): меряем, насколько
+                // голос отстаёт от текста, чтобы отличать медленный сервер от задержки на колонке.
+                let mut turn = s.turn.lock().unwrap();
+                if !turn.voice_logged && (turn.user_at.is_some() || turn.bot_at.is_some()) {
+                    turn.voice_logged = true;
+                    let now = Instant::now();
+                    let secs = |t: Option<Instant>| t.map_or("—".to_string(), |t| format!("{:.2} с", now.duration_since(t).as_secs_f64()));
+                    log::info!(
+                        "ChatGPT: реплика — голос через {} после расшифровки хозяина, через {} после первого текста ответа",
+                        secs(turn.user_at),
+                        secs(turn.bot_at)
+                    );
+                }
+            }
             s.dialog.heard_voice();
             if !s.first_audio.swap(true,Ordering::Relaxed) {
                 log::info!("ChatGPT: первый голос через {:.2} с от открытия сессии",s.created.elapsed().as_secs_f64());

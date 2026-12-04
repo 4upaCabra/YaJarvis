@@ -136,7 +136,7 @@
   volume: initial.volume,
   elevenVolumeBoost: initial.eleven_volume_boost ?? true,
   elevenOutput: profile.engine === "eleven_realtime" || ttsProvider === "elevenlabs",
-}} onedit={edit} {previewModels} />
+}} onedit={edit} {previewModels} profileId={isNew ? "" : initial.id} />
 <ProfileLighting initial={initial.led} previewAvailable={Boolean(S.speaker.leds)}
   globallyEnabled={S.settings.led?.enabled !== false} ledPatterns={S.speaker.led_patterns}
   globalStyle={S.settings.led?.style || "builtin"} onedit={editLighting} />

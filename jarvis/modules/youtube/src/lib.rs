@@ -668,10 +668,12 @@ impl Youtube {
             let repeat_source = source.clone();
             let mut sent = false;
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
+            let helper = media::mini1_helper(&self.host.data);
             let outcome = media::play(
                 client,
                 source,
                 start,
+                helper.as_deref(),
                 |pos| {
                     let (first, save_bytes) = {
                         let mut state = self.state.lock().unwrap();

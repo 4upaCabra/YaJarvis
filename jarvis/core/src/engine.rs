@@ -1138,7 +1138,7 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
-                        if muted_input {
+                        if muted_input && !e.store.voice_barge_in() {
                             // Preserve the input clock for the provider's turn detector.
                             static ZERO: [i16; 320] = [0; 320];
                             if raw.len() <= ZERO.len() {
@@ -1224,6 +1224,10 @@ impl Engine {
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
     fn on_command(self: &Arc<Self>, phrase: &str) {
         let talking = self.talking();
+        log::info!(
+            "команды: распознаватель услышал «{phrase}» (разговор={talking}, музыка={})",
+            self.music_playing()
+        );
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
         match classify_spot_command_with(
             phrase,

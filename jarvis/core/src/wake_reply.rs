@@ -67,6 +67,16 @@ fn identity(profile: &Profile) -> (&str, &str, &str, &str) {
     (engine, voice, model, &profile.tts_model)
 }
 
+fn profile_by_id(settings: &Settings, id: &str) -> Profile {
+    let id = id.trim();
+    settings
+        .profiles
+        .iter()
+        .find(|p| !id.is_empty() && p.id == id)
+        .cloned()
+        .unwrap_or_else(|| settings.active_profile())
+}
+
 fn identity_key(profile: &Profile) -> String {
     let (engine, voice, model, tts_model) = identity(profile);
     format!("{engine}|{voice}|{model}|{tts_model}")
@@ -102,8 +112,13 @@ fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, pro
 impl Engine {
     /// Текущий статус кеша и ручной генерации быстрых откликов для активного ассистента.
     pub fn wake_reply_status(&self) -> Value {
+        self.wake_reply_status_for("")
+    }
+
+    /// Статус откликов для профиля по ID (пусто или неизвестный ID — активный профиль).
+    pub fn wake_reply_status_for(&self, profile_id: &str) -> Value {
         let settings = self.store.get();
-        let profile = settings.active_profile();
+        let profile = profile_by_id(&settings, profile_id);
         let (engine, voice, model, _) = identity(&profile);
         let dir = self.data.join("wake-replies");
         let ready = count_ready(&dir, &profile);
@@ -125,14 +140,15 @@ impl Engine {
             "error_code": if same_profile { &st.error_code } else { "" },
             "can_generate": missing.is_empty(),
             "missing": missing,
+            "profile": profile.id,
         })
     }
 
     /// Явный запуск генерации недостающих фраз по команде из панели.
     /// Без фоновых циклов и без прожига запасных ключей: при первом лимите сразу стоп.
-    pub fn start_wake_reply_generation(self: &Arc<Self>) -> Result<Value, String> {
+    pub fn start_wake_reply_generation(self: &Arc<Self>, profile_id: &str) -> Result<Value, String> {
         let settings = self.store.get();
-        let profile = settings.active_profile();
+        let profile = profile_by_id(&settings, profile_id);
         let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         if !missing.is_empty() {
             return Err(missing);
@@ -160,7 +176,7 @@ impl Engine {
             })
             .collect();
         if pending.is_empty() {
-            return Ok(self.wake_reply_status());
+            return Ok(self.wake_reply_status_for(&profile.id));
         }
         if self
             .wake_replies
@@ -184,6 +200,8 @@ impl Engine {
         }
 
         let engine = self.clone();
+        let profile_id = profile.id.clone();
+        let status_id = profile.id.clone();
         std::thread::Builder::new()
             .name("wake-reply-gen".into())
             .stack_size(512 * 1024)
@@ -199,7 +217,7 @@ impl Engine {
                     engine.wake_replies.generation.load(Ordering::SeqCst) != gen_id
                         || engine.talking()
                         || engine.player.playing()
-                        || engine.store.with(|s| identity_key(&s.active_profile()) != id_key)
+                        || engine.store.with(|s| identity_key(&profile_by_id(s, &profile_id)) != id_key)
                 };
                 log::info!(
                     "Отклики на активацию: начинаю генерацию {} недостающих фраз (уже готово {initial_ready} из {}, движок={})",
@@ -249,16 +267,16 @@ impl Engine {
             })
             .map_err(|e| format!("не запустить поток генерации: {e}"))?;
 
-        Ok(self.wake_reply_status())
+        Ok(self.wake_reply_status_for(&status_id))
     }
 
     pub fn cancel_wake_reply_generation(&self) {
         self.wake_replies.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn clear_wake_reply_cache(&self) -> usize {
+    pub fn clear_wake_reply_cache(&self, profile_id: &str) -> usize {
         self.cancel_wake_reply_generation();
-        let profile = self.store.with(|s| s.active_profile());
+        let profile = self.store.with(|s| profile_by_id(s, profile_id));
         let dir = self.data.join("wake-replies");
         let mut removed = 0;
         for &phrase in PHRASES {

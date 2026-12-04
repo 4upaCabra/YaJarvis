@@ -196,6 +196,9 @@ pub(crate) struct Request {
     tts_model: String,
     #[serde(default)]
     live_model: String,
+    /// Проба из полного каталога голосов: не читать и не писать кеш образцов.
+    #[serde(default)]
+    no_cache: bool,
 }
 
 impl Request {
@@ -346,13 +349,14 @@ impl Sample {
 impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
+        let use_cache = !request.no_cache;
         let profile = request.profile()?;
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch))
+            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
@@ -367,7 +371,7 @@ impl Engine {
         self.previews.cancel();
     }
 
-    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64) -> Result<bool, String> {
+    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool) -> Result<bool, String> {
         let _serial = self.previews.player.lock().unwrap();
         let cancelled = || {
             self.previews.generation.load(Ordering::SeqCst) != seq
@@ -398,7 +402,7 @@ impl Engine {
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
         let path = directory.join(cache_name(&profile));
-        let cached = Sample::read(&path);
+        let cached = if use_cache { Sample::read(&path) } else { None };
         let from_cache = cached.is_some();
         let sample = match cached {
             Some(sample) => sample,
@@ -428,7 +432,7 @@ impl Engine {
         };
         self.previews.phase(seq, "playing", from_cache);
         self.play_preview(&sample, &cancelled)?;
-        if !from_cache {
+        if !from_cache && use_cache {
             if let Err(error) = fs::create_dir_all(&directory)
                 .and_then(|()| crate::settings::write_atomic(&path, &sample.encode(), 0o600))
             {

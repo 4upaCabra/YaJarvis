@@ -6,9 +6,10 @@ use crate::{alice, led::Leds, settings::Store};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     process::Command,
     sync::{
-        LazyLock, Mutex,
+        LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -367,10 +368,67 @@ fn amixer_set(args: &[&str]) -> Result<(), String> {
     }
 }
 
+static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Без Алисы громкость после перезагрузки никто не восстанавливает: Master стартует на 100%,
+/// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
+/// После обычного перезапуска ядра (колонка работает дольше 10 минут) громкость не трогаем.
+pub fn restore_saved_volume(data: &Path) {
+    let path = data.join("speaker-volume");
+    let _ = SAVED_VOLUME.set(path.clone());
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(f64::MAX);
+    let Some(level) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|v| (0..=10).contains(v))
+    else {
+        // Сохранённой ещё нет: на работающей колонке (не сразу после загрузки) запоминаем текущую,
+        // чтобы первая же перезагрузка не вернула 10.
+        if uptime > 600.0 {
+            std::thread::spawn(|| {
+                if !is_alice_available()
+                    && let Some(pct) = master_percent()
+                {
+                    save_volume(master_level_from_pct(pct).round() as i64);
+                }
+            });
+        }
+        return;
+    };
+    if uptime > 600.0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        if is_alice_available() {
+            return; // Алиса сама восстановит свою громкость
+        }
+        match set_direct_volume(level) {
+            Ok(()) => log::info!("громкость колонки после загрузки: {level} (последняя выставленная)"),
+            Err(e) => log::info!("громкость после загрузки: {e}"),
+        }
+    });
+}
+
+fn save_volume(lvl: i64) {
+    let Some(path) = SAVED_VOLUME.get() else { return };
+    let text = lvl.to_string();
+    if std::fs::read_to_string(path).is_ok_and(|old| old.trim() == text) {
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &text).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
 pub fn set_direct_volume(lvl: i64) -> Result<(), String> {
     let lvl = lvl.clamp(0, 10);
     let pct = direct_master_pct(lvl);
     amixer_set(&[&format!("{pct}%")])?;
+    save_volume(lvl);
     let now = Instant::now();
     *LIVE_VOL.lock().unwrap() = Some((lvl as f64, now));
     {

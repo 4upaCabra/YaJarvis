@@ -13,11 +13,34 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
 };
+
+/// Пока разговор жив, «включи музыку» ждёт ответа плагина. Если разговор оборвался посреди
+/// загрузки (стрим упал, сессию закрыли), вызов инструмента прерывается, но плагин уже грузит
+/// трек и сам его запустит. Этот страж отменяет такую загрузку: музыка не должна включаться
+/// после ошибки без подтверждения.
+struct MusicLoadGuard {
+    tools: Option<Arc<Tools>>,
+    pending: Arc<AtomicUsize>,
+    who: String,
+}
+
+impl Drop for MusicLoadGuard {
+    fn drop(&mut self) {
+        if self.pending.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let Some(tools) = self.tools.clone() else { return };
+        log::warn!("{}: разговор закончился, пока грузилась музыка — отменяю запуск", self.who);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { tools.cancel_loading_music().await });
+        }
+    }
+}
 
 pub struct VoiceOptions {
     pub gemini_pool: Option<Arc<GeminiPool>>,
@@ -487,6 +510,8 @@ impl Voice {
         let max_samples_per_tick = max_samples_per_tick(&self.id, SAMPLES_PER_TICK);
         let mut started = already_started.unwrap_or(false);
         let mut tasks = tokio::task::JoinSet::<(String, String, String, Value)>::new();
+        let music_loading = Arc::new(AtomicUsize::new(0));
+        let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
@@ -759,10 +784,16 @@ impl Voice {
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
                         self.dialog.working(1);
+                        let music_loading = music_loading.clone();
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
+                            log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
                             let limit = if name == "play_music" { 35 } else { 15 };
+                            let music = declared && name == "play_music";
+                            if music {
+                                music_loading.fetch_add(1, Ordering::SeqCst);
+                            }
                             let result = if declared {
                                 match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
                                     Ok(result) => result,
@@ -776,6 +807,10 @@ impl Voice {
                             } else {
                                 "Этот инструмент не был объявлен".into()
                             };
+                            if music {
+                                music_loading.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
                                 "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
                                 _ => json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":call["call_id"],"output":result}}),

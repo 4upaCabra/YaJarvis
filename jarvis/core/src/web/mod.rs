@@ -156,6 +156,7 @@ pub fn router(app: App) -> Router {
         .route("/api/gemini-keys", put(keys::gemini_pool))
         .route("/api/eleven-keys", put(keys::eleven_pool))
         .route("/api/elevenlabs/voices", get(keys::eleven_voices))
+        .route("/api/gemini/voices", get(keys::gemini_voices))
         .route("/api/tts/voices", get(keys::tts_voices))
         .route("/api/voices", post(keys::create_voice).delete(keys::delete_voice))
         .route("/api/profile", put(config::profile).delete(config::delete_profile))

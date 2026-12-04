@@ -430,7 +430,7 @@ async fn run(f: Flags, store: settings::Store) {
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Сейчас музыка не играет или команда не распознана.".into()) })
+            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Чтобы выключить, передай command «стоп»; пауза — «пауза»; дальше — «продолжи».".into()) })
         })
     });
     tools.music_fast=Some({let (music,host)=(music.clone(),host.clone());Arc::new(move|text|{let (music,host)=(music.clone(),host.clone());Box::pin(async move{music.control(&host,&text).await})})});
@@ -459,6 +459,8 @@ async fn run(f: Flags, store: settings::Store) {
         bio.clone(),
         raw_mic,
     );
+    #[cfg(unix)]
+    speakervol::restore_saved_volume(&f.data);
     #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());

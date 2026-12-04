@@ -5,6 +5,7 @@ use libopus_sys as opus;
 use reqwest::{Client, StatusCode};
 use std::{
     io,
+    path::{Path, PathBuf},
     process::Stdio,
     ptr::NonNull,
     time::{Duration, Instant},
@@ -386,10 +387,49 @@ async fn write_audio(stdin: &mut tokio::process::ChildStdin, data: &[u8]) -> io:
         .map_err(|_| io::Error::other("ALSA не принимает звук"))?
 }
 
+/// На Станции Мини 1 нет aplay: ядро ставит рядом с собой помощник mini1-pcm (моно S16_LE на stdin).
+/// Данные плагина лежат внутри каталога ядра, поэтому ищем помощник вверх по пути.
+pub fn mini1_helper(data: &Path) -> Option<PathBuf> {
+    data.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("mini1-pcm"))
+        .chain([PathBuf::from("/data/opt/jarvisd/mini1-pcm")])
+        .find(|path| path.is_file())
+}
+
+/// Стерео S16_LE → моно (среднее каналов) для однодинамиковой Мини 1.
+fn downmix(data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    for frame in data.chunks_exact(4) {
+        let left = i16::from_le_bytes([frame[0], frame[1]]) as i32;
+        let right = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+        out.extend_from_slice(&(((left + right) / 2) as i16).to_le_bytes());
+    }
+}
+
+fn output_command(helper: Option<&Path>) -> tokio::process::Command {
+    match helper {
+        Some(helper) => {
+            let mut command = tokio::process::Command::new(helper);
+            command.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg("48000");
+            command
+        }
+        None => {
+            let aplay = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
+            let mut command = tokio::process::Command::new(aplay);
+            command.args([
+                "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
+            ]);
+            command
+        }
+    }
+}
+
 pub async fn play(
     client: Client,
     stream: Stream,
     start: f64,
+    helper: Option<&Path>,
     mut progress: impl FnMut(f64),
     volume: impl Fn() -> f32,
 ) -> io::Result<()> {
@@ -398,10 +438,9 @@ pub async fn play(
         .next(volume())
         .await?
         .ok_or_else(|| invalid("YouTube не вернул кадры Opus"))?;
-    let child = tokio::process::Command::new("aplay")
-        .args([
-            "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
-        ])
+    let mono = helper.is_some();
+    let mut mixed = Vec::new();
+    let child = output_command(helper)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -415,7 +454,12 @@ pub async fn play(
         .ok_or_else(|| io::Error::other("Нет входа aplay"))?;
     let lead = Duration::from_millis(350);
     let mut next_write = Instant::now();
-    write_audio(&mut stdin, data).await?;
+    if mono {
+        downmix(data, &mut mixed);
+        write_audio(&mut stdin, &mixed).await?;
+    } else {
+        write_audio(&mut stdin, data).await?;
+    }
     next_write += Duration::from_secs_f64(data.len() as f64 / BYTES_PER_SEC);
     progress(start);
     while let Some((timestamp, data)) = audio.next(volume()).await? {
@@ -424,7 +468,12 @@ pub async fn play(
         if let Some(deadline) = next_write.checked_sub(lead) {
             tokio::time::sleep_until(deadline.into()).await;
         }
-        write_audio(&mut stdin, data).await?;
+        if mono {
+            downmix(data, &mut mixed);
+            write_audio(&mut stdin, &mixed).await?;
+        } else {
+            write_audio(&mut stdin, data).await?;
+        }
         next_write =
             next_write.max(Instant::now()) + Duration::from_secs_f64(data.len() as f64 / BYTES_PER_SEC);
         progress((timestamp - lead.as_secs_f64()).max(start));
@@ -526,6 +575,24 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn downmix_averages_stereo_frames_and_finds_helper_above_plugin_data() {
+        let mut out = Vec::new();
+        let data: Vec<u8> = [100i16, 300, -200, -400].iter().flat_map(|v| v.to_le_bytes()).collect();
+        super::downmix(&data, &mut out);
+        assert_eq!(out, [200i16, -300].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let root = std::env::temp_dir().join("jarvis-yt-mini1-helper-test");
+        let data_dir = root.join("plugins-data").join("youtube");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let _ = std::fs::remove_file(root.join("mini1-pcm"));
+        if !std::path::Path::new("/data/opt/jarvisd/mini1-pcm").exists() {
+            assert_eq!(super::mini1_helper(&data_dir), None);
+        }
+        std::fs::write(root.join("mini1-pcm"), b"").unwrap();
+        assert_eq!(super::mini1_helper(&data_dir), Some(root.join("mini1-pcm")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

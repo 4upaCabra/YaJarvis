@@ -32,6 +32,14 @@ fn default_true() -> bool {
 
 pub const LED_STYLES: &[&str] = &["builtin", "system", "native"];
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LikedVoice {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -450,6 +458,9 @@ pub struct Settings {
     pub wake_enabled: bool,
     #[serde(default = "default_true")]
     pub wake_interrupt: bool,
+    /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
+    #[serde(default = "default_true")]
+    pub voice_barge_in: bool,
     pub wake_reply_enabled: bool,
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
@@ -481,6 +492,9 @@ pub struct Settings {
     pub standalone_clock: bool,
     pub bio_enabled: bool,
     pub counteractivation_enabled: bool,
+    /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gemini_voice_likes: Vec<LikedVoice>,
 
     pub led: LedSettings,
     pub dev_mode: bool,
@@ -556,6 +570,7 @@ impl Default for Settings {
             live_voices: vec![],
             wake_enabled: true,
             wake_interrupt: true,
+            voice_barge_in: true,
             wake_reply_enabled: true,
             voice_error_alice: true,
             wake_profile: String::new(),
@@ -582,6 +597,7 @@ impl Default for Settings {
             standalone_clock: false,
             bio_enabled: false,
             counteractivation_enabled: false,
+            gemini_voice_likes: Vec::new(),
             led: default_led(),
             dev_mode: false,
             onboarded: false,
@@ -790,6 +806,7 @@ impl Settings {
 struct Hot {
     wake_enabled: AtomicBool,
     wake_interrupt: AtomicBool,
+    voice_barge_in: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -808,6 +825,7 @@ impl Hot {
         Self {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
+            voice_barge_in: AtomicBool::new(s.voice_barge_in),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -821,6 +839,7 @@ impl Hot {
     fn sync(&self, s: &Settings) {
         self.wake_enabled.store(s.wake_enabled, Ordering::Relaxed);
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
+        self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -875,6 +894,7 @@ impl Store {
 
     pub fn wake_enabled(&self) -> bool { self.hot.wake_enabled.load(Ordering::Relaxed) }
     pub fn wake_interrupt(&self) -> bool { self.hot.wake_interrupt.load(Ordering::Relaxed) }
+    pub fn voice_barge_in(&self) -> bool { self.hot.voice_barge_in.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }

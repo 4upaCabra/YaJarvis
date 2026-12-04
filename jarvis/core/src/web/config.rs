@@ -42,6 +42,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     const ALLOWED: &[&str] = &[
         "wake_enabled",
         "wake_interrupt",
+        "voice_barge_in",
         "wake_reply_enabled",
         "voice_error_alice",
         "wake_check",
@@ -73,6 +74,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "standalone_clock",
         "bio_enabled",
         "counteractivation_enabled",
+        "gemini_voice_likes",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {
@@ -153,6 +155,25 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.gemini_voice_likes.len() > 100 {
+        return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
+    }
+    let mut likes: Vec<crate::settings::LikedVoice> = Vec::new();
+    for mut voice in std::mem::take(&mut next.gemini_voice_likes) {
+        voice.id = voice.id.trim().into();
+        if voice.id.is_empty()
+            || voice.id.len() > 64
+            || !voice.id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(invalid("Некорректный ID голоса"));
+        }
+        voice.name = voice.name.trim().chars().take(60).collect();
+        voice.note = voice.note.trim().chars().take(120).collect();
+        if !likes.iter().any(|v| v.id == voice.id) {
+            likes.push(voice);
+        }
+    }
+    next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
     for time in [&next.night.from, &next.night.to] {
@@ -421,6 +442,10 @@ mod tests {
         assert!(s.wake_enabled);
         assert!(s.vpn["chatgpt"] && s.vpn["youtube"]);
         assert!(patch_settings(&mut s, &json!({"password_hash":"replace"})).is_err());
+        patch_settings(&mut s, &json!({"gemini_voice_likes":[{"id":"en-us-advisor-1","name":" Advisor ","note":"x"},{"id":"en-us-advisor-1"}]})).unwrap();
+        assert_eq!(s.gemini_voice_likes.len(), 1);
+        assert_eq!(s.gemini_voice_likes[0].name, "Advisor");
+        assert!(patch_settings(&mut s, &json!({"gemini_voice_likes":[{"id":"bad id"}]})).is_err());
         assert!(patch_settings(&mut s, &json!({"timezone":"not-a-timezone"})).is_err());
         assert_eq!(s.timezone, "Europe/Minsk");
 

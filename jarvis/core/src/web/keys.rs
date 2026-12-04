@@ -69,6 +69,68 @@ pub async fn eleven_voices(State(app):State<App>)->Response{
         Err(e)=>bad(e),
     }
 }
+/// Полный каталог голосов Gemini 4 прямо из API, без кеша: каждый раз свежий список.
+pub async fn gemini_voices(State(app): State<App>) -> Response {
+    let keys = app.store.with(|s| crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key));
+    if keys.is_empty() {
+        return bad("Добавьте ключ Gemini в «Подключениях»");
+    }
+    let client = match super::vpn::route_client(&app.proxy.route("gemini"), Duration::from_secs(30)) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    let mut last = String::new();
+    for key in &keys {
+        match fetch_gemini_voices(&client, key).await {
+            Ok(voices) => return super::reply(axum::http::StatusCode::OK, json!({"voices": voices})),
+            Err(e) => last = e,
+        }
+    }
+    bad(format!("Не удалось получить список голосов Gemini: {last}"))
+}
+
+async fn fetch_gemini_voices(client: &reqwest::Client, key: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut token = String::new();
+    for _ in 0..10 {
+        let mut url = "https://generativelanguage.googleapis.com/v1beta/voices?pageSize=1000".to_string();
+        if !token.is_empty() {
+            url.push_str("&pageToken=");
+            url.push_str(&token);
+        }
+        let resp = client.get(&url).header("x-goog-api-key", key).send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            let msg = body["error"]["message"].as_str().unwrap_or("ошибка API");
+            return Err(format!("HTTP {}: {}", status.as_u16(), msg.chars().take(160).collect::<String>()));
+        }
+        out.extend(body["voices"].as_array().into_iter().flatten().filter_map(compact_gemini_voice));
+        token = body["nextPageToken"].as_str().or(body["next_page_token"].as_str()).unwrap_or("").to_string();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b)) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn compact_gemini_voice(v: &Value) -> Option<Value> {
+    let id = v["id"].as_str().filter(|id| {
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    })?;
+    let text = |k: &str, alt: &str| v[k].as_str().or(v[alt].as_str()).unwrap_or("").chars().take(300).collect::<String>();
+    Some(json!({
+        "id": id,
+        "name": text("display_name", "displayName"),
+        "lang": text("language_code", "languageCode"),
+        "accent": text("accent", "accent"),
+        "persona": text("persona", "persona"),
+        "gender": text("gender", "gender"),
+        "pitch": text("pitch", "pitch"),
+        "description": text("description", "description"),
+    }))
+}
+
 pub async fn tts_voices(
     State(app): State<App>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,

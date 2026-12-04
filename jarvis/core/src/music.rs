@@ -1133,6 +1133,12 @@ fn recommendation(text: &str) -> bool {
         .any(|p| t.contains(p))
 }
 
+/// Целиком (не префиксом) — «стоп» для музыки: префиксом «выключи» поймал бы и «выключи свет».
+const STOP_WORDS: &[&str] = &[
+    "выключи", "выключить", "выруби", "вырубить", "вырубай", "выключай", "останови", "остановить", "отключи",
+    "отключить", "хватит", "stop", "off", "выключи все", "выключи это", "выруби это",
+];
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -1183,8 +1189,17 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         return simple("pause", "Пауза.");
     }
     if starts(&["выключи музыку", "выключи песню", "выруби музыку", "стоп"])
+        || STOP_WORDS.contains(&t.as_str())
+        || starts(&["выключить музыку", "выключи ютуб", "выключи youtube", "выключи подкаст", "выключи видео", "останови воспроизведение"])
     {
         return simple("stop", "Выключил.");
+    }
+    // Модель иногда шлёт команду одним словом или по-английски.
+    match t.as_str() {
+        "pause" | "пауза" => return simple("pause", "Пауза."),
+        "resume" | "play" | "продолжить" => return simple("resume", "Продолжаю."),
+        "next" | "skip" => return Some(("related", json!({"expected":""}), "")),
+        _ => {}
     }
     if starts(&[
         "на повтор",
@@ -1519,6 +1534,19 @@ mod tests {
         assert!(m.use_alice());
         m.alice.lock().unwrap().media_log("[audio stream=42] pause (position 2000)");
         assert!(!m.use_alice());
+    }
+
+    #[test]
+    fn model_stop_words_stop_music_but_not_other_devices() {
+        for word in ["stop", "выключить", "Выключи.", "выруби", "хватит", "выключить музыку", "выключи ютуб"] {
+            assert_eq!(command(word).unwrap().0, "stop", "{word}");
+        }
+        assert!(command("выключи свет").is_none());
+        assert!(command("выключи телевизор").is_none());
+        assert_eq!(command("выключи повтор").unwrap().0, "repeat");
+        assert_eq!(command("pause").unwrap().0, "pause");
+        assert_eq!(command("resume").unwrap().0, "resume");
+        assert_eq!(command("next").unwrap().0, "related");
     }
 
     #[test]
