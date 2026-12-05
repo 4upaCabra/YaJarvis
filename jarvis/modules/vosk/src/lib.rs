@@ -61,6 +61,28 @@ fn match_phrase_text<'a>(raw: &str, pairs: &'a [(String, String)]) -> Option<(&'
     }
 }
 
+/// Может ли распознанное начало фразы ещё стать одной из фраз (последнее слово может быть недоговорено).
+/// `[unk]` и пустое начало не отвергаем: решит финальный результат.
+fn could_become(raw: &str, pairs: &[(String, String)]) -> bool {
+    if raw.contains("[unk]") {
+        return true;
+    }
+    let t = norm(raw);
+    let t = t.strip_prefix("джарвис").map(str::trim).unwrap_or(&t);
+    let words: Vec<&str> = t.split_whitespace().collect();
+    let Some((last, head)) = words.split_last() else { return true };
+    pairs.iter().any(|(_, pn)| {
+        let phrase: Vec<&str> = pn.split_whitespace().collect();
+        phrase.len() >= words.len()
+            && phrase.iter().zip(head).all(|(a, b)| a == b)
+            && phrase[head.len()].starts_with(last)
+    })
+}
+
+/// Сколько держится начало, которое не ведёт ни к одной фразе, прежде чем сдаться: частичные
+/// результаты Vosk иногда переписывают первое слово.
+const DOOMED_AFTER: Duration = Duration::from_millis(300);
+
 /// Разбор одного ответа Vosk: только финальный результат `"text"`, без `[unk]`,
 /// с точным совпадением фразы (допуская ведущее «джарвис ») и мягким порогом для коротких предлогов (<= 2 букв).
 fn judge_detail(msg: &str, pairs: &[(String, String)]) -> Result<Option<String>, String> {
@@ -362,6 +384,9 @@ impl Vosk {
         tokio::spawn(async move {
             let mut finish: Option<oneshot::Sender<()>> = None;
             let mut stable_partial: Option<(String, tokio::time::Instant)> = None;
+            // Начало фразы, которое уже не станет ни одной фразой: держится DOOMED_AFTER — отказываем
+            // сразу, не дожидаясь конца речи (иначе ядро держит облако до 3 с).
+            let mut doomed: Option<(String, tokio::time::Instant)> = None;
             let mut early_eof = false;
             let deadline = tokio::time::Instant::now() + SESSION_LIMIT;
             loop {
@@ -389,6 +414,16 @@ impl Vosk {
                         None => break,
                     },
                     _ = async {
+                        match &doomed {
+                            Some((_, since)) => tokio::time::sleep_until(*since + DOOMED_AFTER).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    }, if doomed.is_some() && finish.is_none() && !early_eof => {
+                        let part = doomed.take().map(|(p, _)| p).unwrap_or_default();
+                        *debug.lock().unwrap() = Some(format!("«{}» не начало ни одной фразы", norm(&part)));
+                        break;
+                    },
+                    _ = async {
                         if let Some(d) = early_deadline {
                             tokio::time::sleep_until(d).await;
                         } else {
@@ -404,10 +439,16 @@ impl Vosk {
                     msg = stream.next() => match msg {
                         Some(Ok(Message::Text(t))) => {
                             if t.contains("\"partial\"") {
-                                let matched = serde_json::from_str::<Value>(&t)
+                                let part = serde_json::from_str::<Value>(&t)
                                     .ok()
                                     .and_then(|v| v["partial"].as_str().map(str::to_string))
-                                    .and_then(|part| match_phrase_text(&part, &pairs).map(|(_, pn, _)| pn.to_string()));
+                                    .unwrap_or_default();
+                                if could_become(&part, &pairs) {
+                                    doomed = None;
+                                } else if doomed.is_none() {
+                                    doomed = Some((part.clone(), tokio::time::Instant::now()));
+                                }
+                                let matched = match_phrase_text(&part, &pairs).map(|(_, pn, _)| pn.to_string());
                                 match matched {
                                     Some(pn) => {
                                         if stable_partial.as_ref().is_none_or(|(prev, _)| prev != &pn) {
@@ -499,6 +540,21 @@ mod tests {
         assert_eq!(clean_for_vosk("Я ушёл!"), "я ушёл");
         assert_eq!(norm("Я ушёл!"), "я ушел");
         assert_eq!(norm("Ёлка, зажгись"), "елка зажгись");
+    }
+
+    #[test]
+    fn could_become_accepts_phrase_starts_and_rejects_others() {
+        let list: Vec<(String, String)> = ["включи свет в коридоре", "выключи свет"].iter().map(|p| (p.to_string(), norm(p))).collect();
+        assert!(could_become("", &list));
+        assert!(could_become("джарвис", &list));
+        assert!(could_become("включи", &list));
+        assert!(could_become("джарвис включи св", &list));
+        assert!(could_become("выключи свет", &list));
+        assert!(could_become("[unk] включи", &list));
+        assert!(!could_become("как роутер", &list));
+        assert!(!could_become("следующий", &list));
+        assert!(!could_become("включи музыку", &list));
+        assert!(!could_become("выключи свет пожалуйста", &list));
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod keys;
 mod memory;
 mod music;
 mod plugins;
+mod remote_access;
 mod standalone;
 pub mod state;
 mod talk;
@@ -136,6 +137,7 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
+        .route("/api/security/access/{id}", put(remote_access::change))
         .route("/api/update", get(update::get).put(update::put))
         .route("/api/update/check", post(update::check))
         .route("/api/update/install", post(update::install))
@@ -307,7 +309,7 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https://i.ytimg.com https://i9.ytimg.com https://yt3.ggpht.com https://lh3.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://avatars.yandex.net; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https://i.ytimg.com https://i9.ytimg.com https://yt3.ggpht.com https://lh3.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://avatars.yandex.net; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");
@@ -358,6 +360,7 @@ async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::i
 
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit).await?;
+    remote_access::restore(&app.data_dir).await;
     if let Some(ready) = std::env::var_os("JARVIS_READY_PATH") {
         let ready_path = std::path::Path::new(&ready);
         if let Some(dir) = ready_path.parent() {

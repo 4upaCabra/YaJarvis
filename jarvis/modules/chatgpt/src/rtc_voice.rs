@@ -838,7 +838,7 @@ impl RtcVoice {
                 feed_meter.sent(20);
             }}}
             if mic.skipped_zero_samples > 0 {
-                eprintln!("ChatGPT: при разборе очереди пропущено {} нулевых отсчётов", mic.skipped_zero_samples);
+                eprintln!("ChatGPT: очередь микрофона догнана, выброшено {} мс тишины (порог тишины {:.0})", mic.skipped_zero_samples / 16, mic.quiet_level);
             }
         });
         let mut events_stop=receiver.clone();let channel=dc.clone();let services=provider.services.clone();let event_id=id.clone();let event_auth=auth.clone();

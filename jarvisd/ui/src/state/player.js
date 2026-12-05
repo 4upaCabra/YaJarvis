@@ -109,6 +109,14 @@ export function setArt(img, art, fallback) {
   img.src = art;
 }
 
+// Где сейчас звук на колонке: по этим часам видео в панели догоняет колонку.
+export function playbackClock() {
+  if (!M) return null;
+  const playing = mPlaying() && !M.loading;
+  const pos = playing ? Math.min(M.dur || Infinity, M.pos + (Date.now() - mAt) / 1000) : M.pos ?? 0;
+  return { id: M.track?.ID || "", pos, playing };
+}
+
 // управление музыкой — общее для главной и страницы «Плеер»
 export function musicAct(a, b, { disableControl = true } = {}) {
   if (!M) return;

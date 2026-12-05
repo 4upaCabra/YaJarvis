@@ -359,6 +359,27 @@ fn bad(message: impl Into<String>) -> Response {
     reply(StatusCode::BAD_REQUEST, json!({"error":message.into()}))
 }
 
+fn adb_connection_error(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    if text.contains("unauthorized") || text.contains("failed to authenticate") {
+        Some("Колонка ответила по ADB, но не разрешила подключение.")
+    } else if text.contains("device offline") {
+        Some("ADB видит колонку, но она ещё не готова. Повторите подключение.")
+    } else if text.contains("connection refused") || text.contains("10061") {
+        Some("Колонка отклонила подключение к порту ADB. Проверьте ADB в разделе «Безопасность» её панели.")
+    } else if text.contains("timed out") || text.contains("10060") {
+        Some("Порт ADB не ответил вовремя. Проверьте IP колонки и доступ к ней с этого компьютера.")
+    } else if text.contains("unreachable") || text.contains("no route to host") {
+        Some("Компьютер не видит колонку по сети. Проверьте её IP и локальное подключение.")
+    } else if text.contains("failed to connect") || text.contains("cannot connect")
+        || text.contains("can't connect") || text.contains("device") && text.contains("not found")
+    {
+        Some("ADB не подключился. Проверьте адрес колонки и доступ к её порту ADB.")
+    } else {
+        None
+    }
+}
+
 impl Setup {
     async fn adb(&self, args: &[&str], seconds: u64) -> Result<String, String> {
         let path = self.adb.get_or_try_init(adb::prepare).await?;
@@ -370,13 +391,21 @@ impl Setup {
         .await
         .map_err(|_| "ADB не ответил вовремя")?
         .map_err(|error| format!("Не удалось запустить ADB: {error}"))?;
-        if !result.status.success() {
-            return Err(format!(
-                "Команда ADB завершилась с ошибкой {}",
-                result.status
-            ));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let connect = args.first() == Some(&"connect");
+        if !result.status.success() || connect {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if let Some(detail) = adb_connection_error(&stderr)
+                .or_else(|| if connect { adb_connection_error(&stdout) } else { None })
+            {
+                return Err(detail.into());
+            }
         }
-        Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+        if !result.status.success() {
+            let step = if connect { "подключение" } else { "команда на колонке" };
+            return Err(format!("ADB не выполнил шаг «{step}» ({})", result.status));
+        }
+        Ok(stdout.trim().to_owned())
     }
 
     async fn shell(&self, target: SocketAddrV4, script: &str) -> Result<String, String> {
@@ -860,6 +889,16 @@ mod address_tests {
             assert_eq!(address.adb_address, expected);
             assert_eq!(install.adb_address, expected);
         }
+    }
+
+    #[test]
+    fn adb_connection_errors_distinguish_transport_and_authorization() {
+        assert!(super::adb_connection_error("cannot connect: Connection refused").unwrap().contains("отклонила"));
+        assert!(super::adb_connection_error("cannot connect: 10060").unwrap().contains("не ответил"));
+        assert!(super::adb_connection_error("error: device unauthorized.").unwrap().contains("не разрешила"));
+        assert!(super::adb_connection_error("error: device offline").unwrap().contains("не готова"));
+        assert!(super::adb_connection_error("already connected to 192.168.1.2:5555").is_none());
+        assert!(super::adb_connection_error("exit code: 1").is_none());
     }
 
     #[test]

@@ -272,6 +272,19 @@ fn tokens_to_auth(tokens:&Value,before:&Value)->Result<Value,String>{
     after["expires"]=claims(access)["exp"].as_i64().unwrap_or(now()+tokens["expires_in"].as_i64().unwrap_or(3600)).into();
     if after["account"].as_str().unwrap_or("").is_empty() || after["refresh"].as_str().unwrap_or("").is_empty(){return Err("OpenAI не выдал аккаунт или refresh token".into());}Ok(after)
 }
+/// Почему ChatGPT не довёл ответ: код и короткое пояснение сервера, без текста запроса.
+fn failure_reason(event:&Value)->String{
+    let r=&event["response"];
+    let code=[&r["error"]["code"],&event["error"]["code"],&r["incomplete_details"]["reason"],&event["code"]].into_iter().find_map(|v|v.as_str()).unwrap_or("");
+    let message=[&r["error"]["message"],&event["error"]["message"],&event["message"]].into_iter().find_map(|v|v.as_str()).unwrap_or("");
+    let message:String=message.chars().take(160).collect();
+    match (code.is_empty(),message.is_empty()){
+        (true,true)=>"ChatGPT не завершил запрос".into(),
+        (false,true)=>format!("ChatGPT не завершил запрос ({code})"),
+        (true,false)=>format!("ChatGPT не завершил запрос: {message}"),
+        (false,false)=>format!("ChatGPT не завершил запрос ({code}): {message}"),
+    }
+}
 async fn sse(mut response:reqwest::Response)->Result<Value,String>{
     let mut pending=Vec::new();let mut output=Vec::new();let mut complete=false;let mut total=0;
     'stream: while let Some(chunk)=response.chunk().await.map_err(|_|"Обрыв ответа ChatGPT")?{
@@ -286,7 +299,7 @@ async fn sse(mut response:reqwest::Response)->Result<Value,String>{
                 // output_item.done events, notably when web_search is enabled.
                 // An empty summary must not erase the answer or pending tool calls.
                 if let Some(items)=event["response"]["output"].as_array().filter(|items|!items.is_empty()){output=items.clone();}
-            },Some("response.failed"|"response.incomplete"|"error")=>return Err("ChatGPT не завершил запрос".into()),_=>{}}
+            },Some("response.failed"|"response.incomplete"|"error")=>return Err(failure_reason(&event)),_=>{}}
             if output.len()>512{return Err("Слишком много элементов ответа ChatGPT".into());}if complete{break 'stream;}
         }
     }

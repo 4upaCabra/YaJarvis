@@ -56,7 +56,11 @@ struct St {
     end_reason: Option<&'static str>,
 }
 
-const ECHO_TAIL: Duration = Duration::from_millis(450);
+/// Сколько глушить микрофон после конца фразы: звук отстаёт от записи в плеер на канал к aplay
+/// (до ~0,7 с при потоке быстрее реального времени) и буфер dmix (160 мс). С 0,45 с хвост фразы
+/// звучал уже в открытый микрофон, и модель (ElevenLabs, Gemini) обрывала себя. Громкий голос
+/// хозяина в это время пропускает шлюз перебивания.
+const ECHO_TAIL: Duration = Duration::from_millis(800);
 const WAKE_INTERRUPT_AEC_GRACE: Duration = Duration::from_millis(550);
 const WAKE_INTERRUPT_MIN_PROB: f32 = 0.88;
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
@@ -263,6 +267,9 @@ fn handoff_initial_audio(
     (play_reply, stats)
 }
 
+/// Сколько тишины после слова активации значит «фразы не будет»: не ждём быстрых фраз Vosk.
+const LOCAL_PHRASE_SILENCE: Duration = Duration::from_millis(700);
+
 #[derive(Default)]
 struct EchoWindow {
     queued_until: Option<Instant>,
@@ -352,6 +359,80 @@ pub fn loud(pcm: &[i16]) -> bool {
 }
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
+
+/// Шлюз перебивания: пока Джарвис говорит, в облако идёт живой микрофон только когда в комнате
+/// заметно громче остатка его собственного голоса. Эхоподавление колонки убирает голос не до конца,
+/// и Gemini, услышав этот остаток, обрывал сам себя.
+#[derive(Default)]
+pub(crate) struct BargeGate {
+    /// Сглаженный уровень эха (RMS), пока шлюз закрыт; 0 — ещё не измерен.
+    echo: f64,
+    open_until: Option<Instant>,
+    speaking_since: Option<Instant>,
+    /// Для журнала: самый громкий кадр за ответ и сколько раз шлюз открывался.
+    loudest: f64,
+    opened: u32,
+}
+
+impl BargeGate {
+    /// Во сколько раз голос хозяина должен быть громче эха (≈ +6 дБ).
+    const RATIO: f64 = 2.0;
+    /// Ниже этого RMS — не речь хозяина, а шум или тихое эхо.
+    const MIN_RMS: f64 = 350.0;
+    /// Первые миллисекунды ответа только меряем эхо: уровень ещё не известен.
+    const LEARN: Duration = Duration::from_millis(300);
+    /// Сколько держать шлюз открытым после громкого кадра: слова не рвутся на слоги.
+    const HOLD: Duration = Duration::from_millis(500);
+
+    fn rms(pcm: &[i16]) -> f64 {
+        (pcm.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt()
+    }
+
+    /// Джарвис замолчал: следующий ответ меряем заново.
+    pub(crate) fn reset(&mut self) {
+        if let Some(since) = self.speaking_since
+            && since.elapsed() > Duration::from_secs(1)
+        {
+            log::info!(
+                "перебивание: за ответ эхо ~{:.0}, громче всего {:.0}, порог {:.0}, открывался {} раз",
+                self.echo,
+                self.loudest,
+                (self.echo * Self::RATIO).max(Self::MIN_RMS),
+                self.opened
+            );
+        }
+        *self = Self::default();
+    }
+
+    /// Кадр микрофона, пока Джарвис говорит. `true` — пропустить его в облако (хозяин перебивает).
+    pub(crate) fn pass(&mut self, pcm: &[i16], now: Instant) -> bool {
+        let level = Self::rms(pcm);
+        let since = *self.speaking_since.get_or_insert(now);
+        let open = self.open_until.is_some_and(|until| now < until);
+        let learning = now.duration_since(since) < Self::LEARN;
+        self.loudest = self.loudest.max(level);
+        if !learning && level > Self::MIN_RMS && level > self.echo * Self::RATIO {
+            if !open {
+                self.opened += 1;
+                log::info!("перебивание: голос поверх ответа (уровень {level:.0}, эхо {:.0})", self.echo);
+            }
+            self.open_until = Some(now + Self::HOLD);
+            return true;
+        }
+        if open {
+            return true;
+        }
+        // Эхо меряем быстро вверх (громкая фраза ответа) и медленно вниз.
+        self.echo = if self.echo == 0.0 {
+            level
+        } else if level > self.echo {
+            self.echo * 0.7 + level * 0.3
+        } else {
+            self.echo * 0.97 + level * 0.03
+        };
+        false
+    }
+}
 
 /// Можно ли завершить фазу speaking: провайдер (например, Gemini Live) стримит длинный ответ
 /// быстрее реального времени, поэтому тихий PCM-чанк не должен сбрасывать speaking и playback_ends_at,
@@ -1030,6 +1111,7 @@ impl Engine {
                 let (_, rx) = e.mic.subscribe(256);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
+                let mut gate = BargeGate::default();
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
@@ -1137,8 +1219,15 @@ impl Engine {
                             *spot = None;
                         }
                     }
+                    if !muted_input {
+                        gate.reset();
+                    }
                     if let Some(live) = live {
-                        if muted_input && !e.store.voice_barge_in() {
+                        let barge = muted_input
+                            && e.store.voice_barge_in()
+                            && live.voice_barge_in()
+                            && gate.pass(&input, Instant::now());
+                        if muted_input && !barge {
                             // Preserve the input clock for the provider's turn detector.
                             static ZERO: [i16; 320] = [0; 320];
                             if raw.len() <= ZERO.len() {
@@ -1262,6 +1351,42 @@ impl Engine {
             SpotAction::MusicTransport(op) => {
                 log::info!("Джарвис: «{phrase}» — музыка: {op} (встроенный распознаватель)");
                 let _ = self.rt.block_on(self.music.transport(&self.host, op, serde_json::Value::Null));
+            }
+            SpotAction::Bluetooth(on) => {
+                // Только сразу после слова: иначе это может быть чужая речь или эхо ответа.
+                let fresh = self.st.lock().unwrap().last_wake.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                if !fresh {
+                    log::info!("Джарвис: распознаватель услышал «{phrase}» — не моя команда");
+                    return;
+                }
+                log::info!("Джарвис: «{phrase}» — Bluetooth (встроенный распознаватель)");
+                self.end_chat(&format!("сказали «{phrase}»"));
+                let answer = if on {
+                    match crate::bluetooth::enable_pairing(None) {
+                        Ok(msg) => {
+                            self.leds.flash_bluetooth();
+                            msg
+                        }
+                        Err(e) => {
+                            self.leds.flash_error();
+                            format!("Bluetooth: {e}")
+                        }
+                    }
+                } else {
+                    crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                };
+                self.journal.note("Bluetooth", phrase, &answer);
+                // Сказать можно, когда закрывающийся разговор отпустит динамик.
+                let me = self.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        if !me.talking() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    me.say_text(&answer);
+                });
             }
             SpotAction::SpeakerVolume(dir) => {
                 // колонка услышала — делаем, без проверок
@@ -2117,6 +2242,13 @@ impl Engine {
                 }
             }
             if x.interrupted() {
+                if speaking {
+                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
+                    log::info!(
+                        "разговор: модель сама замолчала — услышала перебивание (микрофон в этот момент {})",
+                        if muted { "закрыт от эха" } else { "открыт" }
+                    );
+                }
                 while out.try_recv().is_ok(){}
                 self.player.stop(true);
                 let mut st = self.st.lock().unwrap();
@@ -3363,14 +3495,23 @@ impl Engine {
     }
 
     /// Warm the cloud connection while the first utterance is offered to the local recognizer.
+    /// Ждём, только пока хозяин говорит: если после слова тишина, быстрой фразы нет и ждать нечего —
+    /// сразу играет быстрый отклик и открывается разговор (раньше тишина стоила 3 с и глушила отклик).
     fn wait_for_local_phrase(&self, wake_at: Instant) -> bool {
         let until = wake_at + Duration::from_secs(3);
         let mut waited = false;
         while Instant::now() < until {
-            let aborted = self.st.lock().unwrap().aborted;
+            let (aborted, spoke) = {
+                let st = self.st.lock().unwrap();
+                (st.aborted, st.input_at.is_some_and(|at| at >= wake_at))
+            };
             if aborted || !self.phrase_spot.lock().unwrap().as_ref().is_some_and(|spot| spot.pending())
             { break; }
-            waited = true;
+            if !spoke && wake_at.elapsed() >= LOCAL_PHRASE_SILENCE {
+                waited = false;
+                break;
+            }
+            waited = spoke;
             std::thread::sleep(Duration::from_millis(20));
         }
         // Once audio reaches the provider, an old Vosk reply may no longer claim this turn.
@@ -3573,6 +3714,8 @@ enum SpotAction {
     MusicTransport(&'static str),
     SpeakerVolume(i64),
     HomeCommand(&'static str),
+    /// Команда Bluetooth сразу после слова: выполняем сами, не дожидаясь модели.
+    Bluetooth(bool),
 }
 
 /// Классифицирует фразу локального command spotter (для тестов совместимости без звонящего таймера).
@@ -3611,6 +3754,9 @@ fn classify_spot_command_with(
             || has("отбой"))
     {
         return SpotAction::DismissTimer;
+    }
+    if talking && let Some(on) = crate::bluetooth::parse_bt_command(phrase) {
+        return SpotAction::Bluetooth(on);
     }
     if !talking {
         // свет без слова «Джарвис» работает и при музыке: со словом команду разбирает модель или Vosk
@@ -3769,11 +3915,11 @@ mod tests {
         let half_second = vec![1500; 12_000];
         echo.played(now, &half_second, 24_000);
         echo.played(now + ms(10), &half_second, 24_000);
-        assert!(echo.muted(now + ms(1200)));
-        assert!(!echo.muted(now + ms(1451)));
+        assert!(echo.muted(now + ms(1790)));
+        assert!(!echo.muted(now + ms(1801)));
         echo.stopped(now + ms(300));
-        assert!(echo.muted(now + ms(749)));
-        assert!(!echo.muted(now + ms(751)));
+        assert!(echo.muted(now + ms(1099)));
+        assert!(!echo.muted(now + ms(1101)));
     }
 
     #[cfg(feature = "lua")]
@@ -4231,6 +4377,33 @@ mod tests {
         assert_eq!(classify_spot_command_with("выключи свет", false, false, true, false, true), SpotAction::HomeCommand("выключи свет"));
         // во время разговора («Джарвис, выключи свет») встроенный распознаватель не вмешивается
         assert_eq!(classify_spot_command_with("выключи свет", true, false, false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("включи блютуз", true, false, false), SpotAction::Bluetooth(true));
+        assert_eq!(classify_spot_command("выключи блютуз", true, true, false), SpotAction::Bluetooth(false));
+        assert_eq!(classify_spot_command("включи блютуз", false, false, false), SpotAction::Ignore);
+    }
+
+    #[test]
+    fn barge_gate_ignores_own_echo_and_lets_owner_through() {
+        let tone = |amp: f64| -> Vec<i16> { (0..320).map(|i| ((i as f64 * 0.3).sin() * amp) as i16).collect() };
+        use std::time::{Duration, Instant};
+        let mut gate = crate::engine::BargeGate::default();
+        let t0 = Instant::now();
+        let mut t = t0;
+        // Ответ Джарвиса: эхо гуляет 600–1500 RMS-ish — шлюз закрыт.
+        for i in 0..100 {
+            let amp = if i % 10 < 5 { 900.0 } else { 2000.0 };
+            assert!(!gate.pass(&tone(amp), t), "эхо прошло на кадре {i}");
+            t += Duration::from_millis(20);
+        }
+        // Хозяин говорит заметно громче — шлюз открыт и держится после слога.
+        assert!(gate.pass(&tone(9000.0), t));
+        t += Duration::from_millis(20);
+        assert!(gate.pass(&tone(300.0), t), "пауза внутри слова не рвёт перебивание");
+        t += Duration::from_millis(600);
+        assert!(!gate.pass(&tone(300.0), t));
+        // Новый ответ: снова сначала меряем эхо.
+        gate.reset();
+        assert!(!gate.pass(&tone(9000.0), t), "в начале ответа только меряем эхо");
     }
 
     #[tokio::test]

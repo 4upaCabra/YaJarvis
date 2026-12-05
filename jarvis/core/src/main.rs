@@ -462,6 +462,8 @@ async fn run(f: Flags, store: settings::Store) {
     #[cfg(unix)]
     speakervol::restore_saved_volume(&f.data);
     #[cfg(unix)]
+    bluetooth::keep_name(store.clone());
+    #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());
     let _ = engine_cell.set(Arc::downgrade(&engine));
@@ -541,6 +543,13 @@ async fn run(f: Flags, store: settings::Store) {
                 let rt = app.engine.rt.clone();
                 let app = app.clone();
                 rt.spawn(async move {
+                    // Телефон по Bluetooth — как на наушниках; иначе музыка Джарвиса.
+                    let busy = app.engine.music_playing() || app.engine.music.paused_recently();
+                    let bt = tokio::task::spawn_blocking(move || bluetooth::media_button(busy)).await.ok().flatten();
+                    if let Some(op) = bt {
+                        log::info!("кнопка: Bluetooth-устройство — {}", if op == "pause" { "пауза" } else { "продолжить" });
+                        return;
+                    }
                     app.engine.music.pause_button(&app.plugins).await;
                 });
             }

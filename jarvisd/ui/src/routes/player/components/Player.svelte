@@ -5,6 +5,7 @@
   import NowPlaying from "./NowPlaying/NowPlaying.svelte";
   import YouTubeSearch from "./YouTubeSearch/YouTubeSearch.svelte";
   import YouTubeLibrary from "./YouTubeLibrary/YouTubeLibrary.svelte";
+  import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
 
   onMount(() => { void musicData(); });
 </script>
@@ -20,3 +21,4 @@
 </div>
 <YouTubeSearch />
 <YouTubeLibrary />
+<BluetoothCard />

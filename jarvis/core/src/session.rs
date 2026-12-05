@@ -33,6 +33,11 @@ pub trait Session: Send + Sync {
     fn interrupted(&self) -> bool {
         false
     }
+    /// Слать модели живой микрофон, пока она говорит (перебивание голосом). ChatGPT по подписке
+    /// слышит в нём остаток своего голоса, сбивается и тормозит; его перебивает слово «Джарвис».
+    fn voice_barge_in(&self) -> bool {
+        true
+    }
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None

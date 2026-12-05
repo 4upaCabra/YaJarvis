@@ -1,0 +1,92 @@
+.view {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.screen {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 18px;
+  background: #000;
+  box-shadow: 0 24px 50px -22px rgb(0 0 0 / .8);
+}
+
+.screen:fullscreen {
+  border-radius: 0;
+  aspect-ratio: auto;
+}
+
+.screen iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  /* Клик по видео поставил бы его на паузу отдельно от колонки. */
+  pointer-events: none;
+}
+
+.error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: 24px;
+  background: rgb(0 0 0 / .82);
+  color: var(--fg);
+  text-align: center;
+}
+
+.error p {
+  margin: 0;
+  max-width: 40ch;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hint {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--fg3);
+  font-size: 13px;
+}
+
+.sync {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sync :global(.cbtn) {
+  width: 36px;
+  height: 36px;
+}
+
+.sync b {
+  min-width: 56px;
+  color: var(--fg2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+@container (max-width: 560px) {
+  .bar {
+    flex-wrap: wrap;
+  }
+
+  .hint {
+    flex-basis: 100%;
+  }
+}

@@ -1,7 +1,7 @@
 {
   "id": "vosk",
   "name": "Быстрые фразы (Vosk)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "«Джарвис, включи пылесос» — сценарий Home Assistant запускается сразу, не дожидаясь ИИ. Фразы слушает Vosk у вас дома.",
   "kind": "rust",
   "main": "plugin",

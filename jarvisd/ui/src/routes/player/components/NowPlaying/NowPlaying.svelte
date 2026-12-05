@@ -14,7 +14,10 @@
     setYoutubeLike,
     subscribeLikes,
   } from "#state/player.js";
+  import VideoView from "../VideoView/VideoView.svelte";
   import styles from "./NowPlaying.module.css";
+
+  const VIDEO_KEY = "jarvis.video.open";
 
   let state = $state.raw(null);
   let cover = $state();
@@ -27,6 +30,7 @@
   let textWidth = $state(0);
   let pending = $state(false);
   let likedSet = $state.raw(new Set());
+  let videoOpen = $state(readVideoOpen());
 
   let track = $derived(state?.track || {});
   let active = $derived(!!(state?.playing || state?.paused));
@@ -46,6 +50,8 @@
     Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)),
   );
   let canLike = $derived(isYoutube ? youtubeSigned : Boolean(!yandex && state?.can_like));
+  // Видео есть только у роликов YouTube: у них ID — 11 символов.
+  let canVideo = $derived(active && isYoutube && /^[\w-]{11}$/.test(track?.ID || ""));
   let isLiked = $derived(
     Boolean(!yandex && active && track?.ID && (likedSet.has(track.ID) || state?.liked)),
   );
@@ -64,6 +70,15 @@
   $effect(() => {
     if (cover) setArt(cover, image, fallback);
   });
+
+  function readVideoOpen() {
+    try { return localStorage.getItem(VIDEO_KEY) === "1"; } catch { return false; }
+  }
+
+  function toggleVideo() {
+    videoOpen = !videoOpen;
+    try { localStorage.setItem(VIDEO_KEY, videoOpen ? "1" : "0"); } catch { /* только до перезагрузки */ }
+  }
 
   async function control(event, action) {
     if (pending) return;
@@ -127,6 +142,12 @@
     </div>
   </div>
 
+  {#if videoOpen && canVideo}
+    {#key track.ID}
+      <VideoView id={track.ID} {link} />
+    {/key}
+  {/if}
+
   <div class={styles.bottom}>
     <div class={["progress", styles.seek]} aria-hidden={!active}>
       <span class="roll" id="pl-cur" bind:this={time}></span><div bind:this={seek}></div><span>{duration}</span>
@@ -144,6 +165,11 @@
               aria-label={isLiked ? "Убрать лайк" : "Поставить лайк"} aria-pressed={isLiked}
               onclick={toggleLike}>{@html icon("heart")}</button>
           {/if}
+        {/if}
+        {#if canVideo}
+          <button class="cbtn" class:on={videoOpen} id="pl-video" type="button"
+            data-tip={videoOpen ? "Скрыть видео" : "Показать клип: звук на колонке, видео здесь"}
+            aria-label="Видео" aria-pressed={videoOpen} onclick={toggleVideo}>{@html icon("video")}</button>
         {/if}
         {#if link}
           <button class="cbtn" type="button" disabled={pending} data-tip="Скопировать ссылку" aria-label="Скопировать ссылку"

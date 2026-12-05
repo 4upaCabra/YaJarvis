@@ -101,19 +101,33 @@ pub async fn timers_dismiss(State(app): State<App>) -> Json<Value> {
     Json(json!({"dismissed": dismissed}))
 }
 
-pub async fn bt_get() -> Json<Value> {
+pub async fn bt_get(State(app): State<App>) -> Json<Value> {
     let st = tokio::task::spawn_blocking(crate::bluetooth::status)
         .await
         .unwrap_or_default();
-    Json(json!(st))
+    let mut v = json!(st);
+    v["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+    Json(v)
 }
 
 pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("").to_string();
     let name = v["name"].as_str().map(str::to_string);
+    if action == "name" {
+        let Some(name) = name.as_deref().and_then(crate::bluetooth::clean_name) else {
+            return bad("Имя должно быть от 1 до 32 символов");
+        };
+        if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+            s.bt_name.clone_from(&name);
+            Ok(())
+        }) {
+            return bad(e.to_string());
+        }
+    }
     let act_copy = action.clone();
     let res = tokio::task::spawn_blocking(move || match act_copy.as_str() {
         "pair" | "on" => crate::bluetooth::enable_pairing(name.as_deref()),
+        "name" => crate::bluetooth::set_alias(name.as_deref().unwrap_or_default()),
         "off" => crate::bluetooth::disable(),
         _ => Err("Неизвестное действие Bluetooth".into()),
     })

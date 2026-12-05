@@ -280,6 +280,9 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
+    fn voice_barge_in(&self) -> bool {
+        false
+    }
     fn feed(&self, pcm: &[i16]) {
         if !self.first_audio.load(Ordering::Relaxed)
             && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)

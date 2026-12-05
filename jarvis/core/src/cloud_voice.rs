@@ -682,6 +682,7 @@ impl Voice {
                         self.dialog.heard_input(std::time::Instant::now());
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
+                        log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
                         self.dialog.mute();
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;

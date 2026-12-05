@@ -11,6 +11,21 @@
   let lanOnly = $state(!!S.settings.lan_only);
   let changingAccess = $state(false);
   let checks = $state.raw(S.security);
+  let serviceBusy = $state("");
+
+  async function changeService(check) {
+    if (serviceBusy) return;
+    if (check.id === "adb" && !check.open && !confirm("Открыть ADB? Устройства в домашней сети смогут подключиться к колонке без пароля.")) return;
+    serviceBusy = check.id;
+    try {
+      await act(null, async () => {
+        const result = await api("PUT", "/api/security/access/" + check.id, { open: !check.open });
+        checks = result.security;
+      });
+    } finally {
+      serviceBusy = "";
+    }
+  }
 
   async function changePassword(event) {
     event.preventDefault();
@@ -97,6 +112,11 @@
             <small>{check.hint}</small>
           </div>
           <span class={["st", check.open ? "warn" : "ok"]}>{check.open ? "открыт" : "закрыт"}</span>
+          {#if check.managed}
+            <button type="button" class="btn" disabled={!!serviceBusy} onclick={() => changeService(check)}>
+              {serviceBusy === check.id ? "Подождите…" : check.open ? "Закрыть" : "Открыть"}
+            </button>
+          {/if}
         </div>
       {:else}
         <p class="note">Проверять нечего</p>

@@ -486,6 +486,9 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
+    /// Имя колонки в Bluetooth. BlueZ на колонке его не хранит, Джарвис выставляет после загрузки.
+    /// Пусто — не трогаем.
+    pub bt_name: String,
     #[serde(default = "default_true")]
     pub native_timers: bool,
     pub offline_home_commands: bool,
@@ -592,6 +595,7 @@ impl Default for Settings {
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
+            bt_name: String::new(),
             native_timers: true,
             offline_home_commands: false,
             standalone_clock: false,
