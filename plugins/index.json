@@ -34,7 +34,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Home Assistant",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"
@@ -84,7 +84,7 @@
       "kind": "rust",
       "category": "system",
       "name": "VPN",
-      "version": "0.3.6",
+      "version": "0.3.7",
       "icon": "shield",
       "description": "Подключение по ссылке VLESS для выбранных сервисов.",
       "min_core": "0.10.0"

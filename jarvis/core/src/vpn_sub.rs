@@ -366,14 +366,19 @@ pub async fn fetch_subscription(
     Ok((default_name, title, parsed))
 }
 
-pub async fn validate_nodes(host: &crate::plugins::Host, links: Vec<String>) -> Vec<VpnSubNode> {
+pub async fn validate_nodes(
+    host: &crate::plugins::Host,
+    links: Vec<String>,
+    fingerprint: crate::settings::SubscriptionFingerprint,
+) -> Vec<VpnSubNode> {
     let provider = crate::vpn::vpn_provider(host).ok();
     let mut out = Vec::with_capacity(links.len());
     for link in links {
         let mut node = parse_node_fallback(&link);
         if let Some(p) = &provider {
+            let effective = effective_link(&link, fingerprint);
             match p
-                .request("vpn.validate", json!({"link": link}), Duration::from_secs(3))
+                .request("vpn.validate", json!({"link": effective}), Duration::from_secs(3))
                 .await
             {
                 Ok(info) => {
@@ -406,6 +411,25 @@ pub async fn validate_nodes(host: &crate::plugins::Host, links: Vec<String>) -> 
     out
 }
 
+pub fn effective_link(link: &str, fingerprint: crate::settings::SubscriptionFingerprint) -> std::borrow::Cow<'_, str> {
+    use crate::settings::SubscriptionFingerprint::*;
+    let fp = match fingerprint {
+        Original => return link.into(),
+        Chrome => "chrome",
+        Firefox => "firefox",
+    };
+    let Ok(mut url) = reqwest::Url::parse(link) else { return link.into() };
+    if url.scheme() != "vless"
+        || !url.query_pairs().any(|(key, value)| key == "security" && value.eq_ignore_ascii_case("reality"))
+    {
+        return link.into();
+    }
+    let pairs: Vec<_> = url.query_pairs().filter(|(key, _)| key != "fp")
+        .map(|(key, value)| (key.into_owned(), value.into_owned())).collect();
+    url.query_pairs_mut().clear().extend_pairs(pairs).append_pair("fp", fp);
+    String::from(url).into()
+}
+
 pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &str) -> Value {
     let nodes: Vec<Value> = sub
         .nodes
@@ -421,7 +445,7 @@ pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &s
                 "sni": n.sni,
                 "supported": n.supported,
                 "error": n.error,
-                "active": !active_link.is_empty() && n.link == active_link,
+                "active": !active_link.is_empty() && effective_link(&n.link, sub.fingerprint) == active_link,
             })
         })
         .collect();
@@ -433,6 +457,7 @@ pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &s
         "updated_at": sub.updated_at,
         "error": sub.error,
         "send_hwid": sub.send_hwid,
+        "fingerprint": sub.fingerprint,
         "count": sub.nodes.len(),
         "supported": supported,
         "nodes": nodes,
@@ -442,6 +467,18 @@ pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_override_changes_only_reality_nodes_and_keeps_source_link() {
+        use crate::settings::SubscriptionFingerprint::{Chrome, Firefox, Original};
+        let link = "vless://test@example.org:443?security=reality&type=tcp&fp=firefox#Test";
+        assert_eq!(effective_link(link, Original), link);
+        let changed = effective_link(link, Chrome);
+        assert_eq!(changed, "vless://test@example.org:443?security=reality&type=tcp&fp=chrome#Test");
+        assert_eq!(effective_link(&changed, Firefox), link);
+        let tls = "vless://test@example.org:443?security=tls&fp=firefox";
+        assert_eq!(effective_link(tls, Chrome), tls);
+    }
 
     #[test]
     fn parses_plain_and_base64_subscriptions_with_dedup_and_other_schemes() {

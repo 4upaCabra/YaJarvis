@@ -331,9 +331,13 @@
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
     "Джарвис сам ведёт таймеры, будильники и напоминания прямо на колонке, не отдавая их Алисе.")}
-  {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
-    (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
-    "Встроенный распознаватель слушает быстрые команды («включи свет», «закрой шторы») постоянно, даже без вызова Алисы и LLM.")}
+  {#if state.standalone?.offline_commands_available === false}
+    <p class="muted">Офлайн-команды умного дома недоступны на этой прошивке.</p>
+  {:else}
+    {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
+      (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
+      "Встроенный распознаватель слушает быстрые команды («включи свет», «закрой шторы») постоянно, даже без вызова Алисы и LLM.")}
+  {/if}
   {#if state.speaker.leds}
     {@render toggle("Локальные часы на индикаторе", "standalone_clock", !!settings.standalone_clock,
       (value) => saveToggle("standalone_clock", value, "Локальные часы на индикаторе включены", "Локальные часы на индикаторе выключены"),

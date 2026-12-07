@@ -77,16 +77,27 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
             let Some(on) = v["on"].as_bool() else {
                 return bad("Нужно указать on");
             };
-            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-                s.radio_off = !on;
-                Ok(())
-            }) {
-                return bad(e.to_string());
+            let music = &app.engine.music;
+            match music.resolve_provider(&app.plugins, source) {
+                Ok(target) if target.id != "youtube" => {
+                    if let Err(error) = music
+                        .call_provider(&app.plugins, &target.id, "radio", json!({"on": on}))
+                        .await
+                    {
+                        return bad(error);
+                    }
+                }
+                Err(error) if source.is_some() => return bad(error),
+                _ => {
+                    if let Err(error) = app.store.update(|s| -> Result<(), std::io::Error> {
+                        s.radio_off = !on;
+                        Ok(())
+                    }) {
+                        return bad(error.to_string());
+                    }
+                }
             }
-            return reply(
-                StatusCode::OK,
-                app.engine.music.snapshot(&app.plugins).await,
-            );
+            return reply(StatusCode::OK, music.snapshot(&app.plugins).await);
         }
         _ => return bad("Неизвестная команда"),
     };

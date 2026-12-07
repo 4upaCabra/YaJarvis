@@ -88,6 +88,19 @@ fn clean_label(raw: &str, what: &str) -> Result<String, String> {
 }
 
 impl Config {
+    fn apply_visibility(&mut self, args: &Value) -> Result<(), String> {
+        let hidden = args["hidden"].as_bool().ok_or("Укажите видимость устройств")?;
+        let ids = args["entity_ids"].as_array().ok_or("Укажите список устройств")?;
+        let ids: std::collections::BTreeSet<&str> = ids.iter()
+            .map(|id| id.as_str().filter(|id| valid_entity(id)).ok_or("Неверный entity_id"))
+            .collect::<Result<_, _>>()?;
+        self.exclude_entities.retain(|id| !ids.contains(id.as_str()));
+        if hidden {
+            self.exclude_entities.extend(ids.into_iter().map(str::to_owned));
+        }
+        Ok(())
+    }
+
     /// Одна правка устройства со страницы «Умный дом». Пустые поля сбрасывают правку.
     fn apply_device_edit(&mut self, args: &Value) -> Result<(), String> {
         let id = args["entity_id"].as_str().unwrap_or("").trim().to_string();
@@ -596,7 +609,12 @@ impl HomeAssistant {
         )
         .map_err(|_| "Неверные настройки Home Assistant".to_string())?;
         if op == "device.update" {
-            cfg.apply_device_edit(&p["args"])?;
+            let args = &p["args"];
+            if args.get("entity_ids").is_some() {
+                cfg.apply_visibility(args)?;
+            } else {
+                cfg.apply_device_edit(args)?;
+            }
             return serde_json::to_value(&cfg).map_err(|e| e.to_string());
         }
         if op == "settings.validate" {

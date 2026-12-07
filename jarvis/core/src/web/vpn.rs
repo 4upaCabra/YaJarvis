@@ -248,7 +248,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
             Ok(res) => res,
             Err(e) => return bad(sanitize_sub_error(e, url)),
         };
-    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, Default::default()).await;
     let name = if !custom_name.is_empty() {
         custom_name
     } else if let Some(t) = header_title {
@@ -263,6 +263,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         updated_at: jiff::Timestamp::now().as_second(),
         error: String::new(),
         send_hwid,
+        fingerprint: Default::default(),
         nodes,
     };
     let view = app.store.with(|s| crate::vpn_sub::subscription_view(&sub, s.vless.trim()));
@@ -337,12 +338,15 @@ pub async fn refresh_subscription(
                 return bad(safe_err);
             }
         };
-    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links).await;
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, sub.fingerprint).await;
     let now = jiff::Timestamp::now().as_second();
     let mut updated_view = Value::Null;
     if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
         let active_link = s.vless.trim().to_string();
         if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+            if entry.fingerprint != sub.fingerprint {
+                return Err(std::io::Error::other("Профиль TLS изменился; обновите подписку снова"));
+            }
             entry.nodes = nodes.clone();
             entry.updated_at = now;
             entry.error.clear();
@@ -384,6 +388,64 @@ pub async fn delete_subscription(State(app): State<App>, Path(id): Path<String>)
     ok()
 }
 
+pub async fn subscription_fingerprint(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Response {
+    let Ok(fingerprint) = serde_json::from_value::<crate::settings::SubscriptionFingerprint>(
+        input["fingerprint"].clone(),
+    ) else {
+        return bad("Укажите профиль TLS");
+    };
+    let (sub, active) = app.store.with(|s| {
+        (s.vpn_subscriptions.iter().find(|sub| sub.id == id).cloned(), s.vless.clone())
+    });
+    let Some(sub) = sub else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+    if fingerprint == sub.fingerprint {
+        return ok();
+    }
+    let next = sub.nodes.iter()
+        .find(|node| crate::vpn_sub::effective_link(&node.link, sub.fingerprint) == active.trim())
+        .map(|node| crate::vpn_sub::effective_link(&node.link, fingerprint))
+        .filter(|link| link != active.trim());
+    if let Some(link) = &next {
+        let provider = match crate::vpn::vpn_provider(&app.plugins) {
+            Ok(provider) => provider,
+            Err(error) => return bad(error),
+        };
+        if let Err(error) = provider.request("vpn.validate", json!({"link": link}), Duration::from_secs(5)).await {
+            return bad(sanitize_sub_error(error, link));
+        }
+    }
+    let links: Vec<_> = sub.nodes.iter().map(|node| node.link.clone()).collect();
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, links, fingerprint).await;
+    if let Err(error) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let entry = s.vpn_subscriptions.iter_mut().find(|sub| sub.id == id)
+            .ok_or_else(|| std::io::Error::other("Подписка не найдена"))?;
+        if entry.fingerprint != sub.fingerprint || entry.updated_at != sub.updated_at
+            || !entry.nodes.iter().map(|n| &n.link).eq(sub.nodes.iter().map(|n| &n.link))
+            || s.vless != active
+        {
+            return Err(std::io::Error::other("Настройки изменились; повтори"));
+        }
+        entry.fingerprint = fingerprint;
+        entry.nodes = nodes;
+        if let Some(link) = &next {
+            s.vless = link.to_string();
+        }
+        Ok(())
+    }) {
+        return bad(error.to_string());
+    }
+    if next.is_some() {
+        app.proxy.refresh(&app.plugins).await;
+    }
+    ok()
+}
+
 pub async fn select_subscription_node(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -401,9 +463,11 @@ pub async fn select_subscription_node(
         s.vpn_subscriptions
             .iter()
             .find(|sub| sub.id == id)
-            .and_then(|sub| sub.nodes.iter().find(|n| n.id == node_id).cloned())
+            .and_then(|sub| sub.nodes.iter().find(|n| n.id == node_id).map(|node| {
+                (node.clone(), crate::vpn_sub::effective_link(&node.link, sub.fingerprint).into_owned())
+            }))
     });
-    let Some(node) = found else {
+    let Some((node, link)) = found else {
         return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Узел не найден"}));
     };
     if !node.supported {
@@ -414,9 +478,9 @@ pub async fn select_subscription_node(
         };
         return bad(reason);
     }
-    match app.proxy.set_link(&app.plugins, &node.link).await {
+    match app.proxy.set_link(&app.plugins, &link).await {
         Ok(()) => ok(),
-        Err(e) => bad(sanitize_sub_error(e, &node.link)),
+        Err(e) => bad(sanitize_sub_error(e, &link)),
     }
 }
 
@@ -494,10 +558,15 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
         return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
     };
 
+    let fingerprint = sub.fingerprint;
     let targets: Vec<_> = sub
         .nodes
         .into_iter()
         .filter(|n| filter.as_ref().is_none_or(|f| f.contains(&n.id)))
+        .map(|mut n| {
+            n.link = crate::vpn_sub::effective_link(&n.link, fingerprint).into_owned();
+            n
+        })
         .collect();
     let provider = crate::vpn::vpn_provider(&app.plugins).ok();
     let sem = Arc::new(Semaphore::new(4));

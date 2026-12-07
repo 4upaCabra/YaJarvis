@@ -187,9 +187,9 @@ fn community_id(name: &str) -> String {
     lower
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ReleaseProbe {
-    Available,
+    Available(String),
     Unavailable,
     Uncertain,
 }
@@ -250,7 +250,7 @@ async fn probe_release_at(
         };
         let status = resp.status();
         if status.is_success() || status.is_redirection() {
-            return ReleaseProbe::Available;
+            return ReleaseProbe::Available(tag);
         }
         if !matches!(status.as_u16(), 404 | 410) {
             all_not_found = false;
@@ -261,6 +261,16 @@ async fn probe_release_at(
     } else {
         ReleaseProbe::Uncertain
     }
+}
+
+async fn release_display_name(web_base: &str, repo: &str, tag: &str) -> Option<String> {
+    let url = format!("{}/{repo}/raw/refs/tags/{tag}/plugin.json", web_base.trim_end_matches('/'));
+    let bytes = tokio::time::timeout(Duration::from_secs(3), crate::net::download(&url, 32 << 10))
+        .await.ok()?.ok()?;
+    let manifest: Value = serde_json::from_slice(&bytes).ok()?;
+    let name = manifest["name"].as_str()?.trim();
+    (!name.is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
 }
 
 async fn fetch_community_from(
@@ -308,8 +318,13 @@ async fn fetch_community_from(
         .collect();
     let client = crate::net::direct_no_redirect();
     let probes: Vec<(Value, ReleaseProbe)> = stream::iter(candidates.into_iter().map(
-        |(full, item)| async move {
+        |(full, mut item)| async move {
             let probe = probe_release_at(client, web_base, &full, arch).await;
+            if let ReleaseProbe::Available(tag) = &probe
+                && let Some(name) = release_display_name(web_base, &full, tag).await
+            {
+                item["name"] = json!(name);
+            }
             (item, probe)
         },
     ))
@@ -541,6 +556,9 @@ mod tests {
                         )
                     } else if path == "/bob/yajarvis-plugin-lua/releases/download/v1.2/jarvis-plugin.zip" {
                         "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/lua.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path == "/bob/yajarvis-plugin-lua/raw/refs/tags/v1.2/plugin.json" {
+                        let manifest = json!({"id": "lua", "name": "Проверка каталога"}).to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len())
                     } else if path == "/moby/yajarvis-plugin-gigachat/releases/latest" {
                         format!(
                             "HTTP/1.1 302 Found\r\nLocation: {base_url}/moby/yajarvis-plugin-gigachat/releases\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -562,6 +580,8 @@ mod tests {
         let arm64 = fetch_community_from(&base, &base, "arm64").await.unwrap();
         let arm64_ids: Vec<_> = arm64.iter().filter_map(|x| x["id"].as_str()).collect();
         assert_eq!(arm64_ids, vec!["arm64only", "lua", "flaky"]);
+        assert_eq!(arm64[0]["name"], "yajarvis-plugin-arm64only");
+        assert_eq!(arm64[1]["name"], "Проверка каталога");
         assert!(arm64.iter().all(|x| x.get("version").is_none()));
 
         let armv7 = fetch_community_from(&base, &base, "armv7").await.unwrap();

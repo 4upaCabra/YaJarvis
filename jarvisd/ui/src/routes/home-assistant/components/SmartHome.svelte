@@ -88,6 +88,8 @@
   let openedId = $state(null);
 
   const busyIds = new SvelteSet();
+  let visibilityBusy = $state(false);
+  let lastHidden = $state.raw([]);
   let requestSeq = 0;
   let lastLoad = 0;
   let inFlight = false;
@@ -202,6 +204,22 @@
       toast(err.message, true);
     } finally {
       busyIds.delete(entity.entity_id);
+    }
+  }
+
+  async function setDevicesHidden(hidden) {
+    const ids = hidden ? deviceEntities.filter((e) => !e.excluded).map((e) => e.entity_id) : lastHidden;
+    if (visibilityBusy || !ids.length) return;
+    visibilityBusy = true;
+    try {
+      await api("POST", "/api/home-assistant/device", { entity_ids: ids, hidden });
+      lastHidden = hidden ? ids : [];
+      if (hidden) filtersOpen = true;
+      await loadPanel({ quiet: true });
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      visibilityBusy = false;
     }
   }
 
@@ -381,6 +399,15 @@
         <button type="button" class="clr" aria-label="Очистить поиск" onclick={() => query = ""}>{@html svg("x")}</button>
       {/if}
     </div>
+
+    {#if lastHidden.length > 0}
+      <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={() => setDevicesHidden(false)}>Отменить скрытие</button>
+    {/if}
+    {#if deviceEntities.some((e) => !e.excluded)}
+      <button type="button" class="btn ghost sm" disabled={visibilityBusy}
+        data-tip="Скрывает устройства во всех комнатах. Сценарии остаются видимыми."
+        onclick={() => setDevicesHidden(true)}>Скрыть всё</button>
+    {/if}
 
     {#if serviceCount > 0 || hiddenCount > 0}
       <button type="button" class="btn ghost sm flt-btn" class:on={filtersOpen || extraFiltersOn > 0} onclick={() => filtersOpen = !filtersOpen}>

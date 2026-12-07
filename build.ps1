@@ -89,6 +89,9 @@ sys.exit(subprocess.call(command + args))
     Invoke-BuildTool $zig cc @armhf -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-armhf.so') station/vqe_tap.c -ldl
     Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
     Invoke-BuildTool $zig cc @armhf -O2 -s -o (Join-Path $tools 'spotcmd') station/spotcmd.c -ldl
+    $spotcmdArm64 = Join-Path $tools 'spotcmd-arm64'
+    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s -o $spotcmdArm64 station/spotcmd.c -ldl
+    Set-BuildEnv JARVIS_SPOTCMD_ARM64_PATH $spotcmdArm64
     Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
 
     $catalog = Get-Content -LiteralPath 'plugins/index.json' -Encoding UTF8 -Raw | ConvertFrom-Json

@@ -71,6 +71,7 @@ static float gain = 1.0f;
 static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" — другой канал на другой прошивке */
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static char diag_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
+static unsigned int dgram_notes;
 static unsigned char seen[16][8];
 
 #define ALSA_SLOTS 8
@@ -250,6 +251,10 @@ __attribute__((constructor)) static void vqe_tap_ctor(void) {
                      has_vqe_symbol, force_alsa,
                      real_pcm_open != NULL, real_hw_params != NULL, real_get_channels != NULL);
     if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    if (path && *path && sock < 0) {
+        static const char message[] = "socket create_failed\n";
+        append_diag_line(message, sizeof message - 1);
+    }
 }
 
 static short clamp_i64_s16(int64_t x) {
@@ -266,6 +271,23 @@ static short to_s16(float x, float scale) {
     return (short)(x * 32768.0f);
 }
 
+static void note_dgram(ssize_t written) {
+    int error = written < 0 ? errno : 0;
+    unsigned int flag;
+    switch (error) {
+        case 0: flag = 1u; break;
+        case ENOENT: case ECONNREFUSED: flag = 2u; break;
+        case EACCES: case EPERM: flag = 4u; break;
+        case EAGAIN: case ENOBUFS: flag = 8u; break;
+        default: flag = 16u; break;
+    }
+    if (__atomic_load_n(&dgram_notes, __ATOMIC_RELAXED) & flag) return;
+    if (__atomic_fetch_or(&dgram_notes, flag, __ATOMIC_RELAXED) & flag) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "socket send errno=%d\n", error);
+    if (n > 0) append_diag_line(line, (size_t)n);
+}
+
 static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen,
                            const float *samples, size_t n, float scale) {
     if (fd < 0) return;
@@ -273,16 +295,17 @@ static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen
     for (size_t off = 0; off < n;) {
         size_t c = n - off < PKT_SAMPLES ? n - off : PKT_SAMPLES;
         for (size_t i = 0; i < c; i++) pkt[i] = to_s16(samples[off + i], scale);
-        (void)sendto(fd, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+        ssize_t written = sendto(fd, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
                      (const struct sockaddr *)dst, dlen);
+        if (fd == sock) note_dgram(written);
         off += c;
     }
 }
 
 static void send_s16_pkt(const short *pkt, size_t samples) {
     if (sock < 0 || !samples) return;
-    (void)sendto(sock, pkt, samples * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
-                 (const struct sockaddr *)&dest, dest_len);
+    note_dgram(sendto(sock, pkt, samples * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+                      (const struct sockaddr *)&dest, dest_len));
 }
 
 static struct alsa_slot *find_slot_locked(void *pcm, int create) {

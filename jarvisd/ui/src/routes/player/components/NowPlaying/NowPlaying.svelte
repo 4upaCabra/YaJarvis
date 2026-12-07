@@ -155,9 +155,11 @@
     <div class={styles.bar}>
       <div class={styles.actions}>
         {#if !yandex}
-          <button class="cbtn" class:on={!!state?.radio} id="pl-radio" type="button" disabled={pending}
-            data-tip="Радио: когда очередь кончится, играть похожее" aria-label="Радио" aria-pressed={!!state?.radio}
-            onclick={(event) => control(event, "radio")}>{@html icon("radio")}</button>
+          {#if typeof state?.radio === "boolean"}
+            <button class="cbtn" class:on={state.radio} id="pl-radio" type="button" disabled={pending}
+              data-tip="Радио: когда очередь кончится, играть похожее" aria-label="Радио" aria-pressed={state.radio}
+              onclick={(event) => control(event, "radio")}>{@html icon("radio")}</button>
+          {/if}
           {#if active && track?.ID && (isYoutube || canLike)}
             <button class="cbtn" class:liked={isLiked} id="pl-like" type="button"
               disabled={pending || !canLike}

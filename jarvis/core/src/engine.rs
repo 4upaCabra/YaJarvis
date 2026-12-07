@@ -1034,6 +1034,10 @@ impl Engine {
         self.initial_audio.lock().unwrap().to_json()
     }
 
+    pub fn offline_commands_available(&self) -> bool {
+        self.cmds.get().is_some()
+    }
+
     /// Слушать микрофон в своём потоке: слово, звук в разговор, перебивание.
     pub fn run(self: &Arc<Self>, mut det: Box<dyn Wake>) {
         let w = Arc::downgrade(self);

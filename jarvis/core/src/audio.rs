@@ -84,10 +84,41 @@ impl Mic {
             let maps = crate::alice::voice_daemon_maps();
             let model_id = crate::hardware::station_model().id;
             let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();
+            if !no_mic && !maps.is_empty() && maps.iter().all(|m| classify_platformd_maps(m) == "loaded")
+                && let Some(hint) = self.socket_hint()
+            {
+                return hint.into();
+            }
             return why_from_state(no_mic, &maps, model_id, has_hifi_dsp);
         }
         #[cfg(not(target_os = "linux"))]
         String::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn socket_hint(&self) -> Option<&'static str> {
+        use std::{io::Read, os::unix::fs::FileTypeExt};
+        if !self.path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
+            return Some("перехват загружен, но сокет микрофона не открыт");
+        }
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push(".diag");
+        let mut note = String::new();
+        std::fs::File::open(path).ok()?.take(16 << 10).read_to_string(&mut note).ok()?;
+        if note.lines().any(|line| line == "socket create_failed") {
+            return Some("перехват загружен, но не смог создать сокет отправки звука");
+        }
+        if note.lines().any(|line| line == "socket send errno=0") {
+            return None;
+        }
+        note.lines()
+            .filter_map(|line| line.strip_prefix("socket send errno=")?.parse::<i32>().ok())
+            .last()
+            .map(|code| match code {
+                libc::EACCES | libc::EPERM => "у перехватчика нет доступа к сокету микрофона",
+                libc::ENOENT | libc::ECONNREFUSED => "перехватчик не смог доставить звук до сокета микрофона",
+                _ => "ошибка передачи звука в сокет микрофона, см. отчёт во вкладке «Логи»",
+            })
     }
 
     /// Раздать кадр (из сокета или для тестов).

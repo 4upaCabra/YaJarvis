@@ -127,6 +127,23 @@
     }
   }
 
+  async function setFingerprint(sub, event) {
+    const select = event.currentTarget;
+    const fingerprint = select.value;
+    select.value = sub.fingerprint || "original";
+    if (busySub[sub.id]) return;
+    busySub = { ...busySub, [sub.id]: "fingerprint" };
+    try {
+      await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/fingerprint`, { fingerprint });
+      pingResults = { ...pingResults, [sub.id]: {} };
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      busySub = { ...busySub, [sub.id]: "" };
+    }
+  }
+
   async function removeSub(sub) {
     if (busySub[sub.id] || !confirm(`Удалить подписку «${sub.name}»?`)) return;
     busySub = { ...busySub, [sub.id]: "delete" };
@@ -248,6 +265,15 @@
                 onchange={() => refreshSub(sub, !sub.send_hwid)}
               />
               <span>Отправлять HWID</span>
+            </label>
+            <label class={styles.hwidToggle}>
+              <span>Профиль TLS</span>
+              <select value={sub.fingerprint || "original"} disabled={Boolean(busy)}
+                onchange={(event) => setFingerprint(sub, event)}>
+                <option value="original">Из подписки</option>
+                <option value="chrome">Chrome</option>
+                <option value="firefox">Firefox</option>
+              </select>
             </label>
           </div>
 

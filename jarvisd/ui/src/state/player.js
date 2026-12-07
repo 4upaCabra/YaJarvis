@@ -128,7 +128,7 @@ export function musicAct(a, b, { disableControl = true } = {}) {
     return;
   }
   if (a === "radio") {
-    return music({ action: "radio", on: !M.radio }, control)
+    return music({ action: "radio", on: !M.radio, source: M.source }, control)
       .then((ok) => ok && toast(M.radio ? "Радио: после очереди — похожее" : "Радио выключено: после очереди тишина"));
   }
   if (a === "repeat") {

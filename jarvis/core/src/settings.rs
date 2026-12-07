@@ -357,8 +357,18 @@ pub struct VpnSubscription {
     pub error: String,
     #[serde(default)]
     pub send_hwid: bool,
+    pub fingerprint: SubscriptionFingerprint,
     #[serde(deserialize_with = "nd")]
     pub nodes: Vec<VpnSubNode>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionFingerprint {
+    #[default]
+    Original,
+    Chrome,
+    Firefox,
 }
 
 pub const DEFAULT_HA_PHRASE_VOLUME: i64 = 6;

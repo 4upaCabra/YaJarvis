@@ -9,6 +9,17 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+fn tls_error_detail(error: &tls::Error) -> String {
+    match error {
+        tls::Error::PeerIncompatible(reason) => format!("peer incompatible: {reason:?}"),
+        tls::Error::AlertReceived(alert) => format!("peer alert: {alert:?}"),
+        tls::Error::InvalidCertificate(_) | tls::Error::NoCertificatesPresented => "certificate".into(),
+        tls::Error::DecryptError => "record decryption".into(),
+        tls::Error::InvalidMessage(_) | tls::Error::PeerMisbehaved(_) => "protocol message".into(),
+        _ => "handshake error".into(),
+    }
+}
+
 pub(crate) struct TlsIo {
     io: BoxIo,
     session: tls::Connection,
@@ -96,14 +107,14 @@ impl TlsIo {
                 return Poll::Ready(Err(io::Error::other("VPN TLS did not consume record")));
             }
         }
-        if self.session.process_new_packets().is_err() {
+        if let Err(error) = self.session.process_new_packets() {
             // Never send alerts or expose application data after failed REALITY authentication.
             self.failed = true;
             self.output.clear();
             self.written = 0;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "VPN TLS authentication failed",
+                format!("VPN TLS authentication failed ({})", tls_error_detail(&error)),
             )));
         }
         self.record.truncate(5);

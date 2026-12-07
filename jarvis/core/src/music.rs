@@ -164,7 +164,7 @@ fn provider_label(provider: &MusicProvider) -> String {
     }
 }
 
-fn call_timeout_secs(op: &str) -> (u64, bool) {
+pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
     let long = matches!(
         op,
         "play"
@@ -248,7 +248,7 @@ impl Music {
         tokio::task::spawn_blocking(move || crate::alice::text(&cmd, true)).await.map_err(|e| e.to_string())?
     }
 
-    fn resolve_provider(&self, host: &Host, requested: Option<&str>) -> Result<MusicProvider, String> {
+    pub(crate) fn resolve_provider(&self, host: &Host, requested: Option<&str>) -> Result<MusicProvider, String> {
         let providers = host.music_providers();
         if providers.is_empty() {
             return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
@@ -314,10 +314,10 @@ impl Music {
 
     pub async fn stop_all(&self, host: &Host) {
         let stop_alice = self.alice.lock().unwrap().active();
+        let providers = host.music_providers();
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         *self.active_provider.lock().unwrap() = None;
         self.set_remote(Remote::default());
-        let providers = host.music_providers();
         let stop_plugins = futures_util::future::join_all(providers.into_iter().map(|p| async move {
             let _ = p.runtime
                 .request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3))
@@ -329,13 +329,14 @@ impl Music {
     }
 
     pub async fn cancel_loading(&self, host: &Host) {
+        let target = self.resolve_provider(host, None);
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         let should_stop = {
             let s = self.state.lock().unwrap();
             !s.playing && !s.paused
         };
-        if should_stop {
-            let _ = self.call(host, "stop", Value::Null).await;
+        if should_stop && let Ok(target) = target {
+            let _ = self.call_resolved(host, target, "stop", Value::Null, false).await;
         }
     }
 

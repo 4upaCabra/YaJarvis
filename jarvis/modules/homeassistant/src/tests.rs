@@ -1736,3 +1736,14 @@ async fn visual_automations_list_save_edit_delete_and_protect_complex_if_blocks(
     assert_eq!(deleted["ok"], true);
     assert_eq!(server.state.deletes.lock().unwrap().as_slice(), [created["id"].as_str().unwrap()]);
 }
+#[test]
+fn bulk_visibility_preserves_previously_hidden_devices_and_rejects_bad_ids() {
+    let mut config = Config { exclude_entities: vec!["light.hidden".into()], ..Config::default() };
+    config.apply_visibility(&json!({"entity_ids": ["light.hall", "switch.desk"], "hidden": true})).unwrap();
+    assert_eq!(config.exclude_entities.len(), 3);
+    let before = config.clone();
+    assert!(config.apply_visibility(&json!({"entity_ids": ["light.hall", "invalid"], "hidden": false})).is_err());
+    assert_eq!(config, before);
+    config.apply_visibility(&json!({"entity_ids": ["light.hall", "switch.desk"], "hidden": false})).unwrap();
+    assert_eq!(config.exclude_entities, ["light.hidden"]);
+}

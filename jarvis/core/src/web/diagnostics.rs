@@ -1130,6 +1130,7 @@ mod tests {
             updated_at: 1,
             error: String::new(),
             send_hwid: false,
+            fingerprint: Default::default(),
             nodes: vec![crate::settings::VpnSubNode {
                 id: "n1".into(),
                 link: "vless://sub-node-uuid@subnode.example.org:443?type=tcp#SubNode".into(),

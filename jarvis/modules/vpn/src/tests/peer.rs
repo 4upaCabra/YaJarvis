@@ -121,6 +121,20 @@ async fn reality_udp_interoperates_with_independent_xray() {
 
 #[tokio::test]
 async fn reality_interoperates_with_independent_xray_with_and_without_vision() {
+    check_reality_peer("").await;
+}
+
+#[tokio::test]
+async fn chrome_reality_interoperates_with_independent_xray() {
+    check_reality_peer("&fp=chrome").await;
+}
+
+#[tokio::test]
+async fn firefox_reality_interoperates_with_independent_xray() {
+    check_reality_peer("&fp=firefox").await;
+}
+
+async fn check_reality_peer(fingerprint: &str) {
     if std::env::var_os("JARVIS_XRAY").is_none() {
         eprintln!("JARVIS_XRAY unset: skipping independent REALITY peer");
         return;
@@ -129,14 +143,15 @@ async fn reality_interoperates_with_independent_xray_with_and_without_vision() {
     let sent = std::sync::atomic::AtomicBool::new(false);
     let received = std::sync::atomic::AtomicUsize::new(0);
     let result=tokio::time::timeout(Duration::from_secs(20),async {
-        for (vision,chrome) in [(false,false),(true,false),(false,true),(true,true)] {
+        for vision in [false, true] {
+            eprintln!("REALITY peer: vision={vision}, fingerprint={}", fingerprint.trim_start_matches("&fp="));
             phase.store(if vision {100}else{0},std::sync::atomic::Ordering::SeqCst);
             let (address,cover_task)=cover().await;let _cover=AbortTask(cover_task);
             let (_peer,port,key)=start_peer(address,vision).await.unwrap();
             let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();let echo_port=echo.local_addr().unwrap().port();
             let echo_task=tokio::spawn(async move {let (mut socket,_)=echo.accept().await.unwrap();let (mut r,mut w)=socket.split();let _=tokio::io::copy(&mut r,&mut w).await;});
             let vpn=Vpn::new();let link=format!("vless://{UUID}@127.0.0.1:{port}?security=reality&pbk={key}&sid=0123456789abcdef&sni=vpn.example.org{}",if vision{"&flow=xtls-rprx-vision"}else{""});
-            let link=if chrome {format!("{link}&fp=chrome")}else{link};
+            let link = format!("{link}{fingerprint}");
             let state=vpn.request(json!({"link":link})).await.unwrap();
             let mut socket=socks(&state,"127.0.0.1",echo_port).await;
             phase.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
