@@ -234,6 +234,10 @@ fn info(store: &settings::Store) -> Value {
 async fn run(f: Flags, store: settings::Store) {
     let proxy = vpn::Proxy::new(store.clone());
     let music = Arc::new(music::Music::default());
+    {
+        let music = music.clone();
+        speakervol::set_duck_wanted(move || music.alice.lock().unwrap().playing() && !music.state().playing);
+    }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
     let svc = {
@@ -518,7 +522,9 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
-        music::volume_loop(music, host.clone(), move || e.upgrade().is_some_and(|e| e.ducks_music()));
+        music::volume_loop(music.clone(), host.clone(), move || e.upgrade().is_some_and(|e| e.ducks_music()));
+        let e = Arc::downgrade(&engine);
+        music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
     }
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);

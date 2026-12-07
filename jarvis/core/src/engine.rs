@@ -2232,7 +2232,7 @@ impl Engine {
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
                         }
-                        let wrote = self.player.write(&pcm).is_ok();
+                        let wrote = self.player.write_live(&pcm).is_ok();
                         if wrote {
                             let now = Instant::now();
                             if p.engine == "gemini" || p.is_classic() {

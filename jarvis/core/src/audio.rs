@@ -8,7 +8,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
@@ -189,9 +189,26 @@ struct Playing {
     up: Option<Upsampler>,
     boost: f64,
     direct: bool,
+    /// Голос идёт мимо Master (музыка Алисы приглушена): сами умножаем на прежний уровень Master.
+    bypass_gain: Option<f32>,
     shaped: Vec<i16>,
     up_buf: Vec<i16>,
+    /// Байт в очереди к aplay (ещё не отданы в его pipe): по ним видно, насколько голос отстаёт.
+    queued: Arc<AtomicUsize>,
+    /// Байт в секунду на входе aplay (моно s16le).
+    out_bps: usize,
+    /// Частота PCM, которую нам дают (до апсемплинга).
+    in_rate: usize,
+    /// Уже писали в журнал, что голос отстаёт (сбрасывается, когда догнали).
+    lag_noted: bool,
+    /// Сколько секунд пауз выкинули, догоняя.
+    skipped: f64,
 }
+
+/// Живой голос (разговор) отстаёт больше этого: тихие куски выкидываем, пока не догоним.
+const LIVE_LAG_MAX: f64 = 0.45;
+/// Отставание опустилось до этого — считаем, что догнали.
+const LIVE_LAG_OK: f64 = 0.2;
 
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
 pub struct Player {
@@ -220,13 +237,20 @@ impl Player {
         self.stop(true);
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
+        let bypass = if self.mini1_pcm.is_none() {
+            crate::speakervol::duck_before_voice();
+            crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
+        } else {
+            None
+        };
         let mut cmd = if let Some(helper) = &self.mini1_pcm {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
         } else {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
-            cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
+            let device = bypass.map_or("default", |(_, pcm)| pcm);
+            cmd.args(["-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
         };
         cmd.stdin(Stdio::piped())
@@ -248,16 +272,19 @@ impl Player {
         }
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().unwrap();
+        shrink_pipe(&stdin);
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
-        let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx))?;
+        let queued = Arc::new(AtomicUsize::new(0));
+        let pump_queued = queued.clone();
+        let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx, pump_queued))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             drop(tx);
             interrupt(&child);
-            thread::spawn(move || { let _ = wait_child(&mut child, Duration::from_secs(2), || false); });
+            thread::spawn(move || reap_interrupted(&mut child));
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, shaped: Vec::new(), up_buf: Vec::new() });
+        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, bypass_gain: bypass.map(|(g, _)| g as f32), shaped: Vec::new(), up_buf: Vec::new(), queued, out_bps: out.max(1) * 2, in_rate: rate.max(1), lag_noted: false, skipped: 0.0 });
         Ok(())
     }
 
@@ -299,6 +326,11 @@ impl Player {
                 p.shaped.push(p.lim.next_f32(s as f32 * g));
             }
         }
+        if let Some(bg) = p.bypass_gain {
+            for s in p.shaped.iter_mut() {
+                *s = (*s as f32 * bg) as i16;
+            }
+        }
         let src: &[i16] = if let Some(up) = p.up.as_mut() {
             up.run_into(&p.shaped, &mut p.up_buf);
             &p.up_buf
@@ -310,7 +342,35 @@ impl Player {
             b.extend_from_slice(&s.to_le_bytes());
         }
         let q = p.queue.as_ref().ok_or("плеер закрыт")?;
-        q.try_send(b).map_err(|_| "плеер не успевает")
+        let len = b.len();
+        q.try_send(b).map_err(|_| "плеер не успевает")?;
+        p.queued.fetch_add(len, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Кусок живого голоса из разговора. Голос приходит в реальном темпе, поэтому если aplay
+    /// хоть раз притормозил (загрузка процессора), отставание само уже не уйдёт и копится до
+    /// конца разговора. Пока отстаём больше LIVE_LAG_MAX, выкидываем тихие куски (паузы).
+    pub fn write_live(&self, pcm: &[i16]) -> Result<(), &'static str> {
+        {
+            let mut cur = self.cur.lock().unwrap();
+            let p = cur.as_mut().ok_or("плеер не запущен")?;
+            let lag = p.queued.load(Ordering::Relaxed) as f64 / p.out_bps as f64;
+            if lag < LIVE_LAG_OK && p.lag_noted {
+                p.lag_noted = false;
+                log::info!("динамик: голос догнал, выкинуто {:.2} с пауз", p.skipped);
+                p.skipped = 0.0;
+            }
+            if lag > LIVE_LAG_MAX && quiet_chunk(pcm) {
+                if !p.lag_noted {
+                    p.lag_noted = true;
+                    log::info!("динамик: голос отстаёт на {lag:.2} с, сокращаю паузы");
+                }
+                p.skipped += pcm.len() as f64 / p.in_rate as f64;
+                return Ok(());
+            }
+        }
+        self.write(pcm)
     }
 
     /// Доиграть то, что уже отдано, и закрыть.
@@ -357,7 +417,7 @@ impl Player {
         if let Some(mut p) = playing {
             p.queue.take();
             interrupt(&p.child);
-            thread::spawn(move || { let _ = wait_child(&mut p.child, Duration::from_secs(2), || false); });
+            thread::spawn(move || reap_interrupted(&mut p.child));
         }
     }
 
@@ -372,17 +432,37 @@ impl Player {
         p.queue.take();
         if now {
             interrupt(&p.child);
+            reap_interrupted(&mut p.child);
+            return;
         }
         let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
     }
 }
 
-fn pump(mut stdin: ChildStdin, rx: Receiver<Vec<u8>>) -> std::io::Result<()> {
+fn pump(mut stdin: ChildStdin, rx: Receiver<Vec<u8>>, queued: Arc<AtomicUsize>) -> std::io::Result<()> {
     use std::io::Write;
     for b in rx {
         stdin.write_all(&b)?;
+        queued.fetch_sub(b.len(), Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Тихий кусок (пауза между словами/фразами) — его можно выкинуть, догоняя отставание.
+fn quiet_chunk(pcm: &[i16]) -> bool {
+    !pcm.is_empty() && pcm.iter().all(|v| v.unsigned_abs() < 300)
+}
+
+/// Pipe к aplay по умолчанию 64 КБ (~0.7 с при 48 кГц моно): отставание в нём не видно и не
+/// догоняется. Ужимаем до 16 КБ, остальное ждёт в нашей очереди, где мы его видим.
+fn shrink_pipe(stdin: &ChildStdin) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 16 * 1024);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stdin;
 }
 
 fn log_aplay_exit(child: &mut Child, status: std::process::ExitStatus) {
@@ -438,6 +518,17 @@ fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Дождаться aplay после нашего же SIGINT. Его «write error: Interrupted system call» и underrun
+/// в этот момент ожидаемы, поэтому в журнал их не пишем.
+fn reap_interrupted(child: &mut Child) {
+    for _ in 0..200 {
+        if !matches!(child.try_wait(), Ok(None)) { return; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
@@ -503,7 +594,14 @@ pub(crate) fn classify_platformd_maps(maps: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_platformd_maps, why_from_state};
+    use super::{classify_platformd_maps, quiet_chunk, why_from_state};
+
+    #[test]
+    fn only_pauses_are_dropped_when_catching_up() {
+        assert!(quiet_chunk(&[0, 12, -40, 299]));
+        assert!(!quiet_chunk(&[0, 12, -900, 5]));
+        assert!(!quiet_chunk(&[]));
+    }
 
     #[cfg(unix)]
     #[test]

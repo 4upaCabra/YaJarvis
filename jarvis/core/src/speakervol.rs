@@ -219,6 +219,9 @@ fn recent(t: Option<Instant>, d: Duration) -> bool {
 
 /// Громкость колонки 0..10 (None — неизвестна).
 pub fn speaker_volume() -> Option<i64> {
+    if let Some(level) = ducked_level() {
+        return Some(level.round() as i64);
+    }
     {
         let v = VOL.lock().unwrap();
         if let Some(set) = v.set
@@ -232,6 +235,9 @@ pub fn speaker_volume() -> Option<i64> {
 
 /// Уровень Алисы 0..10 с половинками: свежий iohub/stereo_pair -> свежая строка журнала -> Master.
 fn current_volume() -> Option<f64> {
+    if let Some(level) = ducked_level() {
+        return Some(level);
+    }
     if let Some(v) = live_volume() {
         return Some(v);
     }
@@ -348,6 +354,162 @@ fn master_percent() -> Option<i64> {
     let rest = &s[i + 1..];
     let j = rest.find("%]")?;
     rest[..j].parse().ok()
+}
+
+/// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
+fn master_state() -> Option<(i64, Option<f64>)> {
+    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
+    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    parse_master(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_master(s: &str) -> Option<(i64, Option<f64>)> {
+    let i = s.find('[')?;
+    let rest = &s[i + 1..];
+    let j = rest.find("%]")?;
+    let pct = rest[..j].trim().parse().ok()?;
+    let after = &rest[j + 2..];
+    let db = after
+        .find('[')
+        .map(|k| &after[k + 1..])
+        .and_then(|r| r.find("dB]").map(|e| &r[..e]))
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    Some((pct, db))
+}
+
+// --- Приглушение музыки Алисы на время разговора ---
+// Master — softvol на «default» (/etc/asound.conf), через него играют и Алиса, и Джарвис.
+// Убавляем Master, а Джарвис на это время играет мимо softvol (в его slave) и сам
+// умножает голос на прежний уровень Master: музыка тише, голос как был.
+
+const DUCK_DB: f64 = 14.0;
+// softvol по умолчанию: −51…0 дБ линейно по 256 шагам
+const SOFTVOL_MIN_DB: f64 = -51.0;
+
+struct Duck {
+    pre_pct: i64,
+    ducked_pct: i64,
+    pre_level: f64,
+    gain: f64,
+}
+
+static DUCK: Mutex<Option<Duck>> = Mutex::new(None);
+static DUCK_WANTED: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// Когда музыку надо приглушить (играет Алиса, а не плеер Джарвиса).
+pub fn set_duck_wanted(f: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = DUCK_WANTED.set(Box::new(f));
+}
+
+pub fn is_ducked() -> bool {
+    DUCK.lock().unwrap().is_some()
+}
+
+/// Перед голосом Джарвиса: приглушить сразу, чтобы и первый ответ («Да?») шёл мимо Master,
+/// а не стал тише посреди фразы. Возвращает громкость обратно фоновый цикл музыки.
+pub fn duck_before_voice() {
+    if !is_ducked() && DUCK_WANTED.get().is_some_and(|wanted| wanted()) {
+        duck_begin();
+    }
+}
+
+/// PCM мимо регулятора Master, если «default» на колонке — softvol над другим PCM.
+pub fn bypass_pcm() -> Option<&'static str> {
+    static PCM: OnceLock<Option<String>> = OnceLock::new();
+    PCM.get_or_init(|| softvol_slave(&std::fs::read_to_string("/etc/asound.conf").unwrap_or_default()))
+        .as_deref()
+}
+
+fn pcm_block<'a>(conf: &'a str, name: &str) -> Option<&'a str> {
+    let start = [format!("pcm.!{name}"), format!("pcm.{name}")]
+        .iter()
+        .find_map(|h| conf.find(&format!("{h} {{")).or_else(|| conf.find(&format!("{h}{{"))))?;
+    let body = &conf[start..];
+    let open = body.find('{')?;
+    let mut depth = 0;
+    for (i, c) in body[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&body[open + 1..open + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn quoted_after<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &block[block.find(key)? + key.len()..];
+    let rest = &rest[rest.find('"')? + 1..];
+    Some(&rest[..rest.find('"')?])
+}
+
+fn softvol_slave(conf: &str) -> Option<String> {
+    let default = pcm_block(conf, "default")?;
+    let playback = quoted_after(default, "playback.pcm")?;
+    let vol = pcm_block(conf, playback)?;
+    if !vol.contains("softvol") || !vol.contains("Master") {
+        return None;
+    }
+    let slave = quoted_after(vol, "slave.pcm")?;
+    pcm_block(conf, slave).map(|_| slave.to_string())
+}
+
+fn softvol_db(pct: i64) -> f64 {
+    SOFTVOL_MIN_DB * (1.0 - pct.clamp(0, 100) as f64 / 100.0)
+}
+
+fn softvol_pct(db: f64) -> i64 {
+    ((1.0 - db / SOFTVOL_MIN_DB) * 100.0).round().clamp(0.0, 100.0) as i64
+}
+
+fn ducked_level() -> Option<f64> {
+    DUCK.lock().unwrap().as_ref().map(|d| d.pre_level)
+}
+
+/// Пока музыка приглушена: во сколько раз Джарвису умножить голос, играя мимо Master.
+pub fn duck_gain() -> Option<f64> {
+    DUCK.lock().unwrap().as_ref().map(|d| d.gain)
+}
+
+/// Убавить Master на время разговора. false — на этой колонке так нельзя (или уже тихо).
+pub fn duck_begin() -> bool {
+    if is_muted() || bypass_pcm().is_none() {
+        return false;
+    }
+    if DUCK.lock().unwrap().is_some() {
+        return true;
+    }
+    let Some((pct, db)) = master_state() else { return false };
+    let db = db.unwrap_or_else(|| softvol_db(pct));
+    let ducked_pct = softvol_pct(db - DUCK_DB).max(1);
+    if ducked_pct >= pct {
+        return false;
+    }
+    let pre_level = speaker_level();
+    *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0) });
+    if amixer_set(&[&format!("{ducked_pct}%")]).is_err() {
+        *DUCK.lock().unwrap() = None;
+        return false;
+    }
+    if let Some((now, _)) = master_state()
+        && let Some(d) = DUCK.lock().unwrap().as_mut()
+    {
+        d.ducked_pct = now;
+    }
+    true
+}
+
+/// Вернуть Master. Если громкость за разговор меняли («громче», панель) — оставляем новую.
+pub fn duck_end() {
+    let Some(d) = DUCK.lock().unwrap().take() else { return };
+    if master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
+        let _ = amixer_set(&[&format!("{}%", d.pre_pct)]);
+    }
 }
 
 fn amixer_set(args: &[&str]) -> Result<(), String> {
@@ -639,6 +801,9 @@ pub fn voice_trim(level: f64) -> f64 {
 
 /// Громкость колонки 0..10 для поправки голоса: читается в фоне не чаще раза в 3 с — звук не ждёт amixer.
 pub fn speaker_level() -> f64 {
+    if let Some(level) = ducked_level() {
+        return level;
+    }
     if let Some(v) = live_volume() {
         return v;
     }
@@ -706,6 +871,74 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // /etc/asound.conf Станции Лайт (прошивка 0.369)
+    const LITE_ASOUND: &str = r#"pcm.!default {
+  type asym
+  playback.pcm "soft_volume"
+  capture.pcm "multi_capture"
+}
+
+pcm.soft_volume {
+  type softvol
+  slave.pcm "dmix_spk_plug"
+
+  control {
+    name "Master Playback Volume"
+  }
+}
+
+pcm.multi_capture {
+  type multi
+  slaves {
+    mics     { pcm "hw:0,1"; channels 8 }
+    loopback { pcm "hw:0,0"; channels 2 }
+  }
+}
+
+pcm.dmix_spk_plug {
+  type plug
+  slave.pcm "dmix_spk"
+}
+
+pcm.dmix_spk {
+  type dmix
+  ipc_key 1024
+  slave {
+    pcm "hw:0,0"
+    channels 2
+  }
+}
+"#;
+
+    #[test]
+    fn finds_pcm_behind_master_softvol() {
+        assert_eq!(softvol_slave(LITE_ASOUND).as_deref(), Some("dmix_spk_plug"));
+        assert_eq!(softvol_slave(""), None);
+        // default без softvol: обходить нечего
+        let plain = "pcm.!default {\n  type asym\n  playback.pcm \"dmix_spk\"\n}\npcm.dmix_spk {\n  type dmix\n}\n";
+        assert_eq!(softvol_slave(plain), None);
+        // slave, которого нет в конфиге, не используем
+        let broken = LITE_ASOUND.replace("pcm.dmix_spk_plug {", "pcm.other {");
+        assert_eq!(softvol_slave(&broken), None);
+    }
+
+    #[test]
+    fn parses_master_percent_and_db() {
+        let out = "Simple mixer control 'Master',0\n  Front Left: Playback 140 [55%] [-23.00dB]\n";
+        assert_eq!(parse_master(out), Some((55, Some(-23.0))));
+        assert_eq!(parse_master("  Mono: Playback 64 [25%]\n"), Some((25, None)));
+        assert_eq!(parse_master("nothing"), None);
+    }
+
+    #[test]
+    fn softvol_scale_roundtrips() {
+        assert_eq!(softvol_pct(0.0), 100);
+        assert_eq!(softvol_pct(-51.0), 0);
+        assert!((softvol_db(55) + 22.95).abs() < 0.01);
+        // приглушение на 14 дБ с уровня 5 (55%)
+        assert_eq!(softvol_pct(softvol_db(55) - DUCK_DB), 28);
+    }
 
     #[test]
     fn volume_line() {

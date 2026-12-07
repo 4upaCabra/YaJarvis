@@ -37,9 +37,13 @@ no_alice_on() {
 
 mic_on() {
     # В автономном режиме (no-alice) микрофон ведёт jarvis-vqe без Алисы.
+    # Без jarvis-vqe Алису не выключаем: иначе колонка остаётся совсем без микрофона.
     if [ -f "$NO_ALICE" ]; then
-        no_alice_on
-        return 0
+        if [ -x "$D/jarvis-vqe" ]; then
+            no_alice_on
+            return 0
+        fi
+        echo "no-alice: нет jarvis-vqe, оставляю микрофон через Алису" >>"$LOG"
     fi
     # профиль запуска Алисы с нашим vqe_tap.so; если не получилось — Джарвис работает без микрофона
     [ -f "$D/no-mic" ] && return 0
@@ -57,7 +61,7 @@ loop() {
 
 start() {
     mkdir -p "$RUN"
-    [ -f "$NO_ALICE" ] && no_alice_on
+    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
@@ -118,7 +122,11 @@ boot)
     ;;
 start) start ;;
 loop) loop ;;
-stop) stop ;;
+stop)
+    stop
+    # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
+    [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
+    ;;
 restart) stop; sleep 1; start ;;
 no-alice)
     case "$2" in

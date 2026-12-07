@@ -1379,6 +1379,70 @@ pub fn volume_loop(music: Arc<Music>, host: Arc<Host>, duck: impl Fn() -> bool +
     });
 }
 
+/// Музыка Алисы на время разговора с Джарвисом становится тише (громкостью её плеера
+/// Джарвис не управляет, поэтому убавляется Master, а голос Джарвиса идёт мимо него).
+pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 'static) {
+    tokio::spawn(async move {
+        let mut hold = AliceDuck::default();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let alice_playing = music.alice.lock().unwrap().playing();
+            let own_music = music.state().playing;
+            let ducked = crate::speakervol::is_ducked();
+            match hold.step(talking(), alice_playing, own_music, ducked, Instant::now()) {
+                Some(DuckAction::Duck) => {
+                    if tokio::task::spawn_blocking(crate::speakervol::duck_begin).await.unwrap_or(false) {
+                        log::info!("музыка Алисы: тише на время разговора");
+                    }
+                }
+                Some(DuckAction::Restore) => {
+                    let _ = tokio::task::spawn_blocking(crate::speakervol::duck_end).await;
+                    log::info!("музыка Алисы: разговор закончен, громкость обратно");
+                }
+                None => {}
+            }
+        }
+    });
+}
+
+#[derive(Debug, PartialEq)]
+enum DuckAction {
+    Duck,
+    Restore,
+}
+
+#[derive(Default)]
+struct AliceDuck {
+    talking: bool,
+    idle_since: Option<Instant>,
+}
+
+impl AliceDuck {
+    const RESTORE_AFTER: Duration = Duration::from_millis(1000);
+
+    /// Приглушаем только в начале разговора: музыку, которую Алиса включила по просьбе
+    /// в этом же разговоре, не трогаем. Громкость возвращаем, когда разговор закончился
+    /// (приглушить мог и плеер Джарвиса перед первой фразой — смотрим на `ducked`).
+    fn step(&mut self, talking: bool, alice_playing: bool, own_music: bool, ducked: bool, now: Instant) -> Option<DuckAction> {
+        let started = talking && !self.talking;
+        self.talking = talking;
+        if talking {
+            self.idle_since = None;
+            return (started && alice_playing && !own_music && !ducked).then_some(DuckAction::Duck);
+        }
+        if !ducked {
+            self.idle_since = None;
+            return None;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now.duration_since(since) < Self::RESTORE_AFTER {
+            return None;
+        }
+        self.idle_since = None;
+        Some(DuckAction::Restore)
+    }
+}
+
 pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
     match tool_name {
         "play_music" => {
@@ -1499,6 +1563,53 @@ impl MusicTurnTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alice_music_ducks_for_talk_and_restores_after() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(true, true, false, false, at(0)), Some(DuckAction::Duck));
+        assert_eq!(h.step(true, true, false, true, at(100)), None);
+        // короткий провал между репликами громкость не возвращает
+        assert_eq!(h.step(false, true, false, true, at(200)), None);
+        assert_eq!(h.step(true, true, false, true, at(700)), None);
+        assert_eq!(h.step(false, true, false, true, at(800)), None);
+        assert_eq!(h.step(false, true, false, true, at(1900)), Some(DuckAction::Restore));
+        assert_eq!(h.step(false, true, false, false, at(2000)), None);
+        // «выключи музыку» в разговоре: громкость всё равно возвращается
+        assert_eq!(h.step(true, true, false, false, at(4000)), Some(DuckAction::Duck));
+        assert_eq!(h.step(false, false, false, true, at(4100)), None);
+        assert_eq!(h.step(false, false, false, true, at(5200)), Some(DuckAction::Restore));
+    }
+
+    #[test]
+    fn alice_music_ducked_by_player_is_restored_after_talk() {
+        let t0 = Instant::now();
+        let mut h = AliceDuck::default();
+        // плеер Джарвиса приглушил сам перед «Да?»: цикл второй раз не приглушает, но возвращает
+        assert_eq!(h.step(true, true, false, true, t0), None);
+        assert_eq!(h.step(false, true, false, true, t0 + Duration::from_millis(100)), None);
+        assert_eq!(h.step(false, true, false, true, t0 + Duration::from_millis(1200)), Some(DuckAction::Restore));
+    }
+
+    #[test]
+    fn alice_music_started_during_talk_is_left_alone() {
+        let t0 = Instant::now();
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(true, false, false, false, t0), None);
+        // «Джарвис, включи мою волну»: Алиса заиграла посреди разговора
+        assert_eq!(h.step(true, true, false, false, t0 + Duration::from_millis(500)), None);
+        assert_eq!(h.step(false, true, false, false, t0 + Duration::from_secs(3)), None);
+        // играет музыка Джарвиса: её приглушает свой плеер, Master не трогаем
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(true, true, true, false, t0), None);
+        // не удалось приглушить (другая колонка): возвращать нечего
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(true, true, false, false, t0), Some(DuckAction::Duck));
+        assert_eq!(h.step(false, true, false, false, t0 + Duration::from_secs(3)), None);
+    }
+
     #[test]
     fn parses_controls_without_catching_questions() {
         assert!(command("расскажи как перемотать фильм").is_none());
