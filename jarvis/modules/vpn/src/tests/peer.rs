@@ -14,7 +14,7 @@ impl Drop for Peer {
         if !self.dir.as_os_str().is_empty() { let _ = std::fs::remove_dir_all(&self.dir); }
     }
 }
-async fn start_peer(cover: std::net::SocketAddr, vision: bool) -> Option<(Peer, u16, String)> {
+async fn start_peer(cover: std::net::SocketAddr, vision: bool, target_port: u16) -> Option<(Peer, u16, String)> {
     let binary = std::env::var_os("JARVIS_XRAY")?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -30,7 +30,11 @@ async fn start_peer(cover: std::net::SocketAddr, vision: bool) -> Option<(Peer, 
     let config = json!({"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless",
         "settings":{"clients":[{"id":UUID,"flow":flow}],"decryption":"none"},
         "streamSettings":{"network":"tcp","security":"reality","realitySettings":{"show":false,"dest":cover.to_string(),"serverNames":["vpn.example.org"],"privateKey":URL_SAFE_NO_PAD.encode(secret.to_bytes()),"shortIds":["0123456789abcdef"]}}}],
-        "outbounds":[{"protocol":"freedom","settings":{}}]});
+        // The current Xray default denies local destinations. Allow only the test listener.
+        "outbounds":[{"protocol":"freedom","settings":{"finalRules":[
+            {"action":"allow","ip":["127.0.0.1/32"],"port":target_port},
+            {"action":"block"}
+        ]}}]});
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -89,8 +93,8 @@ async fn chrome_reality_uses_real_mlkem_with_independent_xray_and_go_tls_cover()
         // Peer owns cleanup even if the test fails.
         let mut cover=Peer{child,dir:std::path::PathBuf::new()};
         let mut address=String::new();std::io::BufReader::new(cover.child.stdout.take().unwrap()).read_line(&mut address).unwrap();
-        let (_peer,port,key)=start_peer(address.trim().parse().unwrap(),false).await.unwrap();
         let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();let echo_port=echo.local_addr().unwrap().port();
+        let (_peer,port,key)=start_peer(address.trim().parse().unwrap(),false,echo_port).await.unwrap();
         let task=tokio::spawn(async move{let (mut io,_)=echo.accept().await.unwrap();let mut payload=[0;4];io.read_exact(&mut payload).await.unwrap();assert_eq!(&payload,b"ping");io.write_all(b"pong").await.unwrap();});
         let vpn=Vpn::new();let state=vpn.request(json!({"link":format!("vless://{UUID}@127.0.0.1:{port}?security=reality&pbk={key}&sid=0123456789abcdef&sni=vpn.example.org&fp=chrome")})).await.unwrap();
         let mut socket=socks(&state,"127.0.0.1",echo_port).await;socket.write_all(b"ping").await.unwrap();assert_eq!(socket.read_u32().await.unwrap(),u32::from_be_bytes(*b"pong"));
@@ -104,8 +108,8 @@ async fn reality_udp_interoperates_with_independent_xray() {
     tokio::time::timeout(Duration::from_secs(20),async {
       for vision in [false, true] {
         let (address,cover_task)=cover().await;let _cover=AbortTask(cover_task);
-        let (_peer,port,key)=start_peer(address,vision).await.unwrap();
         let echo=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();let echo_port=echo.local_addr().unwrap().port();
+        let (_peer,port,key)=start_peer(address,vision,echo_port).await.unwrap();
         let _echo=AbortTask(tokio::spawn(async move {let mut buffer=[0;65535];loop{let (n,from)=echo.recv_from(&mut buffer).await.unwrap();echo.send_to(&buffer[..n],from).await.unwrap();}}));
         let flow = if vision { "&flow=xtls-rprx-vision" } else { "" };
         let vpn=Vpn::new();let state=vpn.request(json!({"link":format!("vless://{UUID}@127.0.0.1:{port}?security=reality&pbk={key}&sid=0123456789abcdef&sni=vpn.example.org&fp=chrome{flow}")})).await.unwrap();
@@ -147,8 +151,8 @@ async fn check_reality_peer(fingerprint: &str) {
             eprintln!("REALITY peer: vision={vision}, fingerprint={}", fingerprint.trim_start_matches("&fp="));
             phase.store(if vision {100}else{0},std::sync::atomic::Ordering::SeqCst);
             let (address,cover_task)=cover().await;let _cover=AbortTask(cover_task);
-            let (_peer,port,key)=start_peer(address,vision).await.unwrap();
             let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();let echo_port=echo.local_addr().unwrap().port();
+            let (_peer,port,key)=start_peer(address,vision,echo_port).await.unwrap();
             let echo_task=tokio::spawn(async move {let (mut socket,_)=echo.accept().await.unwrap();let (mut r,mut w)=socket.split();let _=tokio::io::copy(&mut r,&mut w).await;});
             let vpn=Vpn::new();let link=format!("vless://{UUID}@127.0.0.1:{port}?security=reality&pbk={key}&sid=0123456789abcdef&sni=vpn.example.org{}",if vision{"&flow=xtls-rprx-vision"}else{""});
             let link = format!("{link}{fingerprint}");
@@ -185,7 +189,7 @@ async fn reality_wrong_key_or_short_id_never_gets_socks_success() {
     }
     tokio::time::timeout(Duration::from_secs(20),async {
         let (address,cover_task)=cover().await;let _cover=AbortTask(cover_task);
-        let (_peer,port,key)=start_peer(address,false).await.unwrap();
+        let (_peer,port,key)=start_peer(address,false,1).await.unwrap();
         for (key,sid) in [(URL_SAFE_NO_PAD.encode(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([9;32])).as_bytes()),"0123456789abcdef"),(key,"1111111111111111")] {
             let vpn=Vpn::new();let link=format!("vless://{UUID}@127.0.0.1:{port}?security=reality&pbk={key}&sid={sid}&sni=vpn.example.org&allowInsecure=1");
             let state=vpn.request(json!({"link":link})).await.unwrap();drop(socks_expect(&state,"127.0.0.1",1,5).await);vpn.stop().await;
@@ -200,8 +204,8 @@ async fn vision_carries_inner_tls13_with_independent_xray() {
     }
     tokio::time::timeout(Duration::from_secs(20),async {
         let (address,cover_task)=cover().await;let _cover=AbortTask(cover_task);
-        let (_peer,port,key)=start_peer(address,true).await.unwrap();
         let target=TcpListener::bind("127.0.0.1:0").await.unwrap();let target_port=target.local_addr().unwrap().port();
+        let (_peer,port,key)=start_peer(address,true,target_port).await.unwrap();
         let target_task=tokio::spawn(async move {
             let (socket,_)=target.accept().await.unwrap();let mut socket=test_tls().accept(socket).await.unwrap();
             let (mut r,mut w)=tokio::io::split(&mut socket);let _=tokio::io::copy(&mut r,&mut w).await;

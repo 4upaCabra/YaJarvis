@@ -817,6 +817,9 @@ impl Config {
         }
         let fp_raw = get("fp").trim().to_ascii_lowercase();
         let fingerprint = match fp_raw.as_str() {
+            // Xray сам подставляет chrome, когда у REALITY не указан fp. Свежий сервер Xray
+            // не принимает голый rustls ClientHello, поэтому такие ссылки делаем как у Xray.
+            "" if reality.is_some() => Fingerprint::Chrome133,
             "" | "rustls" | "none" => Fingerprint::Rustls,
             "firefox" | "firefox120" => {
                 if reality.is_some() {

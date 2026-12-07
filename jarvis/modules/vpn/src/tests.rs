@@ -54,6 +54,16 @@ fn parses_vless_and_rejects_unsupported_or_ambiguous_settings() {
     ))
     .unwrap();
     assert_eq!(tls_chrome.info()["fingerprint"], "rustls");
+    let reality_default = Config::parse(&format!(
+        "vless://{UUID}@example.org:443?security=reality&pbk={valid_pbk}&sni=example.org"
+    ))
+    .unwrap();
+    assert_eq!(reality_default.info()["fingerprint"], "chrome133");
+    let reality_rustls = Config::parse(&format!(
+        "vless://{UUID}@example.org:443?security=reality&pbk={valid_pbk}&sni=example.org&fp=rustls"
+    ))
+    .unwrap();
+    assert_eq!(reality_rustls.info()["fingerprint"], "rustls");
     for fp in ["edge", "randomized", "safari"] {
         let reality = Config::parse(&format!(
             "vless://{UUID}@example.org:443?security=reality&pbk={valid_pbk}&sni=example.org&fp={fp}&alpn=h2"

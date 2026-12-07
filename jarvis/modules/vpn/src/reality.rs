@@ -338,7 +338,7 @@ mod tests {
     fn encoded_client_hello_authenticates_timestamp_short_id_and_ephemeral_key() {
         let server = StaticSecret::from([42; 32]);
         let public = URL_SAFE_NO_PAD.encode(PublicKey::from(&server).as_bytes());
-        let config=Config::parse(&format!("vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:443?security=reality&sni=vpn.example.org&pbk={public}&sid=0123456789abcdef")).unwrap();
+        let config=Config::parse(&format!("vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:443?security=reality&sni=vpn.example.org&pbk={public}&sid=0123456789abcdef&fp=rustls")).unwrap();
         let mut client = client(&config).unwrap();
         let mut wire = Vec::new();
         client.write_tls(&mut wire).unwrap();
