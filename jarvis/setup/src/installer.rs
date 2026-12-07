@@ -1371,7 +1371,7 @@ async fn stage_install(
                     }
                 }
             }
-            let vqe_state = platformd_vqe_state(app, target).await;
+            let vqe_state = voice_daemon_vqe_state(app, target).await;
             if let Some(reason) = reboot_reason_for_mic(tap_changed, &vqe_state, mic_online) {
                 app.log(&format!("Внимание: {reason}"));
                 let mut job = app.job.lock().unwrap();
@@ -1382,7 +1382,7 @@ async fn stage_install(
             if manual_autostart {
                 app.job.lock().unwrap().warning = concat!(
                     "Автозапуск не удалось записать в прошивку. ",
-                    "Настройте запуск /data/opt/jarvisd/S98jarvisd start до S99quasar ",
+                    "Настройте запуск /data/opt/jarvisd/S98jarvisd start до запуска Quasar ",
                     "и перезагрузите колонку.",
                 )
                 .into();
@@ -1412,10 +1412,14 @@ async fn read_panel_port(app: &Setup, target: SocketAddrV4) -> u16 {
         .unwrap_or(8080)
 }
 
-async fn platformd_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
+async fn voice_daemon_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
     let script = r#"for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
-    if tr '\0' ' ' <"$p/cmdline" 2>/dev/null | grep -q -- '--platformd'; then
+    if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+        NR == 1 { maind = ($NF == "maind"); next }
+        maind && /^--(platformd|cucumber)$/ { found = 1 }
+        END { exit !found }
+    '; then
         if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then echo deleted; exit 0; fi
         if grep -q 'vqe_tap\.so' "$p/maps" 2>/dev/null; then echo loaded; exit 0; fi
         echo missing; exit 0
@@ -1618,8 +1622,12 @@ fn detect_compat_problems(
             ),
         }
     }
-    if !profile.contains("--platformd") {
-        problems.push("В /system/vendor/quasar/launch.json не найден профиль maind --platformd".into());
+    match serde_json::from_str::<Value>(profile) {
+        Err(_) => problems.push("Не удалось прочитать профиль запуска Алисы /system/vendor/quasar/launch.json".into()),
+        Ok(profile) if !profile.is_object() || !jarvis_station::quasar::has_voice_task(&profile) => {
+            problems.push("В /system/vendor/quasar/launch.json не найден поддерживаемый голосовой процесс maind".into());
+        }
+        Ok(_) => {}
     }
     problems
 }
@@ -1627,6 +1635,23 @@ fn detect_compat_problems(
 #[cfg(test)]
 mod mic_and_script_tests {
     use super::*;
+
+    const PLATFORMD_PROFILE: &str =
+        r#"{"tasks":[{"path":"/system/vendor/quasar/maind","arg":["--platformd"]}]}"#;
+
+    #[test]
+    fn midi_factory_profile_passes_preflight() {
+        let profile = r#"{"tasks":[
+            {"path":"/system/vendor/quasar/maind","arg":["--mediad"]},
+            {"path":"/system/vendor/quasar/maind","arg":["--cucumber"]}
+        ]}"#;
+        assert!(detect_compat_problems("aarch64", "arm64", "arm64", "ready", profile).is_empty());
+        let bad_profile = r#"{"notes":"maind --cucumber","tasks":[
+            {"path":"/bin/sh","arg":["--cucumber"]},
+            {"path":"/system/vendor/quasar/maind","arg":["--cucumber-test"]}
+        ]}"#;
+        assert_eq!(detect_compat_problems("aarch64", "arm64", "arm64", "ready", bad_profile).len(), 1);
+    }
 
     #[test]
     fn install_script_tracks_tap_changes_and_optional_backup_restore() {
@@ -1672,13 +1697,13 @@ mod mic_and_script_tests {
 
     #[test]
     fn detect_compat_problems_separates_causes() {
-        assert!(detect_compat_problems("armv7l", "armv7", "armhf", "ready", "--platformd").is_empty());
+        assert!(detect_compat_problems("armv7l", "armv7", "armhf", "ready", PLATFORMD_PROFILE).is_empty());
 
-        let only_maind = detect_compat_problems("aarch64", "arm64", "", "ready", "--platformd");
+        let only_maind = detect_compat_problems("aarch64", "arm64", "", "ready", PLATFORMD_PROFILE);
         assert_eq!(only_maind.len(), 1);
         assert!(only_maind[0].contains("maind"));
 
-        let missing_tools = detect_compat_problems("armv7l", "armv7", "armhf", "missing:init.d,aplay", "--platformd");
+        let missing_tools = detect_compat_problems("armv7l", "armv7", "armhf", "missing:init.d,aplay", PLATFORMD_PROFILE);
         assert_eq!(missing_tools.len(), 1);
         assert!(missing_tools[0].contains("init.d,aplay"));
 
@@ -1686,7 +1711,7 @@ mod mic_and_script_tests {
         assert_eq!(no_profile.len(), 1);
         assert!(no_profile[0].contains("launch.json"));
 
-        let bad_arch = detect_compat_problems("mips", "", "armhf", "ready", "--platformd");
+        let bad_arch = detect_compat_problems("mips", "", "armhf", "ready", PLATFORMD_PROFILE);
         assert_eq!(bad_arch.len(), 1);
         assert!(bad_arch[0].contains("mips"));
     }

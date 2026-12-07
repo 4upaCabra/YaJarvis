@@ -1,7 +1,7 @@
 /*
  * vqe_tap.so — копия обработанного микрофона Станции для jarvisd.
  *
- * Загружается в maind --platformd через LD_PRELOAD.
+ * Загружается в голосовой процесс maind через LD_PRELOAD.
  * 1) На станциях с программным VQE (Lite, Mini, Midi и др.) перехватывает
  *    YandexVqeC_GetOutputChannelData и отправляет канал vqe_0 (или JARVIS_MIC_CHANNEL="<kind>:<idx>")
  *    в Unix-сокет JARVIS_MIC_SOCKET датаграммами по 10 мс s16le (16 кГц моно).
@@ -164,7 +164,7 @@ static void resolve_alsa_syms(void) {
     if (!real_get_access) real_get_access = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_access", "ALSA_0.9.0rc4");
 }
 
-static int is_platformd_process(void) {
+static int is_voice_process(void) {
     int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 1;
     char buf[1024];
@@ -172,17 +172,19 @@ static int is_platformd_process(void) {
     close(fd);
     if (n <= 0) return 1;
     buf[n] = '\0';
-    size_t i = 0;
+    const char *name = strrchr(buf, '/');
+    if (strcmp(name ? name + 1 : buf, "maind") != 0) return 0;
+    size_t i = strlen(buf) + 1;
     size_t len = (size_t)n;
     while (i < len) {
-        if (strcmp(buf + i, "--platformd") == 0) return 1;
+        if (strcmp(buf + i, "--platformd") == 0 || strcmp(buf + i, "--cucumber") == 0) return 1;
         i += strlen(buf + i) + 1;
     }
     return 0;
 }
 
 static void setup(void) {
-    if (!is_platformd_process()) {
+    if (!is_voice_process()) {
         active_proc = 0;
         return;
     }

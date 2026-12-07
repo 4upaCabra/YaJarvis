@@ -81,7 +81,7 @@ impl Mic {
         #[cfg(target_os = "linux")]
         {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
-            let maps = crate::alice::platformd_maps();
+            let maps = crate::alice::voice_daemon_maps();
             let model_id = crate::hardware::station_model().id;
             let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();
             return why_from_state(no_mic, &maps, model_id, has_hifi_dsp);
@@ -456,7 +456,7 @@ pub(crate) fn why_from_state(no_mic: bool, maps: &[String], model_id: &str, has_
     String::new()
 }
 
-/// Проверить содержимое /proc/<pid>/maps процесса maind --platformd на наличие vqe_tap.so.
+/// Проверить содержимое /proc/<pid>/maps голосового процесса maind на наличие vqe_tap.so.
 pub(crate) fn classify_platformd_maps(maps: &str) -> &'static str {
     let mut loaded = false;
     for line in maps.lines() {

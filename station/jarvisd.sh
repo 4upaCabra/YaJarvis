@@ -88,7 +88,11 @@ mic_state() {
     state="не загружен (нужна перезагрузка)"
     for p in /proc/[0-9]*; do
         [ -r "$p/cmdline" ] || continue
-        if tr '\0' ' ' <"$p/cmdline" 2>/dev/null | grep -q -- '--platformd'; then
+        if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+            NR == 1 { maind = ($NF == "maind"); next }
+            maind && /^--(platformd|cucumber)$/ { found = 1 }
+            END { exit !found }
+        '; then
             if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then
                 echo "устарел (нужна перезагрузка)"
                 return

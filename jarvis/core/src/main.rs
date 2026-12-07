@@ -384,8 +384,8 @@ async fn run(f: Flags, store: settings::Store) {
         l.set_clock_source(Box::new(move || {
             let local_clock = st_clock.with(|s| s.standalone_clock || s.standalone_no_alice);
             // Режим без Алисы вступает в силу при запуске. Пока работает штатный
-            // platformd, он продолжает рисовать часы и должен сохранять управление.
-            if !local_clock || alice::platformd_running() {
+            // голосовой процесс Алисы, он продолжает рисовать часы и должен сохранять управление.
+            if !local_clock || alice::voice_daemon_running() {
                 return None;
             }
             let now = st_clock.with(|s| s.now());

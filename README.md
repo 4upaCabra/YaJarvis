@@ -229,6 +229,8 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 
 Внутреннее имя `station-midi` / `yandexmidi` в прошивках Яндекса относится к Станции 2, а розничная Станция Миди имеет кодовое имя `Cucumber`. Автоопределение учитывает это различие (подробности в [каталоге устройств](https://hackalice.me/devices/)).
 
+Миди, подготовленная через AliceBridge, может остаться на заводской прошивке `factory-6`. Установщик распознаёт её профиль `maind --cucumber` и профиль `maind --platformd` на более свежих прошивках. Нужен уже открытый сетевой ADB с правами root. Для подключения микрофона на `factory-6` после установки перезагрузите колонку из установщика. [Описание прошивок Миди](https://hackalice.me/devices/station-midi/#factory-6)
+
 </details>
 
 ---

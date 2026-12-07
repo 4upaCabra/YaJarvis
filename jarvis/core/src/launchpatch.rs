@@ -6,8 +6,7 @@ use std::path::Path;
 fn rewrite(value: &mut Value, lib: &str, socket: &str, channel: Option<&str>) -> usize {
     match value {
         Value::Object(object) => {
-            let target = object.get("path").and_then(Value::as_str).is_some_and(|s| s.ends_with("/maind"))
-                && object.get("arg").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v == "--platformd"));
+            let target = jarvis_station::quasar::is_voice_task(object);
             if target {
                 let mut env = Vec::new();
                 let mut preload = lib.to_string();
@@ -44,7 +43,7 @@ pub fn patch(input: &str, output: &str, lib: &str, socket: &str) -> Result<(), S
     let channel = std::fs::read_to_string(Path::new(lib).parent().unwrap_or(Path::new(".")).join("mic-channel")).unwrap_or_default();
     let channel = channel.trim();
     if rewrite(&mut value, lib, socket, valid_channel(channel).then_some(channel)) == 0 {
-        return Err("в launch.json нет процесса maind --platformd; микрофон на этой прошивке не подключить".into());
+        return Err("в launch.json нет поддерживаемого голосового процесса maind; микрофон на этой прошивке не подключить".into());
     }
     crate::settings::write_atomic(Path::new(output), &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?, 0o644).map_err(|e| e.to_string())
 }
@@ -52,6 +51,23 @@ pub fn patch(input: &str, output: &str, lib: &str, socket: &str) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_factory_profile_keeps_stock_voice_arguments() {
+        let mut profile = json!({"tasks": [
+            {"path": "/system/vendor/quasar/maind", "arg": ["--mediad"], "envs": ["A=1"]},
+            {"path": "/system/vendor/quasar/maind", "arg": ["--cucumber"], "envs": ["B=2"]},
+            {"path": "/bin/sh", "arg": ["--cucumber"]},
+            {"path": "/system/vendor/quasar/maind", "arg": ["--cucumber-test"]}
+        ]});
+        let stock = profile.clone();
+        assert_eq!(rewrite(&mut profile, "/data/vqe_tap.so", "/tmp/mic.sock", None), 1);
+        assert_eq!(profile["tasks"][1]["arg"], stock["tasks"][1]["arg"]);
+        assert_eq!(profile["tasks"][1]["envs"], json!(["B=2", "LD_PRELOAD=/data/vqe_tap.so", "JARVIS_MIC_SOCKET=/tmp/mic.sock"]));
+        for i in [0, 2, 3] {
+            assert_eq!(profile["tasks"][i], stock["tasks"][i]);
+        }
+    }
     #[test]
     fn replaces_only_platform_tap_and_is_idempotent() {
         let mut doc = json!({"nodes":[{"tasks":[

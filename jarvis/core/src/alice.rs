@@ -524,29 +524,35 @@ fn misses_tap(mounts: &str, maps: &[String]) -> bool {
     mounts.contains(&format!(" {LAUNCH} ")) && !maps.is_empty() && !maps.iter().any(|m| m.contains("vqe_tap"))
 }
 
-fn is_platformd(cmdline: &[u8]) -> bool {
+fn is_voice_daemon(cmdline: &[u8]) -> bool {
     let mut args = cmdline.split(|&byte| byte == 0);
-    let executable = args.next().and_then(|path| path.rsplit(|&byte| byte == b'/').next());
-    executable == Some(b"maind") && args.any(|arg| arg == b"--platformd")
+    args.next().is_some_and(jarvis_station::quasar::is_voice_daemon)
+        && args.any(jarvis_station::quasar::is_voice_role)
 }
 
-fn platformd_processes() -> impl Iterator<Item = std::path::PathBuf> {
+fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
         let path = entry.path();
         if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
             return None;
         }
         let cmd = std::fs::read(path.join("cmdline")).ok()?;
-        is_platformd(&cmd).then_some(path)
+        if !is_voice_daemon(&cmd) {
+            return None;
+        }
+        let factory_midi = cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber");
+        Some((path, factory_midi))
     })
 }
 
-pub(crate) fn platformd_running() -> bool {
-    platformd_processes().next().is_some()
+pub(crate) fn voice_daemon_running() -> bool {
+    voice_daemon_processes().next().is_some()
 }
 
-pub(crate) fn platformd_maps() -> Vec<String> {
-    platformd_processes().filter_map(|path| std::fs::read_to_string(path.join("maps")).ok()).collect()
+pub(crate) fn voice_daemon_maps() -> Vec<String> {
+    voice_daemon_processes()
+        .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
+        .collect()
 }
 
 fn skip_mic_restart(model_id: &str) -> bool {
@@ -561,7 +567,12 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             return;
         }
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if !misses_tap(&mounts, &platformd_maps()) {
+        if !misses_tap(&mounts, &voice_daemon_maps()) {
+            return;
+        }
+        // The restart sequence below is for the current Quasar launcher.
+        if voice_daemon_processes().any(|(_, factory_midi)| factory_midi) {
+            log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
             return;
         }
         let model_id = crate::hardware::station_model().id;
@@ -606,10 +617,13 @@ mod tests {
     };
 
     #[test]
-    fn platformd_match_requires_the_stock_daemon_and_exact_argument() {
-        assert!(is_platformd(b"/system/vendor/quasar/maind\0--platformd\0"));
-        assert!(!is_platformd(b"/system/vendor/quasar/maind\0--mediad\0"));
-        assert!(!is_platformd(b"/bin/sh\0-c\0maind --platformd\0"));
+    fn voice_daemon_match_requires_the_stock_daemon_and_exact_argument() {
+        assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--platformd\0"));
+        assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber\0"));
+        assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber-test\0"));
+        assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--mediad\0"));
+        assert!(!is_voice_daemon(b"/bin/sh\0-c\0maind --platformd\0"));
+        assert!(!is_voice_daemon(b"/bin/sh\0--cucumber\0"));
     }
 
     fn make_event_frame(tag: u64, event_code: u64) -> Vec<u8> {
