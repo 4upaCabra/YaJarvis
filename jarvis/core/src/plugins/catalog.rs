@@ -264,13 +264,25 @@ async fn probe_release_at(
 }
 
 async fn release_display_name(web_base: &str, repo: &str, tag: &str) -> Option<String> {
-    let url = format!("{}/{repo}/raw/refs/tags/{tag}/plugin.json", web_base.trim_end_matches('/'));
-    let bytes = tokio::time::timeout(Duration::from_secs(3), crate::net::download(&url, 32 << 10))
-        .await.ok()?.ok()?;
-    let manifest: Value = serde_json::from_slice(&bytes).ok()?;
-    let name = manifest["name"].as_str()?.trim();
-    (!name.is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control))
-        .then(|| name.to_owned())
+    let base = format!("{}/{repo}/raw/refs/tags/{tag}", web_base.trim_end_matches('/'));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for path in ["plugin.json", "plugin/plugin.json"] {
+            let Ok(bytes) = crate::net::download(&format!("{base}/{path}"), 32 << 10).await else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some(name) = manifest["name"].as_str().map(str::trim).filter(|name| {
+                !name.is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control)
+            }) {
+                return Some(name.to_owned());
+            }
+        }
+        None
+    })
+    .await
+    .ok()?
 }
 
 async fn fetch_community_from(
@@ -550,6 +562,9 @@ mod tests {
                         )
                     } else if path == "/alice/yajarvis-plugin-arm64only/releases/download/v1.0/jarvis-plugin-arm64.zip" {
                         "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/arm64.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path == "/alice/yajarvis-plugin-arm64only/raw/refs/tags/v1.0/plugin/plugin.json" {
+                        let manifest = json!({"id": "arm64only", "name": "Пульт для телевизора"}).to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len())
                     } else if path == "/bob/yajarvis-plugin-lua/releases/latest" {
                         format!(
                             "HTTP/1.1 302 Found\r\nLocation: {base_url}/bob/yajarvis-plugin-lua/releases/tag/v1.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -580,8 +595,9 @@ mod tests {
         let arm64 = fetch_community_from(&base, &base, "arm64").await.unwrap();
         let arm64_ids: Vec<_> = arm64.iter().filter_map(|x| x["id"].as_str()).collect();
         assert_eq!(arm64_ids, vec!["arm64only", "lua", "flaky"]);
-        assert_eq!(arm64[0]["name"], "yajarvis-plugin-arm64only");
+        assert_eq!(arm64[0]["name"], "Пульт для телевизора");
         assert_eq!(arm64[1]["name"], "Проверка каталога");
+        assert_eq!(arm64[2]["name"], "yajarvis-plugin-flaky");
         assert!(arm64.iter().all(|x| x.get("version").is_none()));
 
         let armv7 = fetch_community_from(&base, &base, "armv7").await.unwrap();
