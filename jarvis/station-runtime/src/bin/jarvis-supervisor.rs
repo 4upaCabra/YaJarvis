@@ -97,6 +97,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let next = data.join(NEXT);
     let previous = data.join(PREVIOUS);
     let ready = runtime.join("rust.ready");
+    let port_file = runtime.join("port");
     let rss_limit = max_rss_kb();
     let mut backoff = Backoff::default();
     while !STOP.load(Ordering::Relaxed) && !data.join("disabled").exists() {
@@ -117,6 +118,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             None
         };
         remove(&ready)?;
+        remove(&port_file)?;
         let log = runtime.join("jarvisd.log");
         if fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20) {
             let _ = fs::rename(&log, runtime.join("jarvisd.log.1"));
@@ -164,6 +166,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                         terminate(&mut child);
                         rollback(data, "Новая сборка не прошла проверку запуска")?;
                         remove(&runtime.join("jarvisd.pid"))?;
+                        remove(&port_file)?;
                         continue;
                     }
                 }
@@ -208,6 +211,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             }
         }
         remove(&runtime.join("jarvisd.pid"))?;
+        remove(&port_file)?;
         if STOP.load(Ordering::Relaxed) {
             break;
         }
@@ -320,5 +324,18 @@ mod tests {
         assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
         assert_eq!(b.next_delay(Duration::from_secs(30)), Duration::from_secs(1));
         assert_eq!(b.next_delay(Duration::from_secs(1)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn remove_clears_existing_port_file_and_ignores_missing() {
+        let dir = env::temp_dir().join(format!("jarvis-sup-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let port = dir.join("port");
+        assert!(remove(&port).is_ok());
+        fs::write(&port, b"8088").unwrap();
+        assert!(port.exists());
+        assert!(remove(&port).is_ok());
+        assert!(!port.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

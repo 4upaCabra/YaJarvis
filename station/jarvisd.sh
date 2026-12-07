@@ -69,10 +69,40 @@ start() {
 }
 
 stop() {
-    running "$LOOP" && kill "$(cat "$LOOP")" 2>/dev/null
-    running "$PID" && kill "$(cat "$PID")" 2>/dev/null
-    running "$VQE_PID" && kill "$(cat "$VQE_PID")" 2>/dev/null
-    rm -f "$LOOP" "$PID" "$VQE_PID"
+    pids=""
+    for f in "$LOOP" "$PID" "$VQE_PID"; do
+        if [ -f "$f" ]; then
+            p=$(cat "$f" 2>/dev/null)
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                kill "$p" 2>/dev/null
+                pids="$pids $p"
+            fi
+        fi
+    done
+    if [ -n "$pids" ]; then
+        i=0
+        while [ "$i" -lt 5 ]; do
+            alive=0
+            for p in $pids; do
+                if kill -0 "$p" 2>/dev/null; then
+                    alive=1
+                    break
+                fi
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+        killed=0
+        for p in $pids; do
+            if kill -0 "$p" 2>/dev/null; then
+                kill -9 "$p" 2>/dev/null
+                killed=1
+            fi
+        done
+        [ "$killed" -eq 1 ] && sleep 1
+    fi
+    rm -f "$LOOP" "$PID" "$VQE_PID" "$RUN/port" "$RUN/rust.ready"
 }
 
 mic_state() {
@@ -127,7 +157,7 @@ stop)
     # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
     [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
     ;;
-restart) stop; sleep 1; start ;;
+restart) stop; start ;;
 no-alice)
     case "$2" in
     on)

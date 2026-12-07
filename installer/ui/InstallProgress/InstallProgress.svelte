@@ -26,7 +26,15 @@
   let logText = $derived(lines.join("\n"));
   let pendingStatus = $derived(installing ? "Подготавливаем установку…" : restoring ? "Подготавливаем восстановление…" : "Подготавливаем удаление…");
   let status = $derived(job
-    ? job.error || job.warning || (rebootSent ? "Команда перезагрузки отправлена. Подождите около минуты и откройте панель." : rebootError) || job.reboot_reason || lines.findLast((line) => !/^\s*\d+%$/.test(line)) || pendingStatus
+    ? job.error || job.warning || (
+        job.reboot_state === "done"
+          ? "Колонка перезагрузилась. Панель Джарвиса готова."
+          : job.reboot_state === "timeout"
+            ? "Команда перезагрузки отправлена. Подождите немного и откройте панель."
+            : (rebootSent || job.reboot_state === "waiting")
+              ? "Колонка перезагружается — жду запуска панели и проверяю порт…"
+              : rebootError
+      ) || job.reboot_reason || lines.findLast((line) => !/^\s*\d+%$/.test(line)) || pendingStatus
     : "Подключаемся к колонке…");
   let progress = $derived(readProgress(lines, job?.done && !job.error));
   let copying = $derived(stages[progress.stage]?.[0] === "Файлы" && progress.percent != null);
@@ -34,10 +42,19 @@
     (progress.stage + (copying ? progress.percent / 100 : 0.4)) / stages.length * 100,
   )));
 
+  let restartPoll = () => {};
+
   onMount(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    let timer = setTimeout(poll, pollDelay);
+    let timer;
+
+    function schedule(ms) {
+      clearTimeout(timer);
+      if (!signal.aborted) timer = setTimeout(poll, ms);
+    }
+
+    restartPoll = () => schedule(1000);
 
     async function poll() {
       try {
@@ -45,13 +62,18 @@
         if (signal.aborted) return;
         job = result;
         if (result.done && result.error) detailsOpen = true;
+        if (!result.done || result.reboot_state === "waiting") {
+          schedule(result.done ? 1500 : pollDelay);
+        }
       } catch {
         // The installer can be temporarily unavailable while the job runs.
+        schedule(pollDelay);
       }
-      if (!signal.aborted && !job?.done) timer = setTimeout(poll, pollDelay);
     }
 
+    schedule(pollDelay);
     return () => {
+      restartPoll = () => {};
       clearTimeout(timer);
       controller.abort();
     };
@@ -98,12 +120,13 @@
   }
 
   async function rebootSpeaker() {
-    if (rebooting || rebootSent || !job?.adb_address) return;
+    if (rebooting || rebootSent || job?.reboot_state === "waiting" || !job?.adb_address) return;
     rebootError = "";
     rebooting = true;
     try {
       await api("POST", "/api/reboot", { ip: job.adb_address });
       rebootSent = true;
+      restartPoll();
     } catch (failure) {
       rebootError = failure.message;
     } finally {
@@ -167,8 +190,12 @@
   <div class="step-footer">
     <div class={styles.actions}>
       {#if job.reboot_needed && job.adb_address}
-        <button class="btn accent wide" type="button" onclick={rebootSpeaker} disabled={rebooting || rebootSent}>
-          {rebooting ? "Отправляю команду…" : rebootSent ? "Перезагрузка запущена" : "Перезагрузить колонку"}
+        <button class="btn accent wide" type="button" onclick={rebootSpeaker} disabled={rebooting || rebootSent || job.reboot_state === "waiting"}>
+          {rebooting
+            ? "Отправляю команду…"
+            : job.reboot_state === "waiting" || rebootSent
+              ? "Жду запуска панели…"
+              : "Перезагрузить колонку"}
           <span aria-hidden="true">↻</span>
         </button>
       {/if}

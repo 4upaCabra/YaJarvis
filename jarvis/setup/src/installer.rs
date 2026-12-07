@@ -42,6 +42,47 @@ const TAP_CHANGED: &str = "jarvis-tap-changed";
 const MAX_PAYLOAD: usize = 40 << 20;
 const INSTALL_RESERVE_KIB: u64 = 1024;
 const DEFAULT_ADB_PORT: u16 = 5555;
+const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
+const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
+    pids=""
+    for pf in /tmp/jarvisd/loop.pid /tmp/jarvisd/jarvisd.pid /tmp/jarvisd/vqe.pid; do
+        if [ -r "$pf" ]; then
+            p=$(cat "$pf" 2>/dev/null || true)
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                pids="$pids $p"
+            fi
+        fi
+    done
+    "$d/jarvisd.sh" stop || true
+    if [ -n "$pids" ]; then
+        i=0
+        while [ "$i" -lt 5 ]; do
+            alive=0
+            for p in $pids; do
+                if kill -0 "$p" 2>/dev/null; then
+                    alive=1
+                    break
+                fi
+            done
+            if [ "$alive" = 0 ]; then
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+        killed=0
+        for p in $pids; do
+            if kill -0 "$p" 2>/dev/null; then
+                kill -9 "$p" 2>/dev/null || true
+                killed=1
+            fi
+        done
+        if [ "$killed" = 1 ]; then
+            sleep 1
+        fi
+    fi
+fi
+rm -f /tmp/jarvisd/port /tmp/jarvisd/rust.ready"#;
 const INVALID_ADB_ADDRESS: &str =
     "Укажите IPv4-адрес колонки. Порт от 1 до 65535 можно добавить через двоеточие, например 192.168.1.50:5556";
 const MODELS: [&str; 3] = ["wake.bin", "oww.bin", "wake_oww.bin"];
@@ -85,9 +126,12 @@ struct Job {
     panel_check_skipped: bool,
     reboot_needed: bool,
     reboot_reason: String,
+    reboot_state: String,
     adb_address: String,
     #[serde(skip)]
     busy: bool,
+    #[serde(skip)]
+    boot_id: String,
 }
 
 #[derive(Default, Serialize)]
@@ -690,8 +734,31 @@ async fn reboot(
     let Ok(Json(input)) = input else {
         return bad(INVALID_ADB_ADDRESS);
     };
-    if !input.adb_address.ip().is_private() {
+    let ip = input.adb_address.ip();
+    if !ip.is_private() {
         return bad("Нужен IP вашей колонки в домашней сети");
+    }
+    let (mut old_boot_id, existing_url) = {
+        let job = app.job.lock().unwrap();
+        let same_host = job.adb_address.starts_with(&format!("{ip}:"));
+        (
+            (same_host && !job.boot_id.is_empty()).then(|| job.boot_id.clone()),
+            (same_host && !job.url.is_empty()).then(|| job.url.clone()),
+        )
+    };
+    if old_boot_id.is_none()
+        && !app.skip_panel_check
+        && let Some(url) = existing_url
+        && let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .no_proxy()
+            .build()
+        && let Ok(response) = client.get(format!("{url}healthz")).send().await
+        && let Ok(status) = response.json::<Value>().await
+        && let Some(id) = status["boot_id"].as_str()
+        && !id.is_empty()
+    {
+        old_boot_id = Some(id.to_string());
     }
     if let Err(error) = app.adb(&["connect", &input.adb_address.to_string()], 10).await {
         return bad(error);
@@ -703,8 +770,62 @@ async fn reboot(
         )
         .await
     {
-        Ok(_) => reply(StatusCode::OK, json!({"ok": true})),
+        Ok(_) => {
+            if !app.skip_panel_check {
+                let start_watch = {
+                    let mut job = app.job.lock().unwrap();
+                    if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                        job.reboot_state = "waiting".into();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if start_watch {
+                    tokio::spawn(wait_panel_after_reboot(app.clone(), *ip, old_boot_id));
+                }
+            }
+            reply(StatusCode::OK, json!({"ok": true}))
+        }
         Err(error) => bad(error),
+    }
+}
+
+async fn wait_panel_after_reboot(app: App, ip: Ipv4Addr, old_boot_id: Option<String>) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+    else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for _ in 0..45 {
+        if app.job.lock().unwrap().busy {
+            return;
+        }
+        if old_boot_id.is_some() || started.elapsed() >= Duration::from_secs(12) {
+            if let Some(port) =
+                probe_panel_port(&client, ip, PANEL_PORTS, old_boot_id.as_deref()).await
+            {
+                let mut job = app.job.lock().unwrap();
+                if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                    job.url = format!("http://{ip}:{port}/");
+                    job.reboot_needed = false;
+                    job.reboot_reason.clear();
+                    job.reboot_state = "done".into();
+                    job.lines
+                        .push(format!("Колонка перезагрузилась. {}", panel_port_log(port, false)));
+                }
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let mut job = app.job.lock().unwrap();
+    if !job.busy && job.reboot_state == "waiting" {
+        job.reboot_state = "timeout".into();
     }
 }
 
@@ -1223,7 +1344,7 @@ async fn stage_restore(
     let script = format!(
         r#"set -eu
 d=/data/opt/jarvisd; s={stage}
-if [ -x "$d/jarvisd.sh" ]; then "$d/jarvisd.sh" stop; sleep 1; fi
+{STOP_OLD_JARVIS_SH}
 cp -rf "$s/backup/." "$d/"
 chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
 chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
@@ -1245,11 +1366,12 @@ sync
         .build()
         .map_err(|e| e.to_string())?;
     for _ in 0..25 {
-        let detected = read_panel_port(app, target).await;
-        if detected != port {
+        if let Some(detected) = read_panel_port(app, target).await
+            && detected != port
+        {
             port = detected;
             url = format!("http://{}:{port}/", target.ip());
-            app.log(&format!("Порт 8080 занят на колонке, проверяю панель на порту {port}…"));
+            app.log(&panel_port_log(port, true));
         }
         if let Ok(response) = client.get(format!("{url}healthz")).send().await
             && response
@@ -1378,17 +1500,20 @@ async fn stage_install(
         )
     };
     for _ in 0..35 {
-        let detected = read_panel_port(app, target).await;
-        if detected != port {
+        if let Some(detected) = read_panel_port(app, target).await
+            && detected != port
+        {
             port = detected;
             url = format!("http://{}:{port}/", target.ip());
-            app.log(&format!("Порт 8080 занят на колонке, панель открыта на порту {port}"));
+            app.log(&panel_port_log(port, false));
         }
         let mut mic_online = None;
+        let mut boot_id = String::new();
         let panel_ready = match &client {
             Some(client) => match client.get(format!("{url}healthz")).send().await {
                 Ok(response) => response.json::<Value>().await.is_ok_and(|status| {
                     mic_online = status["mic"].as_bool();
+                    boot_id = status["boot_id"].as_str().unwrap_or("").to_string();
                     status["version"] == image.version && status["ready"] == true
                 }),
                 Err(_) => false,
@@ -1443,6 +1568,9 @@ async fn stage_install(
                 app.log("Готово. Проверка панели с компьютера пропущена");
                 return Ok(String::new());
             }
+            if !boot_id.is_empty() {
+                app.job.lock().unwrap().boot_id = boot_id;
+            }
             app.log("Готово. Панель Джарвиса отвечает");
             return Ok(url);
         }
@@ -1454,13 +1582,56 @@ async fn stage_install(
     Err("Панель новой сборки не ответила. Служба вернёт предыдущую версию, если она была установлена".into())
 }
 
-async fn read_panel_port(app: &Setup, target: SocketAddrV4) -> u16 {
+fn parse_panel_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn panel_port_log(port: u16, restoring: bool) -> String {
+    if port == 8080 {
+        if restoring {
+            "Проверяю панель на порту 8080…".into()
+        } else {
+            "Панель открыта на порту 8080".into()
+        }
+    } else if restoring {
+        format!("Порт 8080 занят на колонке, проверяю панель на порту {port}…")
+    } else {
+        format!("Порт 8080 занят на колонке, панель открыта на порту {port}")
+    }
+}
+
+async fn read_panel_port(app: &Setup, target: SocketAddrV4) -> Option<u16> {
     app.shell(target, "cat /tmp/jarvisd/port 2>/dev/null || true")
         .await
         .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(8080)
+        .and_then(|s| parse_panel_port(&s))
+}
+
+async fn probe_panel_port(
+    client: &reqwest::Client,
+    ip: Ipv4Addr,
+    ports: &[u16],
+    old_boot_id: Option<&str>,
+) -> Option<u16> {
+    for &port in ports {
+        let url = format!("http://{ip}:{port}/healthz");
+        let Ok(response) = client.get(url).send().await else {
+            continue;
+        };
+        let Ok(status) = response.json::<Value>().await else {
+            continue;
+        };
+        if status["ready"] != true || !status["version"].is_string() {
+            continue;
+        }
+        if let Some(old) = old_boot_id.filter(|s| !s.is_empty())
+            && status["boot_id"].as_str().is_some_and(|cur| cur == old)
+        {
+            continue;
+        }
+        return Some(port);
+    }
+    None
 }
 
 async fn voice_daemon_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
@@ -1579,7 +1750,7 @@ if [ "$manual" = 1 ]; then
     cp "$s/S98jarvisd" "$d/S98jarvisd"
     chmod 755 "$d/S98jarvisd"
 fi
-if [ -x "$d/jarvisd.sh" ]; then "$d/jarvisd.sh" stop; sleep 2; fi
+{STOP_OLD_JARVIS_SH}
 for manifest in "$s"/module-*.json; do
     if [ -f "$manifest" ]; then
         id=${{manifest##*/module-}}
@@ -1765,5 +1936,88 @@ mod mic_and_script_tests {
         let bad_arch = detect_compat_problems("mips", "", "armhf", "ready", PLATFORMD_PROFILE);
         assert_eq!(bad_arch.len(), 1);
         assert!(bad_arch[0].contains("mips"));
+    }
+
+    #[test]
+    fn install_script_waits_for_stop_and_clears_stale_port() {
+        let hex = "b".repeat(64);
+        let script = install_script("/tmp/s", "arm64", &hex, "0.10.34", false).unwrap();
+        assert!(script.contains("/tmp/jarvisd/jarvisd.pid"));
+        assert!(script.contains("kill -0 \"$p\""));
+        assert!(script.contains("rm -f /tmp/jarvisd/port /tmp/jarvisd/rust.ready"));
+    }
+
+    #[test]
+    fn parse_and_format_panel_port_messages() {
+        assert_eq!(parse_panel_port("8080\n"), Some(8080));
+        assert_eq!(parse_panel_port(" 8088 "), Some(8088));
+        assert_eq!(parse_panel_port("0"), None);
+        assert_eq!(parse_panel_port(""), None);
+        assert_eq!(parse_panel_port("abc"), None);
+
+        let log_8080 = panel_port_log(8080, false);
+        assert!(log_8080.contains("8080"));
+        assert!(!log_8080.contains("занят"));
+        assert!(!panel_port_log(8080, true).contains("занят"));
+
+        let log_8088 = panel_port_log(8088, false);
+        assert!(log_8088.contains("занят"));
+        assert!(log_8088.contains("8088"));
+    }
+
+    #[tokio::test]
+    async fn probe_panel_port_skips_non_jarvis_and_pre_reboot_boot_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(body: &'static str, content_type: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (port, handle)
+        }
+
+        let (p_other, h_other) = serve_once("not-json", "text/plain").await;
+        let (p_old, h_old) = serve_once(
+            r#"{"ready":true,"version":"0.10.34","boot_id":"boot-old"}"#,
+            "application/json",
+        )
+        .await;
+        let (p_new, h_new) = serve_once(
+            r#"{"ready":true,"version":"0.10.34","boot_id":"boot-new"}"#,
+            "application/json",
+        )
+        .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let detected = probe_panel_port(
+            &client,
+            Ipv4Addr::LOCALHOST,
+            &[p_other, p_old, p_new],
+            Some("boot-old"),
+        )
+        .await;
+        assert_eq!(detected, Some(p_new));
+
+        let fallback = probe_panel_port(&client, Ipv4Addr::LOCALHOST, &[p_other, p_old], None).await;
+        assert_eq!(fallback, Some(p_old));
+
+        h_other.abort();
+        h_old.abort();
+        h_new.abort();
     }
 }
