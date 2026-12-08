@@ -188,16 +188,22 @@ fn text_on(addr: SocketAddr, text: &str, silent: bool) -> Result<(), String> {
     let _ = c.set_read_timeout(Some(Duration::from_millis(50)));
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut buf = [0u8; 512];
+    let mut got_bytes = false;
     while Instant::now() < deadline {
         match c.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => got_bytes = true,
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(_) => break,
+            Err(e) => {
+                if !got_bytes {
+                    return Err(format!("Алиса сбросила соединение: {e}"));
+                }
+                break;
+            }
         }
     }
     let _ = c.shutdown(std::net::Shutdown::Write);
@@ -782,5 +788,21 @@ mod tests {
         super::text_on(addr, "привет", false).unwrap();
         let eof = server.join().unwrap().unwrap();
         assert_eq!(eof, 0);
+    }
+
+    #[test]
+    fn text_on_returns_err_when_peer_resets_before_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            // Не читаем входящий кадр клиента и ждём его отправки: закрытие сокета
+            // с непрочитанными данными в буфере даёт TCP RST (Connection reset by peer).
+            std::thread::sleep(Duration::from_millis(30));
+            drop(sock);
+        });
+        let err = super::text_on(addr, "привет", false).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("Алиса сбросила соединение"), "unexpected err: {err}");
     }
 }
