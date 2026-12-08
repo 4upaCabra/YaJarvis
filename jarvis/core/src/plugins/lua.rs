@@ -36,6 +36,7 @@ pub struct Script {
     events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
     exited: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -51,6 +52,7 @@ struct Capabilities {
     volume: bool,
     service: bool,
     events: bool,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
 struct Vm {
@@ -60,6 +62,7 @@ struct Vm {
     deadline: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
 impl Vm {
@@ -113,7 +116,7 @@ impl Vm {
             },
         )?;
         let api = lua.create_table()?;
-        let timers = api::install(
+        let (timers, audio) = api::install(
             &lua,
             &api,
             &m,
@@ -262,6 +265,7 @@ impl Vm {
             deadline,
             wall,
             timers,
+            audio: audio.clone(),
         };
         vm.lifecycle("init")?;
         Ok((
@@ -277,6 +281,7 @@ impl Vm {
                 volume,
                 service,
                 events,
+                audio,
             },
         ))
     }
@@ -470,6 +475,7 @@ impl Script {
             events: caps.events,
             status,
             stopped,
+            audio: caps.audio,
             exited: Mutex::new(Some(exited)),
         }))
     }
@@ -542,6 +548,14 @@ impl Script {
     pub async fn music_volume(&self, params: Value) -> Result<(), String> {
         if !self.supports_music() {
             return Err("Музыкальный плагин отключён".into());
+        }
+        if let Some(audio) = &self.audio
+            && let Some(v) = params["v"].as_f64()
+        {
+            audio.set_gain(v as f32);
+            if !self.volume {
+                return Ok(());
+            }
         }
         if !self.volume {
             return Ok(());
@@ -641,6 +655,9 @@ impl Script {
     }
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
         let _ = self.tx.try_send(Request::Stop);
         // дождаться, пока поток доработает текущий вызов или таймер (их время и так ограничено)
         let exited = self.exited.lock().unwrap().take();
@@ -653,6 +670,9 @@ impl Script {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.timers.lock().unwrap().clear();
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
     }
 }
 
@@ -1856,6 +1876,68 @@ mod tests {
         music.stop_all(&host).await;
         assert!(!music.state().active);
         assert_eq!(music.active_provider_id(), None);
+
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_official_yandex_music_lua_plugin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-lua-ym-{}",
+            crate::settings::rand_hex(6)
+        ));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            include_str!("../../../../plugins/yandex-music/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            include_str!("../../../../plugins/yandex-music/main.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::to_string(&serde_json::json!({
+                "yandex-music": {
+                    "enabled": true,
+                    "official": true,
+                    "source": crate::DEFAULT_REPO,
+                    "installed_at": "2026-12-08T12:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let p = host
+            .music_provider("yandex-music")
+            .expect("yandex-music must register as music provider");
+        let help = host
+            .card_action("yandex-music", "token-help", Default::default())
+            .await
+            .unwrap();
+        assert!(help["message"].as_str().unwrap().contains("oauth.yandex.ru"));
+
+        let snap = p
+            .runtime
+            .request("music", json!({"op": "snapshot", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(snap["value"]["source"], "yandex-music");
+        assert!(snap["value"]["next"].is_array());
+        assert!(snap["value"]["history"].is_array());
+        assert!(snap["value"]["liked_ids"].is_array());
+        assert!(p.runtime.notify("volume", json!({"v": 0.42})).await.is_ok());
+
+        let need_tok = host.command("включи мою волну").await.unwrap();
+        assert!(need_tok.contains("OAuth-токен"));
 
         host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();

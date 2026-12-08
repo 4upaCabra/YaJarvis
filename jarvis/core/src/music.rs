@@ -99,12 +99,78 @@ fn matches_requested_source(p: &MusicProvider, requested: &str) -> bool {
     {
         return true;
     }
+    if p.id == "yandex-music"
+        && matches!(
+            norm_req.as_str(),
+            "яндекс" | "яндекс музыка" | "ямузыка" | "yandex" | "yandex music" | "yandex-music"
+        )
+    {
+        return true;
+    }
     let norm_id = normalize_source_token(&p.id);
     let norm_name = normalize_source_token(&p.name);
     let alias = if norm_req == "вк" { "vk" } else { norm_req.as_str() };
     norm_id == norm_req
         || norm_name == norm_req
         || (alias.len() >= 2 && (norm_id.contains(alias) || norm_name.contains(alias)))
+}
+
+fn provider_aliases(id_norm: &str, name_norm: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if id_norm.contains("vk") || name_norm.contains("vk") || name_norm.contains("вк") {
+        out.extend_from_slice(&["в вк", "на вк", "с вк", "из вк", "через вк", "вконтакте", "vk"]);
+    }
+    if id_norm.contains("soundcloud") || name_norm.contains("soundcloud") || name_norm.contains("саундклауд") {
+        out.extend_from_slice(&[
+            "в саундклауде",
+            "на саундклауде",
+            "с саундклауда",
+            "из саундклауда",
+            "через саундклауд",
+            "на саундклауд",
+            "саундклауд",
+            "саундклауде",
+            "саундклауда",
+            "на саунд клауде",
+            "в саунд клауде",
+            "на саунд клауд",
+            "саунд клауд",
+            "саунд клауде",
+            "soundcloud",
+        ]);
+    }
+    if id_norm.contains("spotify") || name_norm.contains("spotify") || name_norm.contains("спотифай") {
+        out.extend_from_slice(&[
+            "в спотифае",
+            "на спотифае",
+            "с спотифая",
+            "из спотифая",
+            "через спотифай",
+            "спотифай",
+            "спотифае",
+            "спотифая",
+            "spotify",
+        ]);
+    }
+    if id_norm.contains("yandex") || name_norm.contains("яндекс") {
+        out.extend_from_slice(&[
+            "в яндекс музыке",
+            "на яндекс музыке",
+            "с яндекс музыки",
+            "из яндекс музыки",
+            "через яндекс музыку",
+            "яндекс музыку",
+            "яндекс музыке",
+            "яндекс музыка",
+            "яндекс музыки",
+            "ямузыку",
+            "ямузыке",
+            "яндекс",
+            "yandex music",
+            "yandex",
+        ]);
+    }
+    out
 }
 
 pub fn match_source_hint(providers: &[MusicProvider], text: &str) -> Option<String> {
@@ -125,11 +191,9 @@ pub fn match_source_hint(providers: &[MusicProvider], text: &str) -> Option<Stri
         }
         let id_norm = normalize_source_token(&p.id);
         let name_norm = normalize_source_token(&p.name);
-        let has_vk = id_norm.contains("vk") || name_norm.contains("vk") || name_norm.contains("вк");
-        if has_vk
-            && ["в вк", "на вк", "с вк", "из вк", "через вк", "вконтакте", "vk"]
-                .iter()
-                .any(|kw| padded.contains(&format!(" {kw} ")))
+        if provider_aliases(&id_norm, &name_norm)
+            .into_iter()
+            .any(|kw| padded.contains(&format!(" {kw} ")))
         {
             return Some(p.id.clone());
         }
@@ -279,6 +343,9 @@ impl Music {
             && let Some(active) = providers.iter().find(|p| p.id == id)
         {
             return Ok(active.clone());
+        }
+        if let Some(yandex) = providers.iter().find(|p| p.id == "yandex-music") {
+            return Ok(yandex.clone());
         }
         Ok(providers.into_iter().next().unwrap())
     }
@@ -877,9 +944,33 @@ impl Music {
         }
         Some(match self.call(host, op, args).await {
             Err(e) => format!("Не получилось: {e}"),
-            Ok(Value::String(s)) if op == "related" => s,
+            Ok(v) if op == "related" => format_related_reply(v, false, answer),
             Ok(_) => answer.into(),
         })
+    }
+}
+
+/// Приводит ответ провайдера на `op = "related"` / `"next"` к формату `Включил «...».`,
+/// чтобы `played_music_title` и автозакрытие диалога срабатывали для любого плагина.
+pub fn format_related_reply(value: Value, is_proposal: bool, fallback: &str) -> String {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !is_proposal
+                && !trimmed.is_empty()
+                && !trimmed.contains('?')
+                && !trimmed.starts_with("Включил")
+                && !trimmed.starts_with("Не ")
+                && !trimmed.starts_with("Остановлено")
+                && !trimmed.starts_with("Нашёл")
+            {
+                format!("Включил «{trimmed}».")
+            } else {
+                s
+            }
+        }
+        Value::Object(_) if !is_proposal => format!("Включил «{}».", title(&value)),
+        _ => fallback.into(),
     }
 }
 
@@ -993,12 +1084,9 @@ fn strip_source_phrases(text: &str, providers: &[MusicProvider]) -> String {
         }
         let id_norm = normalize_source_token(&p.id);
         let name_norm = normalize_source_token(&p.name);
-        let has_vk = id_norm.contains("vk") || name_norm.contains("vk") || name_norm.contains("вк");
-        if has_vk {
-            for kw in ["в вк", "на вк", "с вк", "из вк", "через вк", "вконтакте", "vk"] {
-                let (next, _) = remove_whole_phrase(&work, kw);
-                work = next;
-            }
+        for kw in provider_aliases(&id_norm, &name_norm) {
+            let (next, _) = remove_whole_phrase(&work, kw);
+            work = next;
         }
         for candidate in [id_norm, name_norm] {
             if candidate.len() < 2 {
@@ -1324,7 +1412,30 @@ fn amount(w: &str) -> Option<f64> {
     })
 }
 
-pub fn volume_loop(music: Arc<Music>, host: Arc<Host>, duck: impl Fn() -> bool + Send + 'static) {
+pub const MUSIC_MAX_GAIN: f64 = 0.95;
+pub const MUSIC_DUCK_RATIO: f64 = 0.22;
+pub const MUSIC_DUCK_MAX_GAIN: f64 = 0.18;
+
+pub fn music_gain(percent: i64, duck: bool) -> f64 {
+    let base = MUSIC_MAX_GAIN * (percent.clamp(10, 100) as f64 / 100.0);
+    if duck {
+        (base * MUSIC_DUCK_RATIO).min(MUSIC_DUCK_MAX_GAIN)
+    } else {
+        base
+    }
+}
+
+/// Разрешать ли быструю передачу музыкальной команды Алисе (блокируем, если явно указан музыкальный плагин).
+pub fn allow_alice_music(providers: &[MusicProvider], yandex_music: bool, text: &str) -> bool {
+    yandex_music && match_source_hint(providers, text).is_none()
+}
+
+pub fn volume_loop(
+    music: Arc<Music>,
+    host: Arc<Host>,
+    duck: impl Fn() -> bool + Send + 'static,
+    music_volume: impl Fn() -> i64 + Send + 'static,
+) {
     tokio::spawn(async move {
         let mut playing_rx = music.playing_tx.subscribe();
         let mut active_rx = music.active_tx.subscribe();
@@ -1346,10 +1457,12 @@ pub fn volume_loop(music: Arc<Music>, host: Arc<Host>, duck: impl Fn() -> bool +
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
-                let v = if duck() { 0.18 } else { 0.95 };
+                let v = music_gain(music_volume(), duck());
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)
-                    && last_vol.as_ref().is_none_or(|(id, prev)| id != &p.id || *prev != v)
+                    && last_vol
+                        .as_ref()
+                        .is_none_or(|(id, prev)| id != &p.id || (*prev - v).abs() > 1e-4)
                 {
                     match p.runtime.notify("volume", json!({"v": v})).await {
                         Ok(()) => last_vol = Some((p.id.clone(), v)),
@@ -1457,6 +1570,7 @@ pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
                 }
             }
             for prefix in [
+                "Включил Мою волну (",
                 "Включил (",
                 "Включил понравившиеся (",
                 "Включил плейлист (",
@@ -1464,6 +1578,9 @@ pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
                 if let Some((_, rest)) = result.strip_prefix(prefix).and_then(|s| s.split_once("):")) {
                     return Some(rest.trim().trim_end_matches('.').to_string());
                 }
+            }
+            if let Some(rest) = result.strip_prefix("Включил Мою волну:") {
+                return Some(rest.trim().trim_end_matches('.').to_string());
             }
             result
                 .strip_prefix("Включил плейлист «")
@@ -1695,6 +1812,22 @@ mod tests {
             Some("Сало")
         );
         assert_eq!(
+            played_music_title("play_music", "Включил (Яндекс Музыка): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил Мою волну (Яндекс Музыка): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил Мою волну: Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил понравившиеся (VK Музыка): Трек.").as_deref(),
+            Some("Трек")
+        );
+        assert_eq!(
             played_music_title("music_control", "Включил «Сало».").as_deref(),
             Some("Сало")
         );
@@ -1818,5 +1951,158 @@ mod tests {
         m.event_from("youtube", "exit", Value::Null);
         assert!(!m.state().active);
         assert_eq!(m.active_provider_id(), None);
+    }
+
+    #[test]
+    fn music_gain_scales_with_user_volume_and_ducking() {
+        assert!((music_gain(50, false) - 0.475).abs() < 1e-6);
+        assert!((music_gain(100, false) - 0.95).abs() < 1e-6);
+        assert!((music_gain(10, false) - 0.095).abs() < 1e-6);
+        assert!((music_gain(0, false) - 0.095).abs() < 1e-6);
+        assert!((music_gain(150, false) - 0.95).abs() < 1e-6);
+
+        let d10 = music_gain(10, true);
+        let d50 = music_gain(50, true);
+        let d100 = music_gain(100, true);
+        assert!(d10 < music_gain(10, false) && d10 <= MUSIC_DUCK_MAX_GAIN);
+        assert!(d50 < music_gain(50, false) && d50 <= MUSIC_DUCK_MAX_GAIN);
+        assert!(d100 < music_gain(100, false) && (d100 - MUSIC_DUCK_MAX_GAIN).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn allow_alice_music_blocks_explicit_third_party_source_hint() {
+        let dir = std::env::temp_dir().join(format!("jarvis-malice-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("soundcloud");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"id":"soundcloud","name":"SoundCloud","version":"0.1.0","kind":"lua","category":"media","main":"main.lua","provides":["music"]}"#,
+        )
+        .unwrap();
+        std::fs::write(pdir.join("main.lua"), "return { music = function() return {} end }").unwrap();
+        std::fs::write(dir.join("plugins.json"), r#"{"soundcloud":{"enabled":true}}"#).unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let providers = host.music_providers();
+        assert!(providers.iter().any(|p| p.id == "soundcloud"), "{:?}", providers.iter().map(|p| &p.id).collect::<Vec<_>>());
+
+        assert!(allow_alice_music(&providers, true, "включи музыку"));
+        assert!(!allow_alice_music(&providers, true, "включи музыку на саундклауде"));
+        assert!(!allow_alice_music(&providers, true, "включи музыку на soundcloud"));
+        assert!(!allow_alice_music(&providers, false, "включи музыку"));
+        assert_eq!(
+            crate::fastcmd::alice_skill_for(
+                "включи музыку на саундклауде",
+                allow_alice_music(&providers, true, "включи музыку на саундклауде"),
+            ),
+            None
+        );
+        assert_eq!(
+            crate::fastcmd::alice_skill_for(
+                "включи музыку на soundcloud",
+                allow_alice_music(&providers, true, "включи музыку на soundcloud"),
+            ),
+            None
+        );
+        assert!(
+            crate::fastcmd::alice_skill_for(
+                "включи музыку",
+                allow_alice_music(&providers, true, "включи музыку"),
+            )
+            .is_some()
+        );
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn yandex_music_aliases_matching_and_default_preference() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ym-{}", crate::settings::rand_hex(6)));
+        for (id, name) in [("youtube", "YouTube"), ("yandex-music", "Яндекс Музыка")] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": name,
+                    "version": "0.1.0",
+                    "kind": "lua",
+                    "category": "media",
+                    "main": "main.lua",
+                    "provides": ["music"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("main.lua"), "return { music = function() return {} end }").unwrap();
+        }
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{"youtube":{"enabled":true},"yandex-music":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let providers = host.music_providers();
+        let ym = providers.iter().find(|p| p.id == "yandex-music").unwrap();
+
+        assert_eq!(
+            match_source_hint(&providers, "включи трек на яндекс музыке").as_deref(),
+            Some("yandex-music")
+        );
+        assert_eq!(
+            match_source_hint(&providers, "включи мою волну через яндекс музыку").as_deref(),
+            Some("yandex-music")
+        );
+        assert_eq!(
+            match_source_hint(&providers, "включи на ютубе").as_deref(),
+            Some("youtube")
+        );
+        assert_eq!(
+            strip_source_phrases("включи плейлист дня на яндекс музыке", &providers),
+            "включи плейлист дня"
+        );
+        assert!(matches_requested_source(ym, "Яндекс Музыка"));
+        assert!(matches_requested_source(ym, "ямузыка"));
+        assert!(matches_requested_source(ym, "yandex"));
+
+        let music = Music::default();
+        assert_eq!(music.resolve_provider(&host, None).unwrap().id, "yandex-music");
+        assert_eq!(music.resolve_provider(&host, Some("youtube")).unwrap().id, "youtube");
+        assert_eq!(music.resolve_provider(&host, Some("яндекс")).unwrap().id, "yandex-music");
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn format_related_reply_normalizes_bare_titles_and_objects() {
+        let bare = format_related_reply(json!("Killer, Baby"), false, "");
+        assert_eq!(bare, "Включил «Killer, Baby».");
+
+        let mut tr = MusicTurnTracker::default();
+        tr.observe_tool("music_control", r#"{"command":"следующее"}"#, &bare);
+        assert!(tr.should_close("Включил."));
+
+        assert_eq!(
+            format_related_reply(json!({"Title": "Track"}), false, ""),
+            "Включил «Track»."
+        );
+        assert_eq!(
+            format_related_reply(json!("Нашёл «Ролик». Послушаем?"), true, ""),
+            "Нашёл «Ролик». Послушаем?"
+        );
+        assert_eq!(
+            format_related_reply(json!("Остановлено."), false, ""),
+            "Остановлено."
+        );
+        assert_eq!(
+            format_related_reply(json!("Включил «Уже»."), false, ""),
+            "Включил «Уже»."
+        );
     }
 }

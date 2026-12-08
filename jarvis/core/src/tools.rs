@@ -660,8 +660,16 @@ impl Tools {
         let music_providers = self.host.music_providers();
         let has_music = !music_providers.is_empty();
         let only_youtube = music_providers.len() == 1 && music_providers[0].id == "youtube";
+        let standalone = self.store.with(|s| s.standalone_no_alice);
+        let has_yandex_music = music_providers.iter().any(|p| p.id == "yandex-music");
         if self.music.is_some() && has_music {
-            let who = if self.use_ch("yandexmusic") {
+            let who = if standalone {
+                if has_yandex_music {
+                    "Режим без Алисы: для любой музыки, «Моей волны», лайков и плейлистов используй play_music (по умолчанию — «Яндекс Музыка»; если просят YouTube — передай source: \"youtube\").".to_string()
+                } else {
+                    "Режим без Алисы: любую музыку, песню или радио включай только инструментом play_music.".to_string()
+                }
+            } else if self.use_ch("yandexmusic") {
                 if only_youtube {
                     "Обычную музыку по названию включает Алиса. Но если просят YouTube, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command.".to_string()
                 } else {

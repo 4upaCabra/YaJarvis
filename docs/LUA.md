@@ -10,9 +10,12 @@
 `plugin.json`: `kind: "lua"`, `main: "main.lua"`, `api: 1`. Поля `settings` поддерживают типы `text`, `password`, `bool`, `number`, `select` (с `options`) и `textarea`. Права (`permissions`):
 
 - `tools` — регистрация инструментов модели;
-- `commands` — обработка фраз без обращения к модели;
-- `say` — функция `jarvis.say(text)` для озвучки.
-- `network` — `jarvis.fetch(url, options)`; разрешённые хосты задаются массивом `network_allow` в манифесте;
+- `commands` — обработка фраз без обращения к модели (`command` и `voice_command`);
+- `events` — подписка на жизненный цикл диалога через `on_event(ev)`;
+- `say` — функция `jarvis.say(text)` для озвучки;
+- `ask` — `jarvis.ask(text, { speak? })` (запрос в ассистента/команды; также включает `transcribe`);
+- `transcribe` — `jarvis.transcribe(audio_b64, { format?, language? })`;
+- `network` — `jarvis.fetch(url, options)` и (совместно с `provides: ["music"]`) встроенный плеер `jarvis.audio.*`; разрешённые хосты задаются массивом `network_allow` в манифесте;
 - `storage` — `jarvis.store.get(key)` и `set(key, value)`; значение `nil` удаляет ключ;
 - `timers` — `jarvis.timers.after(ms, callback)`, `every(ms, callback)` и `cancel(id)`.
 
@@ -38,11 +41,12 @@ return {
 без знаков препинания и обращения «Джарвис». Возврат строки означает обработанную
 команду; также поддерживается `{handled = true, answer = 'Ответ'}`.
 
-`jarvis.settings` содержит значения настроек с умолчаниями из манифеста.
+`jarvis.settings` содержит значения настроек с умолчаниями из манифеста (для `type: "password"` передача `null` удаляет сохранённый секрет, а `""` сохраняет прежний).
 При изменении настроек таблица заменяется перед вызовом `configure(settings)`.
 `jarvis.info` содержит город, часовой пояс, комнату, язык, модель колонки и имя ассистента.
 `jarvis.log(text)` пишет в журнал, `jarvis.status(text)` показывает статус плагина.
-`jarvis.json.encode(value)` и `jarvis.json.decode(text)` преобразуют JSON.
+`jarvis.json.encode(value)` и `jarvis.json.decode(text)` преобразуют JSON (пустую таблицу `{}` Lua сериализует как `{}`; для пустого JSON-массива `[]` используйте `jarvis.json.decode("[]")`).
+Дополнительно доступны экспорты `on_event(ev)` (`events`), `panel_action(req)` (при объявленных `actions`), `voice_command(req)` (`wake_phrase` / `command_prefixes` + `commands`) и `music(req)` / `volume(req)` (`provides: ["music"]`).
 
 Включены стандартные `table`, `string`, `math`, `utf8` и базовые функции Lua.
 Прямого доступа к ОС, файлам, процессам, package/require, debug и загрузке байткода нет.
@@ -63,10 +67,11 @@ origin. Маршрут использует настройку VPN подклю�
 Хранилище ограничено 256 КиБ, сохраняется атомарно отдельно от файлов установленного
 плагина и переживает его обновление. На плагин допускается 64 таймера; период
 повторного таймера — от 100 мс. Отключение останавливает таймеры и HTTP.
-`jarvis.now()` — Unix-время в миллисекундах; `urlencode(text)` кодирует параметр URL,
-`normalize(text)` приводит текст к формату быстрых команд (удаляя обращение «Джарвис»),
+`jarvis.now()` — Unix-время в миллисекундах; `jarvis.md5(text)` — строчный hex MD5 (с `0.10.35`); `urlencode(text)` кодирует параметр URL,
+`normalize(text)` приводит текст к формату быстрых команд (удаляя ведущее обращение «Джарвис» / «jarvis» / «Алиса»),
 `norm(text)` приводит строку к нижнему регистру (`ё → е`) без пунктуации, `random(min,max)`
 возвращает целое из системного источника случайности.
+Для прав `ask` и `transcribe` доступны `jarvis.ask(text, { speak = false })` и `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })`.
 На VM выделяется до 12 МиБ памяти, Lua-вызов ограничен двумя секундами вычисления и
 20 секундами общего времени с HTTP (30 секунд для `transcribe` и `speak`),
 очередь — 16 запросами. Ограничение времени проверяется Lua hook; длинные операции
@@ -103,6 +108,17 @@ return {
 - **STT** — экспортируйте `transcribe = function(request) return { text = "..." } end`. В `request` приходят `audio_b64` (WAV), `format` (`"wav"`), `rate` (`16000`), `model` и `language`.
 - **TTS** — экспортируйте `speak = function(request) return { audio = "<base64 pcm16>", rate = 24000 } end` (поддерживаются 16000, 24000 и 48000 Гц, моно 16-bit signed LE PCM). В `request` приходят `text`, `voice`, `model` и `language`.
 - **Список голосов (необязательно)** — для TTS-плагина можно добавить `voices = function() return {{ id = "v1", name = "Голос 1", note = "описание" }} end`, тогда панель покажет выбор голосов при настройке ассистента.
+
+## Свой музыкальный провайдер (`provides: ["music"]`)
+
+С **`min_core: "0.10.35"`** комбинация `"provides": ["music"]` и `"network"` в `permissions` открывает встроенный потоковый MP3-плеер **`jarvis.audio.*`** (эталон: [`plugins/yandex-music/`](../plugins/yandex-music)):
+
+- `jarvis.audio.play(url, { start_sec?, duration? })` → `{ ok = true, generation }` (MP3 декодируется ядром в 48 кГц в фоне через `aplay`/`mini1-pcm`; `connect_timeout = 10 с`, `read_timeout = 20 с`, без общего таймаута, `1×` автопереподключение и перемотка по `Range`, маршрутизация через VPN «Плагины» и `network_allow`);
+- `jarvis.audio.stop()` → `true`;
+- `jarvis.audio.set_gain(v)` → `true` (`0.0..1.0`, по умолчанию `0.475`; ядро само приглушает громкость при диалоге через `volume({ v })`, даже без экспорта `volume`);
+- `jarvis.audio.state()` → `{ active, playing, buffering, ended, pos, dur, error, generation }`.
+
+Подробный контракт `music(req)` (`play`, `pause`, `resume`, `stop`, `state`, `snapshot`, `next`/`related`, `prev`, `seek`, `like`, `play_liked`, `play_playlist` и др.) см. в [PLUGINS.md](PLUGINS.md#56b-свой-музыкальный-провайдер-provides-music). Для `op == "next"` / `"related"` возвращайте `"Включил «<Title>»."` или объект `Track`.
 
 Обычная сборка включает Lua. Для сборки без интерпретатора и его зависимостей:
 

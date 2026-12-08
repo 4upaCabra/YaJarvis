@@ -273,3 +273,20 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
     }
     reply(StatusCode::OK, json!({"ok": true, "standalone_no_alice": enabled}))
 }
+
+pub async fn reboot() -> Response {
+    #[cfg(target_os = "linux")]
+    {
+        if !std::path::Path::new("/sbin/reboot").exists() {
+            return bad("Команда /sbin/reboot не найдена");
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            log::info!("веб-настройки: перезагрузка колонки по запросу из панели");
+            let _ = tokio::process::Command::new("/sbin/reboot").status().await;
+        });
+        return reply(StatusCode::OK, json!({"ok": true, "rebooting": true}));
+    }
+    #[cfg(not(target_os = "linux"))]
+    bad("Перезагрузка доступна только на колонке")
+}

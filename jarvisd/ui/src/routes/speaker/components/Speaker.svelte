@@ -21,6 +21,11 @@
   ];
 
   const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["", "Определять самому"]];
+  const standaloneWakeOptions = [
+    ["jarvis", "Только «Джарвис»"],
+    ["alice", "Только «Алиса»"],
+    ["both", "«Джарвис» и «Алиса»"],
+  ];
   const services = [
     ["alice", "Алиса", "Джарвис передаёт команду штатной Алисе — она умеет всё, что подключено к Яндексу", () => true],
     ["yandexmusic", "Яндекс Музыка", "«Включи музыку», «поставь песню…» Джарвис отдаёт Алисе — играет из Яндекс Музыки. Выключено — всё играет с YouTube", () => true],
@@ -47,6 +52,19 @@
       low: "как есть", high: "+18 дБ", format: (value) => `+${value} дБ`, message: "Усиление микрофона сохранено",
     },
   ];
+
+  const musicVolumeRange = {
+    key: "music_volume",
+    label: "Громкость музыки (YouTube и плагины)",
+    min: 10,
+    max: 100,
+    step: 5,
+    hint: "Музыка из YouTube и сторонних плагинов идёт в динамик напрямую, минуя выравнивание громкости Алисы. По умолчанию 50% — примерно на уровне Яндекс Музыки и без перегруза на высокой громкости. Меняется сразу во время игры.",
+    low: "тише",
+    high: "100%",
+    format: (value) => `${value}%`,
+    message: "Громкость музыки сохранена",
+  };
 
   const nightDefaults = { enabled: false, from: "23:00", to: "08:00", voice: 20, bright: 10, speaker: 3 };
 </script>
@@ -223,16 +241,34 @@
     });
   }
 
+  let rebooting = $state(false);
   function saveNoAlice(value) {
-    if (value && !confirm("Отключить передачу команд Алисе? Таймеры, громкость и умный дом будут работать напрямую на колонке через Джарвис.")) {
+    if (value && !confirm("Отключить передачу команд Алисе? После перезагрузки колонки таймеры, громкость и умный дом будут работать напрямую через Джарвис.")) {
       return;
     }
     void enqueue("standalone_no_alice", async () => {
       await api("POST", "/api/standalone/no-alice", { enabled: value });
       state = { ...state, settings: { ...settings, standalone_no_alice: value } };
       await refresh();
-      if (!signal.aborted) toast(value ? "Режим без Алисы включён" : "Алиса снова подключена");
+      if (!signal.aborted) {
+        const needsReboot = Boolean(value) !== Boolean(state.standalone?.vqe_socket);
+        toast(value
+          ? (needsReboot ? "Режим без Алисы включён — перезагрузите колонку, чтобы отключить Алису" : "Режим без Алисы включён")
+          : (needsReboot ? "Алиса вернётся после перезагрузки колонки" : "Алиса снова подключена"));
+      }
     });
+  }
+  async function rebootSpeaker() {
+    if (rebooting || !confirm("Перезагрузить колонку сейчас?")) return;
+    rebooting = true;
+    try {
+      await api("POST", "/api/standalone/reboot");
+      toast("Колонка перезагружается…");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      rebooting = false;
+    }
   }
 
   function saveService(id, name, value) {
@@ -256,6 +292,14 @@
 
   function saveLanguage(value, label) {
     void save("language", () => ({ language: value }), value ? `Язык: ${label}` : "Язык определяется сам");
+  }
+
+  function saveStandaloneWake(event) {
+    const field = event.currentTarget;
+    const value = field.value;
+    field.value = settings.standalone_wake || "jarvis";
+    const label = standaloneWakeOptions.find(([id]) => id === value)?.[1] || value;
+    void save("standalone_wake", () => ({ standalone_wake: value }), `Слово активации: ${label}`);
   }
 
   function liveRange(event, key) {
@@ -358,9 +402,10 @@
 {/if}
 
 {#snippet homeFields()}
+  {@const yandexMusicPluginReady = (state.plugins?.enabled || []).includes("yandex-music")}
   <div class={styles.services}>
     {#each services as [id, name, description, ready] (id)}
-      {@const disabledByStandalone = id === "alice" && !!settings.standalone_no_alice}
+      {@const disabledByStandalone = !!settings.standalone_no_alice && (id === "alice" || (id === "yandexmusic" && !yandexMusicPluginReady))}
       {@const available = !!ready(state) && !disabledByStandalone}
       {@const checked = available && settings.home_use?.[id] !== false}
       <label class={["sw hu", { off: !available }]}>
@@ -374,10 +419,22 @@
         <span class="tr"></span>
         <span class="hu-t">
           <b>{name}</b>
-          <small>{description}{#if disabledByStandalone} · отключено режимом «Без Алисы»{:else if !ready(state)} · <a href="/connections">сначала подключите</a> — тогда галочка включится сама{/if}</small>
+          <small>{description}{#if id === "yandexmusic" && settings.standalone_no_alice}{#if yandexMusicPluginReady} · через плагин «Яндекс Музыка» (без Алисы){:else} · без Алисы нужен <a href="/connections">плагин «Яндекс Музыка»</a>{/if}{:else if disabledByStandalone} · отключено режимом «Без Алисы»{:else if !ready(state)} · <a href="/connections">сначала подключите</a> — тогда галочка включится сама{/if}</small>
         </span>
       </label>
     {/each}
+  </div>
+  {@const musicVol = rangesInEdit[musicVolumeRange.key] ?? settings[musicVolumeRange.key] ?? 50}
+  <div class="f">
+    <label for={"speaker-" + musicVolumeRange.key}>
+      <span id={"label-" + musicVolumeRange.key}>{musicVolumeRange.label}</span>
+      {@html tip(musicVolumeRange.hint)}
+      <b class="val" aria-hidden="true">{musicVolumeRange.format(musicVol)}</b>
+    </label>
+    <input type="range" id={"speaker-" + musicVolumeRange.key} min={musicVolumeRange.min} max={musicVolumeRange.max} step={musicVolumeRange.step}
+      aria-labelledby={"label-" + musicVolumeRange.key} value={musicVol} disabled={pending.has(musicVolumeRange.key)}
+      oninput={(event) => liveRange(event, musicVolumeRange.key)} onchange={(event) => saveRange(event, musicVolumeRange)}>
+    <div class={styles.scale}><span>{musicVolumeRange.low}</span><span>{musicVolumeRange.high}</span></div>
   </div>
 {/snippet}
 {@render settingSection("Умный дом и музыка",
@@ -388,6 +445,37 @@
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
     "Отключает передачу команд штатной Алисе: таймеры, громкость, Bluetooth и умный дом выполняются силами Джарвиса и локальных интеграций.")}
+  {#if state.standalone?.reboot_required}
+    <div class="f">
+      <p class="note">
+        {#if settings.standalone_no_alice}
+          Штатная Алиса ещё работает до перезагрузки колонки. Перезагрузите колонку, чтобы полностью отключить Алису, переключить микрофон на локальный jarvis-vqe и активировать Джарвиса по слову «Алиса».
+        {:else}
+          Чтобы вернуть штатную Алису и её звук, перезагрузите колонку.
+        {/if}
+      </p>
+      <div class="row">
+        <button type="button" class="btn primary" disabled={rebooting} onclick={rebootSpeaker}>
+          {rebooting ? "Перезагружаю…" : "Перезагрузить колонку"}
+        </button>
+      </div>
+    </div>
+  {/if}
+  {#if settings.standalone_no_alice}
+    {@const aliceWakeReady = state.standalone?.alice_wake_available !== false}
+    <div class="f">
+      <label for="speaker-standalone-wake">Слово активации без Алисы</label>
+      <select id="speaker-standalone-wake" value={aliceWakeReady ? (settings.standalone_wake || "jarvis") : "jarvis"}
+        disabled={!aliceWakeReady || pending.has("standalone_wake")} onchange={saveStandaloneWake}>
+        {#each standaloneWakeOptions as [id, label] (id)}<option value={id}>{label}</option>{/each}
+      </select>
+      {#if !aliceWakeReady}
+        <p class="muted">Штатная модель активации «Алиса» не найдена на этой прошивке — доступно только слово «Джарвис».</p>
+      {:else if !state.standalone?.vqe_socket && (settings.standalone_wake === "alice" || settings.standalone_wake === "both")}
+        <p class="muted">Пока колонка не перезагружена, на слово «Алиса» откликается штатная Алиса. Нажмите «Перезагрузить колонку» выше.</p>
+      {/if}
+    </div>
+  {/if}
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
     "Джарвис сам ведёт таймеры, будильники и напоминания прямо на колонке, не отдавая их Алисе.")}

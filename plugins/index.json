@@ -94,10 +94,20 @@
       "kind": "rust",
       "category": "media",
       "name": "YouTube",
-      "version": "1.1.5",
+      "version": "1.1.6",
       "icon": "music",
       "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
       "min_core": "0.10.0"
+    },
+    {
+      "id": "yandex-music",
+      "kind": "lua",
+      "category": "media",
+      "name": "Яндекс Музыка",
+      "version": "1.0.0",
+      "icon": "music",
+      "description": "Поиск треков, «Моя волна», «Мне нравится» и плейлисты Яндекс Музыки напрямую без Алисы.",
+      "min_core": "0.10.35"
     },
     {
       "id": "training",

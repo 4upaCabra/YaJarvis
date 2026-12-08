@@ -56,6 +56,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "city",
         "timezone",
         "volume",
+        "music_volume",
         "lan_only",
         "home_via",
         "home_use",
@@ -69,6 +70,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "night",
         "radio",
         "standalone_no_alice",
+        "standalone_wake",
         "native_timers",
         "offline_home_commands",
         "standalone_clock",
@@ -149,11 +151,15 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
         return Err(invalid("Неизвестный способ управления домом"));
     }
+    if !["jarvis", "alice", "both"].contains(&next.standalone_wake.as_str()) {
+        return Err(invalid("standalone_wake должен быть jarvis, alice или both"));
+    }
     next.wake_sensitivity = next.wake_sensitivity.clamp(1, 10);
     next.mic_boost_db = next.mic_boost_db.clamp(0, 18);
     next.mic_gain_db = next.mic_gain_db.clamp(0, 30);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
+    next.music_volume = next.music_volume.clamp(10, 100);
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.gemini_voice_likes.len() > 100 {
         return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
@@ -431,11 +437,12 @@ mod tests {
         s.vpn.insert("chatgpt".into(), true);
         patch_settings(
             &mut s,
-            &json!({"vpn":{"youtube":true},"volume":300,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
+            &json!({"vpn":{"youtube":true},"volume":300,"music_volume":5,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
         )
         .unwrap();
         assert_eq!(s.password_hash, "secret");
         assert_eq!(s.volume, 100);
+        assert_eq!(s.music_volume, 10);
         assert_eq!(s.train_limit_mb, 100);
         assert!(s.radio_off);
         assert!(!s.wake_reply_enabled);

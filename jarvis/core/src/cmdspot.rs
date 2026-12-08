@@ -22,7 +22,43 @@ struct St {
     child: Option<u32>,
     feed: Option<SyncSender<Vec<i16>>>,
     last_on: Option<Instant>,
-    broken: Option<Instant>, // последний неудачный запуск: не перезапускать чаще раза в минуту
+    broken: Option<Instant>, // последний неудачный запуск: не перезапускать с нарастающей задержкой
+    fail_streak: u32,
+}
+
+const QUASAR_LIBS: &str = "/system/vendor/quasar/libs";
+
+fn quasar_ld_library_path(existing: Option<&str>) -> String {
+    let Some(existing) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return QUASAR_LIBS.into();
+    };
+    if existing.split(':').any(|p| p == QUASAR_LIBS) {
+        existing.into()
+    } else {
+        format!("{QUASAR_LIBS}:{existing}")
+    }
+}
+
+fn retry_delay(fail_streak: u32) -> Duration {
+    match fail_streak {
+        0 | 1 => Duration::from_secs(60),
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(1800),
+    }
+}
+
+fn format_spotcmd_stderr(raw: &str) -> String {
+    let joined = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut out: String = joined.chars().take(400).collect();
+    if joined.chars().count() > 400 {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -45,12 +81,55 @@ mod tests {
         assert_eq!(elf_arch(&path), None);
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn ld_library_path_backoff_and_stderr_formatting() {
+        assert_eq!(quasar_ld_library_path(None), "/system/vendor/quasar/libs");
+        assert_eq!(quasar_ld_library_path(Some("")), "/system/vendor/quasar/libs");
+        assert_eq!(
+            quasar_ld_library_path(Some("/vendor/lib")),
+            "/system/vendor/quasar/libs:/vendor/lib"
+        );
+        assert_eq!(
+            quasar_ld_library_path(Some("/system/vendor/quasar/libs:/vendor/lib")),
+            "/system/vendor/quasar/libs:/vendor/lib"
+        );
+
+        assert_eq!(retry_delay(0), Duration::from_secs(60));
+        assert_eq!(retry_delay(1), Duration::from_secs(60));
+        assert_eq!(retry_delay(2), Duration::from_secs(300));
+        assert_eq!(retry_delay(3), Duration::from_secs(1800));
+        assert_eq!(retry_delay(10), Duration::from_secs(1800));
+
+        assert_eq!(format_spotcmd_stderr("\n  spotcmd: err1 \n\n  err2  \n"), "spotcmd: err1 | err2");
+        let long = "x".repeat(450);
+        let clipped = format_spotcmd_stderr(&long);
+        assert_eq!(clipped.chars().count(), 401);
+        assert!(clipped.ends_with('…'));
+
+        let sample = serde_json::json!({
+            "models": [
+                {"type": "activation/alisa", "path": "/data/quasar/spotter_model/alisa"},
+                {"type": "command", "path": "/data/quasar/spotter_model/cmd"}
+            ]
+        });
+        assert_eq!(
+            model_by_type(&sample, "activation/alisa"),
+            Some(Path::new("/data/quasar/spotter_model/alisa"))
+        );
+        assert_eq!(
+            model_by_type(&sample, "command"),
+            Some(Path::new("/data/quasar/spotter_model/cmd"))
+        );
+        assert_eq!(model_by_type(&sample, "unknown"), None);
+    }
 }
 
 const IDLE_STOP: Duration = Duration::from_secs(120);
 
 pub struct CmdSpotter {
     path: PathBuf,
+    model: Option<PathBuf>,
     words: Option<std::collections::BTreeSet<String>>,
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
@@ -116,11 +195,39 @@ impl CmdSpotter {
         }
         path.exists().then(|| CmdSpotter {
             path,
+            model: None,
             words: station_words(),
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn new_with_model(data: &Path, model: PathBuf, on_hit: OnHit) -> Option<CmdSpotter> {
+        let path = data.join("spotcmd");
+        #[cfg(target_os = "linux")]
+        if let Err(reason) = prepare_spotcmd(&path) {
+            log::info!("активация: распознаватель недоступен: {reason}");
+            return None;
+        }
+        (path.exists() && model.join("flags.txt").is_file()).then(|| CmdSpotter {
+            path,
+            model: Some(model),
+            words: None,
+            on_hit,
+            st: Arc::default(),
+            active: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn stop_now(&self) {
+        if !self.active.load(Ordering::Acquire) && self.st.lock().unwrap().child.is_none() {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        st.child = None;
+        st.feed = None;
+        self.active.store(false, Ordering::Release);
     }
 
     pub fn recognizes(&self, phrase: &str) -> Option<bool> {
@@ -131,7 +238,9 @@ impl CmdSpotter {
     pub fn feed(&self, pcm: &[i16]) {
         let mut st = self.st.lock().unwrap();
         st.last_on = Some(Instant::now());
-        if st.child.is_none() && st.broken.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+        if st.child.is_none()
+            && st.broken.is_none_or(|t| t.elapsed() > retry_delay(st.fail_streak))
+        {
             self.start(&mut st);
         }
         if let Some(f) = &st.feed
@@ -156,7 +265,14 @@ impl CmdSpotter {
 
     fn start(&self, st: &mut St) {
         let mut cmd = Command::new(&self.path);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Some(model) = &self.model {
+            cmd.arg(model);
+        }
+        cmd.env(
+            "LD_LIBRARY_PATH",
+            quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+        );
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
@@ -174,16 +290,46 @@ impl CmdSpotter {
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                log::info!("команды: распознаватель не запустился: {e}");
+                st.fail_streak = st.fail_streak.saturating_add(1);
+                let next_s = retry_delay(st.fail_streak).as_secs();
+                log::info!("команды: распознаватель не запустился: {e} — попробую через {next_s} с");
                 st.broken = Some(Instant::now());
                 return;
             }
         };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
+            st.fail_streak = st.fail_streak.saturating_add(1);
             st.broken = Some(Instant::now());
             return;
         };
+        let err_thread = child.stderr.take().map(|stderr| {
+            std::thread::Builder::new()
+                .name("spotcmd-err".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut lines = std::collections::VecDeque::<String>::new();
+                    let mut total_bytes = 0usize;
+                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let owned = trimmed.to_string();
+                        total_bytes += owned.len() + 1;
+                        lines.push_back(owned);
+                        while total_bytes > 2048 {
+                            if let Some(old) = lines.pop_front() {
+                                total_bytes = total_bytes.saturating_sub(old.len() + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    lines.into_iter().collect::<Vec<_>>().join("\n")
+                })
+                .ok()
+        }).flatten();
         let (tx, rx) = sync_channel::<Vec<i16>>(64);
         let pid = child.id();
         st.child = Some(pid);
@@ -210,14 +356,24 @@ impl CmdSpotter {
                 }
             }
             let status = child.wait();
+            let err_raw = err_thread.and_then(|h| h.join().ok()).unwrap_or_default();
+            let detail = format_spotcmd_stderr(&err_raw);
             let mut st = shared.lock().unwrap();
             if st.child == Some(pid) {
                 st.child = None;
                 st.feed = None;
                 active.store(false, Ordering::Release);
                 if started.elapsed() < Duration::from_secs(5) {
-                    log::info!("команды: распознаватель сразу завершился ({status:?}) — попробую через минуту");
+                    st.fail_streak = st.fail_streak.saturating_add(1);
+                    let next_s = retry_delay(st.fail_streak).as_secs();
+                    if detail.is_empty() {
+                        log::info!("команды: распознаватель сразу завершился ({status:?}) — попробую через {next_s} с");
+                    } else {
+                        log::info!("команды: распознаватель сразу завершился ({status:?}): {detail} — попробую через {next_s} с");
+                    }
                     st.broken = Some(Instant::now());
+                } else {
+                    st.fail_streak = 0;
                 }
             }
         });
@@ -226,23 +382,50 @@ impl CmdSpotter {
 
 
 // Use the same updated model or firmware fallback as station/spotcmd.c.
-fn command_model(v: &serde_json::Value) -> Option<&Path> {
+fn model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {
     match v {
         serde_json::Value::Object(o) => {
-            if o.get("type").and_then(|v| v.as_str()) == Some("command") {
+            if o.get("type").and_then(|v| v.as_str()) == Some(kind) {
                 return o.get("path")?.as_str().map(Path::new);
             }
-            o.values().find_map(command_model)
+            o.values().find_map(|child| model_by_type(child, kind))
         }
-        serde_json::Value::Array(items) => items.iter().find_map(command_model),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| model_by_type(item, kind)),
         _ => None,
     }
+}
+
+fn valid_model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("type").and_then(|v| v.as_str()) == Some(kind)
+                && let Some(path) = o.get("path").and_then(|v| v.as_str()).map(Path::new)
+                && path.join("flags.txt").is_file()
+            {
+                return Some(path);
+            }
+            o.values().find_map(|child| valid_model_by_type(child, kind))
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(|item| valid_model_by_type(item, kind)),
+        _ => None,
+    }
+}
+
+pub fn activation_model_dir() -> Option<PathBuf> {
+    let config = std::fs::read("/data/quasar/data/spotter.json")
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(dir) = config.as_ref().and_then(|v| valid_model_by_type(v, "activation/alisa")) {
+        return Some(dir.to_path_buf());
+    }
+    let fallback = Path::new("/system/vendor/quasar/spotter_models/activation/alisa");
+    fallback.join("flags.txt").is_file().then(|| fallback.to_path_buf())
 }
 
 fn station_words() -> Option<std::collections::BTreeSet<String>> {
     let config = std::fs::read("/data/quasar/data/spotter.json").ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    let dir = config.as_ref().and_then(command_model)
+    let dir = config.as_ref().and_then(|v| model_by_type(v, "command"))
         .filter(|p| p.join("flags.txt").is_file())
         .unwrap_or(Path::new("/system/vendor/quasar/spotter_models/command"));
     let text = std::fs::read_to_string(dir.join("words.txt")).ok()?;

@@ -35,8 +35,13 @@ pub fn compiled_modules() -> Vec<String> { modules::manifests().into_iter().map(
 
 pub fn command_text(text: &str) -> String {
     let normalized = crate::fastcmd::norm_text(text);
-    normalized.strip_prefix("джарвис ").or_else(|| normalized.strip_prefix("jarvis "))
-        .unwrap_or(&normalized).trim().into()
+    normalized
+        .strip_prefix("джарвис ")
+        .or_else(|| normalized.strip_prefix("jarvis "))
+        .or_else(|| normalized.strip_prefix("алиса "))
+        .unwrap_or(&normalized)
+        .trim()
+        .into()
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -1219,6 +1224,10 @@ impl Host {
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
                 if s.kind == "password" {
+                    if v.is_null() {
+                        st.settings.remove(&s.key);
+                        continue;
+                    }
                     if let Some(text) = v.as_str() {
                         let trimmed = text.trim();
                         if trimmed.is_empty() {

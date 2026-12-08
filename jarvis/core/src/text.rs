@@ -151,7 +151,10 @@ impl Engine {
                 return Ok(r.answer);
             }
             if !s.standalone_no_alice
-                && let Some(command) = fastcmd::alice_skill_for(command, s.use_home("yandexmusic"))
+                && let Some(command) = fastcmd::alice_skill_for(
+                    command,
+                    crate::music::allow_alice_music(&self.host.music_providers(), s.use_home("yandexmusic"), command),
+                )
             {
                 let answer = format!("Передал Алисе: {command}");
                 tokio::task::spawn_blocking(move || alice::text(&command, false))

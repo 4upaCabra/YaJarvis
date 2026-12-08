@@ -18,6 +18,7 @@ mod speakervol;
 mod cmdspot;
 mod counter;
 mod memory;
+mod mp3_stream;
 mod music;
 mod engine;
 mod fastcmd;
@@ -522,7 +523,13 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
-        music::volume_loop(music.clone(), host.clone(), move || e.upgrade().is_some_and(|e| e.ducks_music()));
+        let vol_store = store.clone();
+        music::volume_loop(
+            music.clone(),
+            host.clone(),
+            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || vol_store.with(|s| s.music_volume),
+        );
         let e = Arc::downgrade(&engine);
         music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
     }

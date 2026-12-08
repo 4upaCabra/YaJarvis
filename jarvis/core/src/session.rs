@@ -107,6 +107,7 @@ impl Dialog {
     }
 
     pub fn request_close_after_reply(&self) {
+        self.st.lock().unwrap().turn_complete = false;
         self.close_after_reply.store(true, Ordering::SeqCst);
     }
 

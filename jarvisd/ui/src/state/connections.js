@@ -32,6 +32,8 @@ export function connDefs() {
   const vpn = S.vless || {};
   const chatgpt = S.chatgpt;
   const youtube = S.youtube || {};
+  const ym = S.yandex_music || {};
+  const ymTail = String(ym.token_tail || "").replace(/^задан,?\s*/, "");
   const account = youtube.account || {};
   const ytLabel = [
     account.name && account.name !== "Аккаунт Google" ? account.name : "",
@@ -72,6 +74,11 @@ export function connDefs() {
       more: "Там, где YouTube заблокирован (Россия), включите «Через VPN»",
       on: Boolean(account.signed_in || youtube.set), wait: !account.signed_in && Boolean(account.code),
       state: account.signed_in ? (ytLabel || "вход выполнен") : youtube.set ? (ytLabel ? `${ytLabel} · куки` : "куки загружены") : account.code ? "ждёт код" : "не подключено" },
+    { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
+      about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
+      more: "Чтобы музыка работала без Алисы, укажите OAuth-токен Яндекса",
+      on: Boolean(ym.configured), need: !ym.configured,
+      state: ym.configured ? (ym.status || (ymTail ? `токен ${ymTail}` : "подключено")) : "нужен токен" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
       about: "Через VPN идёт только сам Джарвис, Алиса — всегда напрямую. Что именно пускать через VPN — галочки ниже",
       on: Boolean(vpn.set) && !vpn.error && vpn.tcp_tunnel_health?.status === "traffic_ok", bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
@@ -438,6 +445,13 @@ export async function serviceAction(t, root, redraw) {
     return act(b, async () => { await api("PUT", "/api/keys", { [b.dataset.key]: val }); input.value = ""; delete CONN.net[b.dataset.key]; await redraw(); }, (b.dataset.key === "elevenlabs" && (S.eleven_keys || []).length > 1) || (b.dataset.key === "gemini" && (S.gemini_keys || []).length > 1) ? "Ключ добавлен в запас" : "Ключ сохранён");
   }
   if (c) { if (confirm(c.dataset.clear === "elevenlabs" && (S.eleven_keys || []).length > 1 ? "Убрать все ключи ElevenLabs с колонки?" : c.dataset.clear === "gemini" && (S.gemini_keys || []).length > 1 ? "Убрать все ключи Google с колонки?" : "Убрать этот ключ с колонки?")) act(c, async () => { await api("PUT", "/api/keys", { [c.dataset.clear]: "" }); delete CONN.net[c.dataset.clear]; await redraw(); }); return; }
+  if (t.id === "ym-quality") {
+    const quality = t.value;
+    return act(t, async () => {
+      await api("POST", "/api/plugins/yandex-music/settings", { quality });
+      await redraw();
+    }, quality === "normal" ? "Качество: 192 кбит/с" : "Качество: до 320 кбит/с");
+  }
   const btn = t.closest("button[id]");
   if (!btn) return;
   switch (btn.id) {
@@ -462,6 +476,33 @@ export async function serviceAction(t, root, redraw) {
       return act(btn, async () => { await api("PUT", "/api/youtube", { cookies: txt }); input.value = ""; await redraw(); }, "YouTube принял вход");
     }
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
+    case "ym-save": {
+      const input = field("#ym-token");
+      const token = input?.value.trim() || "";
+      if (!token) return toast("Сначала вставьте OAuth-токен Яндекс Музыки или итоговую ссылку", true);
+      const quality = field("#ym-quality")?.value || "high";
+      return act(btn, async () => {
+        await api("POST", "/api/plugins/yandex-music/settings", { token, quality });
+        input.value = "";
+        await redraw();
+      }, "Токен Яндекс Музыки сохранён");
+    }
+    case "ym-check": return act(btn, async () => {
+      const r = await api("POST", "/api/plugins/yandex-music/actions/check", {});
+      await redraw();
+      if (r?.message) toast(r.message);
+    });
+    case "ym-wave": return act(btn, async () => {
+      const r = await api("POST", "/api/plugins/yandex-music/actions/wave", {});
+      await redraw();
+      if (r?.message) toast(r.message);
+    });
+    case "ym-clear": if (confirm("Убрать OAuth-токен Яндекс Музыки с колонки?")) {
+      return act(btn, async () => {
+        await api("POST", "/api/plugins/yandex-music/settings", { token: null });
+        await redraw();
+      }, "Токен Яндекс Музыки убран");
+    } return;
     case "vless-save": {
       const input = field("#vless");
       return act(btn, async () => { await api("PUT", "/api/vless", { link: input.value }); input.value = ""; await redraw(); }, "Ссылка сохранена — проверьте связь");

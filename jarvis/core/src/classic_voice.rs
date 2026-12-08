@@ -192,7 +192,14 @@ impl Classic {
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
-                    .then(|| crate::fastcmd::alice_skill_for(command, context.settings.use_home("yandexmusic")))
+                    .then(|| crate::fastcmd::alice_skill_for(
+                        command,
+                        crate::music::allow_alice_music(
+                            &context.host.music_providers(),
+                            context.settings.use_home("yandexmusic"),
+                            command,
+                        ),
+                    ))
                     .flatten()
                 {
                     tokio::task::spawn_blocking(move||crate::alice::text(&cmd,false)).await.map_err(|e|e.to_string())??;
@@ -235,12 +242,12 @@ impl Classic {
         };
         if self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
         self.dialog.on_bot(&answer);
+        self.speak(context,&answer,generation).await?;
+        self.dialog.finish_turn("");
         if close_after {
-            self.dialog.finish_turn("");
             self.dialog.request_close();
-            return Ok(());
         }
-        self.speak(context,&answer,generation).await?;self.dialog.finish_turn("");Ok(())
+        Ok(())
     }
     async fn play_sound(&self, kind: crate::sounds::Sound, generation: u64) -> Result<(), String> {
         let rate = self.rate();

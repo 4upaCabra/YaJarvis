@@ -242,6 +242,14 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let wake_training = app.plugins.wake_training();
     let training_records = wake_training;
     let wake_word = if wake_training { app.engine.listener.phrase() } else { crate::wake_profiles::DEFAULT_PHRASE.into() };
+    let vqe_active = crate::vqe_ctl::is_standalone_vqe();
+    let ym_settings = app.plugins.settings("yandex-music");
+    let ym_token = ym_settings.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let ym_quality = ym_settings.get("quality").and_then(Value::as_str).unwrap_or("high").to_string();
+    let ym_status = app.plugins.list().into_iter()
+        .find(|p| p["id"] == "yandex-music")
+        .and_then(|p| p["status"].as_str().map(str::to_owned))
+        .unwrap_or_default();
     let active_link = s.vless.trim();
     let vpn_subscriptions: Vec<Value> = s
         .vpn_subscriptions
@@ -264,6 +272,12 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "vless": vless,
         "vpn_subscriptions": vpn_subscriptions,
         "youtube": super::music::youtube_state(&app).await,
+        "yandex_music": {
+            "configured": !ym_token.is_empty(),
+            "token_tail": mask(&ym_token),
+            "quality": ym_quality,
+            "status": ym_status,
+        },
         "home_assistant": {
             "url": str_of(ha, "url"),
             "configured": crate::settings::has_all(ha, &["url", "token"]),
@@ -285,15 +299,18 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "uptime_s": app.started.elapsed().as_secs(), "volume": tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1)},
         "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "wake_reply_enabled": s.wake_reply_enabled, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
                      "mic_gain_db": s.mic_gain_db, "smart_volume": s.smart_volume, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
-                     "timezone": s.timezone, "volume": s.volume, "lan_only": s.lan_only, "home_via": s.home_via,
+                     "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "lan_only": s.lan_only, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "night_now": s.is_night(), "radio": !s.radio_off,
-                     "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
+                     "standalone_no_alice": s.standalone_no_alice, "standalone_wake": &s.standalone_wake, "native_timers": s.native_timers,
                      "offline_home_commands": s.offline_home_commands, "standalone_clock": s.standalone_clock,
                      "bio_enabled": s.bio_enabled, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
-        "standalone": {"vqe_socket": crate::vqe_ctl::is_standalone_vqe(), "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing(),
-                       "offline_commands_available": app.engine.offline_commands_available()},
+        "standalone": {"vqe_socket": vqe_active, "alice_running": !vqe_active,
+                       "reboot_required": s.standalone_no_alice != vqe_active,
+                       "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing(),
+                       "offline_commands_available": app.engine.offline_commands_available(),
+                       "alice_wake_available": app.engine.alice_wake_available()},
         "wake_replies": app.engine.wake_reply_status(),
         "initial_audio": app.engine.initial_audio_diag(),
         "plugin_wakes": app.plugins.wake_choices(|phrase| app.engine.plugin_word_available(phrase)),

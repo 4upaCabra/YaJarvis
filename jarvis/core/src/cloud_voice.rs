@@ -544,22 +544,30 @@ impl Voice {
                         .pointer("/toolResponse/functionResponses/0/id")
                         .or_else(|| value.pointer("/item/call_id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    handles.remove(id);
+                        .unwrap_or("")
+                        .to_owned();
+                    handles.remove(&id);
                     let turn_id = self.dialog.utterance().0;
                     if turn_id != music_turn_id {
                         music_turn = crate::music::MusicTurnTracker::default();
                         music_turn_id = turn_id;
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
+                    let mut value = value;
                     if tasks.is_empty()
                         && music_turn.should_close(&outcome)
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
                         self.dialog.on_bot_note(&outcome);
-                        self.dialog.mute();
-                        self.dialog.request_close();
-                        return Ok(());
+                        self.dialog.request_close_after_reply();
+                        let short_hint = format!(
+                            "{outcome} Музыка уже играет, разговор сразу закроется после твоего ответа. Если перед запуском ты уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами (например: «Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
+                        );
+                        if let Some(res_slot) = value.pointer_mut("/toolResponse/functionResponses/0/response/result") {
+                            *res_slot = Value::String(short_hint);
+                        } else if let Some(out_slot) = value.pointer_mut("/item/output") {
+                            *out_slot = Value::String(short_hint);
+                        }
                     }
                     send(&mut socket, value).await?;
                     if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {

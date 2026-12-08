@@ -204,10 +204,14 @@ pub fn install(
     runtime: tokio::runtime::Handle,
     cpu: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
-) -> mlua::Result<Timers> {
+) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
     api.set(
         "now",
         lua.create_function(|_, ()| Ok(jiff::Timestamp::now().as_millisecond()))?,
+    )?;
+    api.set(
+        "md5",
+        lua.create_function(|_, s: String| Ok(crate::mp3_stream::md5_hex(s.as_bytes())))?,
     )?;
     api.set(
         "normalize",
@@ -554,7 +558,64 @@ pub fn install(
             })?,
         )?;
     }
-    Ok(timers)
+    let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
+        let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+        let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(
+            m.id.clone(),
+            host_arc.data_dir.clone(),
+            m.network_allow.clone(),
+        ));
+        let table = lua.create_table()?;
+        let p_play = player.clone();
+        let play_host = host.clone();
+        let play_rt = runtime.clone();
+        let play_stop = stopped.clone();
+        table.set(
+            "play",
+            lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
+                if play_stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let opts = options
+                    .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+                    .transpose()?
+                    .unwrap_or(json!({}));
+                let start_sec = opts["start_sec"].as_f64().unwrap_or(0.0);
+                let duration = opts["duration"].as_f64().unwrap_or(0.0);
+                let host_arc = play_host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let route = (host_arc.hooks.network)();
+                let _enter = play_rt.enter();
+                let generation = p_play.play(&url, start_sec, duration, route).map_err(fail)?;
+                lua.to_value(&json!({"ok": true, "generation": generation}))
+            })?,
+        )?;
+        let p_stop = player.clone();
+        table.set(
+            "stop",
+            lua.create_function(move |_, ()| {
+                p_stop.stop();
+                Ok(true)
+            })?,
+        )?;
+        let p_gain = player.clone();
+        table.set(
+            "set_gain",
+            lua.create_function(move |_, v: f64| {
+                p_gain.set_gain(v as f32);
+                Ok(true)
+            })?,
+        )?;
+        let p_state = player.clone();
+        table.set(
+            "state",
+            lua.create_function(move |lua, ()| lua.to_value(&p_state.state()))?,
+        )?;
+        api.set("audio", table)?;
+        Some(player)
+    } else {
+        None
+    };
+    Ok((timers, audio))
 }
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {

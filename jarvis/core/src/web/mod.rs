@@ -249,6 +249,7 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
+        .route("/api/standalone/reboot", post(standalone::reboot))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
     let ha_bridge = Router::new()
         .route("/api/ha/status", get(ha_bridge::status))

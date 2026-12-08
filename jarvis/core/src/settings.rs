@@ -439,6 +439,10 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
     m
 }
 
+pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
+fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
+fn default_standalone_wake() -> String { "jarvis".into() }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -509,6 +513,8 @@ pub struct Settings {
     pub gemini4_added: bool,
     pub speaker_room: String,
     pub volume: i64,
+    #[serde(default = "default_music_volume")]
+    pub music_volume: i64,
     pub vol_scale: i64,
     pub lan_only: bool,
     pub home_via: String,
@@ -516,6 +522,8 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
+    #[serde(default = "default_standalone_wake")]
+    pub standalone_wake: String,
     /// Имя колонки в Bluetooth. BlueZ на колонке его не хранит, Джарвис выставляет после загрузки.
     /// Пусто — не трогаем.
     pub bt_name: String,
@@ -620,11 +628,13 @@ impl Default for Settings {
             gemini4_added: false,
             speaker_room: String::new(),
             volume: 40,
+            music_volume: DEFAULT_MUSIC_VOLUME,
             vol_scale: 0,
             lan_only: true,
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
+            standalone_wake: default_standalone_wake(),
             bt_name: String::new(),
             native_timers: true,
             offline_home_commands: false,
@@ -806,6 +816,20 @@ impl Settings {
 
     pub fn home_use_state(&self) -> BTreeMap<String, bool> {
         HOME_CHANNELS.iter().map(|ch| (ch.to_string(), self.use_home(ch))).collect()
+    }
+
+    pub fn normalize(&mut self) {
+        if !matches!(self.standalone_wake.as_str(), "jarvis" | "alice" | "both") {
+            self.standalone_wake = default_standalone_wake();
+        }
+    }
+
+    pub fn standalone_wake_jarvis(&self) -> bool {
+        !self.standalone_no_alice || self.standalone_wake != "alice"
+    }
+
+    pub fn standalone_wake_alice(&self) -> bool {
+        self.standalone_no_alice && matches!(self.standalone_wake.as_str(), "alice" | "both")
     }
 
     /// ElevenLabsKey = первый ключ с квотой; если отдыхают все — тот, что освободится раньше.
@@ -1127,6 +1151,11 @@ fn migrate(s: &mut Settings) -> bool {
         s.vol_scale = 2;
         dirty = true;
     }
+    let before_wake = s.standalone_wake.clone();
+    s.normalize();
+    if s.standalone_wake != before_wake {
+        dirty = true;
+    }
     dirty
 }
 
@@ -1249,7 +1278,7 @@ mod tests {
     fn migrates_volume_scale() {
         let mut s: Settings = serde_json::from_str(r#"{"volume":80,"profiles":[{"id":"p1","volume":60}],"active":"p1","night":{"voice":20}}"#).unwrap();
         assert!(migrate(&mut s));
-        assert_eq!((s.volume, s.profiles[0].volume, s.night.voice, s.vol_scale), (40, 30, 10, 2));
+        assert_eq!((s.volume, s.profiles[0].volume, s.night.voice, s.vol_scale, s.music_volume), (40, 30, 10, 2, 50));
     }
 
     #[test]
@@ -1326,6 +1355,37 @@ mod tests {
         assert_eq!(s.find_profile("pc1d").unwrap().name, "ElevenLabs");
         assert_eq!(s.find_profile("elevenlabs").unwrap().id, "pc1d");
         assert!(s.find_profile("missing").is_none());
+    }
+
+    #[test]
+    fn standalone_wake_modes_and_normalization() {
+        let mut s = Settings::default();
+        assert_eq!(s.standalone_wake, "jarvis");
+        assert!(s.standalone_wake_jarvis());
+        assert!(!s.standalone_wake_alice());
+
+        for mode in ["jarvis", "alice", "both"] {
+            s.standalone_wake = mode.into();
+            assert!(s.standalone_wake_jarvis());
+            assert!(!s.standalone_wake_alice());
+        }
+
+        s.standalone_no_alice = true;
+        s.standalone_wake = "jarvis".into();
+        assert!(s.standalone_wake_jarvis());
+        assert!(!s.standalone_wake_alice());
+
+        s.standalone_wake = "alice".into();
+        assert!(!s.standalone_wake_jarvis());
+        assert!(s.standalone_wake_alice());
+
+        s.standalone_wake = "both".into();
+        assert!(s.standalone_wake_jarvis());
+        assert!(s.standalone_wake_alice());
+
+        s.standalone_wake = "invalid".into();
+        s.normalize();
+        assert_eq!(s.standalone_wake, "jarvis");
     }
 }
 

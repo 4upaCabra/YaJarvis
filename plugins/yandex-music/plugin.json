@@ -1,0 +1,61 @@
+{
+  "id": "yandex-music",
+  "name": "Яндекс Музыка",
+  "version": "1.0.0",
+  "description": "Поиск треков, «Моя волна», «Мне нравится» и плейлисты Яндекс Музыки напрямую без Алисы.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "media",
+  "icon": "music",
+  "provides": [
+    "music"
+  ],
+  "permissions": [
+    "network",
+    "storage",
+    "timers",
+    "commands"
+  ],
+  "network_allow": [
+    "api.music.yandex.net",
+    "*.yandex.net",
+    "*.yandex.ru"
+  ],
+  "author": "YaJarvis",
+  "min_core": "0.10.35",
+  "settings": [
+    {
+      "key": "token",
+      "label": "OAuth-токен Яндекс Музыки",
+      "type": "password",
+      "required": true,
+      "hint": "Вставьте OAuth-токен (y0_...) или всю ссылку после входа по https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d — плагин сам извлечёт access_token."
+    },
+    {
+      "key": "quality",
+      "label": "Качество звука",
+      "type": "select",
+      "options": [
+        "high",
+        "normal"
+      ],
+      "default": "high",
+      "hint": "high — до 320 кбит/с MP3, normal — 192 кбит/с."
+    }
+  ],
+  "actions": [
+    {
+      "id": "check",
+      "label": "Проверить аккаунт"
+    },
+    {
+      "id": "wave",
+      "label": "Включить Мою волну"
+    },
+    {
+      "id": "token-help",
+      "label": "Как получить токен"
+    }
+  ]
+}

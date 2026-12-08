@@ -23,6 +23,7 @@
     if (event.key !== "Enter") return;
     const target = event.currentTarget;
     if (target.id === "sl-code") body.querySelector("#sl-in")?.click();
+    else if (target.id === "ym-token") body.querySelector("#ym-save")?.click();
     else body.querySelector("[data-key]")?.click();
   }
 </script>
@@ -98,4 +99,6 @@
   {@render drop(logout, "Выйти")}
 {:else if id === "youtube" && snapshot.youtube?.set}
   {@render drop("yt-clear", "Убрать куки")}
+{:else if id === "yandex-music" && snapshot.yandex_music?.configured}
+  {@render drop("ym-clear", "Убрать токен")}
 {/if}

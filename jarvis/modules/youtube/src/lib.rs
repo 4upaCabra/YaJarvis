@@ -161,7 +161,7 @@ impl Youtube {
             save_lock: Arc::new(AsyncMutex::default()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
-            gain: AtomicU32::new(0.95f32.to_bits()),
+            gain: AtomicU32::new(0.475f32.to_bits()),
         }
     }
 

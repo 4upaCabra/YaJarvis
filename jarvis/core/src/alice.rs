@@ -168,17 +168,42 @@ fn extract_alice_event(envelope: &[u8]) -> Option<u64> {
     }
 }
 
-/// Отправить Алисе текстовый запрос. silent=false — она ответит голосом, как обычно. Блокирует ~0,2 с.
+/// Отправить Алисе текстовый запрос. silent=false — она ответит голосом, как обычно. Блокирует ~0,25 с.
 pub fn text(text: &str, silent: bool) -> Result<(), String> {
+    let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
+    text_on(addr, text, silent)
+}
+
+fn text_on(addr: SocketAddr, text: &str, silent: bool) -> Result<(), String> {
     if crate::fastcmd::alice_schedule(text) == crate::fastcmd::AliceSchedule::Pending {
         return Err(crate::fastcmd::ALICE_TIME_QUESTION.into());
     }
-    let addr = "127.0.0.1:9875".parse().unwrap();
-    let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|e| format!("Алиса недоступна: {e}"))?;
+    let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        .map_err(|e| format!("Алиса недоступна: {e}"))?;
     let _ = c.set_write_timeout(Some(Duration::from_secs(2)));
-    let r = c.write_all(&frame(text, silent)).map_err(|e| e.to_string());
-    std::thread::sleep(Duration::from_millis(150)); // дать aliced прочитать кадр до закрытия
-    r
+    c.write_all(&frame(text, silent)).map_err(|e| e.to_string())?;
+    let _ = c.flush();
+    // Дать aliced (в т.ч. на Станции 3 / orion) прочитать запрос и слить ответ до close(),
+    // чтобы ядро Linux отправило чистый FIN, а не RST (Connection reset by peer).
+    let _ = c.set_read_timeout(Some(Duration::from_millis(50)));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = c.read(&mut buf);
+    Ok(())
 }
 
 /// Дословно озвучить фразу штатным голосом Алисы через `AliceCapability.START_VOCALIZE`.
@@ -735,5 +760,27 @@ mod tests {
         assert!(!super::skip_mic_restart("lite"));
         assert!(!super::skip_mic_restart("mini2"));
         assert!(!super::skip_mic_restart("unknown"));
+    }
+
+    #[test]
+    fn text_on_delivers_frame_without_rst_when_server_writes_back() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let size = u32::from_le_bytes(len_buf) as usize;
+            let mut body = vec![0u8; size];
+            sock.read_exact(&mut body).unwrap();
+            sock.write_all(&make_event_frame(210, 6)).unwrap();
+            let _ = sock.flush();
+            let mut extra = [0u8; 16];
+            sock.read(&mut extra)
+        });
+        super::text_on(addr, "привет", false).unwrap();
+        let eof = server.join().unwrap().unwrap();
+        assert_eq!(eof, 0);
     }
 }

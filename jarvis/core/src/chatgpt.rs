@@ -442,17 +442,21 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let session = s.clone();
     drop(s);
     let t0 = Instant::now();
+    log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
     let r = match tokio::time::timeout(Duration::from_secs(45), brain(full_task)).await {
         Ok(Ok(reply)) => {
+            let mut reply_text = reply.text;
             if reply.close_dialog
                 && !crate::music::wants_keep_talking(&user_text)
                 && !crate::music::wants_keep_talking(&raw_task)
             {
-                session.dialog.on_bot_note(&reply.text);
-                session.dialog.mute();
-                session.dialog.request_close();
+                session.dialog.on_bot_note(&reply_text);
+                session.dialog.request_close_after_reply();
+                reply_text = format!(
+                    "{reply_text} Музыка уже играет, разговор сразу закроется. Если голосом уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами («Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
+                );
             }
-            Ok(Value::String(reply.text))
+            Ok(Value::String(reply_text))
         }
         Ok(Err(e)) => Err(e),
         Err(_) => Err("бэкенд не ответил за 45 с".into()),
