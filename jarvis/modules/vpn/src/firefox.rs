@@ -1,4 +1,4 @@
-//! Firefox 120 REALITY ClientHello, following the uTLS preset.
+//! Firefox 148 REALITY ClientHello, following the uTLS preset.
 use crate::client_hello::{Hello, invalid, u16s, vector};
 use reality_tls::Error;
 
@@ -6,10 +6,8 @@ pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
     let mut hello = Hello::parse(original)?;
     let mut take = |id| hello.extensions.remove(&id).ok_or_else(invalid);
     let shares = take(51)?;
-    if shares.len() != 107
-        || !shares.starts_with(&[0, 105, 0, 29, 0, 32])
-        || shares[38..43] != [0, 23, 0, 65, 4]
-    {
+    // Real hybrid (X25519MLKEM768) and classical (X25519) key shares; never advertise fake shares.
+    if shares.len() != 2 + 4 + 1216 + 4 + 32 {
         return Err(invalid());
     }
 
@@ -24,12 +22,12 @@ pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
         (0, take(0)?),
         (23, vec![]),
         (65281, vec![0]),
-        (10, vector(&u16s(&[29, 23, 24, 25, 256, 257]))),
+        (10, vector(&u16s(&[4588, 29, 23, 24, 25, 256, 257]))),
         (11, vec![1, 0]),
-        (35, vec![]),
         (16, take(16)?),
         (5, vec![1, 0, 0, 0, 0]),
         (34, vector(&u16s(&[0x0403, 0x0503, 0x0603, 0x0203]))),
+        (18, vec![]),
         (51, shares),
         (43, vec![4, 3, 4, 3, 3]),
         (
@@ -39,8 +37,8 @@ pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
                 0x0201,
             ])),
         ),
-        (45, vec![1, 1]),
         (28, vec![0x40, 0x01]),
+        (27, vec![2, 0, 2]), // genuine Brotli decoder via reality-tls brotli-decode
         (65037, ech),
     ];
     let suites = [
@@ -64,7 +62,7 @@ mod tests {
             "vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:443?security=reality&pbk={key}&sid=&sni=vpn.example.org&flow=xtls-rprx-vision&fp=firefox"
         );
         let config = Config::parse(&link).unwrap();
-        assert_eq!(config.info()["fingerprint"], "firefox120");
+        assert_eq!(config.info()["fingerprint"], "firefox148");
         let mut client = reality::client(&config).unwrap();
         let mut wire = Vec::new();
         client.write_tls(&mut wire).unwrap();
@@ -81,13 +79,12 @@ mod tests {
         assert_eq!(
             order,
             [
-                0, 23, 65281, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28, 65037
+                0, 23, 65281, 10, 11, 16, 5, 34, 18, 51, 43, 13, 28, 27, 65037
             ]
         );
         let hello = Hello::parse(wire).unwrap();
         let shares = &hello.extensions[&51];
-        assert_eq!(shares.len(), 107);
-        assert_eq!(&shares[38..43], &[0, 23, 0, 65, 4]);
+        assert_eq!(shares.len(), 2 + 4 + 1216 + 4 + 32);
         assert_eq!(hello.extensions[&65037].len(), 281);
     }
 }

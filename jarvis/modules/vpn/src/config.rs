@@ -66,7 +66,7 @@ pub(crate) struct XhttpExtra {
 pub(crate) enum Fingerprint {
     Rustls,
     Chrome133,
-    Firefox120,
+    Firefox148,
 }
 
 impl Fingerprint {
@@ -74,7 +74,7 @@ impl Fingerprint {
         match self {
             Self::Rustls => "rustls",
             Self::Chrome133 => "chrome133",
-            Self::Firefox120 => "firefox120",
+            Self::Firefox148 => "firefox148",
         }
     }
 }
@@ -1001,9 +1001,9 @@ impl Config {
             // не принимает голый rustls ClientHello, поэтому такие ссылки делаем как у Xray.
             "" if reality.is_some() => Fingerprint::Chrome133,
             "" | "rustls" | "none" => Fingerprint::Rustls,
-            "firefox" | "firefox120" => {
+            "firefox" | "firefox120" | "firefox148" => {
                 if reality.is_some() {
-                    Fingerprint::Firefox120
+                    Fingerprint::Firefox148
                 } else {
                     Fingerprint::Rustls
                 }

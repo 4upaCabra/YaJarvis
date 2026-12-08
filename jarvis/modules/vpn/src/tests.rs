@@ -337,7 +337,7 @@ async fn vless_response_rejects_truncation_and_wrong_version() {
 fn test_tls() -> tokio_rustls::TlsAcceptor {
     let certificate = rcgen::generate_simple_self_signed(vec!["vpn.example.org".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -345,6 +345,7 @@ fn test_tls() -> tokio_rustls::TlsAcceptor {
     .with_no_client_auth()
     .with_single_cert(vec![certificate.cert.der().clone()], key.into())
     .unwrap();
+    server.cert_compressors.clear();
     tokio_rustls::TlsAcceptor::from(Arc::new(server))
 }
 
