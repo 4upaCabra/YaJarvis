@@ -60,6 +60,7 @@ struct DState {
     user_turns: usize,
     user_finalized: bool,
     finalized_len: usize,
+    tool_called_turn: i64,
     model: String,
 }
 
@@ -185,6 +186,21 @@ impl Dialog {
         st.turn_complete = false;
         st.user_finalized = false;
         st.finalized_len = 0;
+        st.tool_called_turn = 0;
+    }
+
+    /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
+    pub fn note_tool_call(&self) {
+        let mut st = self.st.lock().unwrap();
+        if st.turn == 0 || st.turn_complete {
+            self.next_turn(&mut st);
+        }
+        st.tool_called_turn = st.turn;
+    }
+
+    /// Успела ли живая модель вызвать инструмент в указанном ходе `turn_id`.
+    pub fn tool_called_on_turn(&self, turn_id: i64) -> bool {
+        turn_id != 0 && self.st.lock().unwrap().tool_called_turn == turn_id
     }
 
     fn finish_turn_locked(&self, st: &mut DState) {
@@ -582,5 +598,35 @@ mod tests {
         d.provider_turn_complete();
         d.on_user("следующий");
         assert!(!d.user_finalized());
+    }
+
+    #[test]
+    fn note_tool_call_tracks_current_turn_and_resets_on_next_turn() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        assert!(!d.tool_called_on_turn(0));
+
+        // Tool call after user transcript
+        d.on_user("переключи на аниме тян");
+        let turn1 = d.utterance().0;
+        assert!(!d.tool_called_on_turn(turn1));
+        d.note_tool_call();
+        assert!(d.tool_called_on_turn(turn1));
+
+        // New turn after provider_turn_complete clears flag for the next turn
+        d.on_bot("Переключаю.");
+        d.provider_turn_complete();
+        d.on_user("включи следующий");
+        let turn2 = d.utterance().0;
+        assert_ne!(turn1, turn2);
+        assert!(!d.tool_called_on_turn(turn2));
+
+        // Tool call BEFORE user transcript (immediately after previous turn completed)
+        d.on_bot("Ок.");
+        d.provider_turn_complete();
+        d.note_tool_call();
+        d.on_user("что нового");
+        let turn3 = d.utterance().0;
+        assert_ne!(turn2, turn3);
+        assert!(d.tool_called_on_turn(turn3));
     }
 }

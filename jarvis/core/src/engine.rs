@@ -2899,7 +2899,12 @@ impl Engine {
                 if command_settled_ex(schedule, is_stop, x.dialog().user_finalized(), since, quiet_for) {
                     checked = id;
                     checked_text.clone_from(&text);
-                    if let Some(question) = question {
+                    if !is_stop && x.dialog().tool_called_on_turn(id) {
+                        if pre_muted {
+                            x.dialog().unmute();
+                            pre_muted = false;
+                        }
+                    } else if let Some(question) = question {
                         pre_muted = false;
                         x.dialog().annotate("уточнение", question);
                         x.dialog().finish_turn("");

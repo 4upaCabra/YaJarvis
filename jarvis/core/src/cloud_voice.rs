@@ -751,6 +751,7 @@ impl Voice {
                     }
                     if kind == "session.delegation.created" {
                         self.dialog.working(1);
+                        self.dialog.note_tool_call();
                     }
                     if kind == "response.event" {
                         let inner = event["event"]["type"].as_str().unwrap_or("");
@@ -795,6 +796,9 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
+                        if declared {
+                            self.dialog.note_tool_call();
+                        }
                         self.dialog.working(1);
                         let music_loading = music_loading.clone();
                         let handle = tasks.spawn(async move {
