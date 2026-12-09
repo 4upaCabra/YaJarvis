@@ -124,6 +124,10 @@ impl BioStore {
         }
         let mut child = Command::new(&self.bin)
             .arg("--bio")
+            .env(
+                "LD_LIBRARY_PATH",
+                crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -152,6 +156,10 @@ impl BioStore {
         }
         let mut child = Command::new(&self.bin)
             .arg("--ca")
+            .env(
+                "LD_LIBRARY_PATH",
+                crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

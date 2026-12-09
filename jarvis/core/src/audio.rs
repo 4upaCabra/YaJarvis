@@ -81,6 +81,9 @@ impl Mic {
         #[cfg(target_os = "linux")]
         {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
+            let no_alice = !no_mic
+                && (std::path::Path::new("/data/opt/jarvisd/no-alice").exists()
+                    || crate::vqe_ctl::is_standalone_vqe());
             let maps = crate::alice::voice_daemon_maps();
             let model_id = crate::hardware::station_model().id;
             let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();
@@ -89,7 +92,7 @@ impl Mic {
             {
                 return hint.into();
             }
-            return why_from_state(no_mic, &maps, model_id, has_hifi_dsp);
+            return why_from_state(no_mic, no_alice, &maps, model_id, has_hifi_dsp);
         }
         #[cfg(not(target_os = "linux"))]
         String::new()
@@ -559,7 +562,13 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
 
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn why_from_state(no_mic: bool, maps: &[String], model_id: &str, has_hifi_dsp: bool) -> String {
+pub(crate) fn why_from_state(
+    no_mic: bool,
+    no_alice: bool,
+    maps: &[String],
+    model_id: &str,
+    has_hifi_dsp: bool,
+) -> String {
     if no_mic {
         return "отключён файлом no-mic".into();
     }
@@ -574,6 +583,9 @@ pub(crate) fn why_from_state(no_mic: bool, maps: &[String], model_id: &str, has_
     }
     if !maps.is_empty() {
         return "перехват загружен, но звук не поступает, попробуйте перезагрузить колонку".into();
+    }
+    if no_alice {
+        return "автономный микрофон jarvis-vqe не передаёт звук, проверьте вкладку «Логи»".into();
     }
     String::new()
 }
@@ -644,32 +656,36 @@ mod tests {
 
     #[test]
     fn why_from_state_reports_street_and_standard_states() {
-        assert_eq!(why_from_state(true, &[], "street", true), "отключён файлом no-mic");
+        assert_eq!(why_from_state(true, false, &[], "street", true), "отключён файлом no-mic");
         assert_eq!(
-            why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so (deleted)\n".into()], "mini2", false),
+            why_from_state(false, false, &["7f8000 /data/opt/jarvisd/vqe_tap.so (deleted)\n".into()], "mini2", false),
             "библиотека микрофона обновилась, перезагрузите колонку"
         );
         assert_eq!(
-            why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "street", false),
+            why_from_state(false, false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "street", false),
             "перехват загружен, но звук с HiFi-DSP не поступает, попробуйте перезагрузить колонку"
         );
         assert_eq!(
-            why_from_state(false, &["7f8000 /system/vendor/quasar/maind\n".into()], "unknown", true),
+            why_from_state(false, false, &["7f8000 /system/vendor/quasar/maind\n".into()], "unknown", true),
             "перехват микрофона ещё не загружен в систему, перезагрузите колонку"
         );
         assert_eq!(
-            why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "unknown", true),
+            why_from_state(false, false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "unknown", true),
             "перехват загружен, но звук с HiFi-DSP не поступает, попробуйте перезагрузить колонку"
         );
         assert_eq!(
-            why_from_state(false, &["7f8000 /system/vendor/quasar/maind\n".into()], "mini2", false),
+            why_from_state(false, false, &["7f8000 /system/vendor/quasar/maind\n".into()], "mini2", false),
             "перехват микрофона ещё не загружен в систему, перезагрузите колонку"
         );
         assert_eq!(
-            why_from_state(false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "lite", false),
+            why_from_state(false, false, &["7f8000 /data/opt/jarvisd/vqe_tap.so\n".into()], "lite", false),
             "перехват загружен, но звук не поступает, попробуйте перезагрузить колонку"
         );
-        assert_eq!(why_from_state(false, &[], "lite", false), "");
+        assert_eq!(why_from_state(false, false, &[], "lite", false), "");
+        assert_eq!(
+            why_from_state(false, true, &[], "midi", false),
+            "автономный микрофон jarvis-vqe не передаёт звук, проверьте вкладку «Логи»"
+        );
     }
 
     #[test]

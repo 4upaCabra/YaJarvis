@@ -172,9 +172,17 @@ struct Footprint {
 impl Footprint {
     fn from_files(files: &BTreeMap<&str, u64>, userland: &str, present_models: &[bool; MODELS.len()], mini1_pcm: bool) -> Self {
         let tap = format!("vqe_tap-{userland}.so");
+        let vqe = format!("jarvis-vqe-{userland}");
+        let bio = format!("jarvis-bio-{userland}");
         let mut result = Self { flash_kib: INSTALL_RESERVE_KIB, temp_kib: INSTALL_RESERVE_KIB };
         for (&name, &bytes) in files {
             if name == "mini1-pcm" && !mini1_pcm {
+                continue;
+            }
+            if matches!(name, "jarvis-vqe-armhf" | "jarvis-vqe-arm64") && name != vqe {
+                continue;
+            }
+            if matches!(name, "jarvis-bio-armhf" | "jarvis-bio-arm64") && name != bio {
                 continue;
             }
             let kib = bytes.div_ceil(4096) * 4;
@@ -1136,7 +1144,7 @@ mod payload_tests {
 
     #[test]
     fn footprint_distinguishes_flash_ram_and_existing_models() {
-        let files = BTreeMap::from([
+        let mut files = BTreeMap::from([
             ("jarvisd", 6_039_752),
             ("jarvis-supervisor", 441_992),
             ("vqe_tap-arm64.so", 5_600),
@@ -1153,6 +1161,17 @@ mod payload_tests {
         assert_eq!(clean.flash_kib.div_ceil(1024), 10);
         assert_eq!(update.flash_kib.div_ceil(1024), 8);
         assert_eq!(clean.temp_kib, update.temp_kib);
+
+        // Unused userland jarvis-vqe / jarvis-bio must not inflate flash or temp footprint
+        let mut with_helpers = files.clone();
+        with_helpers.insert("jarvis-vqe-armhf", 40_960);
+        with_helpers.insert("jarvis-vqe-arm64", 36_864);
+        with_helpers.insert("jarvis-bio-armhf", 32_768);
+        with_helpers.insert("jarvis-bio-arm64", 28_672);
+        let fp_helpers = Footprint::from_files(&with_helpers, "armhf", &[false; 3], false);
+        assert_eq!(fp_helpers.flash_kib, clean.flash_kib + 40 + 32);
+        assert_eq!(fp_helpers.temp_kib, clean.temp_kib + 40 + 32);
+
         let mut speaker = Speaker {
             userland: "armhf".into(),
             storage: Storage { flash_kib: clean.flash_kib, temp_kib: clean.temp_kib - 1, ..Default::default() },
@@ -1163,7 +1182,6 @@ mod payload_tests {
         assert!(speaker.check_space(&files).is_ok());
         speaker.mini1_pcm = true;
         assert!(speaker.check_space(&files).unwrap_err().contains("mini1-pcm"));
-        let mut files = files;
         files.insert("mini1-pcm", 1024);
         speaker.storage.flash_kib += 4;
         speaker.storage.temp_kib += 4;
@@ -1176,10 +1194,29 @@ fn package_entries<R: Read + Seek>(
     mut visit: impl FnMut(&'static str, zip::read::ZipFile<'_, R>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    for name in REQUIRED.iter().copied().chain(["spotcmd", "mini1-pcm"]) {
+    for name in REQUIRED.iter().copied().chain([
+        "spotcmd",
+        "mini1-pcm",
+        "jarvis-vqe-armhf",
+        "jarvis-vqe-arm64",
+        "jarvis-bio-armhf",
+        "jarvis-bio-arm64",
+    ]) {
         let entry = match zip.by_name(name) {
             Ok(e) => e,
-            Err(zip::result::ZipError::FileNotFound) if matches!(name, "spotcmd" | "mini1-pcm") => continue,
+            Err(zip::result::ZipError::FileNotFound)
+                if matches!(
+                    name,
+                    "spotcmd"
+                        | "mini1-pcm"
+                        | "jarvis-vqe-armhf"
+                        | "jarvis-vqe-arm64"
+                        | "jarvis-bio-armhf"
+                        | "jarvis-bio-arm64"
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return Err(format!("В пакете отсутствует {name}")),
         };
         if !entry.is_file() || entry.is_symlink() || entry.size() > jarvis_station::MAX_BINARY {
@@ -1397,8 +1434,16 @@ async fn stage_install(
     backup: Option<&StagedBackup>,
 ) -> Result<String, String> {
     let target = input.adb_address;
+    let wanted_vqe = format!("jarvis-vqe-{}", sp.userland);
+    let wanted_bio = format!("jarvis-bio-{}", sp.userland);
     for (name, digest) in sums {
         if name == "mini1-pcm" && !sp.mini1_pcm {
+            continue;
+        }
+        if matches!(name.as_str(), "jarvis-vqe-armhf" | "jarvis-vqe-arm64") && name != &wanted_vqe {
+            continue;
+        }
+        if matches!(name.as_str(), "jarvis-bio-armhf" | "jarvis-bio-arm64") && name != &wanted_bio {
             continue;
         }
         app.log(&format!("Копирую {name}"));
@@ -1721,6 +1766,14 @@ if [ -f "$s/mini1-pcm" ]; then
     chmod 755 "$d/mini1-pcm.new"
     mv -f "$d/mini1-pcm.new" "$d/mini1-pcm"
 fi
+if [ -f "$s/jarvis-vqe-{userland}" ]; then
+    cp "$s/jarvis-vqe-{userland}" "$d/jarvis-vqe.new"
+    chmod 755 "$d/jarvis-vqe.new"
+fi
+if [ -f "$s/jarvis-bio-{userland}" ]; then
+    cp "$s/jarvis-bio-{userland}" "$d/jarvis-bio.new"
+    chmod 755 "$d/jarvis-bio.new"
+fi
 init=/etc/init.d/S98jarvisd
 if [ -e /etc/init.d/S97quasar ]; then
     init=/etc/init.d/S96jarvisd
@@ -1763,6 +1816,12 @@ done
 cp "$s/jarvisd.sh" "$d/jarvisd.sh"
 chmod 755 "$d/jarvisd.sh"
 mv "$d/jarvis-supervisor.new" "$d/jarvis-supervisor"
+if [ -f "$d/jarvis-vqe.new" ]; then
+    mv -f "$d/jarvis-vqe.new" "$d/jarvis-vqe"
+fi
+if [ -f "$d/jarvis-bio.new" ]; then
+    mv -f "$d/jarvis-bio.new" "$d/jarvis-bio"
+fi
 if [ -f "$d/vqe_tap.so.new" ]; then
     mv "$d/vqe_tap.so.new" "$d/vqe_tap.so"
     tap_changed=1
@@ -1881,6 +1940,8 @@ mod mic_and_script_tests {
         let plain = install_script("/tmp/s", "arm64", &hex, "0.10.16", false).unwrap();
         assert!(plain.contains("tap_changed=0"));
         assert!(plain.contains("jarvis-tap-changed"));
+        assert!(plain.contains("jarvis-vqe-arm64"));
+        assert!(plain.contains("jarvis-bio-arm64"));
         assert!(!plain.contains("$s/backup"));
 
         let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();

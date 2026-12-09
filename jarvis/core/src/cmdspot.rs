@@ -28,7 +28,7 @@ struct St {
 
 const QUASAR_LIBS: &str = "/system/vendor/quasar/libs";
 
-fn quasar_ld_library_path(existing: Option<&str>) -> String {
+pub(crate) fn quasar_ld_library_path(existing: Option<&str>) -> String {
     let Some(existing) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
         return QUASAR_LIBS.into();
     };
@@ -411,15 +411,20 @@ fn valid_model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a P
     }
 }
 
-pub fn activation_model_dir() -> Option<PathBuf> {
+pub fn activation_model_dir_for(kind: &str) -> Option<PathBuf> {
+    let model_type = format!("activation/{kind}");
     let config = std::fs::read("/data/quasar/data/spotter.json")
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(dir) = config.as_ref().and_then(|v| valid_model_by_type(v, "activation/alisa")) {
+    if let Some(dir) = config.as_ref().and_then(|v| valid_model_by_type(v, &model_type)) {
         return Some(dir.to_path_buf());
     }
-    let fallback = Path::new("/system/vendor/quasar/spotter_models/activation/alisa");
-    fallback.join("flags.txt").is_file().then(|| fallback.to_path_buf())
+    let fallback = Path::new("/system/vendor/quasar/spotter_models/activation").join(kind);
+    fallback.join("flags.txt").is_file().then_some(fallback)
+}
+
+pub fn activation_model_dir() -> Option<PathBuf> {
+    activation_model_dir_for("alisa")
 }
 
 fn station_words() -> Option<std::collections::BTreeSet<String>> {

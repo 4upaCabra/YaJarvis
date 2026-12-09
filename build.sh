@@ -35,6 +35,14 @@ chmod +x "$tools/cc" "$tools/ar"
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -o "$tools/spotcmd-arm64" station/spotcmd.c -ldl
 export JARVIS_SPOTCMD_ARM64_PATH="$tools/spotcmd-arm64"
 "$ZIG" cc -target arm-linux-gnueabihf.2.17 -Os -s -o "$tools/mini1-pcm" station/mini1-pcm.c -ldl
+"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-vqe-armhf" station/jarvis_vqe.c -ldl -lm
+"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-vqe-arm64" station/jarvis_vqe.c -ldl -lm
+"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-bio-armhf" station/jarvis_bio.c -ldl -lm
+"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-bio-arm64" station/jarvis_bio.c -ldl -lm
+export JARVIS_VQE_ARMHF_PATH="$tools/jarvis-vqe-armhf"
+export JARVIS_VQE_ARM64_PATH="$tools/jarvis-vqe-arm64"
+export JARVIS_BIO_ARMHF_PATH="$tools/jarvis-bio-armhf"
+export JARVIS_BIO_ARM64_PATH="$tools/jarvis-bio-arm64"
 
 manifest="$out/rust-builds.json"
 printf '{"version":"%s","builds":[' "$VERSION" > "$manifest"
@@ -70,10 +78,10 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     mkdir -p "$stage"
     cp "$release/jarvis" "$stage/jarvisd"
     cp "$release/jarvis-supervisor" "$stage/"
-    cp "$tools"/vqe_tap-*.so "$tools/spotcmd" "$tools/mini1-pcm" models/wake.bin models/oww.bin models/wake_oww.bin "$stage/"
+    cp "$tools"/vqe_tap-*.so "$tools"/jarvis-vqe-* "$tools"/jarvis-bio-* "$tools/spotcmd" "$tools/mini1-pcm" models/wake.bin models/oww.bin models/wake_oww.bin "$stage/"
     for file in jarvisd.sh S98jarvisd; do tr -d '\r' < "station/$file" > "$stage/$file"; done
     rm -f "$out/station-$arch.zip"
-    (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
+    (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so jarvis-vqe-* jarvis-bio-* spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
     cp "$stage/jarvisd" "$out/jarvisd-$arch"
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')
@@ -88,11 +96,12 @@ if [ -n "${STATION_PLUGIN_IDS:-}" ]; then
     (cd "$out" && sha256sum plugin-*.zip > SHA256SUMS)
     exit
 fi
-cp "$tools/vqe_tap-arm64.so" "$tools/vqe_tap-armhf.so" "$out/"
+cp "$tools/vqe_tap-arm64.so" "$tools/vqe_tap-armhf.so" "$tools/jarvis-vqe-arm64" "$tools/jarvis-vqe-armhf" "$tools/jarvis-bio-arm64" "$tools/jarvis-bio-armhf" "$out/"
+tr -d '\r' < station/jarvisd.sh > "$out/jarvisd.sh"
 for file in install.sh install.ps1; do
     sed "s#__REPO__#$REPO#g" "installer/$file" | tr -d '\r' > "$out/$file"
 done
 tar -czf "$out/THIRD_PARTY_NOTICES.tar.gz" LICENSE LICENSES THIRD_PARTY.md CREDITS.md
 sh scripts/pack-plugins.sh "$out"
 # core_assets contains only names formed from the two known architectures.
-(cd "$out" && sha256sum station-*.zip $core_assets vqe_tap-*.so install.* plugin-*.zip rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)
+(cd "$out" && sha256sum station-*.zip $core_assets vqe_tap-*.so jarvis-vqe-* jarvis-bio-* jarvisd.sh install.* plugin-*.zip rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)

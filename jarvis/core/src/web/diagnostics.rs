@@ -658,6 +658,8 @@ fn environment_section(data_dir: &Path) -> String {
         ("/system/bin/tinyplay".into(), PathBuf::from("/system/bin/tinyplay")),
         ("mini1-pcm".into(), data_dir.join("mini1-pcm")),
         ("spotcmd".into(), data_dir.join("spotcmd")),
+        ("jarvis-vqe".into(), data_dir.join("jarvis-vqe")),
+        ("jarvis-bio".into(), data_dir.join("jarvis-bio")),
         ("vqe_tap.so".into(), data_dir.join("vqe_tap.so")),
         ("no-alice".into(), data_dir.join("no-alice")),
         ("/tmp/jarvisd/mic.sock".into(), PathBuf::from("/tmp/jarvisd/mic.sock")),

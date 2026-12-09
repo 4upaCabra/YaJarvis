@@ -11,11 +11,14 @@
  *   VOL <0..10>, ASR <0|1>, MUTE <0|1>, STATUS, LOOPBACK_TEST.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,12 +31,14 @@
 #include <unistd.h>
 
 #define QUASAR_LIBS "/system/vendor/quasar/libs/"
-#define DEFAULT_PRESET "yandexmicro"
+#define DEFAULT_PRESET "auto"
 #define DEFAULT_DEVICE "multi_capture"
 #define DEFAULT_MODELS "/system/vendor/quasar/vqe_models"
 #define DEFAULT_MIC_SOCK "/tmp/jarvisd/mic.sock"
 #define DEFAULT_RAW_SOCK "/tmp/jarvisd/raw_mic.sock"
 #define DEFAULT_CTL_SOCK "/tmp/jarvisd/vqe.ctl"
+#define PRESET_OVERRIDE_FILE "/data/opt/jarvisd/vqe-preset"
+#define QUASAR_CFG "/system/vendor/quasar/quasar.cfg"
 
 /* Минимальные константы и объявления ALSA PCM (без зависимости от target-заголовков). */
 typedef struct _snd_pcm snd_pcm_t;
@@ -184,6 +189,13 @@ static int load_alsa_lib(void) {
     void *lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libasound.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
+        const char *dir = getenv("JARVIS_QUASAR_LIBS");
+        if (!dir || !*dir) dir = QUASAR_LIBS;
+        char p[512];
+        snprintf(p, sizeof(p), "%s/libasound.so.2", dir);
+        lib = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!lib) {
         fprintf(stderr, "jarvis-vqe: dlopen libasound: %s\n", dlerror());
         return -1;
     }
@@ -241,10 +253,11 @@ static int16_t f32_to_s16(float x) {
     return (int16_t)(x * 32768.0f);
 }
 
-static void send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
-                         const float *samples, size_t n, int muted) {
-    if (fd < 0 || n == 0) return;
+static int send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
+                        const float *samples, size_t n, int muted) {
+    if (fd < 0 || n == 0) return 0;
     int16_t pkt[160];
+    int sent_any = 0;
     for (size_t off = 0; off < n;) {
         size_t c = n - off < 160 ? n - off : 160;
         if (muted) {
@@ -252,24 +265,31 @@ static void send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
         } else {
             for (size_t i = 0; i < c; i++) pkt[i] = f32_to_s16(samples[off + i]);
         }
-        (void)sendto(fd, pkt, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
-                     (const struct sockaddr *)dst, dlen);
+        if (sendto(fd, pkt, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
+                   (const struct sockaddr *)dst, dlen) > 0) {
+            sent_any = 1;
+        }
         off += c;
     }
+    return sent_any;
 }
 
-static void send_pcm_s16(int fd, const struct sockaddr_un *dst, socklen_t dlen,
-                         const int16_t *samples, size_t n, int muted) {
-    if (fd < 0 || n == 0) return;
+static int send_pcm_s16(int fd, const struct sockaddr_un *dst, socklen_t dlen,
+                        const int16_t *samples, size_t n, int muted) {
+    if (fd < 0 || n == 0) return 0;
     int16_t zeros[160];
     if (muted) memset(zeros, 0, sizeof(zeros));
+    int sent_any = 0;
     for (size_t off = 0; off < n;) {
         size_t c = n - off < 160 ? n - off : 160;
         const int16_t *src = muted ? zeros : (samples + off);
-        (void)sendto(fd, src, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
-                     (const struct sockaddr *)dst, dlen);
+        if (sendto(fd, src, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
+                   (const struct sockaddr *)dst, dlen) > 0) {
+            sent_any = 1;
+        }
         off += c;
     }
+    return sent_any;
 }
 
 typedef struct {
@@ -432,6 +452,164 @@ static void poll_ctl(int ctl_fd, vqe_state_t *st) {
     }
 }
 
+static size_t read_file_text(const char *path, char *buf, size_t sz) {
+    if (!buf || sz == 0) return 0;
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t off = 0;
+    while (off + 1 < sz) {
+        ssize_t n = read(fd, buf + off, sz - 1 - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    for (size_t i = 0; i < off; i++) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[off] = '\0';
+    return off;
+}
+
+static int extract_json_str(const char *json, const char *key, char *out, size_t out_sz) {
+    if (!json || !key || !out || out_sz < 2) return 0;
+    out[0] = '\0';
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t plen = strlen(pat);
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        const char *cur = p + plen;
+        while (*cur && isspace((unsigned char)*cur)) cur++;
+        if (*cur != ':') {
+            p += plen;
+            continue;
+        }
+        cur++;
+        while (*cur && isspace((unsigned char)*cur)) cur++;
+        if (*cur != '"') {
+            p += plen;
+            continue;
+        }
+        cur++;
+        const char *end = strchr(cur, '"');
+        if (!end || end == cur) return 0;
+        size_t len = (size_t)(end - cur);
+        if (len >= out_sz) len = out_sz - 1;
+        memcpy(out, cur, len);
+        out[len] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static int str_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *h = haystack; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i] &&
+               tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static void push_preset(char cands[16][64], int *count, const char *raw) {
+    if (!raw || !*raw || *count >= 16) return;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) len--;
+    if (len == 0 || len >= 64) return;
+    char tmp[64];
+    memcpy(tmp, raw, len);
+    tmp[len] = '\0';
+    if (strcmp(tmp, "auto") == 0) return;
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(cands[i], tmp) == 0) return;
+    }
+    memcpy(cands[*count], tmp, len + 1);
+    (*count)++;
+}
+
+static int collect_preset_candidates(const char *explicit_preset, char cands[16][64]) {
+    int count = 0;
+    if (explicit_preset && *explicit_preset && strcmp(explicit_preset, "auto") != 0) {
+        push_preset(cands, &count, explicit_preset);
+        return count;
+    }
+
+    push_preset(cands, &count, getenv("JARVIS_VQE_PRESET"));
+
+    char ov[128];
+    if (read_file_text(PRESET_OVERRIDE_FILE, ov, sizeof(ov)) > 0) {
+        char *nl = strpbrk(ov, "\r\n");
+        if (nl) *nl = '\0';
+        push_preset(cands, &count, ov);
+    }
+
+    char *cfg = malloc(32768);
+    if (cfg) {
+        if (read_file_text(QUASAR_CFG, cfg, 32768) > 0) {
+            const char *keys[4] = { "vqePreset", "vqe_preset", "vqeType", "deviceType" };
+            char val[64];
+            for (int i = 0; i < 4; i++) {
+                if (extract_json_str(cfg, keys[i], val, sizeof(val))) {
+                    push_preset(cands, &count, val);
+                }
+            }
+        }
+        free(cfg);
+    }
+
+    const char *dt_paths[3] = {
+        "/proc/device-tree/compatible",
+        "/proc/device-tree/amlogic-dt-id",
+        "/proc/device-tree/model"
+    };
+    char dt[1024];
+    size_t dt_pos = 0;
+    dt[0] = '\0';
+    for (int i = 0; i < 3 && dt_pos + 2 < sizeof(dt); i++) {
+        size_t n = read_file_text(dt_paths[i], dt + dt_pos, sizeof(dt) - dt_pos - 1);
+        if (n > 0) {
+            dt_pos += n;
+            dt[dt_pos++] = ' ';
+            dt[dt_pos] = '\0';
+        }
+    }
+
+    if (str_contains_ci(dt, "cucumber")) {
+        push_preset(cands, &count, "cucumber");
+        push_preset(cands, &count, "yandexstation_midi");
+        push_preset(cands, &count, "yandexmidi");
+    }
+    if (str_contains_ci(dt, "pickle")) push_preset(cands, &count, "pickle");
+    if (str_contains_ci(dt, "bergamot")) push_preset(cands, &count, "bergamot");
+    if (str_contains_ci(dt, "orion")) push_preset(cands, &count, "orion");
+    if (str_contains_ci(dt, "plum") || str_contains_ci(dt, "prune")) {
+        push_preset(cands, &count, "plum");
+        push_preset(cands, &count, "yandexmicro_2");
+    }
+    if (str_contains_ci(dt, "mango") || str_contains_ci(dt, "dmpv")) {
+        push_preset(cands, &count, "mango");
+    }
+    if (str_contains_ci(dt, "station-mini2") || str_contains_ci(dt, "station-mini-2")) {
+        push_preset(cands, &count, "yandexmini_2");
+    }
+    if (str_contains_ci(dt, "station-midi")) {
+        push_preset(cands, &count, "yandexmidi");
+        push_preset(cands, &count, "yandexstation_2");
+    }
+    if (str_contains_ci(dt, "station-micro")) push_preset(cands, &count, "yandexmicro");
+    if (str_contains_ci(dt, "station-mini")) push_preset(cands, &count, "yandexmini");
+
+    push_preset(cands, &count, "yandexmicro");
+    return count;
+}
+
 static void *init_vqe(const char *preset, const char *models_dir,
                       uint32_t *out_mics, uint32_t *out_spks,
                       uint32_t *out_in_rate, uint32_t *out_out_rate,
@@ -492,8 +670,31 @@ static void *init_vqe(const char *preset, const char *models_dir,
     return vqe;
 }
 
+static void *init_vqe_auto(const char *explicit_preset, const char *models_dir,
+                           char *chosen_preset, size_t chosen_sz,
+                           uint32_t *out_mics, uint32_t *out_spks,
+                           uint32_t *out_in_rate, uint32_t *out_out_rate,
+                           uint32_t *out_chunk) {
+    char cands[16][64];
+    int count = collect_preset_candidates(explicit_preset, cands);
+    if (count > 0) {
+        snprintf(chosen_preset, chosen_sz, "%s", cands[0]);
+    } else if (chosen_sz > 0) {
+        snprintf(chosen_preset, chosen_sz, "%s",
+                 (explicit_preset && *explicit_preset) ? explicit_preset : "yandexmicro");
+    }
+    for (int i = 0; i < count; i++) {
+        void *vqe = init_vqe(cands[i], models_dir, out_mics, out_spks, out_in_rate, out_out_rate, out_chunk);
+        if (vqe) {
+            snprintf(chosen_preset, chosen_sz, "%s", cands[i]);
+            return vqe;
+        }
+    }
+    return NULL;
+}
+
 /* Вспомогательный запуск ALSA capture с автоопределением S16_LE / S32_LE. */
-static snd_pcm_t *open_alsa_capture(const char *dev, unsigned int rate, unsigned int channels,
+static snd_pcm_t *open_alsa_capture(const char *dev, unsigned int *in_out_rate, unsigned int channels,
                                     snd_pcm_uframes_t period, int *out_fmt) {
     snd_pcm_t *pcm = NULL;
     int rc = alsa_open(&pcm, dev, ALSA_STREAM_CAPTURE, 0);
@@ -508,6 +709,7 @@ static snd_pcm_t *open_alsa_capture(const char *dev, unsigned int rate, unsigned
     }
     const int fmts[2] = {ALSA_FORMAT_S16_LE, ALSA_FORMAT_S32_LE};
     int chosen = -1;
+    unsigned int rate = in_out_rate && *in_out_rate ? *in_out_rate : 16000;
     for (int f = 0; f < 2; f++) {
         if (alsa_hw_any(pcm, hw) < 0) continue;
         if (alsa_hw_set_access(pcm, hw, ALSA_ACCESS_RW_INTERLEAVED) < 0) continue;
@@ -524,6 +726,7 @@ static snd_pcm_t *open_alsa_capture(const char *dev, unsigned int rate, unsigned
         rc = alsa_hw(pcm, hw);
         if (rc == 0) {
             chosen = fmts[f];
+            if (in_out_rate) *in_out_rate = r;
             break;
         }
     }
@@ -539,7 +742,9 @@ static snd_pcm_t *open_alsa_capture(const char *dev, unsigned int rate, unsigned
 
 static int do_selftest(const char *preset, const char *models_dir) {
     uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
-    void *vqe = init_vqe(preset, models_dir, &mics, &spks, &in_rate, &out_rate, &chunk);
+    char chosen_preset[64] = {0};
+    void *vqe = init_vqe_auto(preset, models_dir, chosen_preset, sizeof(chosen_preset),
+                              &mics, &spks, &in_rate, &out_rate, &chunk);
     if (!vqe) {
         printf("{\"ok\":false,\"error\":\"init_vqe failed\"}\n");
         return 1;
@@ -623,7 +828,7 @@ static int do_selftest(const char *preset, const char *models_dir) {
     printf("{\"ok\":true,\"preset\":\"%s\",\"mics\":%u,\"spks\":%u,\"in_rate\":%u,"
            "\"out_rate\":%u,\"chunk\":%u,\"raw_frames\":%u,\"vqe_frames\":%u,"
            "\"peak_raw\":%.4f,\"peak_vqe\":%.4f,\"doa\":%d,\"health_count\":%u}\n",
-           preset, mics, spks, in_rate, out_rate, chunk,
+           chosen_preset, mics, spks, in_rate, out_rate, chunk,
            (unsigned)raw_frames, (unsigned)vqe_frames, peak_raw, peak_vqe,
            (int)doa, (unsigned)health_n);
 
@@ -631,6 +836,27 @@ static int do_selftest(const char *preset, const char *models_dir) {
     free(mic_buf);
     free(spk_buf);
     return (raw_frames > 0 && vqe_frames > 0 && peak_raw > 0.01f) ? 0 : 4;
+}
+
+static void mark_seen_once(int *seen_written, const char *seen_path,
+                           const char *preset, const char *used_dev,
+                           unsigned int total_ch, unsigned int in_rate, int fallback_raw) {
+    if (*seen_written || !seen_path || !seen_path[0]) return;
+    int sfd = open(seen_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (sfd >= 0) {
+        char line[256];
+        int ln = snprintf(line, sizeof(line),
+                          "vqe %s dev=%s ch=%u rate=%u fallback=%d\n",
+                          preset ? preset : "", used_dev ? used_dev : "",
+                          total_ch, in_rate, fallback_raw);
+        if (ln > 0) {
+            size_t wlen = (size_t)ln < sizeof(line) ? (size_t)ln : sizeof(line) - 1;
+            ssize_t wr = write(sfd, line, wlen);
+            (void)wr;
+        }
+        close(sfd);
+    }
+    *seen_written = 1;
 }
 
 int main(int argc, char **argv) {
@@ -642,16 +868,25 @@ int main(int argc, char **argv) {
     const char *ctl_sock_path = DEFAULT_CTL_SOCK;
     int selftest = 0;
     int parent_die = 0;
+    int dev_explicit = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
         else if (strcmp(argv[i], "--parent-die") == 0) parent_die = 1;
         else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = argv[++i];
-        else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = argv[++i];
+        else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            device = argv[++i];
+            dev_explicit = 1;
+        }
         else if (strcmp(argv[i], "--models") == 0 && i + 1 < argc) models = argv[++i];
         else if (strcmp(argv[i], "--mic-sock") == 0 && i + 1 < argc) mic_sock_path = argv[++i];
         else if (strcmp(argv[i], "--raw-sock") == 0 && i + 1 < argc) raw_sock_path = argv[++i];
         else if (strcmp(argv[i], "--ctl-sock") == 0 && i + 1 < argc) ctl_sock_path = argv[++i];
+    }
+
+    if (!dev_explicit) {
+        const char *env_dev = getenv("JARVIS_VQE_DEVICE");
+        if (env_dev && *env_dev) device = env_dev;
     }
 
     if (parent_die) {
@@ -663,43 +898,95 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    if (load_vqe_libs() != 0) return 2;
+    int vqe_lib_ok = (load_vqe_libs() == 0);
 
-    if (selftest) return do_selftest(preset, models);
+    if (selftest) {
+        if (!vqe_lib_ok) return 2;
+        return do_selftest(preset, models);
+    }
 
     if (load_alsa_lib() != 0) return 2;
 
     uint32_t mics = 4, spks = 2, in_rate = 48000, out_rate = 16000, chunk = 512;
-    void *vqe = init_vqe(preset, models, &mics, &spks, &in_rate, &out_rate, &chunk);
-    int fallback_raw = (vqe == NULL);
-    if (fallback_raw) {
-        fprintf(stderr, "jarvis-vqe: VQE init не удался — переход в сырой ALSA capture 16 кГц\n");
-        mics = 1;
-        spks = 0;
-        in_rate = 48000;
-        chunk = 480;
+    char chosen_preset[64] = {0};
+    void *vqe = NULL;
+    if (vqe_lib_ok) {
+        vqe = init_vqe_auto(preset, models, chosen_preset, sizeof(chosen_preset),
+                            &mics, &spks, &in_rate, &out_rate, &chunk);
+    } else {
+        snprintf(chosen_preset, sizeof(chosen_preset), "raw");
     }
 
+    int fallback_raw = 0;
     unsigned int total_ch = mics + spks;
     int alsa_fmt = ALSA_FORMAT_S16_LE;
-    snd_pcm_t *pcm = open_alsa_capture(device, in_rate, total_ch, chunk, &alsa_fmt);
-    if (!pcm && strcmp(device, "default") != 0) {
-        fprintf(stderr, "jarvis-vqe: пробую ALSA 'default'...\n");
-        if (fallback_raw) total_ch = 1;
-        pcm = open_alsa_capture("default", in_rate, total_ch, chunk, &alsa_fmt);
+    const char *used_dev = device;
+    snd_pcm_t *pcm = NULL;
+
+    if (vqe) {
+        unsigned int actual_rate = in_rate;
+        pcm = open_alsa_capture(device, &actual_rate, total_ch, chunk, &alsa_fmt);
+        if (!pcm && strcmp(device, "default") != 0) {
+            fprintf(stderr, "jarvis-vqe: пробую ALSA 'default'...\n");
+            actual_rate = in_rate;
+            pcm = open_alsa_capture("default", &actual_rate, total_ch, chunk, &alsa_fmt);
+            if (pcm) used_dev = "default";
+        }
+        if (pcm) in_rate = actual_rate;
     }
-    if (!pcm && !fallback_raw) {
-        fprintf(stderr, "jarvis-vqe: не удалось открыть %u каналов ALSA, fallback mono\n", total_ch);
-        vqe_free(vqe);
-        vqe = NULL;
-        fallback_raw = 1;
-        total_ch = 1;
-        chunk = 480;
-        pcm = open_alsa_capture("default", in_rate, 1, chunk, &alsa_fmt);
-    }
+
     if (!pcm) {
-        if (vqe) vqe_free(vqe);
-        return 3;
+        if (vqe) {
+            fprintf(stderr, "jarvis-vqe: не удалось открыть %u каналов ALSA, fallback raw capture\n", total_ch);
+            vqe_free(vqe);
+            vqe = NULL;
+        } else {
+            fprintf(stderr, "jarvis-vqe: VQE init не удался — переход в сырой ALSA capture 16 кГц\n");
+        }
+        fallback_raw = 1;
+        mics = 1;
+        spks = 0;
+        const char *raw_devs[4] = { device, "default", "plughw:0,1", "hw:0,1" };
+        const unsigned int raw_rates[2] = { 16000, 48000 };
+        const unsigned int raw_chs[5] = { 1, 2, 4, 6, 8 };
+        for (int di = 0; di < 4 && !pcm; di++) {
+            const char *cand = raw_devs[di];
+            if (!cand || !*cand) continue;
+            int dup = 0;
+            for (int dj = 0; dj < di; dj++) {
+                if (raw_devs[dj] && strcmp(raw_devs[dj], cand) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) continue;
+            for (int ri = 0; ri < 2 && !pcm; ri++) {
+                for (int ci = 0; ci < 5 && !pcm; ci++) {
+                    unsigned int try_rate = raw_rates[ri];
+                    snd_pcm_uframes_t try_period = try_rate / 100;
+                    snd_pcm_t *p = open_alsa_capture(cand, &try_rate, raw_chs[ci], try_period, &alsa_fmt);
+                    if (p) {
+                        pcm = p;
+                        used_dev = cand;
+                        in_rate = try_rate;
+                        total_ch = raw_chs[ci];
+                    }
+                }
+            }
+        }
+        if (!pcm) return 3;
+        unsigned int r0 = in_rate >= 16000 ? (in_rate / 16000) : 1;
+        if (r0 == 0) r0 = 1;
+        chunk = 160 * r0;
+    }
+
+    unsigned int raw_ch = 0;
+    const char *env_raw_ch = getenv("JARVIS_VQE_RAW_CH");
+    if (env_raw_ch && *env_raw_ch) {
+        int rc_idx = atoi(env_raw_ch);
+        if (rc_idx >= 0 && (unsigned int)rc_idx < total_ch) {
+            raw_ch = (unsigned int)rc_idx;
+        }
     }
 
     struct sockaddr_un mic_dst, raw_dst;
@@ -707,6 +994,15 @@ int main(int argc, char **argv) {
     int mic_fd = open_dgram_dest(mic_sock_path, &mic_dst, &mic_len);
     int raw_fd = open_dgram_dest(raw_sock_path, &raw_dst, &raw_len);
     int ctl_fd = open_ctl_socket(ctl_sock_path);
+
+    char seen_path[256] = {0};
+    size_t mlen = strlen(mic_sock_path);
+    if (mlen > 0 && mlen + 6 <= sizeof(seen_path)) {
+        memcpy(seen_path, mic_sock_path, mlen);
+        memcpy(seen_path + mlen, ".seen", 6);
+        unlink(seen_path);
+    }
+    int seen_written = 0;
 
     size_t raw_bytes_per_sample = (alsa_fmt == ALSA_FORMAT_S32_LE) ? 4 : 2;
     uint8_t *alsa_buf = malloc((size_t)chunk * total_ch * raw_bytes_per_sample);
@@ -717,14 +1013,15 @@ int main(int argc, char **argv) {
 
     vqe_state_t st = {
         .vqe = vqe,
-        .preset = preset,
+        .preset = chosen_preset,
         .volume = 5,
         .asr_mode = 0,
         .muted = 0,
         .fallback_raw = fallback_raw,
     };
-    fprintf(stderr, "jarvis-vqe: запущен (preset=%s, alsa=%s ch=%u fmt=%s, fallback=%d)\n",
-            preset, device, total_ch, alsa_fmt == ALSA_FORMAT_S32_LE ? "s32" : "s16", fallback_raw);
+    fprintf(stderr, "jarvis-vqe: запущен (preset=%s, alsa=%s ch=%u rate=%u fmt=%s, fallback=%d)\n",
+            chosen_preset, used_dev, total_ch, in_rate,
+            alsa_fmt == ALSA_FORMAT_S32_LE ? "s32" : "s16", fallback_raw);
 
     unsigned int ratio = in_rate >= 16000 ? (in_rate / 16000) : 1;
     if (ratio == 0) ratio = 1;
@@ -777,7 +1074,9 @@ int main(int argc, char **argv) {
             size_t vqe0_n = 0;
             err = vqe_get_out(st.vqe, 6, 0, &vqe0, &vqe0_n);
             if (!err && vqe0 && vqe0_n > 0 && vqe0_n <= 4096) {
-                send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted);
+                if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted)) {
+                    mark_seen_once(&seen_written, seen_path, chosen_preset, used_dev, total_ch, in_rate, fallback_raw);
+                }
             } else if (err && vqe_err_free) vqe_err_free(err);
 
             if (raw_fd >= 0) {
@@ -793,15 +1092,17 @@ int main(int argc, char **argv) {
             if (alsa_fmt == ALSA_FORMAT_S32_LE) {
                 const int32_t *src = (const int32_t *)alsa_buf;
                 for (uint32_t i = 0; i < chunk; i += ratio) {
-                    down_buf[out_n++] = (int16_t)(src[(size_t)i * total_ch] >> 16);
+                    down_buf[out_n++] = (int16_t)(src[(size_t)i * total_ch + raw_ch] >> 16);
                 }
             } else {
                 const int16_t *src = (const int16_t *)alsa_buf;
                 for (uint32_t i = 0; i < chunk; i += ratio) {
-                    down_buf[out_n++] = src[(size_t)i * total_ch];
+                    down_buf[out_n++] = src[(size_t)i * total_ch + raw_ch];
                 }
             }
-            send_pcm_s16(mic_fd, &mic_dst, mic_len, down_buf, out_n, st.muted);
+            if (send_pcm_s16(mic_fd, &mic_dst, mic_len, down_buf, out_n, st.muted)) {
+                mark_seen_once(&seen_written, seen_path, chosen_preset, used_dev, total_ch, in_rate, fallback_raw);
+            }
             send_pcm_s16(raw_fd, &raw_dst, raw_len, down_buf, out_n, 0);
         }
     }

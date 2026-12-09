@@ -276,6 +276,8 @@ mod tests {
             "plugins\\weather\\main.lua",
             "jarvisd",
             "jarvis-supervisor",
+            "jarvis-vqe",
+            "jarvis-bio",
             "vqe_tap.so",
             "jarvisd.sh",
             "S98jarvisd",

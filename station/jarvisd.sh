@@ -29,6 +29,7 @@ no_alice_on() {
         mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
     fi
     if ! running "$VQE_PID" && [ -x "$D/jarvis-vqe" ]; then
+        LD_LIBRARY_PATH="/system/vendor/quasar/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
             --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" \
             >>"$LOG" 2>&1
@@ -61,7 +62,7 @@ loop() {
 
 start() {
     mkdir -p "$RUN"
-    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && no_alice_on
+    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
