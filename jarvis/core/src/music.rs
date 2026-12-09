@@ -581,6 +581,9 @@ impl Music {
             self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         }
         if switch_active {
+            if self.alice.lock().unwrap().playing() {
+                let _ = self.alice_control("pause", &Value::Null).await;
+            }
             let prev_id = self.active_provider_id();
             if let Some(prev_id) = prev_id
                 && prev_id != target.id

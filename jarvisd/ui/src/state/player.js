@@ -140,6 +140,7 @@ export function musicAct(a, b, { disableControl = true } = {}) {
     if (previous) {
       return music({
         action: "id",
+        source: "youtube",
         query: previous.ID,
         title: previous.Title || "",
         author: previous.Author || "",
@@ -299,7 +300,12 @@ export async function music(body, btn) {
 
 export async function playMusicAction(body) {
   const before = M;
-  const loading = { ...before, loading: true };
+  const source = typeof body?.source === "string" ? body.source.trim() : "";
+  const loading = {
+    ...before,
+    loading: true,
+    ...(source ? { source, source_name: source === "youtube" ? "YouTube" : before?.source_name } : {}),
+  };
   M = loading;
   renderMusic();
   const ok = await music(body);

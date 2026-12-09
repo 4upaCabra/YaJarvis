@@ -106,6 +106,7 @@
     try {
       await playMusicAction({
         action: "id",
+        source: "youtube",
         query: item.ID,
         title: item.Title || "",
         author: item.Author || "",
@@ -122,6 +123,7 @@
       try {
         const ok = await music({
           action: "queue",
+          source: "youtube",
           query: item.ID,
           title: item.Title || "",
           author: item.Author || "",
@@ -137,7 +139,7 @@
     if (!item?.ID || busy) return;
     busy = true;
     try {
-      await playMusicAction({ action: "playlist", id: item.ID, shuffle });
+      await playMusicAction({ action: "playlist", source: "youtube", id: item.ID, shuffle });
     } finally {
       busy = false;
     }

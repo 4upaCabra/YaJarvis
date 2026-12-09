@@ -159,7 +159,7 @@
     if (busy) return;
     busy = true;
     try {
-      await playMusicAction(body);
+      await playMusicAction({ source: "youtube", ...body });
     } finally {
       busy = false;
     }
@@ -172,6 +172,7 @@
       try {
         const ok = await music({
           action: "queue",
+          source: "youtube",
           query: track.ID,
           title: track.Title || "",
           author: track.Author || "",

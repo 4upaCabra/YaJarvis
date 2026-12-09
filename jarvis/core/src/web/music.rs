@@ -8,6 +8,37 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+pub fn infer_web_music_source(action: &str, query: &str, id: &str) -> Option<&'static str> {
+    match action {
+        "play" | "queue" => crate::music::parse_alarm_stream_url(query)
+            .ok()
+            .map(|target| target.provider_id),
+        "id" => {
+            if query.len() == 11
+                && query
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !query.chars().all(|c| c.is_ascii_digit())
+            {
+                Some("youtube")
+            } else {
+                None
+            }
+        }
+        "playlist" => {
+            if ["PL", "RD", "LL", "UU", "OLAK5uy_", "FL"]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+            {
+                Some("youtube")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub async fn get(State(app): State<App>) -> Json<Value> {
     Json(app.engine.music.snapshot(&app.plugins).await)
 }
@@ -101,7 +132,16 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
         }
         _ => return bad("Неизвестная команда"),
     };
-    match app.engine.music.transport_with_source(&app.plugins, source, op, args).await {
+    let inferred_source = source.or_else(|| {
+        infer_web_music_source(action, query, v["id"].as_str().unwrap_or("").trim())
+            .filter(|id| app.plugins.provider(id).is_ok())
+    });
+    match app
+        .engine
+        .music
+        .transport_with_source(&app.plugins, inferred_source, op, args)
+        .await
+    {
         Ok(_) => reply(
             StatusCode::OK,
             app.engine.music.snapshot(&app.plugins).await,
@@ -219,5 +259,33 @@ pub async fn youtube_search(
     match app.engine.music.call_provider(&app.plugins, "youtube", "search", args).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_web_music_source;
+
+    #[test]
+    fn infers_youtube_from_id_and_playlist_prefixes() {
+        assert_eq!(infer_web_music_source("id", "dQw4w9WgXcQ", ""), Some("youtube"));
+        assert_eq!(infer_web_music_source("id", "12345678901", ""), None);
+        assert_eq!(infer_web_music_source("id", "98765", ""), None);
+        assert_eq!(infer_web_music_source("playlist", "", "PL12345678"), Some("youtube"));
+        assert_eq!(infer_web_music_source("playlist", "", "OLAK5uy_abc"), Some("youtube"));
+        assert_eq!(infer_web_music_source("playlist", "", "1003"), None);
+    }
+
+    #[test]
+    fn infers_provider_from_stream_urls_for_play_and_queue() {
+        assert_eq!(
+            infer_web_music_source("play", "https://youtu.be/dQw4w9WgXcQ", ""),
+            Some("youtube")
+        );
+        assert_eq!(
+            infer_web_music_source("queue", "https://music.yandex.ru/track/12345", ""),
+            Some("yandex-music")
+        );
+        assert_eq!(infer_web_music_source("play", "моя волна", ""), None);
     }
 }

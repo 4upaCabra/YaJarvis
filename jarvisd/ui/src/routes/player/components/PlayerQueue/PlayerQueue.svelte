@@ -58,14 +58,21 @@
 
   function play(track, index) {
     if (!track.ID) return;
+    const explicitSource = isYoutubeTrack(track)
+      ? "youtube"
+      : state?.source && state.source !== "yandex"
+        ? state.source
+        : undefined;
+    const via = explicitSource ? { source: explicitSource } : {};
     void run(async () => {
-      if (index != null && !(await music({ action: "unqueue", index }))) return;
-      await music({ action: "id", query: track.ID, title: track.Title || "", author: track.Author || "" });
+      if (index != null && !(await music({ action: "unqueue", index, ...via }))) return;
+      await music({ action: "id", ...via, query: track.ID, title: track.Title || "", author: track.Author || "" });
     });
   }
 
   function remove(index) {
-    void run(() => music({ action: "unqueue", index }));
+    const via = state?.source && state.source !== "yandex" ? { source: state.source } : {};
+    void run(() => music({ action: "unqueue", index, ...via }));
   }
 
   function toggleLike(track, event) {
