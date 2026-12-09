@@ -729,6 +729,22 @@ pub fn parse_intent(text: &str) -> Option<HomeIntent> {
             return Some(HomeIntent::Cover { action, target, room, everywhere });
         }
     }
+    if words.len() >= 2 && is_cover_word(&bare) {
+        let rev_verb = match *words.last()? {
+            "открой" | "открыть" | "подними" | "поднять" => Some(CoverAction::Open),
+            "закрой" | "закрыть" | "опусти" | "опустить" | "задвинь" => Some(CoverAction::Close),
+            "останови" | "остановить" => Some(CoverAction::Stop),
+            _ => None,
+        };
+        if let Some(action) = rev_verb {
+            let rest = words[..words.len() - 1].join(" ");
+            if is_cover_word(&rest) {
+                let (target, room, everywhere) = split_scope(clean_device_prefix(&rest));
+                let target = if target.is_empty() { "шторы".into() } else { target };
+                return Some(HomeIntent::Cover { action, target, room, everywhere });
+            }
+        }
+    }
 
     // 8. Power on/off
     let on = match *words.first()? {
@@ -825,6 +841,43 @@ mod tests {
                 everywhere: false,
             })
         );
+        assert_eq!(
+            parse_intent("шторы закрой"),
+            Some(HomeIntent::Cover {
+                action: CoverAction::Close,
+                target: "шторы".into(),
+                room: None,
+                everywhere: false,
+            })
+        );
+        assert_eq!(
+            parse_intent("шторы открой"),
+            Some(HomeIntent::Cover {
+                action: CoverAction::Open,
+                target: "шторы".into(),
+                room: None,
+                everywhere: false,
+            })
+        );
+        assert_eq!(
+            parse_intent("шторы в спальне закрой"),
+            Some(HomeIntent::Cover {
+                action: CoverAction::Close,
+                target: "шторы".into(),
+                room: Some("спальне".into()),
+                everywhere: false,
+            })
+        );
+        assert_eq!(
+            parse_intent("жалюзи подними"),
+            Some(HomeIntent::Cover {
+                action: CoverAction::Open,
+                target: "жалюзи".into(),
+                room: None,
+                everywhere: false,
+            })
+        );
+        assert!(parse_intent("когда шторы закрой").is_none());
         assert_eq!(
             parse_intent("поставь кондиционер на 22 градуса"),
             Some(HomeIntent::ClimateTemp {

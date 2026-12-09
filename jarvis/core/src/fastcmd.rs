@@ -285,7 +285,15 @@ pub fn alice_skill(text: &str) -> Option<String> {
 
 /// Как alice_skill, но если Яндекс Музыка выключена, музыку Алисе не отдаём: Джарвис включит с YouTube.
 pub fn alice_skill_for(text: &str, yandex_music: bool) -> Option<String> {
+    alice_skill_for_opts(text, yandex_music, true)
+}
+
+/// Как alice_skill_for, но позволяет отключить передачу таймеров/будильников/напоминаний в Алису при `native_timers`.
+pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool) -> Option<String> {
     if youtube_request(text) || clarification(text).is_some() {
+        return None;
+    }
+    if !allow_schedule && alice_schedule(text) != AliceSchedule::None {
         return None;
     }
     alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
@@ -442,6 +450,8 @@ mod tests {
         assert_eq!(alice_skill("Джарвис, поставь таймер на 5 минут").as_deref(), Some("поставь таймер на 5 минут"));
         assert_eq!(alice_skill_for("включи музыку", false), None);
         assert!(alice_skill_for("включи музыку", true).is_some());
+        assert_eq!(alice_skill_for_opts("напомни через 5 минут подключиться к дейлику", true, false), None);
+        assert!(alice_skill_for_opts("напомни через 5 минут подключиться к дейлику", true, true).is_some());
         assert!(alice_skill("расскажи анекдот").is_none());
         assert_eq!(home_command_local("Джарвис, выключи свет на кухне").as_deref(), Some("выключи свет на кухне"));
         assert!(home_command_local("сделай лампу синей").is_some());

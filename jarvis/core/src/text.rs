@@ -151,9 +151,10 @@ impl Engine {
                 return Ok(r.answer);
             }
             if !s.standalone_no_alice
-                && let Some(command) = fastcmd::alice_skill_for(
+                && let Some(command) = fastcmd::alice_skill_for_opts(
                     command,
                     crate::music::allow_alice_music(&self.host.music_providers(), s.use_home("yandexmusic"), command),
+                    !s.native_timers,
                 )
             {
                 let answer = format!("Передал Алисе: {command}");

@@ -751,7 +751,8 @@ impl Tools {
                     "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 2 минуты», «назад на 30 секунд», «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
                     "required": ["command"]}}));
         }
-        if self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice) {
+        let local_timers = self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice);
+        if local_timers {
             defs.push(def("schedule"));
         }
         if cfg!(unix) || self.store.with(|s| s.standalone_no_alice) {
@@ -759,6 +760,11 @@ impl Tools {
         }
         if !self.store.with(|s| s.standalone_no_alice) && self.use_ch("alice") {
             let mut alice_tool = def("alice_command");
+            if local_timers {
+                alice_tool["description"] = Value::String(
+                    "Передать команду штатной Алисе на этой колонке — она выполнит то, что подключено к Яндексу: свет, шторы, розетки, сценарии. Таймеры, будильники и напоминания сюда НЕ передавай — они работают локально через инструмент schedule. Пиши команду коротко, как её сказали бы Алисе: «закрой шторы».".to_string(),
+                );
+            }
             if self.music.is_some()
                 && has_music
                 && let Some(desc) = alice_tool.get("description").and_then(Value::as_str)
@@ -1040,6 +1046,12 @@ impl Tools {
                 };
             }
             let schedule = fastcmd::alice_schedule(&cmd);
+            if self.timers.is_some()
+                && self.store.with(|s| s.native_timers)
+                && schedule != fastcmd::AliceSchedule::None
+            {
+                return "Включены локальные таймеры, будильники и напоминания — для них используй инструмент schedule вместо alice_command.".into();
+            }
             let c2 = cmd.clone();
             let is_schedule = schedule == fastcmd::AliceSchedule::Ready;
             return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !is_schedule)).await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -1496,6 +1508,39 @@ mod tests {
         assert!(r8.starts_with("Отказ:"), "{r8}");
         assert!(!stop_fired.load(Ordering::SeqCst));
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn native_timers_blocks_schedule_in_alice_command_def_and_call() {
+        let dir = std::env::temp_dir().join(format!("jarvis-native-timers-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.native_timers = true;
+                s.standalone_no_alice = false;
+                Ok(())
+            })
+            .unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let mut tools = Tools::new(host, store);
+        tools.timers = Some(crate::timers::Timers::open(dir.join("timers.json")));
+
+        let defs = tools.definitions().await;
+        let alice_def = defs.iter().find(|d| d["name"] == "alice_command").unwrap();
+        let desc = alice_def["description"].as_str().unwrap();
+        assert!(!desc.contains("ставятся только так"), "{desc}");
+        assert!(desc.contains("schedule"), "{desc}");
+
+        let redirect = tools
+            .call(
+                "alice_command",
+                r#"{"command":"напомни погулять с собакой через 15 минут"}"#,
+            )
+            .await;
+        assert!(redirect.contains("schedule"), "{redirect}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

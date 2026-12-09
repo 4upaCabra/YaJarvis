@@ -197,13 +197,14 @@ impl Classic {
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
-                    .then(|| crate::fastcmd::alice_skill_for(
+                    .then(|| crate::fastcmd::alice_skill_for_opts(
                         command,
                         crate::music::allow_alice_music(
                             &context.host.music_providers(),
                             context.settings.use_home("yandexmusic"),
                             command,
                         ),
+                        !context.settings.native_timers,
                     ))
                     .flatten()
                 {

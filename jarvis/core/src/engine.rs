@@ -2880,7 +2880,7 @@ impl Engine {
                         && self.store.with(|st| !st.use_home("alice") || st.standalone_no_alice);
                     let should_pre_mute = is_stop
                         || (question.is_none()
-                            && (schedule == fastcmd::AliceSchedule::Ready
+                            && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
                                 || crate::bluetooth::parse_bt_command(&command).is_some()
                                 || is_local_vol
                                 || (local_timers && self.timers.matches_voice(&command, &self.store.now()))));
@@ -3248,13 +3248,14 @@ impl Engine {
             // таймеры, будильники, напоминания, музыка — умеет только штатная Алиса; команды умного дома
             // отдаём ей, если так выбрано в настройках
             let schedule = fastcmd::alice_schedule(&cmd);
-            let mut to_alice = fastcmd::alice_skill_for(
+            let mut to_alice = fastcmd::alice_skill_for_opts(
                 &cmd,
                 crate::music::allow_alice_music(
                     &self.host.music_providers(),
                     s_snap.use_home("yandexmusic"),
                     &cmd,
                 ),
+                !s_snap.native_timers,
             );
             let mut home_to_alice = false;
             if to_alice.is_none() && s_snap.use_home("alice") {
