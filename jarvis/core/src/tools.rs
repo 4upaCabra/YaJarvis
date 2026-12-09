@@ -68,6 +68,8 @@ pub struct Tools {
     pub memory: Option<Arc<crate::memory::Memory>>,
     /// Локальные таймеры, будильники и напоминания.
     pub timers: Option<Arc<crate::timers::Timers>>,
+    /// Поставить текущую играющую песню стандартной мелодией будильника.
+    pub set_default_alarm_music: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<String> + Send + Sync>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
     last_stop_denied: Arc<Mutex<Option<(i64, String)>>>,
 }
@@ -306,6 +308,7 @@ impl Tools {
             on_profile_switch: None,
             memory: None,
             timers: None,
+            set_default_alarm_music: None,
             session_ctx: Arc::default(),
             last_stop_denied: Arc::default(),
         }
@@ -1001,22 +1004,28 @@ impl Tools {
                 ),
             };
         }
-        if name == "schedule"
-            && let Some(tm) = &self.timers
-        {
-            let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
-            let default_dismiss = if alarm_button_only {
-                crate::timers::DismissMode::Button
-            } else {
-                crate::timers::DismissMode::Both
-            };
-            let reply = tm.handle_tool_with(&a, &now, default_dismiss);
-            // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
-            if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
-                self.request_close_after_reply();
-                return "Напоминание сохранено. Коротко подтверди (например «Хорошо, напомню»), разговор закроется после ответа.".into();
+        if name == "schedule" {
+            if field("action") == "set_default_alarm_music" {
+                return match &self.set_default_alarm_music {
+                    Some(f) => f().await,
+                    None => "Сейчас нельзя обновить стандартную музыку будильника.".into(),
+                };
             }
-            return reply;
+            if let Some(tm) = &self.timers {
+                let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
+                let default_dismiss = if alarm_button_only {
+                    crate::timers::DismissMode::Button
+                } else {
+                    crate::timers::DismissMode::Both
+                };
+                let reply = tm.handle_tool_with(&a, &now, default_dismiss);
+                // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
+                if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
+                    self.request_close_after_reply();
+                    return "Напоминание сохранено. Коротко подтверди (например «Хорошо, напомню»), разговор закроется после ответа.".into();
+                }
+                return reply;
+            }
         }
         if name == "bluetooth" {
             return match field("action").as_str() {

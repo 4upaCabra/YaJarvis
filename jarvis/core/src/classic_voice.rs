@@ -118,6 +118,15 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
+        if crate::music::is_set_current_track_as_alarm(command)
+            && let Some(set_alarm) = &context.tools.set_default_alarm_music
+        {
+            let answer = set_alarm().await;
+            self.dialog.on_bot(&answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if let Some(question)=crate::fastcmd::clarification(command) {
             self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
         }

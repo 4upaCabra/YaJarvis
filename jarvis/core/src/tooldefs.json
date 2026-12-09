@@ -383,7 +383,7 @@
   "type": "function"
  },
  "schedule": {
-  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). Передай action и нужные поля.",
+  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). Также action=\"set_default_alarm_music\" ставит текущую играющую песню стандартной мелодией будильника по умолчанию. Передай action и нужные поля.",
   "name": "schedule",
   "parameters": {
    "properties": {
@@ -392,6 +392,7 @@
       "set_timer",
       "set_alarm",
       "set_reminder",
+      "set_default_alarm_music",
       "list",
       "cancel",
       "dismiss"

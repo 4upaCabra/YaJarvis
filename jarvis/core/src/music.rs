@@ -1740,6 +1740,194 @@ pub fn parse_alarm_stream_url(raw: &str) -> Result<AlarmStreamTarget, String> {
     Err("Поддерживаются только ссылки на YouTube и Яндекс Музыку.".into())
 }
 
+/// Распознаёт голосовую команду «поставь эту песню на будильник» (и естественные вариации),
+/// не перехватывая обычную установку будильника по времени («поставь будильник на 7 утра»).
+pub fn is_set_current_track_as_alarm(text: &str) -> bool {
+    let norm = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let trimmed = norm
+        .trim_start_matches("пожалуйста ")
+        .trim_end_matches(" пожалуйста")
+        .trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 3 || words.len() > 14 || !words.iter().any(|w| w.starts_with("будильник")) {
+        return false;
+    }
+    const BLOCK_TIME_WORDS: &[&str] = &[
+        "утра", "вечера", "ночи", "днем", "час", "часа", "часов", "через", "минут", "минуты",
+        "минуту", "секунд", "секунды", "секунду", "завтра", "послезавтра", "будням", "выходным",
+        "полчаса", "половине",
+    ];
+    if words.iter().any(|w| BLOCK_TIME_WORDS.contains(w)) {
+        return false;
+    }
+    const SET_VERBS: &[&str] = &[
+        "постав", "установ", "сдела", "назнач", "выбер", "сохран", "запиш", "зада", "привяж",
+        "использу",
+    ];
+    if !words.iter().any(|w| SET_VERBS.iter().any(|v| w.starts_with(v))) {
+        return false;
+    }
+    const DEMO_WORDS: &[&str] = &["эту", "этот", "эта", "ту", "текущ", "играющ", "данн", "такую"];
+    const MUSIC_NOUNS: &[&str] = &["песн", "трек", "музык", "мелод", "композиц", "звук"];
+    let has_demo = words.iter().any(|w| DEMO_WORDS.iter().any(|d| w.starts_with(d)));
+    let has_music = words.iter().any(|w| MUSIC_NOUNS.iter().any(|m| w.starts_with(m)));
+    if has_demo && has_music {
+        return true;
+    }
+    let padded = format!(" {trimmed} ");
+    [
+        " это на будильник",
+        " это будильником",
+        " эту на будильник",
+        " этот на будильник",
+        " ее на будильник",
+        " ее будильником",
+        " его на будильник",
+        " его будильником",
+        " сейчас играет ",
+        " что играет ",
+        " которая играет ",
+        " который играет ",
+    ]
+    .iter()
+    .any(|p| padded.contains(p))
+}
+
+/// Извлекает каноническую ссылку (YouTube / Яндекс Музыка) и название для озвучки из текущего трека.
+pub fn alarm_stream_from_track(provider_id: Option<&str>, cur: &Value) -> Result<(String, String), String> {
+    let url = cur
+        .get("Url")
+        .or_else(|| cur.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let id = cur
+        .get("ID")
+        .or_else(|| cur.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title_str = cur
+        .get("Title")
+        .or_else(|| cur.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let author_str = cur
+        .get("Author")
+        .or_else(|| cur.get("author"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let display_name = if !author_str.is_empty()
+        && !title_str.is_empty()
+        && !title_str.to_lowercase().contains(&author_str.to_lowercase())
+    {
+        format!("{author_str} — {title_str}")
+    } else if !title_str.is_empty() {
+        title_str.to_string()
+    } else {
+        "этот трек".to_string()
+    };
+
+    let candidate = if !url.is_empty() {
+        if let Ok(target) = parse_alarm_stream_url(url) {
+            return Ok((target.canonical_url, display_name));
+        }
+        String::new()
+    } else {
+        String::new()
+    };
+    let _ = candidate;
+
+    match provider_id {
+        Some("youtube") if !id.is_empty() => {
+            let target = parse_alarm_stream_url(&format!("https://www.youtube.com/watch?v={id}"))?;
+            Ok((target.canonical_url, display_name))
+        }
+        Some("yandex-music") if !id.is_empty() => {
+            let target = parse_alarm_stream_url(&format!("https://music.yandex.ru/track/{id}"))?;
+            Ok((target.canonical_url, display_name))
+        }
+        _ if id.is_empty() && url.is_empty() => {
+            Err("Сейчас ничего не играет. Сначала включите песню из Яндекс Музыки или YouTube.".into())
+        }
+        _ => Err("На будильник можно поставить треки из YouTube или Яндекс Музыки.".into()),
+    }
+}
+
+impl Music {
+    /// Возвращает ссылку и название текущего (или недавно поставленного на паузу) трека для будильника.
+    pub async fn current_alarm_stream(&self, host: &Host) -> Result<(String, String), String> {
+        let mut provider_id = self.active_provider_id();
+        let mut st = self.state();
+        let active_or_recent = st.playing || st.paused || st.active || self.paused_recently();
+        if active_or_recent
+            && let Ok(found) = alarm_stream_from_track(provider_id.as_deref(), &st.cur)
+        {
+            return Ok(found);
+        }
+        if let Some(pid) = provider_id.clone()
+            && let Some(target) = host.music_provider(&pid)
+            && let Ok(out) = tokio::time::timeout(
+                Duration::from_secs(3),
+                target
+                    .runtime
+                    .request("music", json!({"op": "state", "args": Value::Null}), Duration::from_secs(3)),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timeout".into()))
+        {
+            let v = out.get("state").filter(|v| !v.is_null()).unwrap_or(&out);
+            if let Ok(remote) = serde_json::from_value::<Remote>(v.clone()) {
+                st = remote;
+                if st.playing || st.paused || st.active {
+                    provider_id = Some(pid);
+                    if let Ok(found) = alarm_stream_from_track(provider_id.as_deref(), &st.cur) {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+        if self.alice.lock().unwrap().playing() {
+            return Err("Сейчас играет музыка Алисы — для будильника включите трек в Яндекс Музыке или YouTube.".into());
+        }
+        if active_or_recent
+            && let Err(e) = alarm_stream_from_track(provider_id.as_deref(), &st.cur)
+        {
+            return Err(e);
+        }
+        Err("Сейчас ничего не играет. Включите песню в Яндекс Музыке или YouTube и повторите.".into())
+    }
+}
+
+/// Сохраняет текущую играющую песню как стандартную мелодию будильника по умолчанию.
+pub async fn set_current_track_as_default_alarm(
+    music: &Music,
+    host: &Host,
+    store: &crate::settings::Store,
+    data_dir: &std::path::Path,
+) -> String {
+    let (canonical_url, display_name) = match music.current_alarm_stream(host).await {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    if let Err(e) = store.update(|s| -> std::io::Result<()> {
+        s.alarm_stream_url = canonical_url.clone();
+        Ok(())
+    }) {
+        log::warn!("будильник по умолчанию: не удалось сохранить ссылку ({e})");
+        return "Не удалось сохранить мелодию будильника.".into();
+    }
+    let _ = crate::sounds::delete_alarm_sound(data_dir);
+    log::info!("будильник по умолчанию: установлен трек «{display_name}» ({canonical_url})");
+    format!("Поставил «{display_name}» на будильник по умолчанию.")
+}
+
 pub fn volume_loop(
     music: Arc<Music>,
     host: Arc<Host>,
@@ -2554,5 +2742,79 @@ mod tests {
         assert!(parse_alarm_stream_url("https://example.com/song.mp3").is_err());
         assert!(parse_alarm_stream_url("https://youtube.com/watch?v=bad").is_err());
         assert!(parse_alarm_stream_url("https://music.yandex.ru/artist/123").is_err());
+    }
+
+    #[test]
+    fn recognizes_set_current_track_as_alarm_phrases() {
+        for phrase in [
+            "Джарвис, поставь эту песню на будильник",
+            "поставь этот трек на стандарт как будильник",
+            "поставь эту музыку на будильник по умолчанию",
+            "сделай эту песню будильником",
+            "установи текущий трек на будильник",
+            "поставь это на будильник",
+            "поставь песню которая сейчас играет на будильник",
+        ] {
+            assert!(is_set_current_track_as_alarm(phrase), "{phrase}");
+        }
+        for other in [
+            "поставь будильник на 7 утра",
+            "поставь будильник на восемь часов",
+            "поставь таймер на 5 минут",
+            "включи эту песню",
+            "поставь следующую песню",
+            "выключи будильник",
+            "какая песня стоит на будильнике",
+        ] {
+            assert!(!is_set_current_track_as_alarm(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn alarm_stream_from_track_supports_youtube_and_yandex_and_rejects_others() {
+        let yt = json!({"ID": "dQw4w9WgXcQ", "Title": "Never Gonna Give You Up", "Author": "Rick Astley"});
+        let (url, name) = alarm_stream_from_track(Some("youtube"), &yt).unwrap();
+        assert_eq!(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(name, "Rick Astley — Never Gonna Give You Up");
+
+        let ym = json!({
+            "ID": "67890",
+            "Title": "Группа крови",
+            "Author": "КИНО",
+            "Url": "https://music.yandex.ru/album/12345/track/67890"
+        });
+        let (ym_url, ym_name) = alarm_stream_from_track(Some("yandex-music"), &ym).unwrap();
+        assert_eq!(ym_url, "https://music.yandex.ru/album/12345/track/67890");
+        assert_eq!(ym_name, "КИНО — Группа крови");
+
+        let sc = json!({"ID": "999", "Title": "Track"});
+        assert!(alarm_stream_from_track(Some("soundcloud"), &sc).is_err());
+        assert!(alarm_stream_from_track(Some("youtube"), &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn set_current_track_as_default_alarm_updates_store_and_clears_custom_file() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-track-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let music = Music::default();
+        std::fs::write(dir.join("alarm_custom.wav"), b"RIFF").unwrap();
+        music.event_from(
+            "youtube",
+            "music.state",
+            json!({
+                "playing": true,
+                "active": true,
+                "cur": {"ID": "dQw4w9WgXcQ", "Title": "Never Gonna Give You Up", "Author": "Rick Astley"}
+            }),
+        );
+
+        let reply = set_current_track_as_default_alarm(&music, &host, &store, &dir).await;
+        assert_eq!(reply, "Поставил «Rick Astley — Never Gonna Give You Up» на будильник по умолчанию.");
+        assert_eq!(store.get().alarm_stream_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!(!crate::sounds::has_custom_alarm_sound(&dir));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

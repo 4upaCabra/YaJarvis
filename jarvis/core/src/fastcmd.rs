@@ -290,7 +290,7 @@ pub fn alice_skill_for(text: &str, yandex_music: bool) -> Option<String> {
 
 /// Как alice_skill_for, но позволяет отключить передачу таймеров/будильников/напоминаний в Алису при `native_timers`.
 pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool) -> Option<String> {
-    if youtube_request(text) || clarification(text).is_some() {
+    if youtube_request(text) || clarification(text).is_some() || crate::music::is_set_current_track_as_alarm(text) {
         return None;
     }
     if !allow_schedule && alice_schedule(text) != AliceSchedule::None {

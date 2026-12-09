@@ -3307,8 +3307,11 @@ impl Engine {
             if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
                 let is_stop = fastcmd::is_stop(&command);
-                let question = fastcmd::clarification(&command);
-                let schedule = if question.is_some() || (!is_stop && fastcmd::unfinished(&command)) {
+                let set_alarm_music = crate::music::is_set_current_track_as_alarm(&command);
+                let question = (!set_alarm_music)
+                    .then(|| fastcmd::clarification(&command))
+                    .flatten();
+                let schedule = if question.is_some() || (!is_stop && !set_alarm_music && fastcmd::unfinished(&command)) {
                     fastcmd::AliceSchedule::Pending
                 } else {
                     fastcmd::alice_schedule(&command)
@@ -3320,6 +3323,7 @@ impl Engine {
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some()
                         && self.store.with(|st| !st.use_home("alice") || st.standalone_no_alice);
                     let should_pre_mute = is_stop
+                        || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
                                 || crate::bluetooth::parse_bt_command(&command).is_some()
@@ -3528,6 +3532,18 @@ impl Engine {
         if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
             quiet();
             note(&id, &answer);
+            return HandleResult::DoneSay(answer);
+        }
+        if crate::music::is_set_current_track_as_alarm(&cmd) {
+            let answer = self.rt.block_on(crate::music::set_current_track_as_default_alarm(
+                &self.music,
+                &self.host,
+                &self.store,
+                &self.data,
+            ));
+            quiet();
+            log::info!("Джарвис: «{text}» → будильник по умолчанию ({from})");
+            note("будильник", &answer);
             return HandleResult::DoneSay(answer);
         }
         if fastcmd::youtube_request(&cmd)
@@ -6338,5 +6354,60 @@ mod tests {
         assert!(!super::should_ignore_spot_volume(true, false, false));
         assert!(!super::should_ignore_spot_volume(false, true, false));
         assert!(!super::should_ignore_spot_volume(false, false, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_set_current_track_as_default_alarm_intercepts_and_updates_settings() {
+        use std::sync::Arc;
+        struct DummySession {
+            dialog: crate::session::Dialog,
+        }
+        impl crate::session::Session for DummySession {
+            fn feed(&self, _pcm: &[i16]) {}
+            fn take_audio(&self) -> Option<std::sync::mpsc::Receiver<Vec<i16>>> { None }
+            fn rate(&self) -> usize { 24_000 }
+            fn ready(&self, _timeout: std::time::Duration) -> Result<(), String> { Ok(()) }
+            fn say(&self, _text: &str) -> Result<(), String> { Ok(()) }
+            fn close(&self) {}
+            fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-voice-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.music.event_from(
+            "yandex-music",
+            "music.state",
+            serde_json::json!({
+                "playing": true,
+                "active": true,
+                "cur": {
+                    "ID": "67890",
+                    "Title": "Группа крови",
+                    "Author": "КИНО",
+                    "Url": "https://music.yandex.ru/album/12345/track/67890"
+                }
+            }),
+        );
+        let sess: Arc<dyn crate::session::Session> = Arc::new(DummySession {
+            dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "gemini", "gemini-live"),
+        });
+
+        let eng = engine.clone();
+        let s = sess.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            eng.handle(&s, "поставь эту песню на стандарт как будильник", "модель")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            res,
+            super::HandleResult::DoneSay("Поставил «КИНО — Группа крови» на будильник по умолчанию.".into())
+        );
+        assert_eq!(
+            engine.store.get().alarm_stream_url,
+            "https://music.yandex.ru/album/12345/track/67890"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

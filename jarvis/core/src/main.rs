@@ -512,6 +512,15 @@ async fn run(f: Flags, store: settings::Store) {
         })
     });
     tools.music_fast=Some({let (music,host)=(music.clone(),host.clone());Arc::new(move|text|{let (music,host)=(music.clone(),host.clone());Box::pin(async move{music.control(&host,&text).await})})});
+    tools.set_default_alarm_music = Some({
+        let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), f.data.clone());
+        Arc::new(move || {
+            let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), data.clone());
+            Box::pin(async move {
+                music::set_current_track_as_default_alarm(&music, &host, &store, &data).await
+            })
+        })
+    });
     tools.music_cancel = Some({
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move || {
