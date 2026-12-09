@@ -49,10 +49,19 @@ pub async fn panel(State(app): State<App>) -> Response {
 pub async fn control(State(app): State<App>, Json(input): Json<Value>) -> Response {
     let config = app.store.with(|s| s.home_assistant.clone());
     let mut args = json!({"entity_id": input["entity_id"], "action": input["action"]});
-    for key in ["brightness_pct", "temperature", "position"] {
+    for key in ["brightness_pct", "temperature", "position", "color_temp_kelvin"] {
         if input[key].is_number() {
             args[key] = input[key].clone();
         }
+    }
+    if let Some(rgb) = input["rgb_color"].as_array()
+        && rgb.len() == 3
+        && rgb.iter().all(Value::is_number)
+    {
+        args["rgb_color"] = input["rgb_color"].clone();
+    }
+    if let Some(effect) = input["effect"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        args["effect"] = json!(effect);
     }
     match call(&app, "panel_control", config, json!({"args": args})).await {
         Ok(message) => reply(StatusCode::OK, json!({"message": message})),

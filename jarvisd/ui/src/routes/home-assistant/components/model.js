@@ -108,6 +108,7 @@ export function details(e) {
   const d = domain(e);
   const out = [];
   if (d === "light" && e.state === "on" && a.brightness != null) out.push(`${Math.round(a.brightness / 2.55)}%`);
+  if (d === "light" && e.state === "on" && a.color_temp_kelvin != null && a.color_mode === "color_temp") out.push(`${a.color_temp_kelvin} K`);
   if (a.current_temperature != null) out.push(`${a.current_temperature}°`);
   if (a.temperature != null && d !== "sensor" && d !== "weather") out.push(`→ ${a.temperature}°`);
   if (a.current_position != null) out.push(`${a.current_position}%`);
@@ -119,8 +120,74 @@ export function details(e) {
   return out.join(" · ");
 }
 
+const COLOR_MODES = ["rgb", "rgbw", "rgbww", "hs", "xy"];
+const colorModes = (e) => (Array.isArray(e?.attributes?.supported_color_modes) ? e.attributes.supported_color_modes : []);
+
 export const hasBrightness = (e) =>
-  domain(e) === "light" && (e.attributes?.brightness != null || (e.attributes?.color_mode && e.attributes.color_mode !== "onoff"));
+  domain(e) === "light"
+  && (e.attributes?.brightness != null
+    || (e.attributes?.color_mode && e.attributes.color_mode !== "onoff")
+    || colorModes(e).some((m) => m && m !== "onoff" && m !== "unknown"));
+
+export const hasColor = (e) =>
+  domain(e) === "light"
+  && (Array.isArray(e.attributes?.rgb_color)
+    || COLOR_MODES.includes(e.attributes?.color_mode)
+    || colorModes(e).some((m) => COLOR_MODES.includes(m)));
+
+export const hasColorTemp = (e) =>
+  domain(e) === "light"
+  && (e.attributes?.color_temp_kelvin != null
+    || e.attributes?.color_mode === "color_temp"
+    || colorModes(e).includes("color_temp"));
+
+export const hasEffects = (e) =>
+  domain(e) === "light" && Array.isArray(e.attributes?.effect_list) && e.attributes.effect_list.length > 0;
+
+export const LIGHT_PRESETS = [
+  { name: "Тёплый", rgb: [255, 197, 143] },
+  { name: "Белый", rgb: [255, 255, 255] },
+  { name: "Красный", rgb: [255, 59, 48] },
+  { name: "Оранжевый", rgb: [255, 149, 0] },
+  { name: "Жёлтый", rgb: [255, 214, 10] },
+  { name: "Зелёный", rgb: [52, 199, 89] },
+  { name: "Бирюзовый", rgb: [50, 215, 210] },
+  { name: "Голубой", rgb: [10, 132, 255] },
+  { name: "Синий", rgb: [88, 86, 214] },
+  { name: "Розовый", rgb: [255, 55, 165] },
+];
+
+export function rgbToHex(rgb) {
+  if (!Array.isArray(rgb) || rgb.length !== 3) return "#ffc46b";
+  return "#" + rgb.map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, "0")).join("");
+}
+
+export function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+export function kelvinToRgb(kelvin) {
+  const t = Math.max(1000, Math.min(12000, Number(kelvin) || 4000)) / 100;
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const r = t <= 66 ? 255 : 329.698727446 * ((t - 60) ** -0.1332047592);
+  const g = t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661 : 288.1221695283 * ((t - 60) ** -0.0755148492);
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  return [clamp(r), clamp(g), clamp(b)];
+}
+
+export function lightBubbleStyle(e) {
+  if (!e || domain(e) !== "light" || !isOn(e)) return "";
+  const a = e.attributes || {};
+  let rgb = Array.isArray(a.rgb_color) && a.rgb_color.length === 3 ? a.rgb_color : null;
+  if (!rgb && a.color_temp_kelvin != null) rgb = kelvinToRgb(a.color_temp_kelvin);
+  if (!rgb) return "";
+  const [r, g, b] = rgb.map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))));
+  const fg = 0.299 * r + 0.587 * g + 0.114 * b > 155 ? "#1b1408" : "#ffffff";
+  return `background: rgb(${r} ${g} ${b}); color: ${fg}; box-shadow: 0 0 20px rgb(${r} ${g} ${b} / .45);`;
+}
 
 const P = {
   bulb: '<path d="M9 18h6M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/>',

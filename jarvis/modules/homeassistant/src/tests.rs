@@ -1759,3 +1759,79 @@ fn bulk_visibility_preserves_previously_hidden_devices_and_rejects_bad_ids() {
     config.apply_visibility(&json!({"entity_ids": ["light.hall", "switch.desk"], "hidden": false})).unwrap();
     assert_eq!(config.exclude_entities, ["light.hidden"]);
 }
+
+#[test]
+fn build_panel_control_cmd_validates_color_kelvin_and_effect() {
+    let valid = build_panel_control_cmd(&json!({
+        "entity_id": "light.desk",
+        "action": "turn_on",
+        "brightness_pct": 80,
+        "rgb_color": [254.6, 127.6, 0],
+        "color_temp_kelvin": 4200,
+        "effect": "  Rainbow  ",
+    }))
+    .unwrap();
+    assert_eq!(valid["brightness_pct"], 80);
+    assert_eq!(valid["rgb_color"], json!([255, 128, 0]));
+    assert_eq!(valid["color_temp_kelvin"], 4200);
+    assert_eq!(valid["effect"], "Rainbow");
+
+    let filtered = build_panel_control_cmd(&json!({
+        "entity_id": "light.desk",
+        "action": "turn_on",
+        "rgb_color": [300, 0, 0],
+        "color_temp_kelvin": 500,
+        "effect": "   ",
+    }))
+    .unwrap();
+    assert!(filtered.get("rgb_color").is_none());
+    assert!(filtered.get("color_temp_kelvin").is_none());
+    assert!(filtered.get("effect").is_none());
+
+    assert!(build_panel_control_cmd(&json!({"entity_id": "light.desk", "action": "bad"})).is_err());
+}
+
+#[tokio::test]
+async fn panel_includes_color_attributes_and_controls_color_temp() {
+    let mut lamp = entity("light.strip", "on");
+    lamp.attributes = json!({
+        "friendly_name": "Лента",
+        "brightness": 200,
+        "color_mode": "rgb",
+        "supported_color_modes": ["color_temp", "rgb"],
+        "rgb_color": [255, 100, 40],
+        "color_temp_kelvin": 3500,
+        "min_color_temp_kelvin": 2200,
+        "max_color_temp_kelvin": 6500,
+        "effect_list": ["None", "Rainbow"],
+        "effect": "None",
+    });
+    let srv = server(vec![lamp]).await;
+    let cfg = json!({"url": srv.url, "token": "test-token"});
+    let ha = HomeAssistant::new().unwrap();
+    let panel = ha.request(json!({"op": "panel", "config": cfg})).await.unwrap();
+    let card = &panel["entities"][0]["attributes"];
+    assert_eq!(card["supported_color_modes"], json!(["color_temp", "rgb"]));
+    assert_eq!(card["rgb_color"], json!([255, 100, 40]));
+    assert_eq!(card["color_temp_kelvin"], 3500);
+    assert_eq!(card["min_color_temp_kelvin"], 2200);
+    assert_eq!(card["max_color_temp_kelvin"], 6500);
+    assert_eq!(card["effect_list"], json!(["None", "Rainbow"]));
+    assert_eq!(card["effect"], "None");
+
+    ha.request(json!({
+        "op": "panel_control",
+        "config": cfg,
+        "args": {
+            "entity_id": "light.strip",
+            "action": "turn_on",
+            "rgb_color": [10, 132, 255],
+        }
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        srv.state.posts.lock().unwrap().last().unwrap().1["rgb_color"],
+        json!([10, 132, 255])
+    );
+}

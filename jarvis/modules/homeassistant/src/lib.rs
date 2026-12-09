@@ -718,17 +718,7 @@ impl HomeAssistant {
             }
             "panel" => c.panel().await,
             "panel_control" => {
-                let id = args["entity_id"].as_str().unwrap_or("");
-                let action = args["action"].as_str().unwrap_or("");
-                if !PANEL_ACTIONS.contains(&action) {
-                    return Err("Это действие из панели недоступно.".into());
-                }
-                let mut cmd = json!({"action": action, "entity_id": id});
-                for key in ["brightness_pct", "temperature", "position"] {
-                    if let Some(n) = args[key].as_f64().filter(|n| n.is_finite() && (0.0..=100.0).contains(n)) {
-                        cmd[key] = if key == "temperature" { json!(n) } else { json!(n.round() as u64) };
-                    }
-                }
+                let cmd = build_panel_control_cmd(args)?;
                 Ok(c.try_control(cmd).await?.into())
             }
             "rooms" => serde_json::to_value(c.discover_rooms().await?).map_err(|e| e.to_string()),
@@ -1171,6 +1161,48 @@ const PANEL_ACTIONS: &[&str] = &[
     "set_temperature", "set_cover_position",
 ];
 
+/// Собирает и проверяет команду управления устройством из веб-панели Home Assistant.
+fn build_panel_control_cmd(args: &Value) -> Result<Value, String> {
+    let id = args["entity_id"].as_str().unwrap_or("");
+    let action = args["action"].as_str().unwrap_or("");
+    if !PANEL_ACTIONS.contains(&action) {
+        return Err("Это действие из панели недоступно.".into());
+    }
+    let mut cmd = json!({"action": action, "entity_id": id});
+    for key in ["brightness_pct", "temperature", "position"] {
+        if let Some(n) = args[key].as_f64().filter(|n| n.is_finite() && (0.0..=100.0).contains(n)) {
+            cmd[key] = if key == "temperature" { json!(n) } else { json!(n.round() as u64) };
+        }
+    }
+    if let Some(rgb) = args.get("rgb_color").and_then(Value::as_array)
+        && rgb.len() == 3
+    {
+        let channels: Option<Vec<u8>> = rgb
+            .iter()
+            .map(|c| c.as_f64().filter(|n| n.is_finite() && (0.0..=255.0).contains(n)).map(|n| n.round() as u8))
+            .collect();
+        if let Some(rgb) = channels {
+            cmd["rgb_color"] = json!(rgb);
+        }
+    }
+    if let Some(k) = args
+        .get("color_temp_kelvin")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && (1000.0..=20000.0).contains(n))
+    {
+        cmd["color_temp_kelvin"] = json!(k.round() as u64);
+    }
+    if let Some(effect) = args
+        .get("effect")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 100)
+    {
+        cmd["effect"] = json!(effect);
+    }
+    Ok(cmd)
+}
+
 impl Client {
     /// Страница «Умный дом»: карточки с комнатой, типом и правками пользователя.
     async fn panel(&self) -> Result<Value, String> {
@@ -1178,6 +1210,8 @@ impl Client {
         let st = self.ws.state.read().unwrap();
         let keep = [
             "friendly_name", "unit_of_measurement", "device_class", "brightness",
+            "supported_color_modes", "rgb_color", "hs_color", "color_temp_kelvin",
+            "min_color_temp_kelvin", "max_color_temp_kelvin", "effect_list", "effect",
             "current_temperature", "temperature", "battery_level", "last_triggered", "current_position",
             "hvac_modes", "min_temp", "max_temp", "color_mode", "icon",
         ];

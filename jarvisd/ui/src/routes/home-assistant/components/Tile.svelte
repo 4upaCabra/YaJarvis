@@ -1,5 +1,5 @@
 <script>
-  import { POWER, catOf, details, domain, iconOf, isOn, kindOf, shortName, stateText, svg } from "./model.js";
+  import { POWER, catOf, details, domain, iconOf, isOn, kindOf, lightBubbleStyle, shortName, stateText, svg } from "./model.js";
 
   /** extras — другие выходы того же устройства (вторая клавиша выключателя), more — его служебные сущности. */
   let { e, name = "", deviceName = "", showRoom = false, extras = [], more = 0, busy = false, isBusy = () => false, onopen, onpress, onpressEntity } = $props();
@@ -17,7 +17,7 @@
 <div class="tile" class:on class:off class:excluded={e.excluded} data-cat={cat}>
   <button type="button" class="hit" onclick={onopen} aria-label={"Настроить: " + e.name}></button>
   <div class="top">
-    <span class="bubble">{@html svg(iconOf(e))}</span>
+    <span class="bubble" style={lightBubbleStyle(e)}>{@html svg(iconOf(e))}</span>
     <div class="top-acts">
       <button type="button" class="cfg-btn" title="Настроить для голоса" aria-label={"Настроить для голоса: " + (name || e.name)} onclick={onopen}>
         {@html svg("sliders", "ti")}

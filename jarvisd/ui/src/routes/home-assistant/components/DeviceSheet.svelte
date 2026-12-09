@@ -1,5 +1,9 @@
 <script>
-  import { KINDS, KIND_LABEL, POWER, TYPED, catOf, details, domain, hasBrightness, iconOf, isOn, stateText, svg } from "./model.js";
+  import {
+    KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
+    hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
+    kindOf, lightBubbleStyle, rgbToHex, stateText, svg,
+  } from "./model.js";
 
   /** e — карточка из /panel; null закрывает окно. */
   /** siblings — другие сущности того же устройства HA, device — {name, model} для заголовка группы. */
@@ -27,8 +31,31 @@
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
   let bright = $state(0);
-  $effect(() => { if (e) bright = e.attributes?.brightness != null ? Math.round(e.attributes.brightness / 2.55) : 100; });
+  let colorHex = $state("#ffc46b");
+  let minKelvin = $derived(e?.attributes?.min_color_temp_kelvin || 2000);
+  let maxKelvin = $derived(e?.attributes?.max_color_temp_kelvin || 6500);
+  let kelvin = $state(3500);
+  let effect = $state("");
+  $effect(() => {
+    if (!e) return;
+    bright = e.attributes?.brightness != null ? Math.round(e.attributes.brightness / 2.55) : 100;
+    colorHex = rgbToHex(e.attributes?.rgb_color);
+    const k = e.attributes?.color_temp_kelvin;
+    kelvin = k != null ? Math.max(minKelvin, Math.min(maxKelvin, Math.round(k))) : Math.round((minKelvin + maxKelvin) / 2);
+    effect = e.attributes?.effect || "";
+  });
   let target = $derived(e?.attributes?.temperature);
+
+  function closeRgb(a, b) {
+    return Array.isArray(a) && a.length === 3
+      && Math.abs(a[0] - b[0]) <= 6 && Math.abs(a[1] - b[1]) <= 6 && Math.abs(a[2] - b[2]) <= 6;
+  }
+
+  function applyHex(hex) {
+    colorHex = hex;
+    const rgb = hexToRgb(hex);
+    if (rgb) onpress("turn_on", { rgb_color: rgb });
+  }
 
   function saveName() {
     const v = name.trim();
@@ -42,7 +69,7 @@
   {#if e}
     <div class="inner">
       <header>
-        <span class="bubble" class:on data-cat={catOf(e)}>{@html svg(iconOf(e))}</span>
+        <span class="bubble" class:on data-cat={catOf(e)} style={lightBubbleStyle(e)}>{@html svg(iconOf(e))}</span>
         <div class="ttl">
           <h2 id="dev-title">{e.name}</h2>
           <p>{stateText(e)}{#if details(e)} · {details(e)}{/if}{#if e.area} · {e.area}{/if}</p>
@@ -63,6 +90,59 @@
               <input type="range" min="1" max="100" bind:value={bright} disabled={busy}
                 onchange={() => onpress("turn_on", { brightness_pct: bright })}>
             </label>
+          {/if}
+          {#if hasColor(e)}
+            <div class="color-ctl">
+              <div class="color-head">
+                <span>Цвет</span>
+                <label class="color-pick" class:disabled={busy}>
+                  <input type="color" value={colorHex} disabled={busy} aria-label="Выбрать цвет лампы"
+                    oninput={(ev) => { colorHex = ev.currentTarget.value; }}
+                    onchange={(ev) => applyHex(ev.currentTarget.value)}>
+                  <span class="swatch-cur" style={`background:${colorHex}`}></span>
+                  <code>{colorHex.toUpperCase()}</code>
+                </label>
+              </div>
+              <div class="swatches" role="group" aria-label="Быстрые цвета">
+                {#each LIGHT_PRESETS as p (p.name)}
+                  <button type="button" class="swatch" class:on={closeRgb(e.attributes?.rgb_color, p.rgb)}
+                    title={p.name} aria-label={p.name} disabled={busy}
+                    style={`--sw: rgb(${p.rgb[0]} ${p.rgb[1]} ${p.rgb[2]})`}
+                    onclick={() => { colorHex = rgbToHex(p.rgb); onpress("turn_on", { rgb_color: p.rgb }); }}></button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          {#if hasColorTemp(e)}
+            <div class="kelvin-ctl">
+              <label class="range">
+                <span>Температура <b>{kelvin} K</b></span>
+                <input type="range" class="kelvin-range" min={minKelvin} max={maxKelvin} step="50" bind:value={kelvin} disabled={busy}
+                  onchange={() => onpress("turn_on", { color_temp_kelvin: kelvin })}>
+              </label>
+              <div class="row">
+                {#each [["Тёплый", 2700], ["Нейтральный", 4000], ["Холодный", 6000]] as [label, presetK] (label)}
+                  {@const clamped = Math.max(minKelvin, Math.min(maxKelvin, presetK))}
+                  <button type="button" class="btn sm ghost" disabled={busy}
+                    onclick={() => { kelvin = clamped; onpress("turn_on", { color_temp_kelvin: clamped }); }}>{label}</button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          {#if hasEffects(e)}
+            <div class="f">
+              <label for="dev-effect">Эффект</label>
+              <select id="dev-effect" value={effect} disabled={busy}
+                onchange={(ev) => {
+                  const val = ev.currentTarget.value;
+                  if (val) { effect = val; onpress("turn_on", { effect: val }); }
+                }}>
+                {#if !effect}<option value="">Выбери эффект…</option>{/if}
+                {#each e.attributes.effect_list as eff (eff)}
+                  <option value={eff}>{eff}</option>
+                {/each}
+              </select>
+            </div>
           {/if}
           {#if (d === "climate" || d === "water_heater") && target != null}
             <div class="temp">
@@ -199,7 +279,23 @@
   .power.on { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
   .power:disabled { opacity: .6; }
   .range { display: grid; gap: 8px; font-size: 13px; color: var(--fg2); }
-  .range input { accent-color: var(--acc); }
+  .range > span { display: flex; justify-content: space-between; align-items: baseline; }
+  .range input { accent-color: var(--acc); width: 100%; }
+  .color-ctl, .kelvin-ctl { display: grid; gap: 8px; }
+  .color-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--fg2); }
+  .color-pick { position: relative; display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px 4px 6px;
+    border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
+  .color-pick.disabled { opacity: .6; pointer-events: none; }
+  .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .swatch-cur { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .color-pick code { font-size: 11px; color: var(--fg2); }
+  .swatches { display: flex; flex-wrap: wrap; gap: 8px; }
+  .swatch { width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+    cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
+  .swatch:hover { transform: scale(1.1); border-color: var(--fg); }
+  .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--fg); }
+  .swatch:disabled { opacity: .5; cursor: default; transform: none; }
+  .kelvin-range { accent-color: #ffd59e; background: linear-gradient(90deg, #ff9d42, #fff4e0 55%, #b9dcff); border-radius: 999px; height: 6px; }
   .temp { display: flex; align-items: center; gap: 10px; color: var(--fg2); font-size: 13px; }
   .temp span { flex: 1; }
   .temp b { min-width: 56px; text-align: center; font-size: 20px; color: var(--fg); }
