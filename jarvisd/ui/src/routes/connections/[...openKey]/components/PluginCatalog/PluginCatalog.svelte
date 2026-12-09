@@ -82,7 +82,7 @@
   <p class="note cx-warn">
     {@html icon("shield")}
     <span>Автор YaJarvis сторонние плагины не проверяет: ставьте то, чему доверяете. Хотите сделать свой —
-      <a class="lnk" href={"https://github.com/" + catalog.repo + "/blob/main/docs/PLUGINS.md"} target="_blank" rel="noopener">инструкция</a>.</span>
+      <a class="lnk" href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">инструкция</a>.</span>
   </p>
   {#if community.length}
     {@render rows(community)}

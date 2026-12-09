@@ -1,27 +1,32 @@
-# YaJarvis Wiki
+# Документация YaJarvis переехала
 
-**YaJarvis** — голосовой AI-помощник на вашей Яндекс Станции. Работает рядом со штатной Алисой на чистом Rust прямо внутри колонки: без постоянного ПК, без подписок автору и без промежуточных серверов ([лицензия MIT](https://github.com/newfpv/YaJarvis/blob/main/LICENSE)).
+Полная, актуальная и интерактивная документация теперь живёт на отдельном сайте:
 
-## Быстрая навигация
+**[Открыть docs.neewfpv.com/yajarvis →](https://docs.neewfpv.com/yajarvis/)**
 
-| Раздел | Что внутри |
-|---|---|
-| [[Быстрый старт и бесплатные AI\|Quick-Start]] | Можно ли без оплаты, 3 сценария за 0 ₽ (Gemini Live, ElevenLabs Free, OpenRouter `:free` / Ollama), сравнение движков, работа совсем без AI-ключей |
-| [[Ключи и AI-провайдеры\|Keys-and-Providers]] | Пошаговое получение ключей, пулы аккаунтов Gemini/ElevenLabs, ChatGPT Plus/Pro vs Go/Free, OpenAI API, Grok xAI, музыкальные и домашние подключения |
-| [[Умный дом и Home Assistant\|Smart-Home-and-Home-Assistant]] | Прямое подключение Home Assistant (REST + WebSocket), голосовые команды, свет/климат/пылесос/календарь/`todo`, страница «Умный дом», сценарии голосом и с ИИ |
-| [[Быстрые фразы (Vosk)\|Fast-Phrases-Vosk]] | Мгновенный запуск сценариев Home Assistant по фразам без ожидания ответа ИИ через дополнение **Jarvis Vosk** |
-| [[Мост Home Assistant → Джарвис\|Home-Assistant-Bridge]] | Озвучка уведомлений, вопросы ИИ, управление громкостью колонки и голоса, готовые фразы и YAML-пакет для Home Assistant |
-| [[VPN (VLESS и доступ из РФ/РБ)\|VPN]] | Настройка VLESS / REALITY / Vision только для нужных AI-сервисов без задержек для Алисы и локального умного дома |
-| [[Установка, колонки и удаление\|Install-and-Speakers]] | Требования (root и ADB), поддерживаемые колонки, команды установки, OTA-обновления, полное удаление и временное отключение |
-| [[Слово «Джарвис», режимы и память\|Wakeword-and-Memory]] | Локальный детектор «Джарвис», дообучение под свой голос (`training`), «Живой разговор» vs «Свой пайплайн», локальная память |
-| [[Плагины и музыка\|Plugins]] | Встроенное ядро vs официальные плагины на Lua и Rust, каталог сообщества `yajarvis-plugin`, музыкальные плагины и источники в плеере |
-| [[Решение проблем и приватность\|Troubleshooting-and-Privacy]] | Сброс пароля панели (`+ −` × 8), звук на Мини 1, сброс квоты 429, куда отправлять «Отчёт для баг-репорта», где лежат токены |
+---
 
-## С чего начать новичку
+## Быстрый переход к нужным разделам
 
-1. **Убедитесь, что колонка поддерживается и имеет root + ADB по сети:** [[Установка, колонки и удаление|Install-and-Speakers]].
-2. **Установите YaJarvis через `JarvisSetup`** (Windows, macOS или Linux — одна команда в терминале).
-3. **Подключите бесплатный AI за 2 минуты:** [[Быстрый старт и бесплатные AI|Quick-Start]] (проще всего — **Google Gemini Live**, при необходимости через [[VPN|VPN]]).
-4. **Если дома есть Home Assistant:** подключите его во вкладке **«Умный дом»** — подробности в [[Умный дом и Home Assistant|Smart-Home-and-Home-Assistant]], [[Быстрые фразы (Vosk)|Fast-Phrases-Vosk]] и [[Мост Home Assistant → Джарвис|Home-Assistant-Bridge]].
+| Раздел | Ссылка |
+| :--- | :--- |
+| Быстрый старт и установка за 5 минут | [docs.neewfpv.com/yajarvis/start/quickstart/](https://docs.neewfpv.com/yajarvis/start/quickstart/) |
+| Поддерживаемые Станции и особенности моделей | [docs.neewfpv.com/yajarvis/start/speakers/](https://docs.neewfpv.com/yajarvis/start/speakers/) |
+| AI-провайдеры, бесплатный старт и ключи | [docs.neewfpv.com/yajarvis/setup/ai-providers/](https://docs.neewfpv.com/yajarvis/setup/ai-providers/) |
+| Встроенный точечный VPN (VLESS / REALITY) | [docs.neewfpv.com/yajarvis/setup/vpn-proxy/](https://docs.neewfpv.com/yajarvis/setup/vpn-proxy/) |
+| Автономный режим без Алисы и Wi-Fi | [docs.neewfpv.com/yajarvis/features/standalone-wifi/](https://docs.neewfpv.com/yajarvis/features/standalone-wifi/) |
+| Умный дом (Home Assistant, Smart Life, Xiaomi) | [docs.neewfpv.com/yajarvis/features/smart-home/](https://docs.neewfpv.com/yajarvis/features/smart-home/) |
+| Мост HA → Джарвис и быстрые фразы Vosk | [docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/](https://docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/) |
+| Музыка напрямую без Алисы (YouTube, Яндекс Музыка) | [docs.neewfpv.com/yajarvis/features/music/](https://docs.neewfpv.com/yajarvis/features/music/) |
+| Слова активации и обучение под свой голос | [docs.neewfpv.com/yajarvis/features/wakeword/](https://docs.neewfpv.com/yajarvis/features/wakeword/) |
+| Официальные и сторонние плагины | [docs.neewfpv.com/yajarvis/features/plugins-extras/](https://docs.neewfpv.com/yajarvis/features/plugins-extras/) |
+| Решение проблем (установка, микрофон, отчёты) | [docs.neewfpv.com/yajarvis/troubleshooting/install-mic/](https://docs.neewfpv.com/yajarvis/troubleshooting/install-mic/) |
+| Разработчикам: Lua 5.4, Rust SDK и сборка | [docs.neewfpv.com/yajarvis/dev/](https://docs.neewfpv.com/yajarvis/dev/) |
 
-> Вопросы, не связанные с багами, можно обсудить в [Telegram-канале / чате](https://t.me/+xAN2r1SymYY5NTli). Баг-репорты и предложения отправляйте в [GitHub Issues](https://github.com/newfpv/YaJarvis/issues), прикладывая **«Отчёт для баг-репорта»** из вкладки **Логи** (личные ключи и токены внутри уже скрыты).
+---
+
+## Сообщество и поддержка
+
+- **Telegram-канал с релизами:** [присоединиться](https://t.me/+xAN2r1SymYY5NTli)
+- **Telegram-чат поддержки 24/7:** [задать вопрос](https://t.me/+G8Ob8LbysApmZDdi)
+- **Индекс документации для ИИ-агентов:** [`llms.txt`](https://docs.neewfpv.com/llms.txt) · [`llms-full.txt`](https://docs.neewfpv.com/llms-full.txt)

@@ -1,8 +1,14 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Частые вопросы и бесплатный старт (FAQ)
-    url: https://github.com/newfpv/YaJarvis/blob/main/docs/FAQ.md
-    about: Настройка бесплатных ключей Gemini / ElevenLabs, VPN, сброс пароля и удаление
-  - name: Вики по плагинам и инструкция для ИИ-агентов
-    url: https://github.com/newfpv/YaJarvis/blob/main/docs/PLUGINS.md
-    about: Установка плагинов и спецификация PLUGIN-AGENT.md
+  - name: Документация и быстрый старт (Вики)
+    url: https://docs.neewfpv.com/yajarvis/
+    about: Полная документация, установка, бесплатные ключи ИИ, VPN и умный дом
+  - name: Решение проблем (микрофон, установка, ИИ)
+    url: https://docs.neewfpv.com/yajarvis/troubleshooting/install-mic/
+    about: Частые причины ошибок, сброс пароля, диагностика микрофона и квоты
+  - name: Telegram-чат поддержки 24/7
+    url: https://t.me/+G8Ob8LbysApmZDdi
+    about: Быстрая помощь по вопросам и настройке в любое время
+  - name: Разработка плагинов (Lua / Rust SDK)
+    url: https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/
+    about: Манифест plugin.json, Lua 5.4 API, Rust SDK и спецификация PLUGIN-AGENT.md

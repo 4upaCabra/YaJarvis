@@ -10,4 +10,4 @@ cargo check --locked -p jarvis --no-default-features
 cargo build --locked --release -p jarvis-setup
 ```
 
-Сборка для колонки описана в [документации](../docs/BUILD.md).
+Сборка для колонки описана в [документации по сборке](https://docs.neewfpv.com/yajarvis/dev/build/).

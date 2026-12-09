@@ -69,7 +69,7 @@ tail -n 120 /data/quasar/daemons_logs/mediad.log 2>/dev/null
 Перед созданием Issue выполни следующие шаги:
 
 1. **Проверь, нет ли уже ответа или открытого тикета:**
-   - просмотри [`docs/FAQ.md`](docs/FAQ.md) и [`README.md`](README.md);
+   - просмотри [документацию на docs.neewfpv.com](https://docs.neewfpv.com/yajarvis/) (индекс для ИИ-агентов: `https://docs.neewfpv.com/llms.txt`) и [`README.md`](README.md);
    - проверь открытые и недавно закрытые Issues в `newfpv/YaJarvis`. Если похожая проблема уже открыта — не создавай дубль, лучше дополни существующий Issue новыми логами.
 2. **Подготовь структурированный черновик по форме [`.github/ISSUE_TEMPLATE/bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml):**
    - точная модель колонки и версия YaJarvis;

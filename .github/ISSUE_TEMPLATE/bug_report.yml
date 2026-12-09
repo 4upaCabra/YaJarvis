@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Перед созданием тикета проверьте **[FAQ](https://github.com/newfpv/YaJarvis/blob/main/docs/FAQ.md)** и **[список открытых Issues](https://github.com/newfpv/YaJarvis/issues)**.
+        Перед созданием тикета проверьте **[Вики и раздел решения проблем](https://docs.neewfpv.com/yajarvis/troubleshooting/install-mic/)** и **[список открытых Issues](https://github.com/newfpv/YaJarvis/issues)**.
         Никогда не прикладывайте файлы `settings.json`, `seed.json`, API-ключи и ссылки `vless://`!
 
   - type: dropdown

@@ -1,278 +1,176 @@
 <p align="center">
-  <img src="docs/cover.svg" alt="YaJarvis — ваш голосовой помощник на Яндекс Станции" width="100%">
-</p>
-
-<h1 align="center">Джарвис на вашей Яндекс Станции</h1>
-
-<p align="center">
-  Живой разговор с AI, музыка с YouTube и управление умным домом прямо на колонке.<br>
-  Локальное слово активации, несколько ассистентов, бесплатные и платные нейросети, плагины на Lua и Rust — без своего сервера.
-</p>
-
-<p align="center">
-  <a href="https://github.com/newfpv/YaJarvis/releases/latest"><img src="https://img.shields.io/github/v/release/newfpv/YaJarvis?style=flat-square&amp;label=release&amp;color=f77b2c&amp;labelColor=202027" alt="Последний релиз"></a>
-  <a href="https://github.com/newfpv/YaJarvis/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/newfpv/YaJarvis/release.yml?style=flat-square&amp;label=build&amp;labelColor=202027" alt="Сборка релиза"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f77b2c?style=flat-square&amp;labelColor=202027" alt="Лицензия MIT"></a>
-  <a href="#сколько-колонок-с-джарвисом"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnewfpv%2FYaJarvis%2Fstats-data%2Fbadge.json&amp;style=flat-square" alt="Колонок с Джарвисом"></a>
-  <a href="https://t.me/+xAN2r1SymYY5NTli"><img src="https://img.shields.io/badge/Telegram-%D0%BA%D0%B0%D0%BD%D0%B0%D0%BB-26A5E4?style=flat-square&amp;logo=telegram&amp;logoColor=white&amp;labelColor=202027" alt="Telegram-канал YaJarvis"></a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/newfpv/YaJarvis/releases/latest"><strong>Скачать</strong></a> ·
-  <a href="#установка"><strong>Установка</strong></a> ·
-  <a href="https://github.com/newfpv/YaJarvis/wiki"><strong>Вики</strong></a> ·
-  <a href="docs/FAQ.md"><strong>FAQ и бесплатный старт</strong></a> ·
-  <a href="docs/PLUGINS.md"><strong>Вики по плагинам</strong></a> ·
-  <a href="#панель-управления"><strong>Панель</strong></a> ·
-  <a href="https://t.me/+xAN2r1SymYY5NTli"><strong>Telegram-канал</strong></a> ·
-  <a href="https://github.com/newfpv/YaJarvis/issues"><strong>Обратная связь</strong></a>
-</p>
-
-![Главная панель YaJarvis: диалог, состояние колонки и музыкальный плеер](docs/screenshots/dashboard.png)
-
----
-
-## Что умеет YaJarvis
-
-YaJarvis работает на колонке рядом со штатной Алисой — на чистом Rust, без ПК или домашнего сервера 24/7.
-
-<p align="center">
-  <img src="docs/features.png" alt="Что умеет YaJarvis: локальное слово активации, 5 AI-провайдеров, YouTube и Алиса, умный дом, пулы ключей и VPN, веб-панель SvelteKit" width="100%">
-</p>
-
----
-
-## Проект бесплатный? Как пользоваться без оплаты
-
-**Да, YaJarvis полностью бесплатен (лицензия MIT).** В проекте нет подписок автору, скрытых платежей и платного посредника — колонка общается напрямую с выбранным вами AI-сервисом по вашим ключам или через бесплатные/пользовательские плагины.
-
-<p align="center">
-  <a href="docs/FAQ.md#1-проект-бесплатный-нужна-ли-подписка-на-ии">
-    <img src="docs/pricing.png" alt="Как пользоваться YaJarvis бесплатно: Google Gemini Live, ElevenLabs Free, OpenRouter :free и Ollama, работа без AI-ключей, ChatGPT Plus/Pro и OpenAI/Grok API" width="100%">
+  <a href="https://docs.neewfpv.com/yajarvis/">
+    <img src="docs/cover.svg" alt="YaJarvis — живой ИИ, музыка без Алисы и умный дом прямо в Яндекс Станции" width="100%">
   </a>
 </p>
 
+<h1 align="center">Превратите Яндекс Станцию в умного голосового ИИ-ассистента</h1>
+
 <p align="center">
-  <a href="docs/FAQ.md#google-gemini--бесплатно">Ключ Gemini</a> ·
-  <a href="docs/FAQ.md#elevenlabs--живой-разговор-синтез-и-распознавание">Пул ключей ElevenLabs</a> ·
-  <a href="docs/FAQ.md#как-пользоваться-нейросетями-полностью-бесплатно">OpenRouter :free и Ollama</a> ·
-  <a href="docs/FAQ.md#можно-ли-пользоваться-совсем-без-ai-ключей">Без AI-ключей</a> ·
-  <a href="docs/FAQ.md#chatgpt--нужен-только-plus-или-подойдёт-go-и-free">ChatGPT Plus vs Go/Free</a>
+  Живой разговор с Gemini, ChatGPT, Grok и ElevenLabs, музыка напрямую без Алисы и локальный умный дом за доли секунды.<br>
+  Написан на чистом <strong>Rust</strong> и работает прямо внутри колонки — без ПК, подписок и домашнего сервера 24/7.
 </p>
 
----
+<p align="center">
+  <a href="https://github.com/newfpv/YaJarvis/releases/latest"><img src="https://img.shields.io/github/v/release/newfpv/YaJarvis?style=flat-square&amp;label=release&amp;color=f77b2c&amp;labelColor=18181f" alt="Последний релиз"></a>
+  <a href="https://github.com/newfpv/YaJarvis/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/newfpv/YaJarvis/release.yml?style=flat-square&amp;label=build&amp;labelColor=18181f" alt="Сборка релиза"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f77b2c?style=flat-square&amp;labelColor=18181f" alt="Лицензия MIT"></a>
+  <a href="#сколько-колонок-уже-с-джарвисом"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnewfpv%2FYaJarvis%2Fstats-data%2Fbadge.json&amp;style=flat-square" alt="Колонок с Джарвисом"></a>
+</p>
 
-## Частые вопросы (коротко)
+<p align="center">
+  <a href="https://docs.neewfpv.com/yajarvis/"><img src="https://img.shields.io/badge/%D0%9E%D1%82%D0%BA%D1%80%D1%8B%D1%82%D1%8C%20%D0%92%D0%B8%D0%BA%D0%B8%20%D0%B8%20%D0%B3%D0%B0%D0%B9%D0%B4%D1%8B-f77b2c?style=for-the-badge&amp;logo=gitbook&amp;logoColor=white" alt="Открыть Вики и гайды"></a>
+  <a href="https://github.com/newfpv/YaJarvis/releases/latest/download/JarvisSetup-windows-amd64.exe"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20JarvisSetup%20(.exe)-1e1e26?style=for-the-badge&amp;logo=windows&amp;logoColor=white" alt="Скачать JarvisSetup (.exe)"></a>
+  <a href="https://t.me/+xAN2r1SymYY5NTli"><img src="https://img.shields.io/badge/Telegram-%D0%BA%D0%B0%D0%BD%D0%B0%D0%BB-26A5E4?style=for-the-badge&amp;logo=telegram&amp;logoColor=white" alt="Telegram-канал"></a>
+  <a href="https://t.me/+G8Ob8LbysApmZDdi"><img src="https://img.shields.io/badge/%D0%A7%D0%B0%D1%82%20%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%BA%D0%B8%2024%2F7-1c88c7?style=for-the-badge&amp;logo=telegram&amp;logoColor=white" alt="Чат поддержки 24/7"></a>
+</p>
 
-<details>
-<summary><strong>Нужна ли какая-либо подписка на ИИ или можно пользоваться с бесплатной?</strong></summary>
+<p align="center">
+  <a href="https://docs.neewfpv.com/yajarvis/"><strong>Вики (docs.neewfpv.com)</strong></a> ·
+  <a href="#установка-за-5-минут-по-wi-fi"><strong>Установка по Wi-Fi</strong></a> ·
+  <a href="#веб-панель-прямо-внутри-колонки"><strong>Скриншоты панели</strong></a> ·
+  <a href="https://docs.neewfpv.com/yajarvis/setup/ai-providers/"><strong>Бесплатные ИИ (0 ₽)</strong></a> ·
+  <a href="https://t.me/+G8Ob8LbysApmZDdi"><strong>Помощь 24/7</strong></a>
+</p>
 
-Платная подписка **не обязательна**. Лучший бесплатный вариант — **Google Gemini Live** (бесплатные дневные лимиты без привязки карты + пул из ключей с разных аккаунтов Google). Также есть бесплатный тариф у **ElevenLabs** и бесплатные `:free` модели **OpenRouter** или локальная **Ollama** через Lua-плагин.
-
-</details>
-
-<details>
-<summary><strong>Создал несколько ключей Gemini (или ElevenLabs), но лимит всё равно кончается — почему?</strong></summary>
-
-Бесплатная квота у **Google Gemini** и **ElevenLabs** действует **на весь аккаунт целиком (у Gemini — на аккаунт / проект), а не на каждый отдельный API-ключ**. Если создать 5–10 ключей в одном аккаунте Google, все они будут делить один и тот же общий лимит.
-
-Чтобы пул ключей реально увеличивал запас, добавляйте ключи с **разных аккаунтов**.
-
-</details>
-
-<details>
-<summary><strong>Для ChatGPT нужен только Plus? Подойдёт ли ChatGPT Go или Free?</strong></summary>
-
-Режим **«GPT-Live по подписке»** рассчитан на **ChatGPT Plus** и **Pro**. На **ChatGPT Free** и **ChatGPT Go** сам OpenAI обычно закрывает доступ к эндпоинтам Codex/бэкенда или жёстко ограничивает голосовой лимит — покупать **Go** специально ради Джарвиса не стоит. При исчерпании лимита подписки колонка умеет автоматически переключаться на ваш бесплатный ключ **Gemini**.
-
-</details>
-
-<details>
-<summary><strong>Где достать ключи? Автор проекта помогает с ключами или выдаёт их?</strong></summary>
-
-У каждого пользователя ключи личные — они хранятся только на колонке (`/data/opt/jarvisd/settings.json`), автор их не продаёт и не выдаёт. Никому не присылайте свои ключи в личные сообщения. Пошаговые инструкции по выпуску бесплатных ключей за 2 минуты — в **[FAQ](docs/FAQ.md#2-где-достать-ключи-и-как-подключить-сервисы)**.
-
-</details>
-
-<details>
-<summary><strong>Как полностью удалить YaJarvis с колонки?</strong></summary>
-
-1. **Через установщик `JarvisSetup`:** запустите его, выберите колонку и на экране проверки нажмите красную кнопку **«Удалить Джарвиса»**.
-2. **Вручную через ADB:** выполните `adb connect IP-КОЛОНКИ:5555` и `adb -s IP-КОЛОНКИ:5555 shell "sh /data/opt/jarvisd/jarvisd.sh uninstall"`.
-
-Колонка полностью удалит файлы Джарвиса и перезагрузится — системная прошивка и штатная Алиса останутся как были.
-
-</details>
-
-<details>
-<summary><strong>Забыл пароль от веб-панели — как сбросить?</strong></summary>
-
-На самой колонке нажмите поочерёдно кнопки **«громче», «тише» 8 раз подряд (`+ − + − + − + −`)** с интервалом не дольше 1,5 с. Громкость в итоге останется прежней, а пароль сбросится.
-
-</details>
-
-**[Открыть полный FAQ с пошаговыми инструкциями →](docs/FAQ.md)**
+![Главная панель YaJarvis: диалоги, состояние колонки и музыкальный плеер](docs/screenshots/dashboard.png)
 
 ---
 
-## Установка
+## Почему ставят YaJarvis
 
-Понадобится Яндекс Станция с **root-доступом и ADB по сети** и компьютер в той же локальной сети. Получение root-доступа описано в [Yandex Station Extended](https://hackalice.me/). Отдельный сервер или постоянно включённый компьютер после установки **не нужен**.
+Обычная колонка слышит только команды из жёсткого списка Яндекса. **YaJarvis** добавляет рядом со штатной Алисой — или полностью вместо неё — полноценный голосовой интеллект, музыку и автоматизации внутри самой Станции.
 
-### Windows
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Живой разговор с перебиванием</h3>
+      Полнодуплексный голос на <strong>Google Gemini Live</strong>, <strong>ChatGPT Plus/Pro</strong>, <strong>OpenAI</strong>, <strong>Grok</strong>, <strong>ElevenLabs</strong>, <strong>OpenRouter</strong> и локальной <strong>Ollama</strong>. Помнит историю, понимает с полуслова и перебивается как в живом разговоре.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Старт за 0 ₽ без привязки карты</h3>
+      Код открыт под лицензией <strong>MIT</strong> — никаких подписок автору, посредников и скрытых платежей. Достаточно бесплатного API-ключа Gemini (или пула ключей с разных аккаунтов).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Рядом с Алисой — или полностью без неё</h3>
+      Оставьте Алису на её слове пробуждения или включите автономный режим <strong>«Без Алисы»</strong>: собственные таймеры, будильники, Яндекс Музыка «Моя волна», YouTube и локальный микрофонный тракт.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Умный дом за доли секунды</h3>
+      Прямая работа с <strong>Home Assistant</strong> (REST + WebSocket + мост озвучки уведомлений), мгновенные офлайн-фразы <strong>Vosk</strong>, <strong>Smart Life (Tuya)</strong>, <strong>Xiaomi Mi Home</strong> и <strong>Яндекс Умный дом</strong>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Любое имя колонки 100% локально</h3>
+      Локальный детектор без облака: <em>«Джарвис»</em>, <em>«Алиса»</em>, <em>«Яндекс»</em> или обучение собственного слова пробуждения под ваш голос. Можно создать несколько ассистентов со своими голосами и характерами.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Встроенный точечный VPN и 13+ плагинов</h3>
+      Маршрутизатор <strong>VLESS / REALITY / Vision</strong> пропускает через VPN только выбранные ИИ-сервисы — Алиса и умный дом работают без задержек. Официальные плагины ставятся в один клик, свои пишутся на <strong>Lua 5.4</strong> или <strong>Rust</strong>.
+    </td>
+  </tr>
+</table>
 
-Откройте **PowerShell** и выполните:
+---
+
+## Установка за 5 минут по Wi-Fi
+
+Понадобится Яндекс Станция с **предварительно разблокированным root-доступом и ADB по сети** ([Yandex Station Extended](https://hackalice.me/)) и компьютер в той же сети Wi-Fi. После установки ПК можно выключить — колонка работает полностью сама.
+
+1. **Скачайте установщик [`JarvisSetup-windows-amd64.exe`](https://github.com/newfpv/YaJarvis/releases/latest/download/JarvisSetup-windows-amd64.exe)** для Windows *(готовые бинарники для macOS Intel/Apple Silicon и Linux x64/ARM64 лежат на странице [последнего релиза](https://github.com/newfpv/YaJarvis/releases/latest))*.
+2. **Запустите и выберите Станцию:** в браузере откроется графический установщик — он сам найдёт колонку по Wi-Fi, определит модель и архитектуру, при необходимости подтянет `adb` и поставит YaJarvis в один клик *(так же в один клик он умеет обновлять или полностью удалять Джарвиса)*.
+3. **Откройте веб-панель колонки (`http://IP-КОЛОНКИ:8080`):** вставьте бесплатный ключ ИИ или войдите в ChatGPT, при необходимости включите VPN — и скажите **«Джарвис»**.
+
+<details>
+<summary><strong>Альтернатива: запуск одной командой в терминале (Windows / macOS / Linux)</strong></summary>
+
+**Windows (PowerShell):**
 
 ```powershell
 irm https://github.com/newfpv/YaJarvis/releases/latest/download/install.ps1 | iex
 ```
 
-### macOS и Linux
-
-Откройте **Терминал** и выполните:
+**macOS и Linux:**
 
 ```sh
 curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.sh | sh
 ```
 
-Для macOS и Linux добавьте `adb` (Android Platform Tools) в `PATH`; на Windows установщик при необходимости сам подтянет `adb`. После запуска откроется страница установщика в браузере:
-
-1. **Выберите колонку.** Установщик найдёт подключённые по ADB устройства или позволит ввести IP вручную, сам определит модель и архитектуру.
-2. **Задайте пароль панели и нажмите «Установить».**
-3. **Пройдите мастер в панели (`http://IP-КОЛОНКИ:8080`).** Подключите AI-сервис (например, бесплатный ключ Gemini или аккаунт ChatGPT), выберите нужные плагины и укажите свой город и часовой пояс во вкладке **«Колонка»**.
-
-<details>
-<summary><strong>Как выглядит установщик</strong></summary>
-
-Во время установки справа показаны возможности и скриншоты интерфейса, а слева — прогресс и подробный журнал.
-
-![Установщик YaJarvis со знакомством с возможностями проекта](docs/screenshots/installer.png)
-
 </details>
 
-<details>
-<summary><strong>Скачать установщик вручную</strong></summary>
+> **[Открыть пошаговый быстрый старт и список поддерживаемых моделей на Вики →](https://docs.neewfpv.com/yajarvis/start/quickstart/)**
 
-Вы можете просмотреть скрипт установки заранее или скачать готовый бинарник со страницы [последнего релиза](https://github.com/newfpv/YaJarvis/releases/latest):
+---
 
-| Система | Файл |
+## Веб-панель прямо внутри колонки
+
+Чистая установка не требует отдельного сервера: вся настройка, чаты, графики нагрузки, обновление в один клик и редактор плагинов работают прямо по локальному адресу колонки.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/connections.png" alt="Подключения голосовых сервисов, умного дома, музыки и плагинов" width="100%"><br>
+      <sub><strong>Подключения</strong> — ключи ИИ, умный дом, музыка, VPN и каталог плагинов</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/assistant.png" alt="Выбор голосового движка, модели и характера ассистента" width="100%"><br>
+      <sub><strong>Ассистенты</strong> — голосовой движок, модель, голос и характер</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/charts.png" alt="Графики нагрузки процессора, памяти, температуры и Wi-Fi" width="100%"><br>
+      <sub><strong>Графики</strong> — нагрузка CPU, память, температура и сигнал Wi-Fi</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/installer.png" alt="Графический установщик JarvisSetup по Wi-Fi" width="100%"><br>
+      <sub><strong>Установщик</strong> — автопоиск колонки в Wi-Fi, журнал и удаление</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Сколько колонок уже с Джарвисом
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/newfpv/YaJarvis/stats-data/stats.svg" alt="Счётчик установок YaJarvis: колонки по моделям и версиям" width="100%">
+</p>
+
+Счётчик полностью анонимен: при первом запуске и смене версии колонка один раз запрашивает пустой файл из релиза [`stats`](https://github.com/newfpv/YaJarvis/releases/tag/stats), передавая только модель Станции и версию YaJarvis — без IP-адресов, ключей и идентификаторов. Отключается в панели в один клик (**Безопасность → Счётчик установок**).
+
+---
+
+## Вся документация — на новой Вики
+
+Все руководства, пошаговые схемы, подборки промптов и справочники разработчика перенесены на **[docs.neewfpv.com/yajarvis](https://docs.neewfpv.com/yajarvis/)**, чтобы в репозитории оставался только чистый код и актуальные релизы.
+
+| Раздел на Вики | Что внутри |
 | :--- | :--- |
-| Windows x64 | `JarvisSetup-windows-amd64.exe` |
-| macOS Apple Silicon | `JarvisSetup-darwin-arm64` |
-| macOS Intel | `JarvisSetup-darwin-amd64` |
-| Linux x64 | `JarvisSetup-linux-amd64` |
-| Linux ARM64 | `JarvisSetup-linux-arm64` |
-
-На macOS и Linux выдайте права на запуск: `chmod +x JarvisSetup-*`. Бинарники не подписаны сертификатом разработчика. Для восстановления или удаления Джарвиса просто запустите установщик повторно.
-
-</details>
+| **[Быстрый старт и установка](https://docs.neewfpv.com/yajarvis/start/quickstart/)** · **[Модели колонок](https://docs.neewfpv.com/yajarvis/start/speakers/)** | Требования, установка по Wi-Fi, совместимость всех Станций, автообновления и удаление |
+| **[AI-провайдеры и старт за 0 ₽](https://docs.neewfpv.com/yajarvis/setup/ai-providers/)** · **[Встроенный VPN](https://docs.neewfpv.com/yajarvis/setup/vpn-proxy/)** | Получение бесплатных ключей, пулы аккаунтов Gemini/ElevenLabs, ChatGPT Plus/Pro, настройка VLESS |
+| **[Режим без Алисы](https://docs.neewfpv.com/yajarvis/features/standalone-wifi/)** · **[Музыка без Алисы](https://docs.neewfpv.com/yajarvis/features/music/)** | Автономная работа, Яндекс Музыка «Моя волна», YouTube, локальные таймеры и `jarvis-vqe` |
+| **[Умный дом](https://docs.neewfpv.com/yajarvis/features/smart-home/)** · **[Мост HA и Vosk](https://docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/)** | Home Assistant, быстрые офлайн-фразы Vosk, готовый YAML, Smart Life, Xiaomi и Яндекс Умный дом |
+| **[Слово активации](https://docs.neewfpv.com/yajarvis/features/wakeword/)** · **[Плагины и память](https://docs.neewfpv.com/yajarvis/features/plugins-extras/)** | Локальный детектор, дообучение под свой голос, профили ассистентов, 13+ официальных пакетов |
+| **[Решение проблем](https://docs.neewfpv.com/yajarvis/troubleshooting/install-mic/)** · **[Приватность](https://docs.neewfpv.com/yajarvis/troubleshooting/privacy/)** | Сброс пароля колонки, диагностика микрофона и Wi-Fi, квоты, шифрование и хранение ключей |
+| **[Разработчикам (SDK)](https://docs.neewfpv.com/yajarvis/dev/)** · **[Для ИИ-агентов](https://docs.neewfpv.com/llms.txt)** | Создание плагинов на **Lua 5.4** и **Rust**, спецификация `PLUGIN-AGENT.md` и [`llms-full.txt`](https://docs.neewfpv.com/llms-full.txt) |
 
 ---
 
-## Плагины и расширения
+## Сообщество и поддержка 24/7
 
-В YaJarvis чёткое разделение между ядром и подключаемыми пакетами:
+Если **YaJarvis** оказался полезным — поставьте **Star** вверху страницы, это лучшая мотивация развивать проект дальше.
 
-- **Встроенные в ядро (`jarvisd`).** Микрофон, локальный детектор слова «Джарвис», звук, кнопки, подсветка, связь с Алисой, память, веб-панель и **5 голосовых/AI-провайдеров** (`ChatGPT`, `OpenAI`, `Gemini`, `Grok`, `ElevenLabs`) — ничего лишнего запускать не нужно.
-- **Официальные плагины (10 пакетов).** Устанавливаются прямо из мастера или в **«Подключения → Плагины»**:
-  - **Lua 5.4 (лёгкие, в песочнице):** `weather` (Погода Open-Meteo без ключей), `currency` (Курсы ЦБ РФ / НБ РБ), `dice` (Монетка и кубик), `yandexhome` (Яндекс Умный дом).
-  - **Rust (отдельные процессы):** `homeassistant`, `smartlife` (Tuya LAN + облако), `xiaomi` (Mi Home), `youtube` (музыка и аккаунт), `vpn` (VLESS / REALITY / Vision), `training` (смена фразы и дообучение слова активации).
-- **Плагины сообщества и свои разработки.** Джарвис сам находит открытые плагины на GitHub по теме `yajarvis-plugin` (и категоризирует по `yajarvis-<категория>`), а также умеет ставить любой `.zip`-архив с ПК.
-
-**[Открыть подробную Вики по плагинам →](docs/PLUGINS.md)** · **[Спецификация для AI-агентов (`PLUGIN-AGENT.md`) →](docs/PLUGIN-AGENT.md)** *(каталог, манифест `plugin.json`, Lua API, Rust SDK, шаблоны CI и публикация в каталог GitHub)*
+- **[Telegram-канал YaJarvis](https://t.me/+xAN2r1SymYY5NTli)** — анонсы новых версий, обзоры фич и новости разработки.
+- **[Telegram-чат поддержки 24/7](https://t.me/+G8Ob8LbysApmZDdi)** — дружелюбное сообщество и круглосуточный бот-помощник по базе знаний: помогут даже с самыми базовыми вопросами без снобизма.
+- **[GitHub Issues](https://github.com/newfpv/YaJarvis/issues)** — баг-репорты и предложения по улучшению *(не забудьте приложить «Отчёт для баг-репорта» из вкладки **Логи** — ваши ключи и ссылки VPN там уже скрыты; если пользуетесь ИИ-агентом, дайте ему [`AGENTS.md`](AGENTS.md))*.
 
 ---
 
-## Панель управления
-
-Скриншоты ниже показывают пример настроенной колонки. Чистая установка стартует пустой: **город не задан, часовой пояс UTC, личные аккаунты и ключи не подключены**.
-
-<details open>
-<summary><strong>Подключения — голосовые сервисы, умный дом, музыка и плагины</strong></summary>
-
-![Подключения голосовых сервисов, умного дома и музыки](docs/screenshots/connections.png)
-
-</details>
-
-<details>
-<summary><strong>Ассистенты — движок, голос, модель и характер</strong></summary>
-
-![Выбор голосового движка и настройка ассистента](docs/screenshots/assistant.png)
-
-</details>
-
-<details>
-<summary><strong>Графики — процессор, память, температура и Wi-Fi</strong></summary>
-
-![Графики состояния колонки и нагрузки YaJarvis](docs/screenshots/charts.png)
-
-</details>
-
----
-
-## Колонки и автоопределение
-
-Установщик сам считывает идентификаторы платы, процессор, ARM ABI штатной Алисы и проверяет доступное место на флешке. Выбирать файл под конкретную модель вручную не нужно.
-
-| Семейство | Определяемые модели |
-| :--- | :--- |
-| **Лайт** | Станция Лайт, Станция Лайт 2 |
-| **Мини** | Станция Мини, Мини 2, Мини 3, Мини 3 Про |
-| **Миди** | Станция Миди / Cucumber |
-| **Другие Станции** | Станция 2, Станция 3, Стрит |
-| **Android-модели** | Станция Макс и Станция первого поколения определяются; установка пока не поддерживается |
-
-Полный голосовой тракт **проверен на Станции Лайт первого поколения**. Для остальных моделей статус экспериментальный — работа микрофона и подсветки зависит от прошивки. Если на колонке нет нужных компонентов, установщик остановится с понятным объяснением. Яндекс Хаб не поддерживается.
-
-<details>
-<summary><strong>Почему Миди и Станция 2 определяются отдельно</strong></summary>
-
-Внутреннее имя `station-midi` / `yandexmidi` в прошивках Яндекса относится к Станции 2, а розничная Станция Миди имеет кодовое имя `Cucumber`. Автоопределение учитывает это различие (подробности в [каталоге устройств](https://hackalice.me/devices/)).
-
-Миди, подготовленная через AliceBridge, может остаться на заводской прошивке `factory-6`. Установщик распознаёт её профиль `maind --cucumber` и профиль `maind --platformd` на более свежих прошивках. Нужен уже открытый сетевой ADB с правами root. Для подключения микрофона на `factory-6` после установки перезагрузите колонку из установщика. [Описание прошивок Миди](https://hackalice.me/devices/station-midi/#factory-6)
-
-</details>
-
----
-
-## Обновления
-
-В панели откройте **Безопасность → Обновления → Проверить → Обновить**.
-
-Новая версия скачивается из [GitHub Releases](https://github.com/newfpv/YaJarvis/releases), подбирается под архитектуру колонки (`arm64` / `armv7`) и проверяется по **SHA-256** перед записью. При неудачном запуске `jarvis-supervisor` автоматически откатывает предыдущий рабочий бинарник. Автоматическая ночная установка (с 03:00 до 06:00 в простое) включается отдельно в настройках обновлений.
-
-Для ручного обновления файлом загрузите в панель `jarvisd-arm64` или `jarvisd-armv7`.
-
----
-
-## Сколько колонок с Джарвисом
-
-<p align="center"><img src="https://raw.githubusercontent.com/newfpv/YaJarvis/stats-data/stats.svg" alt="Счётчик установок YaJarvis: колонки по моделям и версиям" width="100%"></p>
-
-Счёт ведёт сам GitHub: при первом запуске и при смене версии колонка один раз скачивает пустой файл из служебного релиза [`stats`](https://github.com/newfpv/YaJarvis/releases/tag/stats). В имени файла передаются только модель колонки и версия YaJarvis — без IP-адресов, ключей и идентификаторов владельца. Статистика обновляется раз в 6 часов и отключается в панели: **Безопасность → Счётчик установок**.
-
----
-
-## Документация
-
-| Раздел | О чём внутри |
-| :--- | :--- |
-| **[GitHub Wiki (все разделы)](https://github.com/newfpv/YaJarvis/wiki)** | Полная документация: [быстрый старт и бесплатные AI](https://github.com/newfpv/YaJarvis/wiki/Quick-Start), [ключи](https://github.com/newfpv/YaJarvis/wiki/Keys-and-Providers), [Умный дом и Home Assistant](https://github.com/newfpv/YaJarvis/wiki/Smart-Home-and-Home-Assistant), [Быстрые фразы Vosk](https://github.com/newfpv/YaJarvis/wiki/Fast-Phrases-Vosk), [мост HA → Джарвис](https://github.com/newfpv/YaJarvis/wiki/Home-Assistant-Bridge) |
-| **[FAQ и бесплатный старт](docs/FAQ.md)** | Бесплатные способы (Gemini Live, пулы ключей, ElevenLabs, OpenRouter `:free`), ChatGPT Plus vs Go/Free, получение ключей, VPN, удаление, сброс пароля |
-| **[Home Assistant → Джарвис](docs/HOME-ASSISTANT.md)** | Громкость колонки и голоса, готовые YAML-пакеты и команды моста `/api/ha/*` |
-| **[Вики по плагинам](docs/PLUGINS.md)** · **[Для AI-агентов](docs/PLUGIN-AGENT.md)** | Каталог 10 официальных плагинов, манифест `plugin.json`, категории, разрешения, Lua 5.4 API, Rust SDK, шаблоны GitHub Actions и публикация в каталог |
-| **[Справочник Lua API](docs/LUA.md)** | Компактная шпаргалка по методам `jarvis.*`, `chat`, `transcribe`, `speak` и лимитам песочницы |
-| **[Rust-пакеты и модули](docs/NATIVE-PLUGINS.md)** · **[Официальные пакеты](docs/RUST-MODULES.md)** | Создание бинарных плагинов на `jarvis-plugin-sdk` и встраивание модулей в ядро |
-| **[Дообучение слова «Джарвис»](docs/WAKEWORD.md)** · **[Исследование активации](docs/WAKEWORD-RESEARCH.md)** | Сбор записей, разметка и дообучение моделей активации `OWWH`/`OWH2` и `JKWS1` под свой голос |
-| **[Приватность и данные](docs/PRIVACY.md)** · **[Сборка из исходников](docs/BUILD.md)** | Как хранятся ключи, куда уходит трафик, как собрать прошивку локально |
-
----
-
-## Поддержать проект и авторы
-
-Если YaJarvis пригодился, поставьте **Star** вверху страницы. О багах и идеях пишите в [Issues](https://github.com/newfpv/YaJarvis/issues) — прикладывайте модель колонки, версию YaJarvis и шаги воспроизведения (предварительно убрав из логов личные токены и ключи). Новости релизов, обсуждения и помощь в чате — в [Telegram-канале YaJarvis](https://t.me/+xAN2r1SymYY5NTli).
-
-### Contributors и авторы проектов
+## Авторы, благодарности и лицензия
 
 Участники и авторы открытых проектов, на которых держится и опирается YaJarvis:
 
@@ -281,29 +179,20 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 <td align="center" width="110"><a href="https://github.com/i7d3v3l0p3r"><img src="https://github.com/i7d3v3l0p3r.png?size=96" width="48" alt="i7d3v3l0p3r"><br><sub><b>i7d3v3l0p3r</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/dimap"><img src="https://github.com/dimap.png?size=96" width="48" alt="dimap"><br><sub><b>dimap</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/Marker284"><img src="https://github.com/Marker284.png?size=96" width="48" alt="Marker284"><br><sub><b>Marker284</b></sub></a></td>
-</tr>
-<tr>
 <td align="center" width="110"><a href="https://github.com/rison1337"><img src="https://github.com/rison1337.png?size=96" width="48" alt="rison1337"><br><sub><b>rison1337</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/amirilivice"><img src="https://github.com/amirilivice.png?size=96" width="48" alt="amirilivice"><br><sub><b>amirilivice</b></sub></a></td>
-<td align="center" width="110"><a href="https://github.com/tangenx"><img src="https://github.com/tangenx.png?size=96" width="48" alt="tangenx"><br><sub><b>tangenx</b></sub></a></td>
 </tr>
 <tr>
+<td align="center" width="110"><a href="https://github.com/tangenx"><img src="https://github.com/tangenx.png?size=96" width="48" alt="tangenx"><br><sub><b>tangenx</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/Morvex885"><img src="https://github.com/Morvex885.png?size=96" width="48" alt="Morvex885"><br><sub><b>Morvex885</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/nyakokitsu"><img src="https://github.com/nyakokitsu.png?size=96" width="48" alt="nyakokitsu"><br><sub><b>nyakokitsu</b></sub></a></td>
 <td align="center" width="110"><a href="https://github.com/dscripka"><img src="https://github.com/dscripka.png?size=96" width="48" alt="dscripka"><br><sub><b>dscripka</b></sub></a></td>
+<td align="center" width="110"></td>
 </tr>
 </table>
 
-Спасибо **[i7d3v3l0p3r](https://github.com/i7d3v3l0p3r)** за перенос веб-панели и установщика на SvelteKit, доработки плагина «Обучение слова», установщика и профиля Firefox для VLESS REALITY.
+Спасибо **[i7d3v3l0p3r](https://github.com/i7d3v3l0p3r)** за перенос панели и установщика на SvelteKit, доработки плагина обучения и профиля Firefox для VLESS REALITY; **[dimap](https://github.com/dimap)** — за вдохновивший дизайн [yapanel](https://github.com/dimap/yapanel-web); **[Marker284 и сообществу Yandex Station Extended](https://github.com/Marker284/yandex-station-extended)** — за исследования Станций; **[rison1337](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant)** и **[amirilivice](https://github.com/amirilivice/quasard)** — за проекты, ставшие отправной точкой.
 
-**Дизайн YaJarvis вдохновлён [yapanel](https://github.com/dimap/yapanel-web) автора [dimap](https://github.com/dimap).** Тёмная тема, тёплый оранжевый акцент, карточки состояния и подача графиков стали визуальным ориентиром для нашей панели. Спасибо dimap за открытый проект.
+Полный список библиотек и благодарностей — в **[CREDITS.md](CREDITS.md)**, лицензии сторонних компонентов — в **[THIRD_PARTY.md](THIRD_PARTY.md)** и **[LICENSES](LICENSES)**.
 
-Спасибо **[Marker284 и сообществу Yandex Station Extended](https://github.com/Marker284/yandex-station-extended)** за исследования Станций; **[rison1337](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant)** и **[amirilivice](https://github.com/amirilivice/quasard)** — за проекты, послужившие отправной точкой работы с голосовым ассистентом на колонке.
-
-Полный список авторов, использованных подходов и библиотек — в **[CREDITS.md](CREDITS.md)**. Уведомления об авторстве и лицензии сторонних компонентов сохранены в **[THIRD_PARTY.md](THIRD_PARTY.md)** и **[LICENSES](LICENSES)**.
-
----
-
-[MIT License](LICENSE). Сторонние компоненты сохраняют свои лицензии.
-
-YaJarvis — независимый проект сообщества, не официальный продукт производителей колонки и используемых AI-сервисов.
+**[MIT License](LICENSE)** · YaJarvis — независимый open-source проект сообщества, не является официальным продуктом производителей колонок и используемых AI-сервисов.
