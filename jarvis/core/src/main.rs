@@ -579,8 +579,17 @@ async fn run(f: Flags, store: settings::Store) {
                 }
                 e.leds.set(led::Mode::Alarm);
                 let ring_started = std::time::Instant::now();
-                if item.kind == timers::Kind::Alarm && !item.stream_url.trim().is_empty() {
-                    if e.play_alarm_stream(&item.stream_url, ring_started, item.fade_in_s) {
+                if item.kind == timers::Kind::Alarm {
+                    let stream_url = if !item.stream_url.trim().is_empty() {
+                        item.stream_url.clone()
+                    } else if !crate::sounds::has_custom_alarm_sound_for(&e.data, Some(&item.id)) {
+                        e.store.with(|s| s.alarm_stream_url.clone())
+                    } else {
+                        String::new()
+                    };
+                    if !stream_url.trim().is_empty()
+                        && e.play_alarm_stream(&stream_url, ring_started, item.fade_in_s)
+                    {
                         if !e.talking() {
                             e.leds.set(led::Mode::Off);
                         }

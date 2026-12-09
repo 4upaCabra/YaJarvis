@@ -244,6 +244,7 @@ pub fn router(app: App) -> Router {
         .route(
             "/api/timers/alarm-sound",
             get(standalone::alarm_sound_get)
+                .put(standalone::alarm_sound_set_stream)
                 .post(standalone::alarm_sound_upload)
                 .delete(standalone::alarm_sound_delete)
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),

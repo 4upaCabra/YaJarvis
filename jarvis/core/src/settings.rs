@@ -561,6 +561,8 @@ pub struct Settings {
     pub native_timers: bool,
     #[serde(default)]
     pub alarm_button_only: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alarm_stream_url: String,
     pub offline_home_commands: bool,
     pub standalone_clock: bool,
     pub bio_enabled: bool,
@@ -673,6 +675,7 @@ impl Default for Settings {
             local_domain: String::new(),
             native_timers: true,
             alarm_button_only: false,
+            alarm_stream_url: String::new(),
             offline_home_commands: false,
             standalone_clock: false,
             bio_enabled: false,
@@ -1535,6 +1538,34 @@ mod tests {
         store.set_dialog_profile(None);
         assert_eq!(store.voice_volume(), 35);
         assert_eq!(store.led_for().listening, "#111111");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn alarm_stream_url_defaults_empty_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-url-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let store = Store::open(path.clone()).unwrap();
+        assert_eq!(store.get().alarm_stream_url, "");
+
+        store
+            .update(|s| {
+                s.alarm_stream_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.get().alarm_stream_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+
+        let reopened = Store::open(path).unwrap();
+        assert_eq!(
+            reopened.get().alarm_stream_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

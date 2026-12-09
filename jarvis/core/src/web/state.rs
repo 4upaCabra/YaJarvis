@@ -312,7 +312,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "standalone": {"vqe_socket": vqe_active, "alice_running": !vqe_active,
                        "reboot_required": s.standalone_no_alice != vqe_active,
                        "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing(),
-                       "alarm_sound": crate::sounds::alarm_sound_info(&app.data_dir),
+                       "alarm_sound": super::standalone::default_alarm_sound_json(&app),
                        "offline_commands_available": app.engine.offline_commands_available(),
                        "alice_wake_available": app.engine.alice_wake_available(),
                        "yandex_wake_available": app.engine.yandex_wake_available()},

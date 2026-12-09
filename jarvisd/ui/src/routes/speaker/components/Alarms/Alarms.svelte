@@ -69,6 +69,14 @@
   function streamProvidersSummary(providers) {
     return (providers || []).map((p) => providerLabel(p.id)).filter(Boolean).join(", ");
   }
+
+  function defaultSoundSummary(sound) {
+    if (sound?.stream_url) {
+      return `Стрим: ${providerLabel(sound.stream_provider)}${sound.stream_available === false ? " (плагин выкл.)" : ""}`;
+    }
+    if (sound?.custom) return sound.name;
+    return "Стандартная";
+  }
 </script>
 
 <script>
@@ -115,6 +123,19 @@
   });
   let itemFileInput = $state(null);
   let defaultFileInput = $state(null);
+  let defaultSoundData = $state.raw(null);
+  let effectiveDefaultSound = $derived(defaultSoundData || defaultSound || { custom: false });
+  let defaultMode = $state("default");
+  let defaultStreamUrl = $state("");
+  let defaultDirty = $state(false);
+
+  $effect(() => {
+    const cur = effectiveDefaultSound;
+    if (!defaultDirty) {
+      defaultMode = initialSoundMode(cur);
+      defaultStreamUrl = cur?.stream_url || "";
+    }
+  });
 
   let alarms = $derived(
     items
@@ -155,6 +176,7 @@
       if (signal.aborted) return;
       items = Array.isArray(data?.items) ? data.items : [];
       streamProviders = Array.isArray(data?.stream_providers) ? data.stream_providers : [];
+      if (data?.default_sound) defaultSoundData = data.default_sound;
       ringing = data?.ringing || null;
       loaded = true;
     } catch (error) {
@@ -458,10 +480,14 @@
     }
     busy = true;
     try {
+      const payload =
+        testingId !== alarmId && editForm.sound_mode === "default"
+          ? { use_default: true }
+          : { stream_url: "" };
       const res = await api(
         "POST",
         "/api/timers/" + encodeURIComponent(alarmId) + "/sound/test",
-        { stream_url: "" },
+        payload,
         { signal }
       );
       testingId = res?.playing ? alarmId : "";
@@ -481,9 +507,56 @@
     if (!validateAudioFile(file) || busy) return;
     busy = true;
     try {
-      await upload("POST", "/api/timers/alarm-sound?name=" + encodeURIComponent(file.name), file, { signal });
+      const res = await upload("POST", "/api/timers/alarm-sound?name=" + encodeURIComponent(file.name), file, { signal });
+      defaultSoundData = res;
+      defaultDirty = false;
+      defaultMode = "file";
       await onRefresh?.();
       if (!signal.aborted) toast("Общая мелодия будильника обновлена");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveDefaultStream() {
+    if (busy) return;
+    const url = defaultStreamUrl.trim();
+    if (!url) {
+      toast("Укажите ссылку на YouTube или Яндекс Музыку", true);
+      return;
+    }
+    busy = true;
+    try {
+      const res = await api("PUT", "/api/timers/alarm-sound", { stream_url: url }, { signal });
+      defaultSoundData = res;
+      defaultDirty = false;
+      defaultMode = "link";
+      await onRefresh?.();
+      if (!signal.aborted) toast("Общая ссылка будильника сохранена");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function clearDefaultStream() {
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await api("PUT", "/api/timers/alarm-sound", { stream_url: "" }, { signal });
+      defaultSoundData = res;
+      defaultMode = "default";
+      defaultStreamUrl = "";
+      defaultDirty = false;
+      if (testingId === "default") {
+        testingId = "";
+        clearTestTimer();
+      }
+      await onRefresh?.();
+      if (!signal.aborted) toast("Возвращена стандартная мелодия");
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
@@ -510,7 +583,11 @@
     if (busy || !confirm("Вернуть стандартную мелодию будильника по умолчанию?")) return;
     busy = true;
     try {
-      await api("DELETE", "/api/timers/alarm-sound", undefined, { signal });
+      const res = await api("DELETE", "/api/timers/alarm-sound", undefined, { signal });
+      defaultSoundData = res;
+      defaultDirty = false;
+      defaultMode = "default";
+      defaultStreamUrl = "";
       if (testingId === "default") {
         testingId = "";
         clearTestTimer();
@@ -651,7 +728,7 @@
             </p>
           {:else}
             <p class="note">
-              Будет играть общая мелодия по умолчанию ({defaultSound.custom ? defaultSound.name : "Стандартная"}).
+              Будет играть общая мелодия по умолчанию ({defaultSoundSummary(effectiveDefaultSound)}).
             </p>
           {/if}
         </div>
@@ -841,7 +918,7 @@
                     </p>
                   {:else}
                     <div class={styles.soundHead}>
-                      <span>Общая мелодия по умолчанию: <b>{defaultSound.custom ? defaultSound.name : "Стандартная"}</b></span>
+                      <span>Общая мелодия по умолчанию: <b>{defaultSoundSummary(effectiveDefaultSound)}</b></span>
                     </div>
                     <div class="row">
                       <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
@@ -867,26 +944,97 @@
     <div class={styles.defaultsBox}>
       <div class="wr-head">
         <span>
-          Общая мелодия по умолчанию: <b>{defaultSound.custom ? defaultSound.name : "Стандартная"}</b>
-          {#if defaultSound.custom && defaultSound.size_bytes}
-            ({defaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(defaultSound.size_bytes)})
+          Общая мелодия по умолчанию: <b>{defaultSoundSummary(effectiveDefaultSound)}</b>
+          {#if effectiveDefaultSound.custom && effectiveDefaultSound.size_bytes}
+            ({effectiveDefaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(effectiveDefaultSound.size_bytes)})
           {/if}
         </span>
       </div>
-      <input type="file" bind:this={defaultFileInput}
-        accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
-        hidden onchange={onPickDefaultFile}>
-      <div class="row">
-        <button type="button" class="btn sm" disabled={busy} onclick={() => defaultFileInput?.click()}>
-          {defaultSound.custom ? "Заменить общую" : "Загрузить общую мелодию"}
-        </button>
-        <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
-          {testingId === "default" ? "Остановить" : "Проверить"}
-        </button>
-        {#if defaultSound.custom}
-          <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>Сбросить</button>
+
+      <div class="seg" role="group" aria-label="Источник общей мелодии будильника">
+        <button type="button" class:on={defaultMode === "default"}
+          onclick={() => { defaultMode = "default"; }}>Стандартная</button>
+        <button type="button" class:on={defaultMode === "file"}
+          onclick={() => { defaultMode = "file"; }}>Свой файл</button>
+        {#if streamProviders.length > 0 || effectiveDefaultSound.stream_url || defaultMode === "link"}
+          <button type="button" class:on={defaultMode === "link"}
+            onclick={() => { defaultMode = "link"; }}>Ссылка</button>
         {/if}
       </div>
+
+      {#if defaultMode === "file"}
+        <div class={styles.soundHead}>
+          <span>
+            Файл:
+            <b>{effectiveDefaultSound.custom ? effectiveDefaultSound.name : "Не загружен"}</b>
+            {#if effectiveDefaultSound.custom && effectiveDefaultSound.size_bytes}
+              ({effectiveDefaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(effectiveDefaultSound.size_bytes)})
+            {/if}
+          </span>
+        </div>
+        <input type="file" bind:this={defaultFileInput}
+          accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+          hidden onchange={onPickDefaultFile}>
+        <div class="row">
+          <button type="button" class="btn sm" disabled={busy} onclick={() => defaultFileInput?.click()}>
+            {effectiveDefaultSound.custom ? "Заменить общую" : "Загрузить общую мелодию"}
+          </button>
+          {#if effectiveDefaultSound.custom}
+            <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
+              {testingId === "default" ? "Остановить" : "Проверить"}
+            </button>
+            <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>Сбросить</button>
+          {/if}
+        </div>
+      {:else if defaultMode === "link"}
+        <div class="f">
+          <label for="alarm-default-stream-url">Ссылка на трек или плейлист</label>
+          <input id="alarm-default-stream-url" class={styles.urlInput} type="url"
+            placeholder={streamPlaceholder(streamProviders)} bind:value={defaultStreamUrl}
+            oninput={() => { defaultDirty = true; }}>
+        </div>
+        {#if effectiveDefaultSound.stream_url && effectiveDefaultSound.stream_available === false}
+          <p class="note" style="color: var(--warn);">
+            Плагин «{providerLabel(effectiveDefaultSound.stream_provider)}» сейчас выключен. При срабатывании включится стандартный сигнал будильника.
+          </p>
+        {/if}
+        <div class="row">
+          <button type="button" class="btn sm primary" disabled={busy} onclick={() => void saveDefaultStream()}>
+            Сохранить ссылку
+          </button>
+          <button type="button" class="btn sm ghost" disabled={busy}
+            onclick={() => void testStreamLink("/api/timers/alarm-sound/test", defaultStreamUrl, "default")}>
+            {testingId === "default" ? "Остановить" : "Проверить"}
+          </button>
+          {#if effectiveDefaultSound.stream_url}
+            <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void clearDefaultStream()}>
+              Убрать ссылку
+            </button>
+          {/if}
+        </div>
+        <p class="note">
+          {#if streamProviders.length > 0}
+            Доступно через плагины: {streamProvidersSummary(streamProviders)}. Если поток не запустится, будильник всё равно сработает со стандартным сигналом.
+          {:else}
+            Активные плагины YouTube и Яндекс Музыки сейчас не найдены. Если стримить не получится, будильник сработает со стандартным сигналом.
+          {/if}
+        </p>
+      {:else}
+        <p class="note">Встроенный сигнал колонки. Будет играть во всех будильниках без своей мелодии или ссылки.</p>
+        <div class="row">
+          {#if !effectiveDefaultSound.custom && !effectiveDefaultSound.stream_url}
+            <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
+              {testingId === "default" ? "Остановить" : "Проверить"}
+            </button>
+          {/if}
+          {#if effectiveDefaultSound.custom || effectiveDefaultSound.stream_url}
+            <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>
+              Вернуть стандартную
+            </button>
+          {/if}
+        </div>
+      {/if}
+
       <label class="sw">
         <input type="checkbox" checked={!!settings.alarm_button_only} disabled={pending.has("alarm_button_only")}
           onchange={(event) => saveToggle("alarm_button_only", event.currentTarget.checked,

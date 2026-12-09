@@ -64,6 +64,31 @@ fn validate_alarm_stream_url(app: &App, raw: &str) -> Result<String, String> {
     Ok(target.canonical_url)
 }
 
+fn stream_status(app: &App, url: &str) -> (Option<&'static str>, bool) {
+    if url.trim().is_empty() {
+        return (None, false);
+    }
+    match crate::music::parse_alarm_stream_url(url) {
+        Ok(t) => (
+            Some(t.provider_id),
+            app.engine.host.music_provider(t.provider_id).is_some(),
+        ),
+        Err(_) => (None, false),
+    }
+}
+
+pub(crate) fn default_alarm_sound_json(app: &App) -> Value {
+    let mut info = crate::sounds::alarm_sound_info(&app.data_dir);
+    let stream_url = app.store.with(|s| s.alarm_stream_url.clone());
+    let (stream_provider, stream_available) = stream_status(app, &stream_url);
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("stream_url".into(), json!(stream_url));
+        obj.insert("stream_provider".into(), json!(stream_provider));
+        obj.insert("stream_available".into(), json!(stream_available));
+    }
+    info
+}
+
 fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
     let now_u = now_z.timestamp().as_second();
     let time = item_clock_hm(item.fire_at, now_z.time_zone())
@@ -74,15 +99,11 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
     } else {
         Value::Null
     };
-    let (stream_provider, stream_available) =
-        if item.kind == Kind::Alarm && !item.stream_url.trim().is_empty() {
-            match crate::music::parse_alarm_stream_url(&item.stream_url) {
-                Ok(t) => (Some(t.provider_id), app.engine.host.music_provider(t.provider_id).is_some()),
-                Err(_) => (None, false),
-            }
-        } else {
-            (None, false)
-        };
+    let (stream_provider, stream_available) = if item.kind == Kind::Alarm {
+        stream_status(app, &item.stream_url)
+    } else {
+        (None, false)
+    };
     json!({
         "id": item.id,
         "kind": item.kind,
@@ -120,7 +141,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
-        "default_sound": crate::sounds::alarm_sound_info(&app.data_dir),
+        "default_sound": default_alarm_sound_json(&app),
         "stream_providers": stream_providers_json(&app),
         "now": now_u,
     }))
@@ -369,7 +390,38 @@ pub struct AlarmSoundQuery {
 }
 
 pub async fn alarm_sound_get(State(app): State<App>) -> Json<Value> {
-    Json(crate::sounds::alarm_sound_info(&app.data_dir))
+    Json(default_alarm_sound_json(&app))
+}
+
+pub async fn alarm_sound_set_stream(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    app.engine.stop_alarm_preview();
+    let raw = v
+        .get("stream_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+            s.alarm_stream_url.clear();
+            Ok(())
+        }) {
+            return bad(e.to_string());
+        }
+        return reply(StatusCode::OK, default_alarm_sound_json(&app));
+    }
+    let canonical = match validate_alarm_stream_url(&app, &raw) {
+        Ok(u) => u,
+        Err(msg) => return bad(msg),
+    };
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        s.alarm_stream_url = canonical;
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    let _ = crate::sounds::delete_alarm_sound(&app.data_dir);
+    reply(StatusCode::OK, default_alarm_sound_json(&app))
 }
 
 pub async fn alarm_sound_upload(
@@ -381,7 +433,15 @@ pub async fn alarm_sound_upload(
     let name = query.name.unwrap_or_default();
     let dir = app.data_dir.clone();
     match tokio::task::spawn_blocking(move || crate::sounds::save_alarm_sound(&dir, &name, &bytes)).await {
-        Ok(Ok(info)) => reply(StatusCode::OK, info),
+        Ok(Ok(_info)) => {
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                s.alarm_stream_url.clear();
+                Ok(())
+            }) {
+                return bad(e.to_string());
+            }
+            reply(StatusCode::OK, default_alarm_sound_json(&app))
+        }
         Ok(Err(msg)) => bad(msg),
         Err(e) => bad(e.to_string()),
     }
@@ -389,10 +449,16 @@ pub async fn alarm_sound_upload(
 
 pub async fn alarm_sound_delete(State(app): State<App>) -> Response {
     app.engine.stop_alarm_preview();
-    match crate::sounds::delete_alarm_sound(&app.data_dir) {
-        Ok(()) => reply(StatusCode::OK, json!({"custom": false})),
-        Err(e) => bad(e),
+    if let Err(e) = crate::sounds::delete_alarm_sound(&app.data_dir) {
+        return bad(e);
     }
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        s.alarm_stream_url.clear();
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    reply(StatusCode::OK, default_alarm_sound_json(&app))
 }
 
 fn parse_preview_stream_url(bytes: &[u8]) -> Option<String> {
@@ -409,7 +475,11 @@ pub async fn alarm_sound_test(State(app): State<App>, bytes: axum::body::Bytes) 
         app.engine.stop_alarm_preview();
         return reply(StatusCode::OK, json!({"ok": true, "playing": false}));
     }
-    if let Some(url) = parse_preview_stream_url(&bytes).filter(|u| !u.is_empty()) {
+    let url = match parse_preview_stream_url(&bytes) {
+        Some(u) => u,
+        None => app.store.with(|s| s.alarm_stream_url.clone()),
+    };
+    if !url.trim().is_empty() {
         return match app.engine.start_alarm_stream_preview(&url).await {
             Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
             Err(msg) => bad(msg),
@@ -474,7 +544,39 @@ pub async fn alarm_item_sound_test(
         app.engine.stop_alarm_preview();
         return reply(StatusCode::OK, json!({"ok": true, "playing": false}));
     }
-    let effective_url = parse_preview_stream_url(&bytes).unwrap_or(item.stream_url);
+    let body_json = (!bytes.is_empty())
+        .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten();
+    if body_json
+        .as_ref()
+        .and_then(|v| v.get("use_default").and_then(Value::as_bool))
+        .unwrap_or(false)
+    {
+        let global_url = app.store.with(|s| s.alarm_stream_url.clone());
+        if !global_url.trim().is_empty() {
+            return match app.engine.start_alarm_stream_preview(&global_url).await {
+                Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+                Err(msg) => bad(msg),
+            };
+        }
+        return match app.engine.toggle_alarm_preview() {
+            Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+            Err(msg) => bad(msg),
+        };
+    }
+    let explicit_url = body_json.as_ref().and_then(|v| {
+        v.get("stream_url")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+    });
+    let effective_url = match explicit_url {
+        Some(u) => u,
+        None if !item.stream_url.trim().is_empty() => item.stream_url.clone(),
+        None if !crate::sounds::has_custom_alarm_sound_for(&app.data_dir, Some(&id)) => {
+            app.store.with(|s| s.alarm_stream_url.clone())
+        }
+        None => String::new(),
+    };
     if !effective_url.trim().is_empty() {
         return match app.engine.start_alarm_stream_preview(&effective_url).await {
             Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
