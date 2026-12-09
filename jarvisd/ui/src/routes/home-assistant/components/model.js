@@ -169,6 +169,16 @@ export function hexToRgb(hex) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+export function lightColorName(rgb) {
+  if (!Array.isArray(rgb) || rgb.length !== 3) return "";
+  const hit = LIGHT_PRESETS.find((p) =>
+    Math.abs(p.rgb[0] - rgb[0]) <= 6
+    && Math.abs(p.rgb[1] - rgb[1]) <= 6
+    && Math.abs(p.rgb[2] - rgb[2]) <= 6,
+  );
+  return hit ? hit.name : rgbToHex(rgb).toUpperCase();
+}
+
 export function kelvinToRgb(kelvin) {
   const t = Math.max(1000, Math.min(12000, Number(kelvin) || 4000)) / 100;
   const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
@@ -587,6 +597,11 @@ export function formatStepRu(s, entityMap, profileMap = null) {
     const verb = SERVICE_VERB[act] || act;
     const extras = [];
     if (s.data?.brightness_pct != null) extras.push(`${s.data.brightness_pct}%`);
+    if (Array.isArray(s.data?.rgb_color) && s.data.rgb_color.length === 3) {
+      extras.push(`цвет ${lightColorName(s.data.rgb_color)}`);
+    }
+    if (s.data?.color_temp_kelvin != null) extras.push(`${s.data.color_temp_kelvin} K`);
+    if (s.data?.effect) extras.push(`эффект «${s.data.effect}»`);
     if (s.data?.temperature != null) extras.push(`${s.data.temperature}°`);
     if (s.data?.hvac_mode) extras.push(STATES[s.data.hvac_mode] || s.data.hvac_mode);
     if (s.data?.position != null) extras.push(`${s.data.position}%`);

@@ -3,6 +3,7 @@
   import { api, toast, upload } from "#helpers/core.js";
   import {
     ACTION_DEVICE_DOMAINS,
+    LIGHT_PRESETS,
     TRIGGER_DEVICE_DOMAINS,
     WEEKDAY_LABELS,
     deviceActionsFor,
@@ -11,9 +12,15 @@
     formatStepRu,
     formatTriggerRu,
     hasBrightness,
+    hasColor,
+    hasColorTemp,
+    hasEffects,
+    hexToRgb,
     iconOf,
     isService,
+    kelvinToRgb,
     parseDelaySeconds,
+    rgbToHex,
     secondsToHms,
     stateText,
     svg,
@@ -584,6 +591,19 @@
     }
   }
 
+  function patchStepData(idx, updater) {
+    const cur = steps[idx];
+    if (!cur) return;
+    const next = cur.data ? structuredClone(cur.data) : {};
+    updater(next);
+    for (const k of Object.keys(next)) {
+      if (next[k] === undefined || next[k] === null || next[k] === "") {
+        delete next[k];
+      }
+    }
+    patchStep(idx, { data: Object.keys(next).length ? next : null });
+  }
+
   function changeService(idx, newService) {
     const cur = steps[idx];
     if (!cur) return;
@@ -595,7 +615,12 @@
     } else if (newService === "cover.set_cover_position") {
       data = { position: Number(data?.position) || 50 };
     } else if (newService === "light.turn_on") {
-      data = data?.brightness_pct != null ? { brightness_pct: data.brightness_pct } : null;
+      const kept = {};
+      if (data?.brightness_pct != null) kept.brightness_pct = Number(data.brightness_pct);
+      if (Array.isArray(data?.rgb_color) && data.rgb_color.length === 3) kept.rgb_color = [...data.rgb_color];
+      if (data?.color_temp_kelvin != null) kept.color_temp_kelvin = Number(data.color_temp_kelvin);
+      if (data?.effect) kept.effect = String(data.effect);
+      data = Object.keys(kept).length ? kept : null;
     } else {
       data = null;
     }
@@ -603,9 +628,76 @@
   }
 
   function toggleBrightness(idx, enabled) {
-    const cur = steps[idx];
-    if (!cur) return;
-    patchStep(idx, { data: enabled ? { brightness_pct: Number(cur.data?.brightness_pct) || 80 } : null });
+    patchStepData(idx, (next) => {
+      if (enabled) next.brightness_pct = Number(next.brightness_pct) || 80;
+      else delete next.brightness_pct;
+    });
+  }
+
+  function closeRgb(a, b) {
+    return Array.isArray(a) && a.length === 3
+      && Math.abs(a[0] - b[0]) <= 6 && Math.abs(a[1] - b[1]) <= 6 && Math.abs(a[2] - b[2]) <= 6;
+  }
+
+  function defaultRgbFor(ent) {
+    const cur = ent?.attributes?.rgb_color;
+    return Array.isArray(cur) && cur.length === 3 ? [...cur] : [255, 197, 143];
+  }
+
+  function kelvinBounds(ent) {
+    const min = Number(ent?.attributes?.min_color_temp_kelvin) || 2000;
+    const max = Number(ent?.attributes?.max_color_temp_kelvin) || 6500;
+    return [min, Math.max(min, max)];
+  }
+
+  function defaultKelvinFor(ent) {
+    const [min, max] = kelvinBounds(ent);
+    const cur = Number(ent?.attributes?.color_temp_kelvin);
+    if (Number.isFinite(cur) && cur > 0) return Math.max(min, Math.min(max, Math.round(cur)));
+    return Math.max(min, Math.min(max, 3500));
+  }
+
+  function stepIconColor(st) {
+    if (st.service !== "light.turn_on" || !st.data) return "";
+    let rgb = Array.isArray(st.data.rgb_color) && st.data.rgb_color.length === 3
+      ? st.data.rgb_color
+      : null;
+    if (!rgb && st.data.color_temp_kelvin != null) {
+      rgb = kelvinToRgb(st.data.color_temp_kelvin);
+    }
+    return rgb ? `rgb(${rgb[0]} ${rgb[1]} ${rgb[2]})` : "";
+  }
+
+  function toggleColor(idx, enabled, ent) {
+    patchStepData(idx, (next) => {
+      if (enabled) {
+        next.rgb_color = defaultRgbFor(ent);
+        delete next.color_temp_kelvin;
+      } else {
+        delete next.rgb_color;
+      }
+    });
+  }
+
+  function toggleColorTemp(idx, enabled, ent) {
+    patchStepData(idx, (next) => {
+      if (enabled) {
+        next.color_temp_kelvin = defaultKelvinFor(ent);
+        delete next.rgb_color;
+      } else {
+        delete next.color_temp_kelvin;
+      }
+    });
+  }
+
+  function toggleEffect(idx, enabled, ent) {
+    patchStepData(idx, (next) => {
+      if (enabled) {
+        next.effect = ent?.attributes?.effect || ent?.attributes?.effect_list?.[0] || "colorloop";
+      } else {
+        delete next.effect;
+      }
+    });
   }
 
   function previewTriggerObj() {
@@ -1255,9 +1347,14 @@
                 {@const acts = ent ? deviceActionsFor(ent) : deviceActionsFor((st.service || "").split(".")[0])}
                 {@const hasCurrentAct = acts.some((a) => a.service === st.service)}
                 {@const curAct = acts.find((a) => a.service === st.service)}
-                {@const isBriLight = (ent ? domain(ent) : (st.service || "").split(".")[0]) === "light" && st.service === "light.turn_on" && (!ent || hasBrightness(ent))}
+                {@const isLightOn = (ent ? domain(ent) : (st.service || "").split(".")[0]) === "light" && st.service === "light.turn_on"}
+                {@const isBriLight = isLightOn && (!ent || hasBrightness(ent) || st.data?.brightness_pct != null)}
+                {@const isColorLight = isLightOn && ((ent && hasColor(ent)) || Array.isArray(st.data?.rgb_color))}
+                {@const isTempLight = isLightOn && ((ent && hasColorTemp(ent)) || st.data?.color_temp_kelvin != null)}
+                {@const isEffectLight = isLightOn && ((ent && hasEffects(ent)) || Boolean(st.data?.effect))}
+                {@const hasLightExtra = isLightOn && (Array.isArray(st.data?.rgb_color) || st.data?.color_temp_kelvin != null || Boolean(st.data?.effect))}
                 <div class="step-top">
-                  <span class="st-ic">{@html svg(ent ? iconOf(ent) : "bolt", "ti")}</span>
+                  <span class="st-ic" style:color={stepIconColor(st) || undefined}>{@html svg(ent ? iconOf(ent) : "bolt", "ti")}</span>
                   <div>
                     <b>{ent ? ent.name : st.service}</b>
                     {#if ent?.area}<small class="muted-area">{ent.area}</small>{/if}
@@ -1294,11 +1391,44 @@
                           min="1"
                           max="100"
                           value={st.data.brightness_pct}
-                          oninput={(ev) => patchStep(i, { data: { ...st.data, brightness_pct: Number(ev.currentTarget.value) } })}
+                          oninput={(ev) => patchStepData(i, (next) => { next.brightness_pct = Number(ev.currentTarget.value); })}
                         >
                         <span>{st.data.brightness_pct}%</span>
                       </label>
                     {/if}
+                  {/if}
+
+                  {#if isColorLight}
+                    <label class="chk-sm">
+                      <input
+                        type="checkbox"
+                        checked={Array.isArray(st.data?.rgb_color)}
+                        onchange={(ev) => toggleColor(i, ev.currentTarget.checked, ent)}
+                      >
+                      <span>Цвет</span>
+                    </label>
+                  {/if}
+
+                  {#if isTempLight}
+                    <label class="chk-sm">
+                      <input
+                        type="checkbox"
+                        checked={st.data?.color_temp_kelvin != null}
+                        onchange={(ev) => toggleColorTemp(i, ev.currentTarget.checked, ent)}
+                      >
+                      <span>Температура</span>
+                    </label>
+                  {/if}
+
+                  {#if isEffectLight}
+                    <label class="chk-sm">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(st.data?.effect)}
+                        onchange={(ev) => toggleEffect(i, ev.currentTarget.checked, ent)}
+                      >
+                      <span>Эффект</span>
+                    </label>
                   {/if}
 
                   {#if curAct?.needsTemp || st.service.endsWith(".set_temperature")}
@@ -1350,6 +1480,90 @@
                     <span class="tag-pill">зона {st.data.message || st.data.value}</span>
                   {/if}
                 </div>
+
+                {#if hasLightExtra}
+                  <div class="light-extra">
+                    {#if Array.isArray(st.data?.rgb_color)}
+                      {@const curHex = rgbToHex(st.data.rgb_color)}
+                      <div class="le-row">
+                        <label class="color-pick">
+                          <input
+                            type="color"
+                            value={curHex}
+                            aria-label="Выбрать цвет лампы"
+                            oninput={(ev) => {
+                              const rgb = hexToRgb(ev.currentTarget.value);
+                              if (rgb) patchStepData(i, (next) => { next.rgb_color = rgb; delete next.color_temp_kelvin; });
+                            }}
+                          >
+                          <span class="swatch-cur" style:background={curHex}></span>
+                          <code>{curHex.toUpperCase()}</code>
+                        </label>
+                        <div class="swatches" role="group" aria-label="Быстрые цвета">
+                          {#each LIGHT_PRESETS as p (p.name)}
+                            <button
+                              type="button"
+                              class="swatch"
+                              class:on={closeRgb(st.data.rgb_color, p.rgb)}
+                              title={p.name}
+                              aria-label={p.name}
+                              style:--sw={`rgb(${p.rgb[0]} ${p.rgb[1]} ${p.rgb[2]})`}
+                              onclick={() => patchStepData(i, (next) => { next.rgb_color = [...p.rgb]; delete next.color_temp_kelvin; })}
+                            ></button>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if st.data?.color_temp_kelvin != null}
+                      {@const [minK, maxK] = kelvinBounds(ent)}
+                      {@const curK = Math.max(minK, Math.min(maxK, Number(st.data.color_temp_kelvin) || 3500))}
+                      <div class="le-row">
+                        <label class="bri-inline">
+                          <input
+                            type="range"
+                            class="kelvin-range"
+                            min={minK}
+                            max={maxK}
+                            step="50"
+                            value={curK}
+                            oninput={(ev) => patchStepData(i, (next) => { next.color_temp_kelvin = Number(ev.currentTarget.value); delete next.rgb_color; })}
+                          >
+                          <span>{curK} K</span>
+                        </label>
+                        <div class="row">
+                          {#each [["Тёплый", 2700], ["Нейтральный", 4000], ["Холодный", 6000]] as [label, presetK] (label)}
+                            {@const clamped = Math.max(minK, Math.min(maxK, presetK))}
+                            <button
+                              type="button"
+                              class="btn sm ghost"
+                              onclick={() => patchStepData(i, (next) => { next.color_temp_kelvin = clamped; delete next.rgb_color; })}
+                            >{label}</button>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if st.data?.effect}
+                      {@const effectList = Array.isArray(ent?.attributes?.effect_list) ? ent.attributes.effect_list : []}
+                      <div class="le-row">
+                        <span class="le-lbl">Эффект</span>
+                        <select
+                          aria-label="Эффект лампы"
+                          value={st.data.effect}
+                          onchange={(ev) => patchStepData(i, (next) => { next.effect = ev.currentTarget.value; })}
+                        >
+                          {#if !effectList.includes(st.data.effect)}
+                            <option value={st.data.effect}>{st.data.effect}</option>
+                          {/if}
+                          {#each effectList as eff (eff)}
+                            <option value={eff}>{eff}</option>
+                          {/each}
+                        </select>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
             </div>
 
@@ -1614,6 +1828,20 @@
   .chk-sm input { accent-color: var(--acc); }
   .bri-inline, .temp-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg2); }
   .bri-inline input { width: 110px; accent-color: var(--acc); }
+  .light-extra { display: grid; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); }
+  .le-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .le-lbl { font-size: 12.5px; color: var(--fg2); }
+  .color-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 3px 9px 3px 5px;
+    border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
+  .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .color-pick code { font-size: 11px; color: var(--fg2); }
+  .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+    cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
+  .swatch:hover { transform: scale(1.12); border-color: var(--fg); }
+  .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }
+  .kelvin-range { width: 150px !important; accent-color: #ffd59e; background: linear-gradient(90deg, #ff9d42, #fff4e0 55%, #b9dcff); border-radius: 999px; height: 6px; }
   .condition-row { display:grid; grid-template-columns:auto minmax(100px, 1fr) minmax(100px, .7fr) auto; gap:8px; align-items:center; }
   @media (max-width:640px) { .condition-row { grid-template-columns:auto 1fr; } }
   .say-box { display: grid; gap: 10px; }

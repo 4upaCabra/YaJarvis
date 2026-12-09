@@ -2,11 +2,17 @@
   import { onMount } from "svelte";
   import { api, plural, toast } from "#helpers/core.js";
   import {
+    LIGHT_PRESETS,
     ago,
     domain,
     formatConditionRu,
     formatStepRu,
     formatTriggerRu,
+    hasBrightness,
+    hasColor,
+    hasColorTemp,
+    hexToRgb,
+    rgbToHex,
     stateText,
     svg,
   } from "./model.js";
@@ -209,10 +215,30 @@
       selected = next;
       return;
     }
-    const pct = domain(e) === "light" && e.attributes?.brightness != null
+    const isLight = domain(e) === "light";
+    const pct = isLight && e.attributes?.brightness != null
       ? Math.max(1, Math.min(100, Math.round(e.attributes.brightness / 2.55)))
       : 100;
-    selected = { ...selected, [id]: { state: defaultState(e), brightness_pct: pct } };
+    const minK = Number(e.attributes?.min_color_temp_kelvin) || 2000;
+    const maxK = Math.max(minK, Number(e.attributes?.max_color_temp_kelvin) || 6500);
+    const curK = Number(e.attributes?.color_temp_kelvin);
+    const kelvin = Number.isFinite(curK) && curK > 0
+      ? Math.max(minK, Math.min(maxK, Math.round(curK)))
+      : Math.max(minK, Math.min(maxK, 3500));
+    const rgb = Array.isArray(e.attributes?.rgb_color) && e.attributes.rgb_color.length === 3
+      ? [...e.attributes.rgb_color]
+      : [255, 197, 143];
+    selected = {
+      ...selected,
+      [id]: {
+        state: defaultState(e),
+        brightness_pct: pct,
+        useColor: false,
+        rgb_color: rgb,
+        useKelvin: false,
+        color_temp_kelvin: kelvin,
+      },
+    };
   }
 
   function patchPick(id, patch) {
@@ -231,8 +257,17 @@
       const scene_entities = Object.entries(selected).map(([entity_id, cfg]) => {
         const entry = { entity_id, state: cfg.state };
         const ent = entities.find((x) => x.entity_id === entity_id);
-        if (ent && domain(ent) === "light" && cfg.state === "on" && ent.attributes?.brightness != null) {
-          entry.attributes = { brightness: Math.round(cfg.brightness_pct * 2.55) };
+        if (ent && domain(ent) === "light" && cfg.state === "on") {
+          const attrs = {};
+          if (hasBrightness(ent)) {
+            attrs.brightness = Math.round(cfg.brightness_pct * 2.55);
+          }
+          if (cfg.useColor && Array.isArray(cfg.rgb_color)) {
+            attrs.rgb_color = cfg.rgb_color;
+          } else if (cfg.useKelvin && cfg.color_temp_kelvin != null) {
+            attrs.color_temp_kelvin = cfg.color_temp_kelvin;
+          }
+          if (Object.keys(attrs).length > 0) entry.attributes = attrs;
         }
         return entry;
       });
@@ -364,7 +399,7 @@
                     <option value={val}>{label}</option>
                   {/each}
                 </select>
-                {#if domain(c) === "light" && picked.state === "on" && c.attributes?.brightness != null}
+                {#if domain(c) === "light" && picked.state === "on" && hasBrightness(c)}
                   <label class="bri">
                     <span>{picked.brightness_pct}%</span>
                     <input type="range" min="1" max="100" value={picked.brightness_pct} disabled={sceneBusy}
@@ -372,6 +407,51 @@
                   </label>
                 {/if}
               </div>
+              {#if domain(c) === "light" && picked.state === "on" && (hasColor(c) || hasColorTemp(c))}
+                <div class="pick-light-opts">
+                  {#if hasColor(c)}
+                    <label class="pick-chk">
+                      <input type="checkbox" checked={picked.useColor} disabled={sceneBusy}
+                        onchange={(ev) => patchPick(c.entity_id, { useColor: ev.currentTarget.checked, useKelvin: false })}>
+                      <span>Цвет</span>
+                    </label>
+                    {#if picked.useColor}
+                      {@const pHex = rgbToHex(picked.rgb_color)}
+                      <label class="pick-col">
+                        <input type="color" value={pHex} disabled={sceneBusy} aria-label={"Цвет для " + c.name}
+                          oninput={(ev) => {
+                            const rgb = hexToRgb(ev.currentTarget.value);
+                            if (rgb) patchPick(c.entity_id, { rgb_color: rgb, useColor: true, useKelvin: false });
+                          }}>
+                        <span class="pick-dot" style:background={pHex}></span>
+                      </label>
+                      <div class="pick-swatches">
+                        {#each LIGHT_PRESETS.slice(0, 6) as p (p.name)}
+                          <button type="button" class="pick-sw" title={p.name} aria-label={p.name} disabled={sceneBusy}
+                            style:--sw={`rgb(${p.rgb[0]} ${p.rgb[1]} ${p.rgb[2]})`}
+                            onclick={() => patchPick(c.entity_id, { rgb_color: [...p.rgb], useColor: true, useKelvin: false })}></button>
+                        {/each}
+                      </div>
+                    {/if}
+                  {/if}
+                  {#if hasColorTemp(c)}
+                    {@const minK = Number(c.attributes?.min_color_temp_kelvin) || 2000}
+                    {@const maxK = Math.max(minK, Number(c.attributes?.max_color_temp_kelvin) || 6500)}
+                    <label class="pick-chk">
+                      <input type="checkbox" checked={picked.useKelvin} disabled={sceneBusy}
+                        onchange={(ev) => patchPick(c.entity_id, { useKelvin: ev.currentTarget.checked, useColor: false })}>
+                      <span>Кельвины</span>
+                    </label>
+                    {#if picked.useKelvin}
+                      <label class="bri">
+                        <span>{picked.color_temp_kelvin} K</span>
+                        <input type="range" min={minK} max={maxK} step="50" value={picked.color_temp_kelvin} disabled={sceneBusy}
+                          oninput={(ev) => patchPick(c.entity_id, { color_temp_kelvin: Number(ev.currentTarget.value), useKelvin: true, useColor: false })}>
+                      </label>
+                    {/if}
+                  {/if}
+                </div>
+              {/if}
             {/if}
           </div>
         {/each}
@@ -628,6 +708,14 @@
   .pick-ctl select { height: 30px; font-size: 13px; width: auto; flex: none; }
   .bri { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; font-size: 12px; color: var(--fg2); }
   .bri input { flex: 1; min-width: 60px; accent-color: var(--acc); }
+  .pick-light-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding-top: 2px; }
+  .pick-chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--fg2); cursor: pointer; }
+  .pick-chk input { accent-color: var(--acc); }
+  .pick-col { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
+  .pick-col input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .pick-dot { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .28); }
+  .pick-swatches { display: flex; gap: 4px; align-items: center; }
+  .pick-sw { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--sw); border: 1px solid rgb(255 255 255 / .2); cursor: pointer; }
   .b-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .empty-inline { margin: 0; font-size: 13px; color: var(--fg3); }
 
