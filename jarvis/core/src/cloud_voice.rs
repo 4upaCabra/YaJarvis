@@ -522,6 +522,10 @@ impl Voice {
         let mut up = jarvis_dsp::audio::Upsampler::new(3);
         let mut phase = 0;
         let mut speaking = false;
+        let mut gemini_turn_id = 0i64;
+        let mut gemini_turn_grounded = false;
+        let mut gemini_turn_interrupted = false;
+        let mut gemini_nudged_turn = 0i64;
         let mut diag = SessionDiag::new(
             &self.id,
             if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -688,6 +692,12 @@ impl Voice {
                     if ["session.closed"].contains(&kind) {
                         return Ok(());
                     }
+                    let cur_turn = self.dialog.bot_turn_snapshot().0;
+                    if cur_turn != 0 && cur_turn != gemini_turn_id {
+                        gemini_turn_id = cur_turn;
+                        gemini_turn_grounded = false;
+                        gemini_turn_interrupted = false;
+                    }
                     if kind == "input_audio_buffer.speech_started" {
                         diag.speech_started += 1;
                         self.dialog.heard_input(std::time::Instant::now());
@@ -697,6 +707,7 @@ impl Voice {
                         self.dialog.mute();
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
+                        gemini_turn_interrupted = true;
                     }
                     if kind == "response.created" {
                         self.dialog.unmute();
@@ -724,20 +735,27 @@ impl Voice {
                         speaking = true;
                     }
                     if let Some(content) = event.get("serverContent") {
+                        if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
+                            self.dialog.on_user(text);
+                        }
+                        if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
+                            self.dialog.on_bot(text);
+                        }
+                        let (turn_id, bot_text) = self.dialog.bot_turn_snapshot();
+                        if turn_id != 0 && turn_id != gemini_turn_id {
+                            gemini_turn_id = turn_id;
+                            gemini_turn_grounded = false;
+                            gemini_turn_interrupted = false;
+                        }
                         if content.get("groundingMetadata").is_some() {
                             log::debug!("Gemini Live: получены результаты поиска");
+                            gemini_turn_grounded = true;
                             let turn_id = self.dialog.utterance().0;
                             if turn_id != music_turn_id {
                                 music_turn = crate::music::MusicTurnTracker::default();
                                 music_turn_id = turn_id;
                             }
                             music_turn.note_other();
-                        }
-                        if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
-                            self.dialog.on_user(text);
-                        }
-                        if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
-                            self.dialog.on_bot(text);
                         }
                         for part in content.pointer("/modelTurn/parts").and_then(Value::as_array).into_iter().flatten() {
                             if let Some(data) = part.pointer("/inlineData/data").and_then(Value::as_str) {
@@ -746,7 +764,47 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
-                            self.dialog.provider_turn_complete();
+                            let has_wire_tool_calls = event
+                                .pointer("/toolCall/functionCalls")
+                                .and_then(Value::as_array)
+                                .is_some_and(|calls| !calls.is_empty());
+                            let nudge = self.id == "gemini"
+                                && tasks.is_empty()
+                                && !has_wire_tool_calls
+                                && !gemini_turn_interrupted
+                                && !gemini_turn_grounded
+                                && !self.dialog.close_after_reply_requested()
+                                && !self.dialog.close_requested()
+                                && self.dialog.user_turns() > 0
+                                && turn_id != 0
+                                && turn_id != gemini_nudged_turn
+                                && !self.dialog.tool_called_on_turn(turn_id)
+                                && is_empty_promise_reply(&bot_text);
+                            if nudge {
+                                gemini_nudged_turn = turn_id;
+                                log::info!(
+                                    "gemini: пустое обещание без вызова инструмента («{}») — дожимаю ответ",
+                                    bot_text.chars().take(80).collect::<String>()
+                                );
+                                self.dialog.touch();
+                                send(
+                                    &mut socket,
+                                    json!({
+                                        "clientContent": {
+                                            "turns": [{
+                                                "role": "user",
+                                                "parts": [{
+                                                    "text": "Ты пообещал сейчас проверить или выполнить запрос, но не вызвал ни одного инструмента и не дал ответ. Если нужные показатели уже есть в списке Home Assistant или контексте — сразу назови их без новых вступлений. Если нужен инструмент (home_assistant, play_music, pc_control и др.) — вызови его прямо сейчас молча, не повторяя «секунду»."
+                                                }]
+                                            }],
+                                            "turnComplete": true
+                                        }
+                                    }),
+                                )
+                                .await?;
+                            } else {
+                                self.dialog.provider_turn_complete();
+                            }
                         }
                     }
                     if kind == "session.delegation.created" {
@@ -1036,6 +1094,37 @@ fn should_interrupt_on_event(kind: &str, speaking: bool, event: &Value) -> bool 
         || event.pointer("/serverContent/interrupted").and_then(Value::as_bool) == Some(true)
 }
 
+fn is_empty_promise_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 140
+        || trimmed.contains('?')
+        || trimmed.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let norm = trimmed.to_lowercase().replace('ё', "е");
+    const DONE_OR_ANSWER: &[&str] = &[
+        "включил", "выключил", "сделал", "готово", "открыл", "закрыл", "поставил", "запустил",
+        "остановил", "нашел", "проверил", "посмотрел", "глянул", "не нашел", "не получ", "не могу",
+        "не удал", "ошибк", "недоступ", "нет данных", "нет инф", "онлайн", "офлайн", "оффлайн",
+        "в сети", "не в сети", "градус", "процент", "мегабит", "гигабайт", "слушаю", "на связи",
+        "тут", "че хотел", "чего хотел",
+    ];
+    if DONE_OR_ANSWER.iter().any(|m| norm.contains(m)) {
+        return false;
+    }
+    const PROMISE_VERBS: &[&str] = &[
+        "гляну", "проверю", "посмотрю", "поищу", "проверяю", "смотрю", "ищу", "узнаю", "уточню",
+        "чекну", "подберу", "найду", "врублю", "врубаю", "включу", "включаю", "поставлю", "запущу",
+    ];
+    if PROMISE_VERBS.iter().any(|v| norm.contains(v)) {
+        return true;
+    }
+    const SHORT_STALL: &[&str] = &["секунд", "минутк", "момент", "подожди", "погоди"];
+    trimmed.chars().count() <= 32 && SHORT_STALL.iter().any(|w| norm.contains(w))
+}
+
 fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: &[Value]) -> Value {
     let model = match profile.live_model.as_str() {
         "eleven_realtime_v1_max" => "eleven_realtime_v1_max",
@@ -1092,6 +1181,24 @@ mod tests {
         let openai = max_samples_per_tick("openai", per_tick);
         assert!(openai > per_tick && openai * 10 <= per_tick * 12, "openai={openai}");
         assert_eq!(max_samples_per_tick("gemini", per_tick), per_tick * 4);
+    }
+
+    #[test]
+    fn empty_promise_detection_catches_stalled_fillers_only() {
+        assert!(is_empty_promise_reply("Секунду, сейчас проверю показатели сети и твоего сервака."));
+        assert!(is_empty_promise_reply("Секунду, гляну показатели твоих железок."));
+        assert!(is_empty_promise_reply("Секунду, гляну показатели сети."));
+        assert!(is_empty_promise_reply("Секунду, сейчас гляну показатели твоих железок."));
+        assert!(is_empty_promise_reply("Секунду."));
+
+        assert!(!is_empty_promise_reply(""));
+        assert!(!is_empty_promise_reply("На роутере 0.16 мегабита, сервак 76 градусов."));
+        assert!(!is_empty_promise_reply("Включил."));
+        assert!(!is_empty_promise_reply("Готово."));
+        assert!(!is_empty_promise_reply("На связи. Чё хотел?"));
+        assert!(!is_empty_promise_reply("Проверил, всё чисто."));
+        assert!(!is_empty_promise_reply("Не нашёл."));
+        assert!(!is_empty_promise_reply("Какой именно сервер проверить?"));
     }
 }
 

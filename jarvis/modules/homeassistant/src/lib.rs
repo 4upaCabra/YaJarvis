@@ -322,6 +322,8 @@ impl Entity {
                     || self.entity_id.ends_with("_status")
                     || self.entity_id.ends_with("_current_stage")
                     || self.entity_id.contains("_wan_status")
+                    || self.entity_id.ends_with("_uptime")
+                    || self.entity_id.ends_with("_cpu_load")
             }
             _ => false,
         }
@@ -1043,8 +1045,8 @@ impl Client {
         }
 
         const MAX_ENTITIES: usize = 400;
-        const MAX_BYTES: usize = 32_000;
-        let mut text = "\n\nHome Assistant: полный доступ к умному дому (search, get_state, history, render_template, set_climate, clean_room, call_service, batch). Для любого устройства или датчика, которого нет в кратком списке ниже, вызови action=\"search\" или \"render_template\". Уборка комнаты — clean_room и название комнаты; не заменяй её уборкой всей квартиры. Просьбу создать сценарий выполняй в Home Assistant: запомнить состояние устройств — create_scene; последовательность действий, которую запускают по имени, — create_script (name, steps); то, что должно срабатывать само по времени, закату/рассвету или датчику, — create_automation (name, triggers, conditions, steps). Перед созданием найди реальные entity_id через search и коротко повтори, что получилось.\n".to_string();
+        const MAX_BYTES: usize = 48_000;
+        let mut text = "\n\nHome Assistant: полный доступ к умному дому (search, get_state, history, render_template, set_climate, clean_room, call_service, batch). Значения датчиков и устройств ниже уже свежие (снимок на начало разговора): если нужный показатель есть в списке, называй его сразу без вызова get_state и без фраз «секунду, гляну». Для любого устройства или датчика, которого нет в кратком списке ниже, вызови action=\"search\" или \"render_template\". Уборка комнаты — clean_room и название комнаты; не заменяй её уборкой всей квартиры. Просьбу создать сценарий выполняй в Home Assistant: запомнить состояние устройств — create_scene; последовательность действий, которую запускают по имени, — create_script (name, steps); то, что должно срабатывать само по времени, закату/рассвету или датчику, — create_automation (name, triggers, conditions, steps). Перед созданием найди реальные entity_id через search и коротко повтори, что получилось.\n".to_string();
 
         let filtered: Vec<&Entity> = entities
             .iter()

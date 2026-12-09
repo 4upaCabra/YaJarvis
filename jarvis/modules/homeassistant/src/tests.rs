@@ -751,6 +751,18 @@ fn calendars_and_todo_lists_reach_the_model() {
     let mut status = entity("sensor.router_status", "online");
     status.attributes = json!({"friendly_name":"Роутер"});
     assert!(status.in_context(), "текстовые *_status датчики остаются в контексте");
+
+    let mut uptime = entity("sensor.miniserver_uptime", "7д 17ч 28м");
+    uptime.attributes = json!({"friendly_name":"MiniServer Uptime"});
+    assert!(uptime.in_context(), "текстовые *_uptime датчики попадают в контекст");
+    uptime.state = "unavailable".into();
+    assert!(!uptime.in_context());
+
+    let mut load = entity("sensor.miniserver_cpu_load", "3.11");
+    load.attributes = json!({"friendly_name":"MiniServer CPU Load"});
+    assert!(load.in_context(), "безразмерные *_cpu_load датчики попадают в контекст");
+    load.state = "unknown".into();
+    assert!(!load.in_context());
 }
 
 #[test]

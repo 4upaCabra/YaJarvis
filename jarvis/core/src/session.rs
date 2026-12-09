@@ -87,7 +87,7 @@ pub struct Dialog {
     stop_all_requested: AtomicBool,
 }
 
-const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу"];
+const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу", "гляну", "проверю", "посмотрю"];
 
 /// Последнее предложение ответа.
 pub fn last_sentence(s: &str) -> &str {
@@ -332,6 +332,14 @@ impl Dialog {
             return (0, String::new(), Duration::ZERO);
         }
         (st.turn, st.turn_user.trim().into(), st.user_end.map(|e| e.elapsed()).unwrap_or_default())
+    }
+
+    pub fn bot_turn_snapshot(&self) -> (i64, String) {
+        let st = self.st.lock().unwrap();
+        if st.turn == 0 {
+            return (0, String::new());
+        }
+        (st.turn, st.turn_bot.trim().to_string())
     }
 
     pub fn user_turn_snapshot(&self) -> UserTurnSnapshot {
