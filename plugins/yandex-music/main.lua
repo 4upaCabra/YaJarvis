@@ -470,6 +470,21 @@ local function api_like_track(track_id, liked)
   end
 end
 
+local function api_dislike_track(track_id, played_s)
+  local acc = account_status()
+  local form = "track-ids=" .. jarvis.urlencode(track_id)
+  api_request(
+    "POST",
+    "/users/" .. tostring(acc.uid) .. "/dislikes/tracks/add-multiple",
+    form,
+    { ["Content-Type"] = "application/x-www-form-urlencoded" }
+  )
+  state.liked_ids[track_id] = nil
+  if state.wave_mode then
+    api_wave_feedback(state.wave_batch_id, "dislike", track_id, math.floor(played_s or 0))
+  end
+end
+
 local function api_playlists()
   local acc = account_status()
   local out = {}
@@ -1051,6 +1066,20 @@ function music(req)
     end
     api_like_track(id, liked == true)
     return ok_reply({ id = id, liked = liked == true })
+  elseif op == "dislike" then
+    local id = trim(args.id)
+    if id == "" then id = state.track.ID end
+    if id == "" then error("Нет активного трека") end
+    local was_playing = is_playing()
+    local is_current = (id == state.track.ID)
+    local played_s = state.pos or 0
+    api_dislike_track(id, played_s)
+    local next_tr = nil
+    if is_current and was_playing then
+      local ok_next, tr = pcall(advance_next, false)
+      if ok_next then next_tr = tr end
+    end
+    return ok_reply({ id = id, disliked = true, next = next_tr })
   elseif op == "radio" then
     local on = args.on
     if on == nil then on = not state.radio end

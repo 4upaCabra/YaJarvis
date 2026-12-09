@@ -633,23 +633,28 @@ impl Client {
             let mut cache = self.cache.lock().unwrap();
             cache.automation_configs.retain(|_, (at, _)| at.elapsed() < ttl * 4);
         }
-        futures_util::future::join_all(ids.iter().map(|id| async move {
-            let id = id.filter(|id| valid_config_id(id))?;
-            let cached = self.cache.lock().unwrap().automation_configs.get(id).cloned();
-            if let Some((at, config)) = &cached
-                && at.elapsed() < ttl
-            {
-                return Some(config.clone());
-            }
-            let path = format!("config/automation/config/{id}");
-            match tokio::time::timeout(Duration::from_secs(3), self.request(reqwest::Method::GET, &path, None)).await {
-                Ok(Ok(value)) => {
-                    let config = Arc::new(value);
-                    self.cache.lock().unwrap().automation_configs.insert(id.into(), (Instant::now(), config.clone()));
-                    Some(config)
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        futures_util::future::join_all(ids.iter().map(|id| {
+            let sem = sem.clone();
+            async move {
+                let id = id.filter(|id| valid_config_id(id))?;
+                let cached = self.cache.lock().unwrap().automation_configs.get(id).cloned();
+                if let Some((at, config)) = &cached
+                    && at.elapsed() < ttl
+                {
+                    return Some(config.clone());
                 }
-                Ok(Err(err)) if matches!(err.as_str(), "Home Assistant ответил 403" | "Home Assistant ответил 404") => None,
-                _ => cached.map(|(_, config)| config),
+                let _permit = sem.acquire().await.ok()?;
+                let path = format!("config/automation/config/{id}");
+                match tokio::time::timeout(Duration::from_secs(3), self.request(reqwest::Method::GET, &path, None)).await {
+                    Ok(Ok(value)) => {
+                        let config = Arc::new(value);
+                        self.cache.lock().unwrap().automation_configs.insert(id.into(), (Instant::now(), config.clone()));
+                        Some(config)
+                    }
+                    Ok(Err(err)) if matches!(err.as_str(), "Home Assistant ответил 403" | "Home Assistant ответил 404") => None,
+                    _ => cached.map(|(_, config)| config),
+                }
             }
         })).await
     }

@@ -329,13 +329,22 @@ impl Remote {
     }
 
     pub async fn set_like(&self, id: &str, liked: bool, headers: HeaderMap) -> Result<(), String> {
+        let rating = if liked { "like" } else { "none" };
+        self.set_rating(id, rating, headers).await
+    }
+
+    pub async fn set_rating(&self, id: &str, rating: &str, headers: HeaderMap) -> Result<(), String> {
         if !valid_id(id) {
             return Err("Неверный ID видео YouTube".into());
         }
         if headers.is_empty() {
             return Err("Войдите в аккаунт YouTube в настройках".into());
         }
-        let endpoint = if liked { "like/like" } else { "like/removelike" };
+        let endpoint = match rating {
+            "like" => "like/like",
+            "dislike" => "like/dislike",
+            _ => "like/removelike",
+        };
         let innertube_err = match self
             .post_client(endpoint, json!({"target": {"videoId": id}}), headers.clone())
             .await
@@ -355,7 +364,6 @@ impl Remote {
             let Some(auth) = bearer_headers(&headers) else {
                 return Err(innertube_err);
             };
-            let rating = if liked { "like" } else { "none" };
             let response = self
                 .host
                 .client()
@@ -372,7 +380,7 @@ impl Remote {
             }
             if !response.status().is_success() {
                 return Err(format!(
-                    "YouTube не смог обновить лайк ({})",
+                    "YouTube не смог обновить оценку ({})",
                     response.status().as_u16()
                 ));
             }
