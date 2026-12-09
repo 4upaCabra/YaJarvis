@@ -25,6 +25,11 @@
   background: var(--acc-soft);
 }
 
+.prevChip {
+  color: var(--fg2);
+  background: var(--raise2);
+}
+
 .controls {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) auto;
@@ -152,6 +157,40 @@
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 4px;
+}
+
+.actionsLeft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.download {
+  gap: 6px;
+}
+
+.download :global(.ic) {
+  width: 14px;
+  height: 14px;
+}
+
+.back {
+  gap: 6px;
+}
+
+.back :global(.ic) {
+  width: 14px;
+  height: 14px;
+}
+
+.back kbd {
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font: 10px var(--mono);
+  color: inherit;
+  opacity: .55;
 }
 
 @media (max-width: 560px) {

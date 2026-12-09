@@ -11,6 +11,8 @@
   import { icon } from "#helpers/core.js";
   import {
     CLIP_LEAD_SEC,
+    clipDownloadName,
+    clipDownloadUrl,
     clipProb,
     clipStartSec,
     clipTriggerMs,
@@ -22,7 +24,19 @@
   } from "../TrainingRecords/records.js";
   import styles from "./RecordReview.module.css";
 
-  let { clip, remaining, autoplay, archivePlaying, busy, onplay, onanswer } = $props();
+  let {
+    clip,
+    remaining,
+    autoplay,
+    archivePlaying,
+    busy,
+    canGoBack = false,
+    previousAnswer = "",
+    originalKind = "",
+    onplay,
+    onanswer,
+    onback,
+  } = $props();
   const initial = untrack(() => getCachedClip(clip));
   let audio = $state();
   let mediaSrc = $state(initial?.blobUrl || "");
@@ -35,6 +49,7 @@
   let seekedInitial = false;
   let disposed = false;
 
+  let guessKind = $derived(originalKind || clip.kind);
   let progress = $derived(duration ? Math.round(currentTime * bars.length / duration) : 0);
   let exactTrigger = $derived(clipTriggerMs(clip) !== null);
   let triggerSec = $derived(clipTriggerSec(clip, duration));
@@ -142,7 +157,10 @@
         || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
     if (event.key === "1") onanswer("pos");
     else if (event.key === "2") onanswer("false");
-    else if (event.key === " " && !event.target.closest?.("button, a")) {
+    else if (event.key === "Backspace" && canGoBack && !busy && onback) {
+      event.preventDefault();
+      onback();
+    } else if (event.key === " " && !event.target.closest?.("button, a")) {
       event.preventDefault();
       toggle();
     }
@@ -153,9 +171,12 @@
 
 <div class={styles.player}>
   <div class={styles.head}>
-    <span class="chip k-{clip.kind} {styles.guess}">{guess[clip.kind]}{clipProb(clip) ? ` · ${clipProb(clip)}%` : ""}</span>
+    <span class="chip k-{guessKind} {styles.guess}">{guess[guessKind]}{clipProb(clip) ? ` · ${clipProb(clip)}%` : ""}</span>
     {#if duration > 0}
       <span class="chip {styles.triggerChip}">триггер {exactTrigger ? "" : "~"}{triggerSec.toFixed(1)} с</span>
+    {/if}
+    {#if previousAnswer}
+      <span class="chip {styles.prevChip}">{previousAnswer}</span>
     {/if}
     <span class="spacer"></span>
     <span class="muted">{clipWhen(clip)} · осталось {remaining}</span>
@@ -204,7 +225,23 @@
     <button class="btn" type="button" disabled={busy} onclick={() => onanswer("false")}>Нет <kbd>2</kbd></button>
   </div>
   <div class={styles.actions}>
-    <button class="btn sm ghost" type="button" disabled={busy} onclick={() => onanswer("skip")}>Пропустить</button>
+    <div class={styles.actionsLeft}>
+      <button
+        class="btn sm ghost {styles.back}"
+        type="button"
+        disabled={busy || !canGoBack}
+        onclick={() => onback?.()}
+        title="Вернуться к предыдущей записи (Backspace)"
+      >{@html icon("left")} Назад <kbd>⌫</kbd></button>
+      <button class="btn sm ghost" type="button" disabled={busy} onclick={() => onanswer("skip")}>Пропустить</button>
+      <a
+        class="btn sm ghost {styles.download}"
+        href={mediaSrc || clipDownloadUrl(clip)}
+        download={clipDownloadName(clip)}
+        aria-label="Скачать запись"
+        title="Скачать WAV"
+      >{@html icon("download")} Скачать</a>
+    </div>
     <button class="btn sm ghost danger" type="button" disabled={busy} onclick={() => onanswer("delete")}>Не уверен — удалить</button>
   </div>
 </div>

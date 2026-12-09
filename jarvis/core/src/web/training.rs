@@ -103,7 +103,37 @@ struct Clip {
     name: String,
 }
 
-async fn clip(State(app): State<App>, Query(input): Query<Clip>) -> Response {
+#[derive(Deserialize)]
+struct ClipQuery {
+    kind: String,
+    name: String,
+    #[serde(default)]
+    download: Option<u8>,
+}
+
+fn clip_download_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '_'));
+    if trimmed.is_empty() {
+        "clip.wav".into()
+    } else if trimmed.to_ascii_lowercase().ends_with(".wav") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.wav")
+    }
+}
+
+async fn clip(State(app): State<App>, Query(input): Query<ClipQuery>) -> Response {
     let transfer = match Transfer::new() {
         Ok(transfer) => transfer,
         Err(error) => return bad(error),
@@ -116,11 +146,17 @@ async fn clip(State(app): State<App>, Query(input): Query<Clip>) -> Response {
         Ok(body) => body,
         Err(error) => return bad(error.to_string()),
     };
-    Response::builder()
+    let mut response = Response::builder()
         .header(header::CONTENT_TYPE, "audio/wav")
-        .header(header::CACHE_CONTROL, "private, max-age=300")
-        .body(Body::from(body))
-        .unwrap()
+        .header(header::CACHE_CONTROL, "private, max-age=300");
+    if input.download.unwrap_or(0) != 0 {
+        let filename = clip_download_filename(&input.name);
+        response = response.header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        );
+    }
+    response.body(Body::from(body)).unwrap()
 }
 
 #[derive(Deserialize)]
@@ -452,5 +488,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn clip_download_filename_sanitizes_and_keeps_wav() {
+        assert_eq!(
+            clip_download_filename("20261208_203210_p81_t3000.wav"),
+            "20261208_203210_p81_t3000.wav"
+        );
+        let sanitized = clip_download_filename("../dir/bad\"\r\nname.wav");
+        assert!(sanitized.is_ascii());
+        assert!(!sanitized.contains(['"', '\r', '\n', '/', '\\']));
+        assert!(sanitized.ends_with(".wav"));
+        assert_eq!(sanitized, "bad___name.wav");
+        assert_eq!(clip_download_filename("sample_1"), "sample_1.wav");
+        assert_eq!(clip_download_filename("..."), "clip.wav");
+        assert_eq!(clip_download_filename(""), "clip.wav");
     }
 }

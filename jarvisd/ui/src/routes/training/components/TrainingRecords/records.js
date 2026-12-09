@@ -1,6 +1,15 @@
 export const recordsUrl = "/api/train/records";
 export const clipKey = ({ storage, kind, name }) => [storage, kind, name].join("/");
 export const clipUrl = ({ kind, name }) => recordsUrl + "/clip?" + new URLSearchParams({ kind, name });
+export const clipDownloadUrl = ({ kind, name }) => recordsUrl + "/clip?" + new URLSearchParams({ kind, name, download: "1" });
+export const clipDownloadName = (clip) => {
+  const base = String(clip?.name || "").split(/[\\/]/).pop() || "clip.wav";
+  return base.toLowerCase().endsWith(".wav") ? base : `${base}.wav`;
+};
+export const reviewedName = (name) => {
+  const base = String(name || "").replace(/\.wav$/i, "").replace(/_r$/, "");
+  return `${base}_r.wav`;
+};
 export const clipWhen = ({ time }) => new Date(time).toLocaleString("ru-RU", {
   day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
 });
@@ -147,28 +156,28 @@ export function preloadClip(clip) {
   if (existing?.data) return Promise.resolve(existing.data);
   if (existing?.promise) return existing.promise;
 
-  const entry = { promise: null, data: null };
+  const entry = { key, promise: null, data: null };
   const promise = (async () => {
     const response = await fetch(clipUrl(clip));
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const bytes = await response.arrayBuffer();
     const { duration, bars } = await parseWavFast(bytes);
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
-    if (clipCache.get(key) !== entry) {
+    if (clipCache.get(entry.key) !== entry) {
       URL.revokeObjectURL(blobUrl);
       return { blobUrl: "", duration, bars };
     }
     const data = { blobUrl, duration, bars };
     entry.data = data;
-    touchCache(key, entry);
+    touchCache(entry.key, entry);
     return data;
   })().catch((err) => {
-    if (clipCache.get(key) === entry) clipCache.delete(key);
+    if (clipCache.get(entry.key) === entry) clipCache.delete(entry.key);
     throw err;
   });
 
   entry.promise = promise;
-  touchCache(key, entry);
+  touchCache(entry.key, entry);
   return promise;
 }
 
@@ -195,6 +204,24 @@ export function prefetchQueue(clips, count = 6) {
     prefetchWaiting.push(clip);
   }
   pumpPrefetch();
+}
+
+export function rekeyClip(oldClip, newClip) {
+  if (!oldClip || !newClip) return;
+  const oldKey = clipKey(oldClip);
+  const newKey = clipKey(newClip);
+  if (oldKey === newKey) return;
+  prefetchQueuedKeys.delete(oldKey);
+  const entry = clipCache.get(oldKey);
+  if (!entry) return;
+  clipCache.delete(oldKey);
+  entry.key = newKey;
+  const prev = clipCache.get(newKey);
+  if (prev && prev !== entry) {
+    clipCache.delete(newKey);
+    if (prev.data?.blobUrl) URL.revokeObjectURL(prev.data.blobUrl);
+  }
+  touchCache(newKey, entry);
 }
 
 export function evictClip(clip) {
