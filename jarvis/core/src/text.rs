@@ -114,7 +114,12 @@ impl Engine {
             if (s.native_timers || s.standalone_no_alice)
                 && let Some(answer) = self.tools.timers.as_ref().and_then(|tm| {
                     let now = s.now();
-                    tm.handle_voice_with(command, &now, !s.alarm_button_only)
+                    let default_dismiss = if s.alarm_button_only {
+                        crate::timers::DismissMode::Button
+                    } else {
+                        crate::timers::DismissMode::Both
+                    };
+                    tm.handle_voice_with(command, &now, default_dismiss)
                 })
             {
                 return Ok(answer);

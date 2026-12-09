@@ -1,0 +1,279 @@
+.headActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ringingBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--bad-soft);
+  border: 1px solid color-mix(in srgb, var(--bad) 50%, transparent);
+}
+
+.ringingInfo {
+  display: grid;
+  gap: 2px;
+}
+
+.ringingInfo b {
+  color: var(--fg);
+  font-size: 14px;
+}
+
+.ringingInfo span {
+  color: var(--fg2);
+  font-size: 12px;
+}
+
+.list {
+  display: grid;
+  gap: 12px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+  transition: border-color .14s var(--ease), opacity .14s var(--ease);
+}
+
+.cardOff {
+  opacity: .68;
+}
+
+.cardOpen {
+  border-color: var(--line3);
+}
+
+.cardTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cardMain {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.timeBig {
+  font: 600 24px/28px var(--sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.01em;
+  color: var(--fg);
+}
+
+.cardTitle {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--raise);
+  color: var(--fg2);
+  font-size: 12px;
+  line-height: 16px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pillAcc {
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+}
+
+.pillOk {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.cardActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cardRight {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.editor {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: grid;
+  gap: 14px;
+}
+
+.createCard {
+  background: var(--card);
+  border: 1px solid var(--line2);
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.rowGrid {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 12px;
+}
+
+.timeInput {
+  background: var(--bg);
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  padding: 0 12px;
+  height: 36px;
+  width: 100%;
+  color: var(--fg);
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  color-scheme: dark;
+}
+
+.timeInput:focus {
+  border-color: var(--fg2);
+  box-shadow: 0 0 0 3px rgb(237 237 237 / .08);
+}
+
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dayBtn {
+  min-width: 38px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--raise);
+  color: var(--fg2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color .14s var(--ease), border-color .14s var(--ease), color .14s var(--ease);
+}
+
+.dayBtn:hover {
+  color: var(--fg);
+  border-color: var(--line3);
+}
+
+.dayBtnOn {
+  background: var(--acc-soft);
+  border-color: var(--acc);
+  color: var(--acc-ink);
+}
+
+.presetRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.presetBtn {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 8px;
+  height: 24px;
+  font-size: 11.5px;
+  color: var(--fg2);
+  cursor: pointer;
+}
+
+.presetBtn:hover {
+  color: var(--fg);
+  border-color: var(--line2);
+}
+
+.soundSubbox {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.soundHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 13px;
+  color: var(--fg2);
+}
+
+.soundHead b {
+  color: var(--fg);
+}
+
+.empty {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--line2);
+  color: var(--fg2);
+  font-size: 13px;
+}
+
+.defaultsBox {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+}
+
+@media (max-width: 600px) {
+  .rowGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .timeInput {
+    height: 40px;
+  }
+}

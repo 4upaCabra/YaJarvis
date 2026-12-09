@@ -578,8 +578,11 @@ async fn run(f: Flags, store: settings::Store) {
                     return;
                 }
                 e.leds.set(led::Mode::Alarm);
+                let ring_started = std::time::Instant::now();
                 while tm_ring.is_ringing() {
-                    if item.kind == timers::Kind::Alarm && e.play_custom_alarm() {
+                    if item.kind == timers::Kind::Alarm
+                        && e.play_custom_alarm_for(Some(&item.id), ring_started, item.fade_in_s)
+                    {
                         for _ in 0..5 {
                             if !tm_ring.is_ringing() {
                                 break;
@@ -588,7 +591,8 @@ async fn run(f: Flags, store: settings::Store) {
                         }
                         continue;
                     }
-                    e.play_sound(sounds::Sound::Timer);
+                    let fade_in_s = if item.kind == timers::Kind::Alarm { item.fade_in_s } else { 0 };
+                    e.play_timer_chime(ring_started, fade_in_s);
                     for _ in 0..8 {
                         if !tm_ring.is_ringing() {
                             break;
@@ -630,7 +634,8 @@ async fn run(f: Flags, store: settings::Store) {
                 });
             }
             buttons::ButtonAction::MuteToggle => {
-                if app.engine.dismiss_timer("кнопка") {
+                if app.engine.timers.is_ringing() {
+                    app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
                 let muted = !app.engine.mic.is_muted();
@@ -639,7 +644,8 @@ async fn run(f: Flags, store: settings::Store) {
                 let _ = speakervol::set_mute(muted);
             }
             buttons::ButtonAction::PlayPause => {
-                if app.engine.dismiss_timer_force("кнопка") {
+                if app.engine.timers.is_ringing() {
+                    app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
                 let rt = app.engine.rt.clone();

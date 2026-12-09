@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -621,8 +621,45 @@ pub fn decode_audio(data: &[u8], target_rate: usize) -> Result<DecodedSound, Str
 pub const ALARM_SOUND_MAX: usize = 8 * 1024 * 1024;
 const ALARM_SOUND_FILE: &str = "alarm-sound.bin";
 const ALARM_SOUND_META: &str = "alarm-sound.json";
+const ALARM_SOUNDS_DIR: &str = "alarm-sounds";
+const ALARM_SOUNDS_TOTAL_MAX: usize = 24 * 1024 * 1024;
 const ALARM_CHUNK_SAMPLES: usize = NATIVE_RATE / 20;
 static ALARM_SOUND_IO: Mutex<()> = Mutex::new(());
+
+fn valid_alarm_sound_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn alarm_sound_paths(data: &Path, alarm_id: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    match alarm_id {
+        None => Ok((data.join(ALARM_SOUND_FILE), data.join(ALARM_SOUND_META))),
+        Some(id) => {
+            if !valid_alarm_sound_id(id) {
+                return Err("Некорректный идентификатор будильника.".into());
+            }
+            let dir = data.join(ALARM_SOUNDS_DIR);
+            Ok((dir.join(format!("{id}.bin")), dir.join(format!("{id}.json"))))
+        }
+    }
+}
+
+fn alarm_sounds_other_bytes(dir: &Path, exclude_bin: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p == exclude_bin || p.extension().and_then(|s| s.to_str()) != Some("bin") {
+                return None;
+            }
+            e.metadata().ok().map(|m| m.len() as usize)
+        })
+        .sum()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlarmFormat {
@@ -1165,19 +1202,39 @@ fn stream_audio_reader<R: Read + Seek, F: FnMut(&[i16]) -> Result<bool, String>>
     Ok((fmt, completed))
 }
 
-pub fn has_custom_alarm_sound(data: &Path) -> bool {
-    data.join(ALARM_SOUND_FILE).is_file()
+pub fn has_custom_alarm_sound_for(data: &Path, alarm_id: Option<&str>) -> bool {
+    alarm_sound_paths(data, alarm_id)
+        .map(|(bin, _)| bin.is_file())
+        .unwrap_or(false)
 }
 
-pub fn alarm_sound_info(data: &Path) -> Value {
-    let bin = data.join(ALARM_SOUND_FILE);
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn has_custom_alarm_sound(data: &Path) -> bool {
+    has_custom_alarm_sound_for(data, None)
+}
+
+pub fn resolve_alarm_sound_file(data: &Path, alarm_id: Option<&str>) -> Option<PathBuf> {
+    if let Some(id) = alarm_id
+        && let Ok((bin, _)) = alarm_sound_paths(data, Some(id))
+        && bin.is_file()
+    {
+        return Some(bin);
+    }
+    let global = data.join(ALARM_SOUND_FILE);
+    global.is_file().then_some(global)
+}
+
+pub fn alarm_sound_info_for(data: &Path, alarm_id: Option<&str>) -> Value {
+    let Ok((bin, meta_path)) = alarm_sound_paths(data, alarm_id) else {
+        return json!({"custom": false});
+    };
     let Ok(file_meta) = std::fs::metadata(&bin) else {
         return json!({"custom": false});
     };
     if !file_meta.is_file() {
         return json!({"custom": false});
     }
-    if let Ok(raw) = std::fs::read(data.join(ALARM_SOUND_META))
+    if let Ok(raw) = std::fs::read(&meta_path)
         && let Ok(meta) = serde_json::from_slice::<AlarmSoundMeta>(&raw)
     {
         return json!({
@@ -1195,13 +1252,23 @@ pub fn alarm_sound_info(data: &Path) -> Value {
     })
 }
 
-pub fn save_alarm_sound(data: &Path, raw_name: &str, bytes: &[u8]) -> Result<Value, String> {
+pub fn alarm_sound_info(data: &Path) -> Value {
+    alarm_sound_info_for(data, None)
+}
+
+pub fn save_alarm_sound_for(
+    data: &Path,
+    alarm_id: Option<&str>,
+    raw_name: &str,
+    bytes: &[u8],
+) -> Result<Value, String> {
     if bytes.is_empty() {
         return Err("Файл будильника пустой.".into());
     }
     if bytes.len() > ALARM_SOUND_MAX {
         return Err("Размер файла будильника — до 8 МБ.".into());
     }
+    let (bin_path, meta_path) = alarm_sound_paths(data, alarm_id)?;
     let name = clean_alarm_name(raw_name);
     let mut probe_samples = 0usize;
     let fmt = match stream_audio_reader(Cursor::new(bytes), |chunk| {
@@ -1221,20 +1288,31 @@ pub fn save_alarm_sound(data: &Path, raw_name: &str, bytes: &[u8]) -> Result<Val
     };
     let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
     let _guard = ALARM_SOUND_IO.lock().unwrap();
-    std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
-    let bin_path = data.join(ALARM_SOUND_FILE);
-    let meta_path = data.join(ALARM_SOUND_META);
+    if alarm_id.is_some()
+        && alarm_sounds_other_bytes(&data.join(ALARM_SOUNDS_DIR), &bin_path).saturating_add(bytes.len())
+            > ALARM_SOUNDS_TOTAL_MAX
+    {
+        return Err("Суммарный размер мелодий будильников — до 24 МБ. Удалите лишние треки.".into());
+    }
+    if let Some(parent) = bin_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     crate::settings::write_atomic(&bin_path, bytes, 0o600).map_err(|e| e.to_string())?;
     if let Err(e) = crate::settings::write_atomic(&meta_path, &meta_bytes, 0o600) {
         let _ = std::fs::remove_file(&bin_path);
         return Err(e.to_string());
     }
-    Ok(alarm_sound_info(data))
+    Ok(alarm_sound_info_for(data, alarm_id))
 }
 
-pub fn delete_alarm_sound(data: &Path) -> Result<(), String> {
+pub fn save_alarm_sound(data: &Path, raw_name: &str, bytes: &[u8]) -> Result<Value, String> {
+    save_alarm_sound_for(data, None, raw_name, bytes)
+}
+
+pub fn delete_alarm_sound_for(data: &Path, alarm_id: Option<&str>) -> Result<(), String> {
+    let (bin_path, meta_path) = alarm_sound_paths(data, alarm_id)?;
     let _guard = ALARM_SOUND_IO.lock().unwrap();
-    for path in [data.join(ALARM_SOUND_FILE), data.join(ALARM_SOUND_META)] {
+    for path in [bin_path, meta_path] {
         if let Err(e) = std::fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -1244,15 +1322,27 @@ pub fn delete_alarm_sound(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn stream_alarm_sound<F>(data: &Path, emit: F) -> Result<bool, String>
+pub fn delete_alarm_sound(data: &Path) -> Result<(), String> {
+    delete_alarm_sound_for(data, None)
+}
+
+pub fn stream_alarm_file<F>(path: &Path, emit: F) -> Result<bool, String>
 where
     F: FnMut(&[i16]) -> Result<bool, String>,
 {
-    let file = std::fs::File::open(data.join(ALARM_SOUND_FILE))
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("не удалось открыть мелодию будильника: {e}"))?;
     let reader = std::io::BufReader::new(file);
     let (_, completed) = stream_audio_reader(reader, emit)?;
     Ok(completed)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stream_alarm_sound<F>(data: &Path, emit: F) -> Result<bool, String>
+where
+    F: FnMut(&[i16]) -> Result<bool, String>,
+{
+    stream_alarm_file(&data.join(ALARM_SOUND_FILE), emit)
 }
 
 #[cfg(test)]
@@ -1608,6 +1698,40 @@ mod tests {
         delete_alarm_sound(&dir).unwrap();
         assert!(!has_custom_alarm_sound(&dir));
         assert_eq!(alarm_sound_info(&dir)["custom"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn per_alarm_sound_overrides_global_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-per-id-{}", crate::settings::rand_hex(6)));
+        let wav_global = build_test_wav(1, 16_000, 3_200);
+        let wav_one = build_test_wav(1, 16_000, 4_800);
+
+        assert!(save_alarm_sound_for(&dir, Some("../bad"), "x.wav", &wav_one).is_err());
+        assert!(resolve_alarm_sound_file(&dir, Some("a1")).is_none());
+
+        save_alarm_sound(&dir, "global.wav", &wav_global).unwrap();
+        assert_eq!(
+            resolve_alarm_sound_file(&dir, Some("a1")).unwrap(),
+            dir.join(ALARM_SOUND_FILE)
+        );
+        assert_eq!(alarm_sound_info_for(&dir, Some("a1"))["custom"], false);
+
+        let info = save_alarm_sound_for(&dir, Some("a1"), "rooster.wav", &wav_one).unwrap();
+        assert_eq!(info["custom"], true);
+        assert_eq!(info["name"], "rooster.wav");
+        assert!(has_custom_alarm_sound_for(&dir, Some("a1")));
+        assert_eq!(
+            resolve_alarm_sound_file(&dir, Some("a1")).unwrap(),
+            dir.join(ALARM_SOUNDS_DIR).join("a1.bin")
+        );
+
+        delete_alarm_sound_for(&dir, Some("a1")).unwrap();
+        assert!(!has_custom_alarm_sound_for(&dir, Some("a1")));
+        assert_eq!(
+            resolve_alarm_sound_file(&dir, Some("a1")).unwrap(),
+            dir.join(ALARM_SOUND_FILE)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

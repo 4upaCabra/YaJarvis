@@ -249,7 +249,17 @@ pub fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
         )
         .route("/api/timers/alarm-sound/test", post(standalone::alarm_sound_test))
-        .route("/api/timers/{id}", delete(standalone::timers_delete))
+        .route(
+            "/api/timers/{id}",
+            put(standalone::timers_update).delete(standalone::timers_delete),
+        )
+        .route(
+            "/api/timers/{id}/sound",
+            post(standalone::alarm_item_sound_upload)
+                .delete(standalone::alarm_item_sound_delete)
+                .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
+        )
+        .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
         .route("/api/wifi", get(standalone::wifi_get))

@@ -1,0 +1,715 @@
+<script module>
+  const WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  const DISMISS_MODES = [
+    ["both", "Кнопка и голос", "Выключается как кнопкой паузы на колонке, так и голосом («стоп», «хватит»)."],
+    ["button", "Только кнопка", "Голосовые команды не сработают: придётся физически нажать кнопку паузы на колонке."],
+    ["voice", "Только голос", "Кнопка паузы на колонке не отключит сигнал: остановить можно голосом (или из панели)."],
+  ];
+  const FADE_OPTIONS = [
+    [0, "Выкл"],
+    [15, "15 с"],
+    [30, "30 с"],
+    [60, "60 с"],
+    [120, "2 мин"],
+  ];
+  const SHIFT_STEPS = [5, 10, 15, 30];
+
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "";
+    return n < 1024 * 1024 ? `${Math.round(n / 1024)} КБ` : `${(n / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+
+  function formatDays(days) {
+    if (!Array.isArray(days) || days.length === 0) return "Один раз";
+    const sorted = [...new Set(days)].filter((d) => d >= 0 && d <= 6).sort((a, b) => a - b);
+    if (sorted.length === 7) return "Каждый день";
+    if (sorted.join(",") === "0,1,2,3,4") return "Будни";
+    if (sorted.join(",") === "5,6") return "Выходные";
+    return sorted.map((d) => WEEKDAYS[d]).join(", ");
+  }
+
+  function formatFade(sec) {
+    const s = Number(sec) || 0;
+    if (s <= 0) return "Обычная громкость";
+    if (s >= 60 && s % 60 === 0) return `Плавно ${s / 60} мин`;
+    return `Плавно ${s} с`;
+  }
+
+  function dismissLabel(mode) {
+    return DISMISS_MODES.find(([id]) => id === mode)?.[1] || "Кнопка и голос";
+  }
+
+  function dismissHint(mode) {
+    return DISMISS_MODES.find(([id]) => id === mode)?.[2] || "";
+  }
+</script>
+
+<script>
+  import { onMount } from "svelte";
+  import { api, toast, upload } from "#helpers/core.js";
+  import styles from "./Alarms.module.css";
+
+  let { settings, pending, saveToggle, defaultSound = { custom: false }, onRefresh } = $props();
+
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  let items = $state.raw([]);
+  let ringing = $state.raw(null);
+  let loaded = $state(false);
+  let busy = $state(false);
+  let testingId = $state("");
+  let testTimer = null;
+  let pollTimer = null;
+
+  let creating = $state(false);
+  let newForm = $state({
+    time: "07:30",
+    label: "",
+    repeat_days: [],
+    dismiss_mode: "both",
+    fade_in_s: 30,
+  });
+  let newFile = $state(null);
+  let newFileInput = $state(null);
+
+  let editingId = $state("");
+  let editForm = $state({
+    time: "07:30",
+    label: "",
+    repeat_days: [],
+    dismiss_mode: "both",
+    fade_in_s: 30,
+  });
+  let itemFileInput = $state(null);
+  let defaultFileInput = $state(null);
+
+  let alarms = $derived(
+    items
+      .filter((item) => item.kind === "alarm")
+      .slice()
+      .sort((a, b) => {
+        if (Boolean(a.enabled) !== Boolean(b.enabled)) return a.enabled ? -1 : 1;
+        return (a.time || "").localeCompare(b.time || "") || (a.fire_at || 0) - (b.fire_at || 0);
+      })
+  );
+
+  function clearTestTimer() {
+    if (testTimer) {
+      clearTimeout(testTimer);
+      testTimer = null;
+    }
+  }
+
+  function armTestTimer() {
+    clearTestTimer();
+    testTimer = setTimeout(() => {
+      testingId = "";
+      testTimer = null;
+    }, 10500);
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (signal.aborted) return;
+    pollTimer = setTimeout(() => {
+      void fetchTimers(false).finally(schedulePoll);
+    }, 5000);
+  }
+
+  async function fetchTimers(notifyOnError = false) {
+    try {
+      const data = await api("GET", "/api/timers", undefined, { signal });
+      if (signal.aborted) return;
+      items = Array.isArray(data?.items) ? data.items : [];
+      ringing = data?.ringing || null;
+      loaded = true;
+    } catch (error) {
+      if (notifyOnError && !signal.aborted) toast(error.message, true);
+    }
+  }
+
+  onMount(() => {
+    void fetchTimers(false).finally(schedulePoll);
+    return () => {
+      if (pollTimer) clearTimeout(pollTimer);
+      clearTestTimer();
+      controller.abort();
+    };
+  });
+
+  function toggleDay(form, day) {
+    const has = form.repeat_days.includes(day);
+    form.repeat_days = has
+      ? form.repeat_days.filter((d) => d !== day)
+      : [...form.repeat_days, day].sort((a, b) => a - b);
+  }
+
+  function openCreate() {
+    creating = true;
+    editingId = "";
+    newFile = null;
+    newForm = {
+      time: "07:30",
+      label: "",
+      repeat_days: [],
+      dismiss_mode: settings.alarm_button_only ? "button" : "both",
+      fade_in_s: 30,
+    };
+  }
+
+  function openEdit(alarm) {
+    if (editingId === alarm.id) {
+      editingId = "";
+      return;
+    }
+    creating = false;
+    editingId = alarm.id;
+    editForm = {
+      time: alarm.time || "07:30",
+      label: alarm.label || "",
+      repeat_days: Array.isArray(alarm.repeat_days) ? [...alarm.repeat_days] : [],
+      dismiss_mode: alarm.dismiss_mode || "both",
+      fade_in_s: Number.isFinite(alarm.fade_in_s) ? alarm.fade_in_s : 30,
+    };
+  }
+
+  async function submitCreate(event) {
+    event?.preventDefault();
+    if (busy) return;
+    if (!newForm.time) {
+      toast("Укажите время будильника", true);
+      return;
+    }
+    busy = true;
+    try {
+      const res = await api("POST", "/api/timers", {
+        kind: "alarm",
+        time: newForm.time,
+        label: newForm.label.trim(),
+        repeat_days: newForm.repeat_days,
+        dismiss_mode: newForm.dismiss_mode,
+        fade_in_s: newForm.fade_in_s,
+      }, { signal });
+      const createdId = res?.item?.id;
+      if (createdId && newFile) {
+        await upload(
+          "POST",
+          "/api/timers/" + encodeURIComponent(createdId) + "/sound?name=" + encodeURIComponent(newFile.name),
+          newFile,
+          { signal }
+        );
+      }
+      creating = false;
+      newFile = null;
+      await fetchTimers(true);
+      if (!signal.aborted) toast("Будильник создан");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveEdit(alarm) {
+    if (busy) return;
+    if (!editForm.time) {
+      toast("Укажите время будильника", true);
+      return;
+    }
+    busy = true;
+    try {
+      const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), {
+        time: editForm.time,
+        label: editForm.label.trim(),
+        repeat_days: editForm.repeat_days,
+        dismiss_mode: editForm.dismiss_mode,
+        fade_in_s: editForm.fade_in_s,
+      }, { signal });
+      if (Array.isArray(res?.items)) items = res.items;
+      editingId = "";
+      if (!signal.aborted) toast("Настройки будильника сохранены");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleEnabled(alarm, event) {
+    const input = event.currentTarget;
+    const enabled = input.checked;
+    input.checked = !!alarm.enabled;
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), { enabled }, { signal });
+      if (Array.isArray(res?.items)) items = res.items;
+      if (!signal.aborted) toast(enabled ? "Будильник включён" : "Будильник выключен");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function shiftAlarm(alarm, minutes) {
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), { shift_minutes: minutes }, { signal });
+      if (Array.isArray(res?.items)) items = res.items;
+      if (editingId === alarm.id && res?.item?.time) {
+        editForm.time = res.item.time;
+      }
+      if (!signal.aborted) {
+        toast(`Будильник перенесён на ${res?.item?.time || ""}`.trim());
+      }
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function deleteAlarm(alarm) {
+    const title = alarm.label ? `«${alarm.label}» (${alarm.time})` : `на ${alarm.time}`;
+    if (busy || !confirm(`Удалить будильник ${title}?`)) return;
+    busy = true;
+    try {
+      await api("DELETE", "/api/timers/" + encodeURIComponent(alarm.id), undefined, { signal });
+      if (editingId === alarm.id) editingId = "";
+      if (testingId === alarm.id) {
+        testingId = "";
+        clearTestTimer();
+      }
+      await fetchTimers(true);
+      if (!signal.aborted) toast("Будильник удалён");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function dismissRinging() {
+    if (busy) return;
+    busy = true;
+    try {
+      await api("POST", "/api/timers/dismiss", undefined, { signal });
+      await fetchTimers(true);
+      if (!signal.aborted) toast("Будильник остановлен");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function validateAudioFile(file) {
+    if (!file) return false;
+    if (file.size > 8 * 1024 * 1024) {
+      toast("Файл больше 8 МБ: выберите покороче или сожмите в MP3", true);
+      return false;
+    }
+    return true;
+  }
+
+  function onPickNewFile(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!validateAudioFile(file)) return;
+    newFile = file;
+  }
+
+  async function onPickItemFile(event, alarmId) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!validateAudioFile(file) || busy) return;
+    busy = true;
+    try {
+      await upload(
+        "POST",
+        "/api/timers/" + encodeURIComponent(alarmId) + "/sound?name=" + encodeURIComponent(file.name),
+        file,
+        { signal }
+      );
+      await fetchTimers(true);
+      if (!signal.aborted) toast("Мелодия для будильника загружена");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function deleteItemSound(alarmId) {
+    if (busy || !confirm("Убрать личную мелодию этого будильника и использовать общую по умолчанию?")) return;
+    busy = true;
+    try {
+      await api("DELETE", "/api/timers/" + encodeURIComponent(alarmId) + "/sound", undefined, { signal });
+      if (testingId === alarmId) {
+        testingId = "";
+        clearTestTimer();
+      }
+      await fetchTimers(true);
+      if (!signal.aborted) toast("Возвращена общая мелодия по умолчанию");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function testItemSound(alarmId) {
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await api("POST", "/api/timers/" + encodeURIComponent(alarmId) + "/sound/test", undefined, { signal });
+      testingId = res?.playing ? alarmId : "";
+      if (testingId) armTestTimer();
+      else clearTestTimer();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function onPickDefaultFile(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!validateAudioFile(file) || busy) return;
+    busy = true;
+    try {
+      await upload("POST", "/api/timers/alarm-sound?name=" + encodeURIComponent(file.name), file, { signal });
+      await onRefresh?.();
+      if (!signal.aborted) toast("Общая мелодия будильника обновлена");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function testDefaultSound() {
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await api("POST", "/api/timers/alarm-sound/test", undefined, { signal });
+      testingId = res?.playing ? "default" : "";
+      if (testingId) armTestTimer();
+      else clearTestTimer();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function deleteDefaultSound() {
+    if (busy || !confirm("Вернуть стандартную мелодию будильника по умолчанию?")) return;
+    busy = true;
+    try {
+      await api("DELETE", "/api/timers/alarm-sound", undefined, { signal });
+      if (testingId === "default") {
+        testingId = "";
+        clearTestTimer();
+      }
+      await onRefresh?.();
+      if (!signal.aborted) toast("Возвращена стандартная мелодия");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<section class="sec" id="alarms">
+  <div class="sec-h">
+    <h2>Будильники</h2>
+    <p>Список всех будильников на колонке: включение, перенос, режим выключения, своя музыка и плавное нарастание громкости.</p>
+  </div>
+  <div class="sec-b">
+    {#if ringing && ringing.kind === "alarm"}
+      <div class={styles.ringingBanner} role="alert">
+        <div class={styles.ringingInfo}>
+          <b>Сейчас звонит будильник {ringing.time || ""}{ringing.label ? ` (${ringing.label})` : ""}</b>
+          <span>Режим отключения: {dismissLabel(ringing.dismiss_mode)}</span>
+        </div>
+        <button type="button" class="btn sm primary" disabled={busy} onclick={dismissRinging}>Остановить</button>
+      </div>
+    {/if}
+
+    <div class={styles.headActions}>
+      <span class="muted">
+        {#if !loaded}
+          Загружаю список будильников…
+        {:else if alarms.length === 0}
+          Активных и сохранённых будильников пока нет
+        {:else}
+          Всего будильников: {alarms.length}
+        {/if}
+      </span>
+      {#if !creating}
+        <button type="button" class="btn sm primary" disabled={busy} onclick={openCreate}>+ Добавить будильник</button>
+      {/if}
+    </div>
+
+    {#if creating}
+      <form class={styles.createCard} onsubmit={submitCreate}>
+        <div class={styles.rowGrid}>
+          <div class="f">
+            <label for="alarm-new-time">Время</label>
+            <input id="alarm-new-time" class={styles.timeInput} type="time" bind:value={newForm.time} required>
+          </div>
+          <div class="f">
+            <label for="alarm-new-label">Название (необязательно)</label>
+            <input id="alarm-new-label" type="text" maxlength="80" placeholder="Например, Работа или Зал" bind:value={newForm.label}>
+          </div>
+        </div>
+
+        <div class="f">
+          <span class="lbl">Дни повтора</span>
+          <div class={styles.days}>
+            {#each WEEKDAYS as dayName, idx (idx)}
+              <button type="button" class={[styles.dayBtn, newForm.repeat_days.includes(idx) && styles.dayBtnOn]}
+                aria-pressed={newForm.repeat_days.includes(idx)} onclick={() => toggleDay(newForm, idx)}>{dayName}</button>
+            {/each}
+          </div>
+          <div class={styles.presetRow}>
+            <button type="button" class={styles.presetBtn} onclick={() => { newForm.repeat_days = []; }}>Один раз</button>
+            <button type="button" class={styles.presetBtn} onclick={() => { newForm.repeat_days = [0, 1, 2, 3, 4]; }}>Будни</button>
+            <button type="button" class={styles.presetBtn} onclick={() => { newForm.repeat_days = [0, 1, 2, 3, 4, 5, 6]; }}>Каждый день</button>
+          </div>
+        </div>
+
+        <div class="f">
+          <span class="lbl">Как выключать («Стоп» и кнопка)</span>
+          <div class="seg" role="group" aria-label="Режим выключения нового будильника">
+            {#each DISMISS_MODES as [id, label] (id)}
+              <button type="button" class:on={newForm.dismiss_mode === id} aria-pressed={newForm.dismiss_mode === id}
+                onclick={() => { newForm.dismiss_mode = id; }}>{label}</button>
+            {/each}
+          </div>
+          <p class="note">{dismissHint(newForm.dismiss_mode)}</p>
+        </div>
+
+        <div class="f">
+          <span class="lbl">Плавное увеличение громкости</span>
+          <div class="seg" role="group" aria-label="Плавный старт нового будильника">
+            {#each FADE_OPTIONS as [sec, label] (sec)}
+              <button type="button" class:on={newForm.fade_in_s === sec} aria-pressed={newForm.fade_in_s === sec}
+                onclick={() => { newForm.fade_in_s = sec; }}>{label}</button>
+            {/each}
+          </div>
+        </div>
+
+        <div class={styles.soundSubbox}>
+          <div class={styles.soundHead}>
+            <span>Своя мелодия для этого будильника: <b>{newFile ? newFile.name : "Общая по умолчанию"}</b></span>
+          </div>
+          <input type="file" bind:this={newFileInput}
+            accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+            hidden onchange={onPickNewFile}>
+          <div class="row">
+            <button type="button" class="btn sm" disabled={busy} onclick={() => newFileInput?.click()}>
+              {newFile ? "Выбрать другой файл" : "Выбрать файл (MP3 / WAV / Ogg)"}
+            </button>
+            {#if newFile}
+              <button type="button" class="btn sm ghost" disabled={busy} onclick={() => { newFile = null; }}>Убрать файл</button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="row">
+          <button type="submit" class="btn primary" disabled={busy}>{busy ? "Создаю…" : "Создать"}</button>
+          <button type="button" class="btn ghost" disabled={busy} onclick={() => { creating = false; newFile = null; }}>Отмена</button>
+        </div>
+      </form>
+    {/if}
+
+    {#if loaded && alarms.length === 0 && !creating}
+      <div class={styles.empty}>
+        Нажмите «+ Добавить будильник» выше или скажите Джарвису: «поставь будильник на 7:30».
+      </div>
+    {:else if alarms.length > 0}
+      <div class={styles.list}>
+        {#each alarms as alarm (alarm.id)}
+          {@const isOpen = editingId === alarm.id}
+          <article class={[styles.card, !alarm.enabled && styles.cardOff, isOpen && styles.cardOpen]}>
+            <div class={styles.cardTop}>
+              <div class={styles.cardMain}>
+                <span class={styles.timeBig}>{alarm.time || "--:--"}</span>
+                {#if alarm.label}
+                  <span class={styles.cardTitle}>{alarm.label}</span>
+                {/if}
+              </div>
+              <div class={styles.cardRight}>
+                <label class="sw" title={alarm.enabled ? "Выключить будильник" : "Включить будильник"}>
+                  <input type="checkbox" checked={!!alarm.enabled} disabled={busy}
+                    aria-label={`Включить будильник ${alarm.time || ""}`}
+                    onchange={(event) => void toggleEnabled(alarm, event)}>
+                  <span class="tr"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class={styles.metaRow}>
+              <span class={styles.pill}>{formatDays(alarm.repeat_days)}</span>
+              <span class={[styles.pill, alarm.dismiss_mode === "button" ? styles.pillAcc : alarm.dismiss_mode === "voice" ? styles.pillOk : ""]}>
+                {dismissLabel(alarm.dismiss_mode)}
+              </span>
+              <span class={styles.pill}>{formatFade(alarm.fade_in_s)}</span>
+              {#if alarm.sound?.custom}
+                <span class={styles.pill} title={alarm.sound.name}>Трек: {alarm.sound.name}</span>
+              {/if}
+            </div>
+
+            <div class={styles.cardActions}>
+              <button type="button" class="btn sm" disabled={busy} onclick={() => void shiftAlarm(alarm, 10)}>+10 мин</button>
+              <button type="button" class="btn sm ghost" disabled={busy} onclick={() => openEdit(alarm)}>
+                {isOpen ? "Свернуть" : "Настроить"}
+              </button>
+              <button type="button" class="btn sm ghost danger" disabled={busy} onclick={() => void deleteAlarm(alarm)}>Удалить</button>
+            </div>
+
+            {#if isOpen}
+              <div class={styles.editor}>
+                <div class={styles.rowGrid}>
+                  <div class="f">
+                    <label for={"alarm-time-" + alarm.id}>Время</label>
+                    <input id={"alarm-time-" + alarm.id} class={styles.timeInput} type="time" bind:value={editForm.time}>
+                  </div>
+                  <div class="f">
+                    <label for={"alarm-label-" + alarm.id}>Название</label>
+                    <input id={"alarm-label-" + alarm.id} type="text" maxlength="80" placeholder="Название будильника" bind:value={editForm.label}>
+                  </div>
+                </div>
+
+                <div class="f">
+                  <span class="lbl">Быстрый перенос</span>
+                  <div class={styles.presetRow}>
+                    {#each SHIFT_STEPS as mins (mins)}
+                      <button type="button" class={styles.presetBtn} disabled={busy}
+                        onclick={() => void shiftAlarm(alarm, mins)}>+{mins} мин</button>
+                    {/each}
+                  </div>
+                </div>
+
+                <div class="f">
+                  <span class="lbl">Дни повтора</span>
+                  <div class={styles.days}>
+                    {#each WEEKDAYS as dayName, idx (idx)}
+                      <button type="button" class={[styles.dayBtn, editForm.repeat_days.includes(idx) && styles.dayBtnOn]}
+                        aria-pressed={editForm.repeat_days.includes(idx)} onclick={() => toggleDay(editForm, idx)}>{dayName}</button>
+                    {/each}
+                  </div>
+                  <div class={styles.presetRow}>
+                    <button type="button" class={styles.presetBtn} onclick={() => { editForm.repeat_days = []; }}>Один раз</button>
+                    <button type="button" class={styles.presetBtn} onclick={() => { editForm.repeat_days = [0, 1, 2, 3, 4]; }}>Будни</button>
+                    <button type="button" class={styles.presetBtn} onclick={() => { editForm.repeat_days = [0, 1, 2, 3, 4, 5, 6]; }}>Каждый день</button>
+                  </div>
+                </div>
+
+                <div class="f">
+                  <span class="lbl">Режим выключения («Стоп» и кнопка)</span>
+                  <div class="seg" role="group" aria-label="Режим выключения будильника">
+                    {#each DISMISS_MODES as [id, label] (id)}
+                      <button type="button" class:on={editForm.dismiss_mode === id} aria-pressed={editForm.dismiss_mode === id}
+                        onclick={() => { editForm.dismiss_mode = id; }}>{label}</button>
+                    {/each}
+                  </div>
+                  <p class="note">{dismissHint(editForm.dismiss_mode)}</p>
+                </div>
+
+                <div class="f">
+                  <span class="lbl">Плавное увеличение громкости</span>
+                  <div class="seg" role="group" aria-label="Плавный старт будильника">
+                    {#each FADE_OPTIONS as [sec, label] (sec)}
+                      <button type="button" class:on={editForm.fade_in_s === sec} aria-pressed={editForm.fade_in_s === sec}
+                        onclick={() => { editForm.fade_in_s = sec; }}>{label}</button>
+                    {/each}
+                  </div>
+                </div>
+
+                <div class={styles.soundSubbox}>
+                  <div class={styles.soundHead}>
+                    <span>
+                      Музыка этого будильника:
+                      <b>{alarm.sound?.custom ? alarm.sound.name : `По умолчанию (${defaultSound.custom ? defaultSound.name : "Стандартная"})`}</b>
+                      {#if alarm.sound?.custom && alarm.sound?.size_bytes}
+                        ({alarm.sound.format?.toUpperCase() || "AUDIO"} · {formatBytes(alarm.sound.size_bytes)})
+                      {/if}
+                    </span>
+                  </div>
+                  <input type="file" bind:this={itemFileInput}
+                    accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+                    hidden onchange={(event) => void onPickItemFile(event, alarm.id)}>
+                  <div class="row">
+                    <button type="button" class="btn sm" disabled={busy} onclick={() => itemFileInput?.click()}>
+                      {alarm.sound?.custom ? "Заменить музыку" : "Загрузить свою музыку"}
+                    </button>
+                    <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
+                      {testingId === alarm.id ? "Остановить" : "Проверить"}
+                    </button>
+                    {#if alarm.sound?.custom}
+                      <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void deleteItemSound(alarm.id)}>
+                        Сбросить на общую
+                      </button>
+                    {/if}
+                  </div>
+                  <p class="note">MP3, WAV или Ogg Opus до 8 МБ (хранится на колонке локально).</p>
+                </div>
+
+                <div class="row">
+                  <button type="button" class="btn primary" disabled={busy} onclick={() => void saveEdit(alarm)}>
+                    {busy ? "Сохраняю…" : "Сохранить"}
+                  </button>
+                  <button type="button" class="btn ghost" disabled={busy} onclick={() => { editingId = ""; }}>Закрыть</button>
+                </div>
+              </div>
+            {/if}
+          </article>
+        {/each}
+      </div>
+    {/if}
+
+    <div class={styles.defaultsBox}>
+      <div class="wr-head">
+        <span>
+          Общая мелодия по умолчанию: <b>{defaultSound.custom ? defaultSound.name : "Стандартная"}</b>
+          {#if defaultSound.custom && defaultSound.size_bytes}
+            ({defaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(defaultSound.size_bytes)})
+          {/if}
+        </span>
+      </div>
+      <input type="file" bind:this={defaultFileInput}
+        accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+        hidden onchange={onPickDefaultFile}>
+      <div class="row">
+        <button type="button" class="btn sm" disabled={busy} onclick={() => defaultFileInput?.click()}>
+          {defaultSound.custom ? "Заменить общую" : "Загрузить общую мелодию"}
+        </button>
+        <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
+          {testingId === "default" ? "Остановить" : "Проверить"}
+        </button>
+        {#if defaultSound.custom}
+          <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>Сбросить</button>
+        {/if}
+      </div>
+      <label class="sw">
+        <input type="checkbox" checked={!!settings.alarm_button_only} disabled={pending.has("alarm_button_only")}
+          onchange={(event) => saveToggle("alarm_button_only", event.currentTarget.checked,
+            "Новые будильники по голосу будут выключаться только кнопкой",
+            "Новые будильники по голосу можно отключать и кнопкой, и голосом")}>
+        <span class="tr"></span>
+        <span>Для новых будильников по голосу включать режим «Только кнопка»</span>
+      </label>
+    </div>
+  </div>
+</section>

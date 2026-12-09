@@ -1,7 +1,10 @@
 //! Standalone HTTP API для локальных подсистем без Алисы: таймеры/будильники, Bluetooth, Wi-Fi, биометрия, VQE и режим «Без Алисы».
 
 use super::{App, bad, ok, reply};
-use crate::timers::Kind;
+use crate::timers::{
+    DEFAULT_ALARM_FADE_IN_S, DismissMode, Item, Kind, MAX_ALARM_FADE_IN_S, item_clock_hm,
+    next_clock_fire, next_repeat_fire, parse_hhmm,
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -11,31 +14,78 @@ use axum::{
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
-    let (a, b) = s.trim().split_once(':')?;
-    let h = a.trim().parse::<u8>().ok()?;
-    let m = b.trim().parse::<u8>().ok()?;
-    (h < 24 && m < 60).then_some((h, m))
+fn parse_repeat_days(v: &Value) -> Result<Vec<u8>, String> {
+    let Some(arr) = v.as_array() else {
+        return Err("Дни повтора должны быть массивом чисел 0..6".into());
+    };
+    let mut days = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(d) = entry.as_u64().and_then(|x| u8::try_from(x).ok()).filter(|x| *x < 7) else {
+            return Err("Некорректный день недели (ожидается 0..6)".into());
+        };
+        if !days.contains(&d) {
+            days.push(d);
+        }
+    }
+    days.sort_unstable();
+    Ok(days)
 }
 
-fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8) -> Option<i64> {
-    let base = now.date();
-    let time = jiff::civil::time(hour as i8, minute as i8, 0, 0);
-    let dt = base.at(time.hour(), time.minute(), 0, 0);
-    let cand = now.time_zone().to_ambiguous_zoned(dt).compatible().ok()?;
-    if cand.timestamp().as_second() > now.timestamp().as_second() {
-        Some(cand.timestamp().as_second())
+fn clean_timer_label(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
+    let now_u = now_z.timestamp().as_second();
+    let time = item_clock_hm(item.fire_at, now_z.time_zone())
+        .map(|(h, m)| format!("{h:02}:{m:02}"))
+        .unwrap_or_default();
+    let sound = if item.kind == Kind::Alarm {
+        crate::sounds::alarm_sound_info_for(&app.data_dir, Some(&item.id))
     } else {
-        let next = base.tomorrow().ok()?.at(hour as i8, minute as i8, 0, 0);
-        Some(now.time_zone().to_ambiguous_zoned(next).compatible().ok()?.timestamp().as_second())
-    }
+        Value::Null
+    };
+    json!({
+        "id": item.id,
+        "kind": item.kind,
+        "fire_at": item.fire_at,
+        "duration_s": item.duration_s,
+        "label": item.label,
+        "repeat_days": item.repeat_days,
+        "enabled": item.enabled,
+        "dismiss_mode": item.dismiss_mode,
+        "fade_in_s": item.fade_in_s,
+        "time": time,
+        "remaining_s": (item.fire_at - now_u).max(0),
+        "sound": sound,
+    })
+}
+
+fn all_items_json(app: &App, now_z: &jiff::Zoned) -> Vec<Value> {
+    app.timers
+        .list()
+        .iter()
+        .map(|item| timer_item_json(app, now_z, item))
+        .collect()
 }
 
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
-    let now_u = app.store.with(|s| s.now().timestamp().as_second());
+    let now_z = app.store.with(|s| s.now());
+    let now_u = now_z.timestamp().as_second();
+    let ringing = app
+        .timers
+        .ringing_item()
+        .map(|item| timer_item_json(&app, &now_z, &item));
     Json(json!({
-        "ringing": app.timers.ringing_item(),
-        "items": app.timers.list(),
+        "ringing": ringing,
+        "items": all_items_json(&app, &now_z),
+        "default_sound": crate::sounds::alarm_sound_info(&app.data_dir),
         "now": now_u,
     }))
 }
@@ -44,30 +94,58 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
     let kind_str = v["kind"].as_str().unwrap_or("");
-    let label = v["label"].as_str().unwrap_or("").trim().to_string();
+    let label = clean_timer_label(v["label"].as_str().unwrap_or(""));
 
     if kind_str == "alarm" || (kind_str.is_empty() && v["time"].is_string()) {
         let Some((h, m)) = v["time"].as_str().and_then(parse_hhmm) else {
             return bad("Укажите время будильника ЧЧ:ММ");
         };
-        let days: Vec<u8> = v["repeat_days"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d.as_u64().and_then(|x| u8::try_from(x).ok()).filter(|x| *x < 7))
-            .collect();
-        let Some(fire_at) = next_clock_fire(&now_z, h, m) else {
+        let days = match v.get("repeat_days") {
+            Some(val) if !val.is_null() => match parse_repeat_days(val) {
+                Ok(d) => d,
+                Err(msg) => return bad(msg),
+            },
+            _ => vec![],
+        };
+        let dismiss_mode = match v.get("dismiss_mode").and_then(Value::as_str) {
+            Some(raw) => match DismissMode::parse(raw) {
+                Some(m) => m,
+                None => return bad("Неверный режим выключения будильника"),
+            },
+            None => {
+                if app.store.with(|s| s.alarm_button_only) {
+                    DismissMode::Button
+                } else {
+                    DismissMode::Both
+                }
+            }
+        };
+        let fade_in_s = v
+            .get("fade_in_s")
+            .and_then(Value::as_u64)
+            .map(|x| x.min(u64::from(MAX_ALARM_FADE_IN_S)) as u16)
+            .unwrap_or(DEFAULT_ALARM_FADE_IN_S);
+        let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let Some(fire_at) = next_clock_fire(&now_z, h, m, &days) else {
             return bad("Не удалось вычислить время будильника");
         };
-        let item = app.timers.add(Kind::Alarm, fire_at, 0, label, days);
-        return reply(StatusCode::OK, json!({"item": item, "items": app.timers.list()}));
+        let item = app
+            .timers
+            .add_alarm(fire_at, label, days, dismiss_mode, fade_in_s, enabled);
+        return reply(
+            StatusCode::OK,
+            json!({
+                "item": timer_item_json(&app, &now_z, &item),
+                "items": all_items_json(&app, &now_z),
+            }),
+        );
     }
 
     if kind_str == "reminder" {
         let fire_at = if let Some(mins) = v["in_minutes"].as_i64().filter(|m| *m > 0) {
             now_u + mins * 60
         } else if let Some((h, m)) = v["time"].as_str().and_then(parse_hhmm) {
-            let Some(ts) = next_clock_fire(&now_z, h, m) else {
+            let Some(ts) = next_clock_fire(&now_z, h, m, &[]) else {
                 return bad("Не удалось вычислить время напоминания");
             };
             ts
@@ -75,7 +153,13 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
             return bad("Укажите time (ЧЧ:ММ) или in_minutes");
         };
         let item = app.timers.add(Kind::Reminder, fire_at, 0, label, vec![]);
-        return reply(StatusCode::OK, json!({"item": item, "items": app.timers.list()}));
+        return reply(
+            StatusCode::OK,
+            json!({
+                "item": timer_item_json(&app, &now_z, &item),
+                "items": all_items_json(&app, &now_z),
+            }),
+        );
     }
 
     let secs = v["seconds"].as_i64().unwrap_or(0)
@@ -85,11 +169,120 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
         return bad("Укажите длительность таймера от 1 секунды до 24 часов");
     }
     let item = app.timers.add(Kind::Timer, now_u + secs, secs, label, vec![]);
-    reply(StatusCode::OK, json!({"item": item, "items": app.timers.list()}))
+    reply(
+        StatusCode::OK,
+        json!({
+            "item": timer_item_json(&app, &now_z, &item),
+            "items": all_items_json(&app, &now_z),
+        }),
+    )
+}
+
+pub async fn timers_update(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    let now_z = app.store.with(|s| s.now());
+    let now_u = now_z.timestamp().as_second();
+
+    let new_label = v
+        .get("label")
+        .and_then(Value::as_str)
+        .map(clean_timer_label);
+    let new_days = match v.get("repeat_days") {
+        Some(val) if !val.is_null() => match parse_repeat_days(val) {
+            Ok(d) => Some(d),
+            Err(msg) => return bad(msg),
+        },
+        _ => None,
+    };
+    let new_dismiss = match v.get("dismiss_mode") {
+        Some(val) if !val.is_null() => match val.as_str().and_then(DismissMode::parse) {
+            Some(m) => Some(m),
+            None => return bad("Неверный режим выключения будильника"),
+        },
+        _ => None,
+    };
+    let new_fade = match v.get("fade_in_s") {
+        Some(val) if !val.is_null() => match val.as_u64() {
+            Some(n) => Some(n.min(u64::from(MAX_ALARM_FADE_IN_S)) as u16),
+            None => return bad("Некорректное время плавного нарастания"),
+        },
+        _ => None,
+    };
+    let new_time = match v.get("time") {
+        Some(val) if !val.is_null() => match val.as_str().and_then(parse_hhmm) {
+            Some(hm) => Some(hm),
+            None => return bad("Укажите время будильника ЧЧ:ММ"),
+        },
+        _ => None,
+    };
+    let shift_mins = match v.get("shift_minutes") {
+        Some(val) if !val.is_null() => match val.as_i64() {
+            Some(m) if (-720..=720).contains(&m) && m != 0 => Some(m),
+            _ => return bad("Укажите перенос от -720 до +720 минут"),
+        },
+        _ => None,
+    };
+    let new_enabled = v.get("enabled").and_then(Value::as_bool);
+
+    let updated = app.timers.update(&id, |it| {
+        if let Some(l) = &new_label {
+            it.label = l.clone();
+        }
+        let days_changed = new_days.is_some();
+        if let Some(days) = &new_days {
+            it.repeat_days = days.clone();
+        }
+        if let Some(mode) = new_dismiss {
+            it.dismiss_mode = mode;
+        }
+        if let Some(fade) = new_fade {
+            it.fade_in_s = fade;
+        }
+        if let Some(en) = new_enabled {
+            it.enabled = en;
+        }
+
+        if let Some(shift) = shift_mins {
+            let base = it.fire_at.max(now_u);
+            let shifted = base + shift * 60;
+            if shifted <= now_u {
+                return Err("Нельзя перенести будильник в прошлое.".into());
+            }
+            it.fire_at = shifted;
+            if shift > 0 && new_enabled.is_none() {
+                it.enabled = true;
+            }
+        } else if let Some((h, m)) = new_time {
+            let fire_at = next_clock_fire(&now_z, h, m, &it.repeat_days)
+                .ok_or_else(|| "Не удалось вычислить время будильника.".to_string())?;
+            it.fire_at = fire_at;
+        } else if it.kind == Kind::Alarm && (days_changed || (it.enabled && it.fire_at <= now_u)) {
+            if let Some(next) = next_repeat_fire(&now_z, it.fire_at, &it.repeat_days) {
+                it.fire_at = next;
+            }
+        }
+        Ok(())
+    });
+
+    match updated {
+        Ok(item) => reply(
+            StatusCode::OK,
+            json!({
+                "item": timer_item_json(&app, &now_z, &item),
+                "items": all_items_json(&app, &now_z),
+            }),
+        ),
+        Err(msg) => bad(msg),
+    }
 }
 
 pub async fn timers_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
+    app.engine.stop_alarm_preview();
     if app.timers.remove(&id) {
+        let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));
         ok()
     } else {
         bad("Таймер или будильник не найден")
@@ -135,6 +328,50 @@ pub async fn alarm_sound_delete(State(app): State<App>) -> Response {
 
 pub async fn alarm_sound_test(State(app): State<App>) -> Response {
     match app.engine.toggle_alarm_preview() {
+        Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+        Err(msg) => bad(msg),
+    }
+}
+
+pub async fn alarm_item_sound_upload(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<AlarmSoundQuery>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if !app.timers.get(&id).is_some_and(|it| it.kind == Kind::Alarm) {
+        return bad("Будильник не найден");
+    }
+    app.engine.stop_alarm_preview();
+    let name = query.name.unwrap_or_default();
+    let dir = app.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::sounds::save_alarm_sound_for(&dir, Some(&id), &name, &bytes)
+    })
+    .await
+    {
+        Ok(Ok(info)) => reply(StatusCode::OK, info),
+        Ok(Err(msg)) => bad(msg),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+pub async fn alarm_item_sound_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if !app.timers.get(&id).is_some_and(|it| it.kind == Kind::Alarm) {
+        return bad("Будильник не найден");
+    }
+    app.engine.stop_alarm_preview();
+    match crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id)) {
+        Ok(()) => reply(StatusCode::OK, json!({"custom": false})),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn alarm_item_sound_test(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if !app.timers.get(&id).is_some_and(|it| it.kind == Kind::Alarm) {
+        return bad("Будильник не найден");
+    }
+    match app.engine.toggle_alarm_preview_for(Some(id)) {
         Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
         Err(msg) => bad(msg),
     }

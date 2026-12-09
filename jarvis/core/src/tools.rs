@@ -1004,8 +1004,13 @@ impl Tools {
         if name == "schedule"
             && let Some(tm) = &self.timers
         {
-            let (now, allow_alarm_dismiss) = self.store.with(|s| (s.now(), !s.alarm_button_only));
-            let reply = tm.handle_tool_with(&a, &now, allow_alarm_dismiss);
+            let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
+            let default_dismiss = if alarm_button_only {
+                crate::timers::DismissMode::Button
+            } else {
+                crate::timers::DismissMode::Both
+            };
+            let reply = tm.handle_tool_with(&a, &now, default_dismiss);
             // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
             if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
                 self.request_close_after_reply();

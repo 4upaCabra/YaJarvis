@@ -67,8 +67,9 @@
 <script>
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
-  import { api, tip, toast, upload } from "#helpers/core.js";
+  import { api, tip, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
+  import Alarms from "./Alarms/Alarms.svelte";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
   import styles from "./Speaker.module.css";
@@ -83,10 +84,6 @@
   let showWakeConfirm = $state(false);
   let wakeBusy = $state(false);
   let wakeTimer = null;
-  let alarmBusy = $state(false);
-  let alarmTesting = $state(false);
-  let alarmTestTimer = null;
-  let alarmFileInput = $state(null);
   let settings = $derived(state.settings);
   let alarmSound = $derived(state.standalone?.alarm_sound || { custom: false });
   let timezone = $derived(settings.timezone || "UTC");
@@ -122,10 +119,6 @@
     }
     return () => {
       stopWakePoll();
-      if (alarmTestTimer) {
-        clearTimeout(alarmTestTimer);
-        alarmTestTimer = null;
-      }
       controller.abort();
     };
   });
@@ -275,74 +268,6 @@
       toast(error.message, true);
     } finally {
       rebooting = false;
-    }
-  }
-
-  function formatBytes(n) {
-    if (!Number.isFinite(n) || n <= 0) return "";
-    return n < 1024 * 1024 ? `${Math.round(n / 1024)} КБ` : `${(n / (1024 * 1024)).toFixed(1)} МБ`;
-  }
-
-  async function onAlarmFile(event) {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file || alarmBusy) return;
-    if (file.size > 8 * 1024 * 1024) {
-      toast("Файл больше 8 МБ — выберите покороче или сожмите в MP3", true);
-      return;
-    }
-    alarmBusy = true;
-    try {
-      await upload("POST", "/api/timers/alarm-sound?name=" + encodeURIComponent(file.name), file, { signal });
-      await refresh();
-      if (!signal.aborted) toast("Мелодия будильника загружена");
-    } catch (error) {
-      if (!signal.aborted) toast(error.message, true);
-    } finally {
-      alarmBusy = false;
-    }
-  }
-
-  async function testAlarmSound() {
-    if (alarmBusy) return;
-    alarmBusy = true;
-    try {
-      const res = await api("POST", "/api/timers/alarm-sound/test", undefined, { signal });
-      alarmTesting = !!res?.playing;
-      if (alarmTestTimer) {
-        clearTimeout(alarmTestTimer);
-        alarmTestTimer = null;
-      }
-      if (alarmTesting) {
-        alarmTestTimer = setTimeout(() => {
-          alarmTesting = false;
-          alarmTestTimer = null;
-        }, 10500);
-      }
-    } catch (error) {
-      if (!signal.aborted) toast(error.message, true);
-    } finally {
-      alarmBusy = false;
-    }
-  }
-
-  async function deleteAlarmSound() {
-    if (alarmBusy || !confirm("Вернуть стандартную мелодию будильника?")) return;
-    alarmBusy = true;
-    try {
-      await api("DELETE", "/api/timers/alarm-sound", undefined, { signal });
-      alarmTesting = false;
-      if (alarmTestTimer) {
-        clearTimeout(alarmTestTimer);
-        alarmTestTimer = null;
-      }
-      await refresh();
-      if (!signal.aborted) toast("Возвращена стандартная мелодия будильника");
-    } catch (error) {
-      if (!signal.aborted) toast(error.message, true);
-    } finally {
-      alarmBusy = false;
     }
   }
 
@@ -527,31 +452,6 @@
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
     "Джарвис сам ведёт таймеры, будильники и напоминания прямо на колонке, не отдавая их Алисе.")}
-  {@render toggle("Выключать будильник только кнопкой", "alarm_button_only", !!settings.alarm_button_only,
-    (value) => saveToggle("alarm_button_only", value, "Будильник теперь выключается только кнопкой на колонке", "Будильник снова можно выключать голосом"),
-    "Звонящий будильник нельзя будет выключить голосом («стоп», «хватит», «Джарвис») — нужно физически нажать кнопку паузы/действия на колонке. На таймеры и напоминания не влияет.")}
-  <div class="wr-box">
-    <div class="wr-head">
-      <span>
-        Мелодия будильника: <b>{alarmSound.custom ? alarmSound.name : "Стандартная"}</b>{#if alarmSound.custom && alarmSound.size_bytes} ({alarmSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(alarmSound.size_bytes)}){/if}
-      </span>
-    </div>
-    <input type="file" bind:this={alarmFileInput}
-      accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
-      hidden onchange={onAlarmFile}>
-    <div class="row">
-      <button type="button" class="btn sm" disabled={alarmBusy} onclick={() => alarmFileInput?.click()}>
-        {alarmBusy ? "Загружаю…" : alarmSound.custom ? "Заменить музыку" : "Загрузить свою музыку"}
-      </button>
-      <button type="button" class="btn sm ghost" disabled={alarmBusy} onclick={testAlarmSound}>
-        {alarmTesting ? "Остановить" : "Проверить"}
-      </button>
-      {#if alarmSound.custom}
-        <button type="button" class="btn sm ghost" disabled={alarmBusy} onclick={deleteAlarmSound}>Сбросить</button>
-      {/if}
-    </div>
-    <p class="note">MP3, WAV или Ogg Opus до 8 МБ — хранится локально на колонке и сработает даже без интернета.</p>
-  </div>
   {#if state.standalone?.offline_commands_available === false}
     <p class="muted">Офлайн-команды умного дома недоступны на этой прошивке.</p>
   {:else}
@@ -568,6 +468,8 @@
 {@render settingSection("Автономный режим (без Алисы)",
   "Работа колонки без штатного ассистента Яндекса: свои таймеры, громкость, часы и офлайн-распознавание команд умного дома",
   standaloneFields)}
+
+<Alarms {settings} {pending} {saveToggle} defaultSound={alarmSound} onRefresh={refresh} />
 
 {#snippet wifiSetupFields()}
   <p class="note">

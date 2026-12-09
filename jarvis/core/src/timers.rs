@@ -17,6 +17,38 @@ pub enum Kind {
     Reminder,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissMode {
+    #[default]
+    Both,
+    Button,
+    Voice,
+}
+
+impl DismissMode {
+    pub fn allows_voice(self) -> bool {
+        matches!(self, Self::Both | Self::Voice)
+    }
+
+    pub fn allows_button(self) -> bool {
+        matches!(self, Self::Both | Self::Button)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "both" => Some(Self::Both),
+            "button" => Some(Self::Button),
+            "voice" => Some(Self::Voice),
+            _ => None,
+        }
+    }
+}
+
+pub const DEFAULT_ALARM_FADE_IN_S: u16 = 30;
+pub const MAX_ALARM_FADE_IN_S: u16 = 300;
+pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Item {
@@ -28,6 +60,8 @@ pub struct Item {
     /// Дни недели 0=Пн..6=Вс (пусто = одноразовый).
     pub repeat_days: Vec<u8>,
     pub enabled: bool,
+    pub dismiss_mode: DismissMode,
+    pub fade_in_s: u16,
 }
 
 impl Default for Item {
@@ -40,6 +74,8 @@ impl Default for Item {
             label: String::new(),
             repeat_days: vec![],
             enabled: true,
+            dismiss_mode: DismissMode::Both,
+            fade_in_s: 0,
         }
     }
 }
@@ -131,8 +167,19 @@ impl Timers {
             .is_some_and(|(i, _)| i.kind == Kind::Alarm)
     }
 
+    pub fn ringing_dismiss_mode(&self) -> Option<DismissMode> {
+        self.st.lock().unwrap().ringing.as_ref().map(|(i, _)| match i.kind {
+            Kind::Alarm => i.dismiss_mode,
+            Kind::Timer | Kind::Reminder => DismissMode::Both,
+        })
+    }
+
     pub fn ringing_item(&self) -> Option<Item> {
         self.st.lock().unwrap().ringing.as_ref().map(|(i, _)| i.clone())
+    }
+
+    pub fn get(&self, id: &str) -> Option<Item> {
+        self.st.lock().unwrap().items.iter().find(|i| i.id == id).cloned()
     }
 
     pub fn dismiss(&self) -> bool {
@@ -141,7 +188,8 @@ impl Timers {
     }
 
     pub fn add(&self, kind: Kind, fire_at: i64, duration_s: i64, label: String, repeat_days: Vec<u8>) -> Item {
-        let item = Item {
+        let fade_in_s = if kind == Kind::Alarm { DEFAULT_ALARM_FADE_IN_S } else { 0 };
+        self.insert_item(Item {
             id: rand_hex(4),
             kind,
             fire_at,
@@ -149,7 +197,34 @@ impl Timers {
             label,
             repeat_days,
             enabled: true,
-        };
+            dismiss_mode: DismissMode::Both,
+            fade_in_s,
+        })
+    }
+
+    pub fn add_alarm(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+    ) -> Item {
+        self.insert_item(Item {
+            id: rand_hex(4),
+            kind: Kind::Alarm,
+            fire_at,
+            duration_s: 0,
+            label,
+            repeat_days,
+            enabled,
+            dismiss_mode,
+            fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
+        })
+    }
+
+    fn insert_item(&self, item: Item) -> Item {
         {
             let mut st = self.st.lock().unwrap();
             st.items.push(item.clone());
@@ -162,6 +237,19 @@ impl Timers {
             f(item.clone());
         }
         item
+    }
+
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Item) -> Result<(), String>) -> Result<Item, String> {
+        let mut st = self.st.lock().unwrap();
+        let Some(idx) = st.items.iter().position(|i| i.id == id) else {
+            return Err("Элемент не найден.".into());
+        };
+        let mut draft = st.items[idx].clone();
+        f(&mut draft)?;
+        st.items[idx] = draft.clone();
+        st.items.sort_by_key(|i| i.fire_at);
+        self.save_items(&st.items);
+        Ok(draft)
     }
 
     pub fn remove(&self, id: &str) -> bool {
@@ -245,15 +333,15 @@ impl Timers {
     }
 
     pub fn handle_voice(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
-        self.handle_voice_with(text, now, true)
+        self.handle_voice_with(text, now, DismissMode::Both)
     }
 
-    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, allow_alarm_dismiss: bool) -> Option<String> {
+    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> Option<String> {
         let cmd = parse_voice_command(text, now)?;
         let now_u = now.timestamp().as_second();
         match cmd {
             TimerCmd::Dismiss => {
-                if !allow_alarm_dismiss && self.ringing_is_alarm() {
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
                     return Some(ALARM_BUTTON_ONLY_REPLY.into());
                 }
                 if self.dismiss() {
@@ -271,7 +359,14 @@ impl Timers {
             }
             TimerCmd::SetAlarm { hour, minute, repeat_days, label } => {
                 let fire_at = next_clock_fire(now, hour, minute, &repeat_days)?;
-                self.add(Kind::Alarm, fire_at, 0, label, repeat_days.clone());
+                self.add_alarm(
+                    fire_at,
+                    label,
+                    repeat_days.clone(),
+                    default_alarm_dismiss,
+                    DEFAULT_ALARM_FADE_IN_S,
+                    true,
+                );
                 let rep = if repeat_days.len() == 5 && repeat_days == [0, 1, 2, 3, 4] {
                     " по будням"
                 } else if !repeat_days.is_empty() {
@@ -332,7 +427,7 @@ impl Timers {
                 if let Some((ref item, _)) = st.ringing
                     && kind.is_none_or(|k| item.kind == k)
                 {
-                    if !allow_alarm_dismiss && item.kind == Kind::Alarm {
+                    if item.kind == Kind::Alarm && !item.dismiss_mode.allows_voice() {
                         return Some(ALARM_BUTTON_ONLY_REPLY.into());
                     }
                     st.ringing = None;
@@ -365,16 +460,16 @@ impl Timers {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_tool(&self, args: &Value, now: &jiff::Zoned) -> String {
-        self.handle_tool_with(args, now, true)
+        self.handle_tool_with(args, now, DismissMode::Both)
     }
 
-    pub fn handle_tool_with(&self, args: &Value, now: &jiff::Zoned, allow_alarm_dismiss: bool) -> String {
+    pub fn handle_tool_with(&self, args: &Value, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> String {
         let act = args["action"].as_str().unwrap_or("");
         let label = args["label"].as_str().unwrap_or("").trim().to_string();
         let now_u = now.timestamp().as_second();
         match act {
             "dismiss" => {
-                if !allow_alarm_dismiss && self.ringing_is_alarm() {
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
                     return ALARM_BUTTON_ONLY_REPLY.into();
                 }
                 if self.dismiss() { "Сигнал выключен.".into() } else { "Сейчас ничего не звенит.".into() }
@@ -436,7 +531,14 @@ impl Timers {
                 let Some(fire_at) = next_clock_fire(now, t.0, t.1, &days) else {
                     return "Не удалось вычислить время будильника.".into();
                 };
-                self.add(Kind::Alarm, fire_at, 0, label, days);
+                self.add_alarm(
+                    fire_at,
+                    label,
+                    days,
+                    default_alarm_dismiss,
+                    DEFAULT_ALARM_FADE_IN_S,
+                    true,
+                );
                 format!("Будильник поставлен на {:02}:{:02}.", t.0, t.1)
             }
             "set_reminder" => {
@@ -476,14 +578,21 @@ pub fn chime() -> Vec<i16> {
     out
 }
 
-fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
+pub(crate) fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
     let (a, b) = s.trim().split_once(':')?;
     let h = a.trim().parse::<u8>().ok()?;
     let m = b.trim().parse::<u8>().ok()?;
     (h < 24 && m < 60).then_some((h, m))
 }
 
-fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
+pub(crate) fn item_clock_hm(fire_at: i64, tz: &jiff::tz::TimeZone) -> Option<(u8, u8)> {
+    let z = jiff::Timestamp::from_second(fire_at)
+        .ok()?
+        .to_zoned(tz.clone());
+    Some((z.hour() as u8, z.minute() as u8))
+}
+
+pub(crate) fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
     let base_date = now.date();
     for day_off in 0..=7 {
         let d = base_date.checked_add(jiff::Span::new().days(day_off)).ok()?;
@@ -501,11 +610,9 @@ fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) 
     None
 }
 
-fn next_repeat_fire(now: &jiff::Zoned, prev_fire: i64, repeat_days: &[u8]) -> Option<i64> {
-    let z = jiff::Timestamp::from_second(prev_fire)
-        .ok()?
-        .to_zoned(now.time_zone().clone());
-    next_clock_fire(now, z.hour() as u8, z.minute() as u8, repeat_days)
+pub(crate) fn next_repeat_fire(now: &jiff::Zoned, prev_fire: i64, repeat_days: &[u8]) -> Option<i64> {
+    let (h, m) = item_clock_hm(prev_fire, now.time_zone())?;
+    next_clock_fire(now, h, m, repeat_days)
 }
 
 pub fn format_duration_ru(secs: i64) -> String {
@@ -757,7 +864,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Отмена / удаление
-    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи"]
+    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи", "отключи"]
         .iter()
         .any(|v| words[0] == *v)
         && ["таймер", "будильник", "напомин"].iter().any(|k| clean.contains(k))
@@ -938,34 +1045,63 @@ mod tests {
         let now = test_now();
         let now_u = now.timestamp().as_second();
 
-        t.add(Kind::Alarm, now_u - 1, 0, "Подъём".into(), vec![]);
+        t.add_alarm(now_u - 1, "Подъём".into(), vec![], DismissMode::Button, DEFAULT_ALARM_FADE_IN_S, true);
         assert!(t.check_due(now_u, &now).is_some());
         assert!(t.ringing_is_alarm());
+        assert_eq!(t.ringing_dismiss_mode(), Some(DismissMode::Button));
 
         assert_eq!(
-            t.handle_voice_with("выключи сигнал", &now, false).as_deref(),
+            t.handle_voice_with("выключи сигнал", &now, DismissMode::Button).as_deref(),
             Some(ALARM_BUTTON_ONLY_REPLY)
         );
         assert!(t.is_ringing());
         assert_eq!(
-            t.handle_voice_with("выключи будильник", &now, false).as_deref(),
+            t.handle_voice_with("выключи будильник", &now, DismissMode::Button).as_deref(),
             Some(ALARM_BUTTON_ONLY_REPLY)
         );
         assert!(t.is_ringing());
         assert_eq!(
-            t.handle_tool_with(&json!({"action": "dismiss"}), &now, false),
+            t.handle_tool_with(&json!({"action": "dismiss"}), &now, DismissMode::Button),
             ALARM_BUTTON_ONLY_REPLY
         );
         assert!(t.is_ringing());
         assert!(t.dismiss());
         assert!(!t.is_ringing());
 
-        // Обычный таймер продолжает выключаться голосом даже при !allow_alarm_dismiss
+        // Режим «Только голос»: голос выключает, а кнопка запрещена политикой
+        t.add_alarm(now_u - 1, "Голосовой".into(), vec![], DismissMode::Voice, 15, true);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert_eq!(t.ringing_dismiss_mode(), Some(DismissMode::Voice));
+        assert!(DismissMode::Voice.allows_voice());
+        assert!(!DismissMode::Voice.allows_button());
+        assert_eq!(
+            t.handle_voice_with("отключи будильник", &now, DismissMode::Both).as_deref(),
+            Some("Сигнал выключен.")
+        );
+        assert!(!t.is_ringing());
+
+        // Обновление будильника сохраняется на диск
+        let added = t.add_alarm(now_u + 3600, "Утро".into(), vec![0, 1], DismissMode::Both, 30, true);
+        let updated = t
+            .update(&added.id, |it| {
+                it.enabled = false;
+                it.dismiss_mode = DismissMode::Voice;
+                it.fade_in_s = 60;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.dismiss_mode, DismissMode::Voice);
+        assert_eq!(updated.fade_in_s, 60);
+        let reloaded = Timers::open(&p);
+        assert_eq!(reloaded.get(&added.id).unwrap().dismiss_mode, DismissMode::Voice);
+
+        // Обычный таймер продолжает выключаться голосом даже при режиме Button по умолчанию
         t.add(Kind::Timer, now_u - 1, 5, "".into(), vec![]);
         assert!(t.check_due(now_u, &now).is_some());
         assert!(!t.ringing_is_alarm());
         assert_eq!(
-            t.handle_voice_with("отключи сигнал", &now, false).as_deref(),
+            t.handle_voice_with("отключи сигнал", &now, DismissMode::Button).as_deref(),
             Some("Выключил сигнал.")
         );
         assert!(!t.is_ringing());

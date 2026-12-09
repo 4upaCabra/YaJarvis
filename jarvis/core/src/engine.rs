@@ -954,11 +954,23 @@ impl Engine {
         self.smart_gain_bits.store(gain.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn alarm_requires_button(&self) -> bool {
-        self.store.with(|s| s.alarm_button_only) && self.timers.ringing_is_alarm()
+    pub fn alarm_blocks_voice(&self) -> bool {
+        self.timers
+            .ringing_dismiss_mode()
+            .is_some_and(|m| !m.allows_voice())
     }
 
-    /// Выключить звенящий таймер/будильник независимо от настройки кнопки (физическая кнопка паузы / панель).
+    pub fn alarm_blocks_button(&self) -> bool {
+        self.timers
+            .ringing_dismiss_mode()
+            .is_some_and(|m| !m.allows_button())
+    }
+
+    pub fn alarm_requires_button(&self) -> bool {
+        self.alarm_blocks_voice()
+    }
+
+    /// Выключить звенящий таймер/будильник независимо от режима отключения (веб-панель).
     pub fn dismiss_timer_force(&self, reason: &str) -> bool {
         if !self.timers.dismiss() {
             return false;
@@ -973,10 +985,19 @@ impl Engine {
         true
     }
 
-    /// Выключить звенящий таймер/будильник (учитывает режим выключения будильника только кнопкой).
+    /// Выключить звенящий таймер/будильник голосом (учитывает режим «Только кнопка»).
     pub fn dismiss_timer(&self, reason: &str) -> bool {
-        if self.alarm_requires_button() {
+        if self.alarm_blocks_voice() {
             log::info!("Джарвис: будильник выключается только кнопкой паузы на колонке ({reason})");
+            return false;
+        }
+        self.dismiss_timer_force(reason)
+    }
+
+    /// Выключить звенящий таймер/будильник физической кнопкой (учитывает режим «Только голос»).
+    pub fn dismiss_timer_button(&self, reason: &str) -> bool {
+        if self.alarm_blocks_button() {
+            log::info!("Джарвис: будильник выключается только голосом ({reason})");
             return false;
         }
         self.dismiss_timer_force(reason)
@@ -2151,35 +2172,13 @@ impl Engine {
     }
 
     pub fn play_sound(&self, kind: crate::sounds::Sound) {
+        if kind == crate::sounds::Sound::Timer {
+            self.play_timer_chime(Instant::now(), 0);
+            return;
+        }
         let s = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
         if self.player.start(s.rate).is_ok() {
             self.player.set_direct(s.native);
-            if kind == crate::sounds::Sound::Timer {
-                let _ = self.player.write(&vec![0; s.rate / 10]);
-                let chunk_len = (s.rate / 20).max(1);
-                for chunk in s.pcm.chunks(chunk_len) {
-                    if !self.timers.is_ringing() || (self.talking() && !self.alarm_requires_button()) {
-                        self.player.stop(true);
-                        return;
-                    }
-                    if self.player.write(chunk).is_err() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(45));
-                }
-                for _ in 0..40 {
-                    if !self.timers.is_ringing() || (self.talking() && !self.alarm_requires_button()) {
-                        self.player.stop(true);
-                        return;
-                    }
-                    if !self.player.playing() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                self.player.finish(Duration::from_millis(500));
-                return;
-            }
             let _ = self.player.write(&vec![0; s.rate / 10]);
             for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
                 if self.player.write(chunk).is_err() {
@@ -2191,10 +2190,50 @@ impl Engine {
         }
     }
 
+    pub fn play_timer_chime(&self, ring_started: Instant, fade_in_s: u16) {
+        let s = crate::sounds::load(crate::sounds::Sound::Timer, crate::sounds::NATIVE_RATE);
+        if self.player.start(s.rate).is_ok() {
+            self.player.set_direct(s.native);
+            let _ = self.player.write(&vec![0; s.rate / 10]);
+            let chunk_len = (s.rate / 20).max(1);
+            let mut scaled = Vec::with_capacity(chunk_len);
+            for chunk in s.pcm.chunks(chunk_len) {
+                if !self.timers.is_ringing() || (self.talking() && !self.alarm_blocks_voice()) {
+                    self.player.stop(true);
+                    return;
+                }
+                let gain = alarm_ramp_gain(ring_started.elapsed().as_secs_f64(), fade_in_s);
+                let ok = if (gain - 1.0).abs() < 1e-4 {
+                    self.player.write(chunk)
+                } else {
+                    scale_pcm_into(chunk, gain, &mut scaled);
+                    self.player.write(&scaled)
+                };
+                if ok.is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(45));
+            }
+            for _ in 0..40 {
+                if !self.timers.is_ringing() || (self.talking() && !self.alarm_blocks_voice()) {
+                    self.player.stop(true);
+                    return;
+                }
+                if !self.player.playing() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            self.player.finish(Duration::from_millis(500));
+        }
+    }
+
     fn stream_custom_alarm_while(
         &self,
+        path: &std::path::Path,
         should_continue: impl Fn() -> bool,
         max_duration: Option<Duration>,
+        ramp: Option<(Instant, u16)>,
     ) -> Result<bool, String> {
         let rate = crate::sounds::NATIVE_RATE;
         self.player.start(rate).map_err(|e| e.to_string())?;
@@ -2205,7 +2244,7 @@ impl Engine {
         let mut played_any = false;
         let mut stopped_early = false;
         let mut scaled = Vec::<i16>::with_capacity(rate / 20);
-        let res = crate::sounds::stream_alarm_sound(&self.data, |chunk| {
+        let res = crate::sounds::stream_alarm_file(path, |chunk| {
             if !should_continue() || max_duration.is_some_and(|d| started.elapsed() >= d) {
                 stopped_early = true;
                 return Ok(false);
@@ -2217,8 +2256,8 @@ impl Engine {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            scaled.clear();
-            scaled.extend(chunk.iter().map(|&s| ((i32::from(s) * 85) / 100) as i16));
+            let gain = 0.85 * ramp.map_or(1.0, |(t0, fade)| alarm_ramp_gain(t0.elapsed().as_secs_f64(), fade));
+            scale_pcm_into(chunk, gain, &mut scaled);
             self.player.write(&scaled).map_err(str::to_owned)?;
             played_any = true;
             let step = Duration::from_secs_f64(chunk.len() as f64 / rate as f64);
@@ -2247,13 +2286,15 @@ impl Engine {
         Ok(played_any)
     }
 
-    pub fn play_custom_alarm(&self) -> bool {
-        if !crate::sounds::has_custom_alarm_sound(&self.data) {
+    pub fn play_custom_alarm_for(&self, alarm_id: Option<&str>, ring_started: Instant, fade_in_s: u16) -> bool {
+        let Some(path) = crate::sounds::resolve_alarm_sound_file(&self.data, alarm_id) else {
             return false;
-        }
+        };
         match self.stream_custom_alarm_while(
-            || self.timers.is_ringing() && (!self.talking() || self.alarm_requires_button()),
+            &path,
+            || self.timers.is_ringing() && (!self.talking() || self.alarm_blocks_voice()),
             None,
+            Some((ring_started, fade_in_s)),
         ) {
             Ok(played) => played,
             Err(e) => {
@@ -2269,7 +2310,7 @@ impl Engine {
         }
     }
 
-    pub fn toggle_alarm_preview(self: &Arc<Self>) -> Result<bool, String> {
+    pub fn toggle_alarm_preview_for(self: &Arc<Self>, alarm_id: Option<String>) -> Result<bool, String> {
         if self.alarm_preview.swap(false, Ordering::AcqRel) {
             self.player.interrupt_now();
             return Ok(false);
@@ -2283,14 +2324,16 @@ impl Engine {
             .name("alarm-preview".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if crate::sounds::has_custom_alarm_sound(&e.data) {
+                if let Some(path) = crate::sounds::resolve_alarm_sound_file(&e.data, alarm_id.as_deref()) {
                     if let Err(err) = e.stream_custom_alarm_while(
+                        &path,
                         || {
                             e.alarm_preview.load(Ordering::Acquire)
                                 && !e.talking()
                                 && !e.timers.is_ringing()
                         },
                         Some(Duration::from_secs(10)),
+                        None,
                     ) {
                         log::warn!("будильник: ошибка проверки мелодии: {err}");
                     }
@@ -2327,6 +2370,10 @@ impl Engine {
                 err.to_string()
             })?;
         Ok(true)
+    }
+
+    pub fn toggle_alarm_preview(self: &Arc<Self>) -> Result<bool, String> {
+        self.toggle_alarm_preview_for(None)
     }
 
     fn play_direct_sound(&self, s: &crate::sounds::DecodedSound, label: &str) {
@@ -3316,8 +3363,13 @@ impl Engine {
         if s_snap.native_timers || s_snap.standalone_no_alice {
             let now = s_snap.now();
             let was_ringing = self.timers.is_ringing();
-            if let Some(answer) = self.timers.handle_voice_with(&cmd, &now, !s_snap.alarm_button_only) {
-                if was_ringing && self.alarm_requires_button() {
+            let default_dismiss = if s_snap.alarm_button_only {
+                crate::timers::DismissMode::Button
+            } else {
+                crate::timers::DismissMode::Both
+            };
+            if let Some(answer) = self.timers.handle_voice_with(&cmd, &now, default_dismiss) {
+                if was_ringing && self.alarm_blocks_voice() {
                     x.dialog().mute();
                     log::info!("Джарвис: «{text}» → таймеры ({from})");
                     note("таймер", &answer);
@@ -4411,7 +4463,9 @@ impl Engine {
                     let _ = e.rt.block_on(e.music.call(&e.host, "stop", serde_json::Value::Null));
                 }
                 if line.contains("Toggle play/pause") {
-                    if !e.dismiss_timer_force("кнопка") {
+                    if e.timers.is_ringing() {
+                        let _ = e.dismiss_timer_button("кнопка");
+                    } else {
                         e.rt.block_on(e.music.pause_button(&e.host));
                     }
                 }
@@ -4632,6 +4686,23 @@ fn classify_spot_command_with(
     } else {
         SpotAction::Ignore
     }
+}
+
+pub fn alarm_ramp_gain(elapsed_s: f64, fade_in_s: u16) -> f64 {
+    if fade_in_s == 0 {
+        return 1.0;
+    }
+    let t = (elapsed_s / f64::from(fade_in_s)).clamp(0.0, 1.0);
+    0.15 + 0.85 * t * t
+}
+
+fn scale_pcm_into(chunk: &[i16], gain: f64, out: &mut Vec<i16>) {
+    out.clear();
+    out.extend(
+        chunk
+            .iter()
+            .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16),
+    );
 }
 
 #[cfg(test)]
@@ -5285,28 +5356,56 @@ mod tests {
         assert_eq!(reply, "Сигнал выключен.");
         assert!(!timers.is_ringing());
 
-        // Включён режим «выключать будильник только кнопкой»: голосом/словом/стопом не сбрасывается, кнопкой сбрасывается
-        store.update(|s| {
-            s.alarm_button_only = true;
-            Ok::<(), std::io::Error>(())
-        }).unwrap();
-        timers.add(crate::timers::Kind::Alarm, now.timestamp().as_second() - 1, 0, "Подъём".into(), vec![]);
+        // Будильник «Только кнопка»: голосом/словом/стопом не сбрасывается, кнопкой сбрасывается
+        timers.add_alarm(
+            now.timestamp().as_second() - 1,
+            "Подъём".into(),
+            vec![],
+            crate::timers::DismissMode::Button,
+            30,
+            true,
+        );
         assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
-        assert!(engine.alarm_requires_button());
+        assert!(engine.alarm_blocks_voice());
+        assert!(!engine.alarm_blocks_button());
         assert!(!engine.dismiss_timer("стоп"));
         engine.on_command("стоп");
         engine.begin_wake("слово", 0.99, None, None);
         engine.end_chat("стоп");
         assert!(timers.is_ringing());
-        assert!(engine.dismiss_timer_force("кнопка"));
+        assert!(engine.dismiss_timer_button("кнопка"));
         assert!(!timers.is_ringing());
 
-        // Обычный таймер всё равно выключается голосом даже при alarm_button_only = true
-        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        // Будильник «Только голос»: кнопкой не сбрасывается, голосом сбрасывается
+        timers.add_alarm(
+            now.timestamp().as_second() - 1,
+            "Голосовой".into(),
+            vec![],
+            crate::timers::DismissMode::Voice,
+            15,
+            true,
+        );
         assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
-        assert!(!engine.alarm_requires_button());
+        assert!(!engine.alarm_blocks_voice());
+        assert!(engine.alarm_blocks_button());
+        assert!(!engine.dismiss_timer_button("кнопка"));
+        assert!(timers.is_ringing());
         assert!(engine.dismiss_timer("стоп"));
         assert!(!timers.is_ringing());
+
+        // Обычный таймер всё равно выключается и голосом, и кнопкой
+        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
+        assert!(!engine.alarm_blocks_voice());
+        assert!(!engine.alarm_blocks_button());
+        assert!(engine.dismiss_timer("стоп"));
+        assert!(!timers.is_ringing());
+
+        assert!((super::alarm_ramp_gain(0.0, 0) - 1.0).abs() < 1e-6);
+        assert!((super::alarm_ramp_gain(0.0, 30) - 0.15).abs() < 1e-6);
+        assert!(super::alarm_ramp_gain(15.0, 30) > 0.3 && super::alarm_ramp_gain(15.0, 30) < 0.5);
+        assert!((super::alarm_ramp_gain(30.0, 30) - 1.0).abs() < 1e-6);
+        assert!((super::alarm_ramp_gain(60.0, 30) - 1.0).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(dir);
     }
