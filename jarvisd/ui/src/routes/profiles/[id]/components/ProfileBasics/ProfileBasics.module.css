@@ -1,0 +1,63 @@
+.wakeList {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.wakeItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg0, var(--card));
+  cursor: pointer;
+  user-select: none;
+  transition: border-color .15s var(--ease);
+}
+
+.wakeItem.checked {
+  border-color: var(--acc);
+}
+
+.wakeItem.disabled {
+  opacity: .58;
+  cursor: not-allowed;
+}
+
+.wakeMeta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wakeTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wakeTitle {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.wakeTag {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--raise2);
+  color: var(--fg2);
+}
+
+.wakeNote {
+  color: var(--fg3);
+  font-size: 12px;
+  line-height: 16px;
+}

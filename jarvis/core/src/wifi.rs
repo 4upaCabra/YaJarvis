@@ -18,6 +18,8 @@ pub struct ScanEntry {
     pub ssid: String,
     pub signal: i32,
     pub secured: bool,
+    #[serde(default)]
+    pub freq: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,6 +82,7 @@ pub fn parse_scan_results(raw: &str) -> Vec<ScanEntry> {
         if ssid.is_empty() {
             continue;
         }
+        let freq = cols[1].trim().parse::<u32>().unwrap_or(0);
         let signal = cols[2].trim().parse::<i32>().unwrap_or(-100);
         let flags = cols[3];
         let secured = flags.contains("WPA") || flags.contains("WEP") || flags.contains("RSN");
@@ -89,9 +92,10 @@ pub fn parse_scan_results(raw: &str) -> Vec<ScanEntry> {
                 if signal > e.signal {
                     e.signal = signal;
                     e.secured = secured;
+                    e.freq = freq;
                 }
             })
-            .or_insert(ScanEntry { ssid, signal, secured });
+            .or_insert(ScanEntry { ssid, signal, secured, freq });
     }
     let mut out: Vec<ScanEntry> = by_ssid.into_values().collect();
     out.sort_by(|a, b| b.signal.cmp(&a.signal));
@@ -119,7 +123,9 @@ pub fn parse_list_networks(raw: &str) -> Vec<SavedNetwork> {
     out
 }
 
-fn validate_ssid(ssid: &str) -> Result<String, String> {
+pub const WPA_CONF_PATH: &str = "/bkupgrade/data/wpa_supplicant.conf";
+
+pub(crate) fn validate_ssid(ssid: &str) -> Result<String, String> {
     let s = ssid.trim();
     if s.is_empty() || s.len() > 32 || s.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err("Некорректное имя сети (SSID)".into());
@@ -127,7 +133,7 @@ fn validate_ssid(ssid: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-fn validate_psk(psk: &str) -> Result<(), String> {
+pub(crate) fn validate_psk(psk: &str) -> Result<(), String> {
     if psk.is_empty() {
         return Ok(());
     }
@@ -137,11 +143,160 @@ fn validate_psk(psk: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn block_field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else { continue };
+        if k.trim() == key {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn block_ssid(block: &str) -> Option<String> {
+    let val = block_field(block, "ssid")?;
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner.to_string())
+    } else {
+        Some(decode_wpa_ssid(val))
+    }
+}
+
+/// Объединяет сохранённый `wpa_supplicant.conf` с новой сетью (или сбрасывает старые при `forget_old`).
+/// Никогда не логирует пароль сети (PSK).
+pub fn merge_wpa_supplicant_conf(existing: &str, ssid: &str, psk: &str, forget_old: bool) -> Result<String, String> {
+    let ssid = validate_ssid(ssid)?;
+    validate_psk(psk)?;
+
+    let mut headers: Vec<String> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur_block: Option<String> = None;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(ref mut block) = cur_block {
+            block.push('\n');
+            block.push_str(raw_line);
+            if trimmed == "}" {
+                blocks.push(std::mem::take(block));
+                cur_block = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("network=") && trimmed.ends_with('{') {
+            cur_block = Some(raw_line.to_string());
+        } else if !trimmed.is_empty() {
+            headers.push(raw_line.to_string());
+        }
+    }
+
+    let has_ctrl = headers.iter().any(|l| l.trim_start().starts_with("ctrl_interface="));
+    let has_upd = headers.iter().any(|l| l.trim_start().starts_with("update_config="));
+    if !has_ctrl {
+        headers.insert(0, "ctrl_interface=/var/run/wpa_supplicant".into());
+    }
+    if !has_upd {
+        let pos = usize::from(!has_ctrl);
+        headers.insert(pos.min(headers.len()), "update_config=1".into());
+    }
+
+    let kept: Vec<String> = if forget_old {
+        Vec::new()
+    } else {
+        blocks
+            .into_iter()
+            .filter(|b| block_ssid(b).as_deref() != Some(ssid.as_str()))
+            .collect()
+    };
+
+    let next_prio = if forget_old {
+        10
+    } else {
+        let max_prio = kept
+            .iter()
+            .filter_map(|b| block_field(b, "priority")?.parse::<i32>().ok())
+            .fold(0i32, |acc, p| acc.max(p));
+        max_prio.saturating_add(10)
+    };
+
+    let mut out = headers.join("\n");
+    out.push_str("\n");
+    for b in &kept {
+        out.push('\n');
+        out.push_str(b.trim());
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str("network={\n");
+    out.push_str(&format!("\tssid=\"{ssid}\"\n"));
+    out.push_str("\tscan_ssid=1\n");
+    if psk.is_empty() {
+        out.push_str("\tkey_mgmt=NONE\n");
+    } else {
+        out.push_str(&format!("\tpsk=\"{psk}\"\n"));
+        out.push_str("\tkey_mgmt=WPA-PSK\n");
+        out.push_str("\tauth_alg=OPEN\n");
+    }
+    out.push_str(&format!("\tpriority={next_prio}\n"));
+    out.push_str("}\n");
+    Ok(out)
+}
+
+pub fn write_wpa_supplicant_conf(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    crate::settings::write_atomic(path, content.as_bytes(), 0o600)
+        .map_err(|e| format!("запись {}: {e}", path.display()))
+}
+
+pub fn parse_wlan0_ipv4(ip_output: &str) -> Option<String> {
+    for line in ip_output.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok != "inet" {
+                continue;
+            }
+            let Some(cidr) = tokens.next() else { break };
+            let ip_str = cidr.split('/').next().unwrap_or("");
+            let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else { continue };
+            let oct = ip.octets();
+            if ip.is_loopback() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
+                continue;
+            }
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+pub fn has_ipv4_on_wlan0() -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let out = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_wlan0_ipv4(&String::from_utf8_lossy(&out.stdout))
+}
+
 fn run_wpa(args: &[&str]) -> Result<String, String> {
     if !cfg!(unix) {
         return Err("Wi-Fi настраивается только на колонке".into());
     }
-    let out = Command::new("wpa_cli")
+    let bin = if std::path::Path::new("/usr/sbin/wpa_cli").exists() {
+        "/usr/sbin/wpa_cli"
+    } else {
+        "wpa_cli"
+    };
+    let out = Command::new(bin)
         .args(["-i", "wlan0"])
         .args(args)
         .output()
@@ -161,9 +316,50 @@ pub fn list_networks() -> Result<Vec<SavedNetwork>, String> {
 }
 
 pub fn scan() -> Result<Vec<ScanEntry>, String> {
-    let _ = run_wpa(&["scan"]);
-    std::thread::sleep(std::time::Duration::from_millis(1200));
-    Ok(parse_scan_results(&run_wpa(&["scan_results"])?))
+    let before_raw = run_wpa(&["scan_results"]).unwrap_or_default();
+    let mut best = parse_scan_results(&before_raw);
+    if let Ok(resp) = run_wpa(&["scan"])
+        && resp.contains("FAIL-BUSY")
+    {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let _ = run_wpa(&["scan"]);
+    }
+    let start = std::time::Instant::now();
+    let mut last_count = best.len();
+    let mut stable = 0u32;
+    let mut last_err: Option<String> = None;
+    while start.elapsed() < std::time::Duration::from_millis(4800) {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        match run_wpa(&["scan_results"]) {
+            Ok(raw) => {
+                let parsed = parse_scan_results(&raw);
+                if parsed.len() > best.len()
+                    || (!parsed.is_empty() && raw != before_raw && parsed.len() >= best.len())
+                {
+                    best = parsed;
+                }
+                if best.len() == last_count {
+                    stable += 1;
+                } else {
+                    last_count = best.len();
+                    stable = 0;
+                }
+                if start.elapsed() >= std::time::Duration::from_millis(2800)
+                    && best.len() >= 2
+                    && stable >= 2
+                {
+                    break;
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if best.is_empty()
+        && let Some(e) = last_err
+    {
+        return Err(e);
+    }
+    Ok(best)
 }
 
 pub fn connect(ssid: &str, psk: &str) -> Result<String, String> {
@@ -227,8 +423,8 @@ mod tests {
             "bssid / frequency / signal level / flags / ssid\n00:11:22:33:44:55\t5180\t-45\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n00:11:22:33:44:66\t2412\t-70\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n00:11:22:33:44:77\t2437\t-60\t[ESS]\tGuest\n",
         );
         assert_eq!(scan.len(), 2);
-        assert_eq!(scan[0], ScanEntry { ssid: "HomeNet".into(), signal: -45, secured: true });
-        assert_eq!(scan[1], ScanEntry { ssid: "Guest".into(), signal: -60, secured: false });
+        assert_eq!(scan[0], ScanEntry { ssid: "HomeNet".into(), signal: -45, secured: true, freq: 5180 });
+        assert_eq!(scan[1], ScanEntry { ssid: "Guest".into(), signal: -60, secured: false, freq: 2437 });
 
         let nets = parse_list_networks("network id / ssid / bssid / flags\n0\tHomeNet\tany\t[CURRENT]\n");
         assert_eq!(nets, vec![SavedNetwork { id: 0, ssid: "HomeNet".into(), current: true, disabled: false }]);
@@ -243,5 +439,73 @@ mod tests {
         assert!(validate_psk("bad\"pass123").is_err());
         assert!(validate_psk("validpass123").is_ok());
         assert!(validate_psk("").is_ok());
+    }
+
+    #[test]
+    fn merge_wpa_supplicant_preserves_replaces_and_forgets() {
+        let existing = "\
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+
+network={
+\tssid=\"NewFPV_5G\"
+\tpsk=\"secret123\"
+\tkey_mgmt=WPA-PSK
+\tpriority=2222
+}
+
+network={
+\tssid=\"OldNet\"
+\tpsk=\"oldsecret\"
+\tkey_mgmt=WPA-PSK
+}
+";
+        let added = merge_wpa_supplicant_conf(existing, "GuestWiFi", "guestpass12", false).unwrap();
+        assert!(added.contains("ssid=\"NewFPV_5G\""));
+        assert!(added.contains("ssid=\"OldNet\""));
+        assert!(added.contains("ssid=\"GuestWiFi\""));
+        assert!(added.contains("priority=2232"));
+
+        // Повторное сохранение той же сети заменяет старый блок, а не плодит дубликат
+        let updated = merge_wpa_supplicant_conf(existing, "NewFPV_5G", "newpass1234", false).unwrap();
+        assert_eq!(updated.matches("ssid=\"NewFPV_5G\"").count(), 1);
+        assert!(updated.contains("psk=\"newpass1234\""));
+        assert!(updated.contains("ssid=\"OldNet\""));
+        assert!(updated.contains("priority=10"));
+
+        // Сброс старых сетей + открытая сеть
+        let forgotten = merge_wpa_supplicant_conf(existing, "OpenCafe", "", true).unwrap();
+        assert!(!forgotten.contains("NewFPV_5G"));
+        assert!(!forgotten.contains("OldNet"));
+        assert!(forgotten.contains("ssid=\"OpenCafe\""));
+        assert!(forgotten.contains("key_mgmt=NONE"));
+        assert!(forgotten.contains("priority=10"));
+
+        // Пустой конфиг + инъекция
+        let fresh = merge_wpa_supplicant_conf("", "HomeNet", "password12", false).unwrap();
+        assert!(fresh.contains("ctrl_interface=/var/run/wpa_supplicant"));
+        assert!(fresh.contains("update_config=1"));
+        assert!(fresh.contains("priority=10"));
+        assert!(merge_wpa_supplicant_conf("", "Bad\"Net", "password12", false).is_err());
+    }
+
+    #[test]
+    fn parse_wlan0_ipv4_filters_ap_and_link_local() {
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 192.168.2.72/24 brd 192.168.2.255 scope global wlan0\n"),
+            Some("192.168.2.72".to_string())
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 169.254.1.2/16 scope global wlan0\n"),
+            None
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 192.168.4.1/24 scope global wlan0\n"),
+            None
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("1: lo       inet 127.0.0.1/8 scope host lo\n"),
+            None
+        );
     }
 }

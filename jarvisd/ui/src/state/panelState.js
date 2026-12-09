@@ -21,6 +21,7 @@ export async function reload(signal) {
   state.live_voices ||= [];
   state.prompts ||= [];
   state.profiles ||= [];
+  state.wake_profiles ||= [];
   state.security ||= [];
   state.gemini_models ||= [];
   state.gemini_voice_groups ||= [];
@@ -53,13 +54,82 @@ export async function readJournal(signal) {
   return true;
 }
 
+export function profileWakeWords(profile) {
+  if (!profile) return [];
+  const raw = Array.isArray(profile.wake_words)
+    ? profile.wake_words
+    : (profile.wake_word ? [profile.wake_word] : []);
+  const clean = [];
+  for (const item of raw) {
+    const trimmed = typeof item === "string" ? item.trim() : "";
+    if (trimmed && !clean.includes(trimmed)) clean.push(trimmed);
+  }
+  return clean;
+}
+
+export function wakeWordPhrase(wakeWord, state = S) {
+  if (!wakeWord) return "";
+  if (wakeWord === "jarvis") return "Джарвис";
+  if (wakeWord === "alice") return "Алиса";
+  if (wakeWord === "yandex") return "Яндекс";
+  if (wakeWord.startsWith("profile:")) {
+    const id = wakeWord.slice("profile:".length);
+    return (state?.wake_profiles || []).find((w) => w.id === id)?.phrase || "своё слово";
+  }
+  return wakeWord;
+}
+
 // Что сейчас делает колонка: вид кольца, заголовок и пояснение.
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
   if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
   if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
-  if (sp.wake_model && S.settings.wake_enabled) return { ring: "idle", title: `Жду фразу «${word}»`, text: `Скажите «${word}, …» или нажмите «Поговорить»` };
-  return { ring: "mute", title: "Жду кнопку «Поговорить»", text: S.settings.wake_enabled ? `Модель для «${word}» ещё не установлена` : `Отклик на «${word}» выключен` };
+  const phrases = [];
+  const addPhrase = (p) => {
+    const trimmed = (p || "").trim();
+    if (!trimmed) return;
+    if (!phrases.some((x) => x.toLowerCase() === trimmed.toLowerCase())) phrases.push(trimmed);
+  };
+  let hasSlot = false;
+  const hasJarvisProfile = (S.profiles || []).some((p) => profileWakeWords(p).includes("jarvis"));
+  const wantsJarvis = hasJarvisProfile || (S.settings.wake_training && S.settings.wake_profile);
+  if (sp.wake_model && wantsJarvis) {
+    hasSlot = true;
+    addPhrase(hasJarvisProfile ? "Джарвис" : word);
+  }
+  for (const p of S.profiles || []) {
+    for (const ww of profileWakeWords(p)) {
+      if (ww === "jarvis") {
+        if (sp.wake_model) {
+          hasSlot = true;
+          addPhrase("Джарвис");
+        }
+        continue;
+      }
+      if ((ww === "alice" || ww === "yandex") && !S.standalone?.vqe_socket) continue;
+      if (ww === "alice" && !S.standalone?.alice_wake_available) continue;
+      if (ww === "yandex" && !S.standalone?.yandex_wake_available) continue;
+      if (ww.startsWith("profile:") && (!sp.wake_model || !S.settings.wake_training)) continue;
+      hasSlot = true;
+      addPhrase(wakeWordPhrase(ww, S));
+    }
+  }
+  if (!phrases.length && hasJarvisProfile) addPhrase("Джарвис");
+  const labels = phrases.map((x) => `«${x}»`).join(", ");
+  if (hasSlot && S.settings.wake_enabled) {
+    return {
+      ring: "idle",
+      title: phrases.length > 1 ? `Жду: ${labels}` : `Жду фразу ${labels}`,
+      text: phrases.length > 1 ? `Скажите любое слово активации (${labels}) или нажмите «Поговорить»` : `Скажите «${phrases[0]}, …» или нажмите «Поговорить»`,
+    };
+  }
+  return {
+    ring: "mute",
+    title: "Жду кнопку «Поговорить»",
+    text: !S.settings.wake_enabled
+      ? (labels ? `Отклик на ${labels} выключен` : "Голосовая активация выключена")
+      : (hasJarvisProfile ? `Модель для «${word}» ещё не установлена` : "Слова активации не выбраны в настройках ассистентов"),
+  };
 }
 
 export const ORB_TEXT = { idle: "Колонка ждёт фразу активации", listening: "Слушает", thinking: "Думает", speaking: "Говорит", off: "Нет звука с колонки", mute: "На связи, голосовая активация недоступна" };
@@ -105,9 +175,14 @@ export function readSidebar(state) {
     const tts = p.tts_engine || (p.engine === "openai" ? "openai" : "elevenlabs");
     const showVoice = classic ? tts === "openai" && ttsReady(tts) : voiceEnabled(p.engine);
     const sideVoice = showVoice && p.voice ? voiceName(p.voice) : "";
+    const wakes = profileWakeWords(p).map((w) => wakeWordPhrase(w, state)).filter(Boolean);
+    const parts = [];
+    if (wakes.length) parts.push(wakes.map((w) => `«${w}»`).join(", "));
+    parts.push(engineName(p));
+    if (sideVoice) parts.push(sideVoice);
     return {
       id: p.id, name: p.name, initial: (p.name || "?").trim()[0] || "?", color: p.color || 1,
-      detail: engineName(p) + (sideVoice ? " · " + sideVoice : ""), active: p.id === state.active,
+      detail: parts.join(" · "), active: p.id === state.active,
     };
   });
   return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available) };

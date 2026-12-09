@@ -553,6 +553,9 @@ impl Voice {
                         music_turn_id = turn_id;
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
+                    if self.dialog.stop_requested() {
+                        return Ok(());
+                    }
                     let mut value = value;
                     if tasks.is_empty()
                         && music_turn.should_close(&outcome)

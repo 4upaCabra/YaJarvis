@@ -21,11 +21,6 @@
   ];
 
   const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["", "Определять самому"]];
-  const standaloneWakeOptions = [
-    ["jarvis", "Только «Джарвис»"],
-    ["alice", "Только «Алиса»"],
-    ["both", "«Джарвис» и «Алиса»"],
-  ];
   const services = [
     ["alice", "Алиса", "Джарвис передаёт команду штатной Алисе — она умеет всё, что подключено к Яндексу", () => true],
     ["yandexmusic", "Яндекс Музыка", "«Включи музыку», «поставь песню…» Джарвис отдаёт Алисе — играет из Яндекс Музыки. Выключено — всё играет с YouTube", () => true],
@@ -74,7 +69,6 @@
   import { SvelteSet } from "svelte/reactivity";
   import { api, tip, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
-  import { loadWakeProfiles, modelLabel, selectWakeProfile } from "#helpers/wake-training.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
   import styles from "./Speaker.module.css";
@@ -84,16 +78,12 @@
   const pending = new SvelteSet();
   let writes = Promise.resolve();
   let state = $state.raw(S);
-  let profiles = $state.raw(null);
-  let profileError = $state("");
-  let selected = $state("");
   let rangesInEdit = $state({});
   let wakeReplies = $state.raw(S.wake_replies || null);
   let showWakeConfirm = $state(false);
   let wakeBusy = $state(false);
   let wakeTimer = null;
   let settings = $derived(state.settings);
-  let word = $derived(profiles?.find((profile) => profile.id === selected)?.phrase || settings.wake_word || "Джарвис");
   let timezone = $derived(settings.timezone || "UTC");
   let language = $derived(settings.language ?? "ru");
   let night = $derived({ ...nightDefaults, ...settings.night });
@@ -122,14 +112,6 @@
   }
 
   onMount(() => {
-    if (settings.wake_training) {
-      loadWakeProfiles(signal).then((result) => {
-        profiles = result.profiles;
-        selected = result.selected;
-      }).catch((error) => {
-        if (!signal.aborted) profileError = error.message;
-      });
-    }
     if (wakeReplies?.running) {
       wakeTimer = setTimeout(() => void pollWakeReplies(), 1000);
     }
@@ -242,6 +224,22 @@
   }
 
   let rebooting = $state(false);
+  let wifiApStarting = $state(false);
+  async function startWifiAp() {
+    if (wifiApStarting) return;
+    if (!confirm("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
+      return;
+    }
+    wifiApStarting = true;
+    try {
+      const res = await api("POST", "/api/wifi/setup/start");
+      toast(`Точка доступа ${res?.ssid || "YaJarvis-Setup"} запускается — подключитесь с телефона к ней`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      wifiApStarting = false;
+    }
+  }
   function saveNoAlice(value) {
     if (value && !confirm("Отключить передачу команд Алисе? После перезагрузки колонки таймеры, громкость и умный дом будут работать напрямую через Джарвис.")) {
       return;
@@ -279,7 +277,11 @@
     const input = event.currentTarget;
     const value = input.value.trim();
     input.value = value;
-    const message = key === "city" ? "Город сохранён" : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+    const message = key === "city"
+      ? "Город сохранён"
+      : key === "local_domain"
+        ? (value ? `Локальный домен сохранён: http://${value.replace(/\.local\.?$/i, "").toLowerCase()}.local` : "Локальный домен по умолчанию: http://yajarvis.local")
+        : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
     void save(key, () => ({ [key]: value }), message);
   }
 
@@ -294,14 +296,6 @@
     void save("language", () => ({ language: value }), value ? `Язык: ${label}` : "Язык определяется сам");
   }
 
-  function saveStandaloneWake(event) {
-    const field = event.currentTarget;
-    const value = field.value;
-    field.value = settings.standalone_wake || "jarvis";
-    const label = standaloneWakeOptions.find(([id]) => id === value)?.[1] || value;
-    void save("standalone_wake", () => ({ standalone_wake: value }), `Слово активации: ${label}`);
-  }
-
   function liveRange(event, key) {
     rangesInEdit[key] = event.currentTarget.valueAsNumber;
   }
@@ -312,17 +306,6 @@
     rangesInEdit[key] = value;
     await save(key, () => ({ [key]: value }), message);
     delete rangesInEdit[key];
-  }
-
-  function changeProfile(event) {
-    const input = event.currentTarget;
-    const id = input.value;
-    input.value = selected;
-    void enqueue("wake_profile", async () => {
-      await selectWakeProfile(id);
-      selected = id;
-      await refresh();
-    });
   }
 
   function saveNight(key, value) {
@@ -462,19 +445,7 @@
     </div>
   {/if}
   {#if settings.standalone_no_alice}
-    {@const aliceWakeReady = state.standalone?.alice_wake_available !== false}
-    <div class="f">
-      <label for="speaker-standalone-wake">Слово активации без Алисы</label>
-      <select id="speaker-standalone-wake" value={aliceWakeReady ? (settings.standalone_wake || "jarvis") : "jarvis"}
-        disabled={!aliceWakeReady || pending.has("standalone_wake")} onchange={saveStandaloneWake}>
-        {#each standaloneWakeOptions as [id, label] (id)}<option value={id}>{label}</option>{/each}
-      </select>
-      {#if !aliceWakeReady}
-        <p class="muted">Штатная модель активации «Алиса» не найдена на этой прошивке — доступно только слово «Джарвис».</p>
-      {:else if !state.standalone?.vqe_socket && (settings.standalone_wake === "alice" || settings.standalone_wake === "both")}
-        <p class="muted">Пока колонка не перезагружена, на слово «Алиса» откликается штатная Алиса. Нажмите «Перезагрузить колонку» выше.</p>
-      {/if}
-    </div>
+    <p class="muted">Слова активации («Джарвис», «Алиса», «Яндекс» и свои фразы) выбираются галочками отдельно для каждого ассистента в меню слева.</p>
   {/if}
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
@@ -495,6 +466,28 @@
 {@render settingSection("Автономный режим (без Алисы)",
   "Работа колонки без штатного ассистента Яндекса: свои таймеры, громкость, часы и офлайн-распознавание команд умного дома",
   standaloneFields)}
+
+{#snippet wifiSetupFields()}
+  <p class="note">
+    Чтобы подключить колонку к другой сети Wi-Fi, запустите точку доступа <b>YaJarvis-Setup</b> или нажмите кнопку микрофона на колонке 5 раз подряд.
+  </p>
+  <div class="f">
+    <label for="s-local-domain">Локальный домен (.local)</label>
+    <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
+      placeholder="yajarvis" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "local_domain")}>
+    <p class="note">
+      Адрес панели в домашней сети: <b>http://{state.speaker?.local_domain || "yajarvis.local"}{state.speaker?.panel_port && state.speaker.panel_port !== 80 ? `:${state.speaker.panel_port}` : ""}</b> (или <b>http://{state.speaker?.local_domain || "yajarvis.local"}</b>, если порт 80 свободен).
+    </p>
+  </div>
+  <div class="row">
+    <button type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
+      {wifiApStarting ? "Включаю точку доступа…" : "Включить точку доступа YaJarvis-Setup"}
+    </button>
+  </div>
+{/snippet}
+{@render settingSection("Смена Wi-Fi",
+  "Переключение колонки на новую сеть с телефона без Алисы (страница 192.168.4.1)",
+  wifiSetupFields)}
 
 {#snippet locationFields()}
   <div class="f">
@@ -527,24 +520,11 @@
   locationFields)}
 
 {#snippet wakeFields()}
-  {#if settings.wake_training}
-    <div class="f">
-      <label for="s-wake-profile">Выбранная фраза</label>
-      <select id="s-wake-profile" value={selected} disabled={!profiles || pending.has("wake_profile")} onchange={changeProfile}>
-        {#each profiles || [] as profile (profile.id)}
-          <option value={profile.id}>{modelLabel(profile)}</option>
-        {:else}
-          <option value={selected}>{word}</option>
-        {/each}
-      </select>
-      {#if profileError}<p class="err" role="alert">{profileError}</p>{/if}
-      <a href="/training">Обучение слова</a>
-    </div>
-  {/if}
-  {@render toggle(`Откликаться на «${word}»`, "wake_enabled", !!settings.wake_enabled,
+  <p class="muted">Слова активации («Джарвис», «Алиса», «Яндекс» и свои фразы) включаются в настройках каждого ассистента.{#if settings.wake_training} Записать и обучить новую фразу можно в разделе <a href="/training">Обучение</a>.{/if}</p>
+  {@render toggle("Откликаться на слово активации", "wake_enabled", !!settings.wake_enabled,
     (value) => saveToggle("wake_enabled", value, "Джарвис снова слушает", "Джарвис больше не откликается на слово"),
     "Выключите, если Джарвис нужен только по кнопке «Поговорить». Алиса работает в любом случае.")}
-  {@render toggle(`Перебивать ответ словом «${word}»`, "wake_interrupt", settings.wake_interrupt !== false,
+  {@render toggle("Перебивать ответ словом активации", "wake_interrupt", settings.wake_interrupt !== false,
     (value) => saveToggle("wake_interrupt", value, "Слово активации перебивает ответ", "Слово активации не перебивает ответ"),
     "Если колонка иногда обрывает свой ответ на первом слове при высоком усилении микрофона, выключите этот тумблер. Команда «стоп» продолжает работать.")}
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
@@ -603,11 +583,9 @@
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
     "Если голосовой движок не смог подключиться или упёрся в лимит после всех автопереключений, штатная Алиса коротко назовёт причину. Ночью и при команде «Стоп» не срабатывает.")}
-  {#if !settings.wake_word}
-    {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
-      (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
-      "Выключено — как у Алисы: услышал слово, сразу загорается кольцо и Джарвис слушает. Включено — сначала облако проверяет, что прозвучало именно «Джарвис»: ложных разговоров меньше, но отклик на полсекунды-секунду позже.")}
-  {/if}
+  {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
+    (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
+    "Выключено — как у Алисы: услышал слово, сразу загорается кольцо и Джарвис слушает. Включено — сначала облако проверяет, что прозвучало именно «Джарвис»: ложных разговоров меньше, но отклик на полсекунды-секунду позже.")}
   {#each ranges as range (range.key)}
     {@const value = rangesInEdit[range.key] ?? settings[range.key] ?? range.min}
     <div class="f">

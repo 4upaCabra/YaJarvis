@@ -60,6 +60,8 @@ pub struct Web {
     pub started: Instant,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     pub updater: crate::updates::Updater,
+    pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
+    pub mdns: Arc<crate::mdns::MdnsResponder>,
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
@@ -81,8 +83,10 @@ impl Web {
     ) -> App {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
+        let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone());
         Arc::new(Web {
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
+            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
@@ -243,6 +247,9 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi", get(standalone::wifi_get))
         .route("/api/wifi/scan", post(standalone::wifi_scan))
         .route("/api/wifi/connect", post(standalone::wifi_connect))
+        .route("/api/wifi/setup", get(standalone::wifi_setup_get))
+        .route("/api/wifi/setup/start", post(standalone::wifi_setup_start))
+        .route("/api/wifi/setup/stop", post(standalone::wifi_setup_stop))
         .route("/api/wifi/{id}", delete(standalone::wifi_delete))
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
@@ -288,7 +295,7 @@ async fn not_ported(req: Request) -> Response {
     reply(StatusCode::NOT_FOUND, json!({"error": "Неизвестный API"}))
 }
 
-fn local_ip(ip: IpAddr) -> bool {
+pub(crate) fn local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
         IpAddr::V6(v) => {
@@ -377,10 +384,12 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
         jarvis_station::atomic(ready_path, format!("{} {}", std::process::id(), crate::version()).as_bytes())?;
     }
     update::automatic(app.clone());
+    app.mdns.start(port);
+    let domain = app.mdns.active_domain();
     if fallback {
-        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port}");
+        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port} и http://{domain}:{port}");
     } else {
-        log::info!("веб-настройки: http://<ip колонки>:{port}");
+        log::info!("веб-настройки: http://<ip колонки>:{port} и http://{domain}");
     }
     axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
 }

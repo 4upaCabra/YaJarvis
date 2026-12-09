@@ -31,7 +31,7 @@ impl Engine {
             let all = fastcmd::is_stop_all(command);
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
-                    e.stop("написали стоп")
+                    e.stop_voice("написали стоп")
                 } else {
                     e.end_chat("написали стоп")
                 }

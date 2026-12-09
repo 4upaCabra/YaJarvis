@@ -48,8 +48,53 @@ fn model_id(phrase: &str, bytes: &[u8]) -> String {
     hex::encode(&digest.finalize()[..16])
 }
 
+pub fn is_valid_profile_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn validate_wake_word(data: &Path, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" | "jarvis" | "alice" | "yandex" => Ok(trimmed.into()),
+        _ => {
+            if let Some(id) = trimmed.strip_prefix("profile:") {
+                if !is_valid_profile_id(id) {
+                    return Err("Неверный идентификатор слова активации".into());
+                }
+                get(data, id).map_err(|_| "Модель выбранного слова не найдена".to_string())?;
+                Ok(trimmed.into())
+            } else {
+                Err("Некорректное слово активации".into())
+            }
+        }
+    }
+}
+
+pub fn validate_wake_words(data: &Path, raw: &[String]) -> Result<Vec<String>, String> {
+    let mut clean = Vec::with_capacity(raw.len());
+    for item in raw {
+        let valid = validate_wake_word(data, item)?;
+        if !valid.is_empty() && !clean.iter().any(|x| x == &valid) {
+            clean.push(valid);
+        }
+    }
+    Ok(clean)
+}
+
+pub fn phrase_for_wake_word(data: &Path, wake_word: &str) -> Option<String> {
+    match wake_word.trim() {
+        "jarvis" => Some(DEFAULT_PHRASE.into()),
+        "alice" => Some("Алиса".into()),
+        "yandex" => Some("Яндекс".into()),
+        other => other
+            .strip_prefix("profile:")
+            .filter(|id| is_valid_profile_id(id))
+            .and_then(|id| get(data, id).ok().map(|(name, _)| name)),
+    }
+}
+
 fn path(data: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !is_valid_profile_id(id) {
         return Err("Неверный ID фразы".into());
     }
     Ok(dir(data).join(format!("{id}.bin")))
@@ -183,6 +228,15 @@ pub fn remove(data: &Path, id: &str, store: &Store) -> Result<(), String> {
     if store.with(|s| s.wake_profile == id) {
         return Err("Сначала выберите другое слово активации".into());
     }
+    let key = format!("profile:{id}");
+    if let Some(owner) = store.with(|s| {
+        s.profiles
+            .iter()
+            .find(|p| p.wake_words.iter().any(|w| w == &key))
+            .map(|p| p.name.clone())
+    }) {
+        return Err(format!("Это слово назначено ассистенту «{owner}». Сначала уберите его в настройках ассистента."));
+    }
     match fs::remove_file(path(data, id)?) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Err("Модель этой фразы не найдена".into()),
@@ -208,6 +262,14 @@ mod tests {
         let first = save(&root, " Привет   Орион ", builtin, &store).unwrap();
         assert!(save(&root, "Привет Орион", b"bad model", &store).is_err());
         assert!(select(&root, "../wake", &store).is_err());
+        assert_eq!(validate_wake_word(&root, "alice").as_deref(), Ok("alice"));
+        assert_eq!(validate_wake_word(&root, "yandex").as_deref(), Ok("yandex"));
+        assert!(validate_wake_word(&root, "unknown").is_err());
+        assert!(validate_wake_word(&root, "profile:deadbeef").is_err());
+        let bound_key = format!("profile:{}", first.id);
+        assert_eq!(validate_wake_word(&root, &bound_key).as_deref(), Ok(bound_key.as_str()));
+        assert_eq!(phrase_for_wake_word(&root, &bound_key).as_deref(), Some("Привет Орион"));
+
         let (listener, _) = crate::wake::Listener::new(&root, &store, false);
         assert_eq!(listener.phrase(), DEFAULT_PHRASE);
         select(&root, &first.id, &store).unwrap();
@@ -224,6 +286,18 @@ mod tests {
         listener.request_reload();
         assert!(listener.take_reload(&root, &store, true).is_some());
         assert_eq!(listener.phrase(), DEFAULT_PHRASE);
+
+        assert_eq!(validate_wake_words(&root, &[" alice ".into(), bound_key.clone(), "alice".into()]).unwrap(), vec!["alice", bound_key.as_str()]);
+        store.update(|s| {
+            s.profiles[0].wake_words = vec![bound_key.clone()];
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        assert!(remove(&root, &first.id, &store).is_err());
+        store.update(|s| {
+            s.profiles[0].wake_words.clear();
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+
         remove(&root, &first.id, &store).unwrap();
         assert_eq!(list(&root).len(), 1);
         assert_eq!(fs::read(root.join("wake.bin")).unwrap(), builtin);

@@ -445,6 +445,9 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
     let r = match tokio::time::timeout(Duration::from_secs(45), brain(full_task)).await {
         Ok(Ok(reply)) => {
+            if session.dialog.stop_requested() {
+                return Ok(Value::String(String::new()));
+            }
             let mut reply_text = reply.text;
             if reply.close_dialog
                 && !crate::music::wants_keep_talking(&user_text)
@@ -556,6 +559,9 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                 }
             };
             music_turn.observe_tool(name, args, &result);
+            if name == "end_conversation" && tools.is_stop_requested() {
+                return Ok(BrainReply { text: String::new(), close_dialog: false });
+            }
             log::info!("подписка: {name}({args}) → {result}");
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
             input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": result}));

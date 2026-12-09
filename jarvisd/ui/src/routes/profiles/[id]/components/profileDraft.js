@@ -1,4 +1,4 @@
-import { isClassicProfile, voiceEnabled } from "#state/panelState.js";
+import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelState.js";
 
 export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
 export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(engine);
@@ -8,6 +8,8 @@ export function createProfile(base, state) {
     id: "", name: "", color: state.profiles.length % 6 + 1, mode: "live", engine: "", voice: "",
     effort: "low", priority: true, web_search: true, idle_s: 8, stt_silence_s: 0.7, prompt: state.prompts[0]?.id || "",
   });
+  profile.wake_words = profileWakeWords(profile);
+  delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
   profile.led = profile.led ? { ...profile.led, style: profile.led.style || "" } : { ...state.settings.led, style: "" };
   profile.led.brightness ||= 45;
@@ -40,10 +42,12 @@ export function profilePayload(profile, models) {
   const payload = {
     ...profile,
     name: profile.name.trim(),
+    wake_words: profileWakeWords(profile),
     idle_s: models.idle || 8,
     stt_silence_s: models.sttSilence || 0.7,
     effort: models.effort,
   };
+  delete payload.wake_word;
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;

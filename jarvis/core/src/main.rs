@@ -28,6 +28,7 @@ mod journal;
 mod led;
 mod led_pattern;
 mod llm;
+mod mdns;
 mod gemini;
 mod gemini_pool;
 mod voice_error;
@@ -51,6 +52,7 @@ mod wake_profiles;
 mod training_io;
 mod web;
 mod wifi;
+mod wifi_ap;
 
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -175,6 +177,75 @@ fn main() {
             }
         }
         let wait = std::time::Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(2));
+        p.finish(wait);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("play-wifi-prompt") {
+        let name = std::env::args().nth(2).unwrap_or_else(|| "ok".into());
+        let kind = match name.as_str() {
+            "no-conn" | "no_conn" => sounds::WifiPrompt::NoConn,
+            "ap-ready" | "ap_ready" => sounds::WifiPrompt::ApReady,
+            "connecting" => sounds::WifiPrompt::Connecting,
+            "fail" => sounds::WifiPrompt::Fail,
+            _ => sounds::WifiPrompt::Ok,
+        };
+        let s = sounds::load_wifi_prompt(kind, sounds::NATIVE_RATE).unwrap_or_else(|e| {
+            eprintln!("decode failed: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "wifi-prompt={name} rate={} samples={} dur={:.3}s",
+            s.rate,
+            s.pcm.len(),
+            s.pcm.len() as f64 / s.rate.max(1) as f64
+        );
+        let p = audio::Player::new(std::path::Path::new("/data/opt/jarvisd"), Box::new(|| 50), Box::new(|| 1.0));
+        if let Err(e) = p.start(s.rate) {
+            eprintln!("player start failed: {e}");
+            std::process::exit(1);
+        }
+        p.set_direct(true);
+        for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
+            if let Err(e) = p.write(chunk) {
+                eprintln!("player write failed: {e}");
+                p.stop(true);
+                std::process::exit(1);
+            }
+        }
+        let wait = std::time::Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(3));
+        p.finish(wait);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("play-wifi-ip") {
+        let raw_ip = std::env::args().nth(2).unwrap_or_else(|| "192.168.1.100".into());
+        let ip: std::net::Ipv4Addr = raw_ip.parse().unwrap_or_else(|e| {
+            eprintln!("bad ipv4 '{raw_ip}': {e}");
+            std::process::exit(1);
+        });
+        let s = sounds::compose_wifi_connected_ip(ip, sounds::NATIVE_RATE).unwrap_or_else(|e| {
+            eprintln!("compose failed: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "wifi-ip={ip} rate={} samples={} dur={:.3}s",
+            s.rate,
+            s.pcm.len(),
+            s.pcm.len() as f64 / s.rate.max(1) as f64
+        );
+        let p = audio::Player::new(std::path::Path::new("/data/opt/jarvisd"), Box::new(|| 50), Box::new(|| 1.0));
+        if let Err(e) = p.start(s.rate) {
+            eprintln!("player start failed: {e}");
+            std::process::exit(1);
+        }
+        p.set_direct(s.native);
+        for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
+            if let Err(e) = p.write(chunk) {
+                eprintln!("player write failed: {e}");
+                p.stop(true);
+                std::process::exit(1);
+            }
+        }
+        let wait = std::time::Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(4));
         p.finish(wait);
         return;
     }
@@ -400,6 +471,7 @@ async fn run(f: Flags, store: settings::Store) {
         l
     };
     let timers = timers::Timers::open(f.data.join("timers.json"));
+    vqe_ctl::ensure_station_helpers(&f.data);
     let bio = Arc::new(bio::BioStore::open(&f.data));
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
@@ -536,11 +608,18 @@ async fn run(f: Flags, store: settings::Store) {
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
+    app.wifi_setup.spawn_boot_watchdog();
     #[cfg(unix)]
     {
         let app = app.clone();
         buttons::watch_actions(move |act| match act {
             buttons::ButtonAction::PasswordReset => web::buttons_reset(&app),
+            buttons::ButtonAction::WifiSetup => {
+                let mgr = app.wifi_setup.clone();
+                app.engine.rt.spawn(async move {
+                    mgr.toggle_from_button().await;
+                });
+            }
             buttons::ButtonAction::MuteToggle => {
                 if app.engine.dismiss_timer("кнопка") {
                     return;

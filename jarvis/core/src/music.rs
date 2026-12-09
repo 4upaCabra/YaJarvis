@@ -246,7 +246,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
         70
     } else if matches!(
         op,
-        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like"
+        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike"
     ) {
         30
     } else {
@@ -363,7 +363,7 @@ impl Music {
     ) -> Result<(), String> {
         if source.is_none()
             && self.use_alice()
-            && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related")
+            && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related" | "like" | "dislike")
         {
             self.alice_control(op, &args).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -374,9 +374,37 @@ impl Music {
             op,
             "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
         );
-        self.call_resolved(host, target, op, args, switch_active)
-            .await
-            .map(|_| ())
+        match self.call_resolved(host, target.clone(), op, args, switch_active).await {
+            Err(ref err) if op == "dislike" && is_unsupported_op(err) => {
+                self.call_resolved(host, target, "like", json!({"liked": false}), false)
+                    .await
+                    .map(|_| ())
+            }
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Ставит на паузу активный провайдер и музыку Алисы, сохраняя активный трек для продолжения.
+    pub async fn pause_all(&self, host: &Host) {
+        let pause_alice = self.alice.lock().unwrap().playing();
+        let active_target = self.active_provider_id().and_then(|id| host.music_provider(&id));
+        self.cancel.send_modify(|n| *n = n.wrapping_add(1));
+        let pause_plugins = async {
+            if let Some(target) = active_target {
+                let _ = self.call_resolved(host, target, "pause", Value::Null, false).await;
+            } else {
+                let providers = host.music_providers();
+                futures_util::future::join_all(providers.into_iter().map(|p| async move {
+                    let _ = p.runtime
+                        .request("music", json!({"op": "pause", "args": Value::Null}), Duration::from_secs(3))
+                        .await;
+                }))
+                .await;
+            }
+        };
+        let _ = tokio::join!(pause_plugins, async {
+            if pause_alice { let _ = self.alice_control("pause", &Value::Null).await; }
+        });
     }
 
     pub async fn stop_all(&self, host: &Host) {
@@ -943,6 +971,12 @@ impl Music {
             return Some(self.state().status);
         }
         Some(match self.call(host, op, args).await {
+            Err(ref e) if op == "dislike" && is_unsupported_op(e) => {
+                match self.call(host, "like", json!({"liked": false})).await {
+                    Ok(_) => "Убрал лайк.".into(),
+                    Err(err) => format!("Не получилось: {err}"),
+                }
+            }
             Err(e) => format!("Не получилось: {e}"),
             Ok(v) if op == "related" => format_related_reply(v, false, answer),
             Ok(_) => answer.into(),
@@ -1225,7 +1259,7 @@ fn recommendation(text: &str) -> bool {
 /// Целиком (не префиксом) — «стоп» для музыки: префиксом «выключи» поймал бы и «выключи свет».
 const STOP_WORDS: &[&str] = &[
     "выключи", "выключить", "выруби", "вырубить", "вырубай", "выключай", "останови", "остановить", "отключи",
-    "отключить", "хватит", "stop", "off", "выключи все", "выключи это", "выруби это",
+    "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
 
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
@@ -1274,10 +1308,12 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "поставь на паузу",
         "останови музыку",
         "приостанов",
-    ]) {
+        "стоп",
+    ]) || t == "stop"
+    {
         return simple("pause", "Пауза.");
     }
-    if starts(&["выключи музыку", "выключи песню", "выруби музыку", "стоп"])
+    if starts(&["выключи музыку", "выключи песню", "выруби музыку"])
         || STOP_WORDS.contains(&t.as_str())
         || starts(&["выключить музыку", "выключи ютуб", "выключи youtube", "выключи подкаст", "выключи видео", "останови воспроизведение"])
     {
@@ -1346,6 +1382,17 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "удали из понравившихся",
     ]) {
         return Some(("like", json!({"liked": false}), "Убрал лайк."));
+    }
+    if starts(&[
+        "поставь дизлайк",
+        "дизлайкни",
+        "не нравится этот трек",
+        "не нравится эта песня",
+        "мне не нравится этот трек",
+        "мне не нравится эта песня",
+    ]) || t == "дизлайк"
+    {
+        return Some(("dislike", Value::Null, "Поставил дизлайк."));
     }
     None
 }
@@ -1767,9 +1814,11 @@ mod tests {
 
     #[test]
     fn model_stop_words_stop_music_but_not_other_devices() {
-        for word in ["stop", "выключить", "Выключи.", "выруби", "хватит", "выключить музыку", "выключи ютуб"] {
+        for word in ["выключить", "Выключи.", "выруби", "хватит", "выключить музыку", "выключи ютуб"] {
             assert_eq!(command(word).unwrap().0, "stop", "{word}");
         }
+        assert_eq!(command("stop").unwrap().0, "pause");
+        assert_eq!(command("стоп").unwrap().0, "pause");
         assert!(command("выключи свет").is_none());
         assert!(command("выключи телевизор").is_none());
         assert_eq!(command("выключи повтор").unwrap().0, "repeat");
@@ -1790,10 +1839,15 @@ mod tests {
 
     #[test]
     fn like_voice_commands_toggle_like() {
+        assert_eq!(command("лайк").unwrap(), ("like", json!({"liked": true}), "Поставил лайк."));
         assert_eq!(command("поставь лайк").unwrap(), ("like", json!({"liked": true}), "Поставил лайк."));
         assert_eq!(command("Джарвис, лайкни этот трек").unwrap().1, json!({"liked": true}));
         assert_eq!(command("убери лайк").unwrap(), ("like", json!({"liked": false}), "Убрал лайк."));
         assert_eq!(command("удали из понравившихся").unwrap().1, json!({"liked": false}));
+        assert_eq!(command("дизлайк").unwrap(), ("dislike", Value::Null, "Поставил дизлайк."));
+        assert_eq!(command("поставь дизлайк").unwrap(), ("dislike", Value::Null, "Поставил дизлайк."));
+        assert_eq!(command("дизлайкни").unwrap(), ("dislike", Value::Null, "Поставил дизлайк."));
+        assert_eq!(command("не нравится этот трек").unwrap(), ("dislike", Value::Null, "Поставил дизлайк."));
     }
 
     #[test]

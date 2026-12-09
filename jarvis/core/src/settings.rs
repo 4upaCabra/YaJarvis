@@ -155,6 +155,12 @@ pub struct Profile {
     pub timezone: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub led: Option<LedSettings>,
+    /// Персональные слова активации ассистента: значения вида "jarvis", "alice", "yandex", "profile:<32-hex>".
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
+    pub wake_words: Vec<String>,
+    /// Устаревшее одиночное поле при загрузке старого JSON; переносится в `wake_words` и не пишется обратно.
+    #[serde(default, skip_serializing)]
+    pub wake_word: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -163,6 +169,24 @@ pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astr
 pub const ELEVEN_DEFAULT_MODEL: &str = "eleven_flash_v2_5";
 
 impl Profile {
+    pub fn normalize_wake_words(&mut self) -> bool {
+        let had_legacy = !self.wake_word.is_empty();
+        let before = self.wake_words.clone();
+        let mut clean = Vec::with_capacity(self.wake_words.len() + usize::from(had_legacy));
+        for word in std::mem::take(&mut self.wake_words)
+            .into_iter()
+            .chain(std::iter::once(std::mem::take(&mut self.wake_word)))
+        {
+            let trimmed = word.trim();
+            if !trimmed.is_empty() && !clean.iter().any(|x| x == trimmed) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        let changed = had_legacy || clean != before;
+        self.wake_words = clean;
+        changed
+    }
+
     pub fn eleven_volume_multiplier(&self) -> i64 {
         if self.eleven_volume_boost.unwrap_or(true)
             && (self.engine == "eleven_realtime" || (self.is_classic() && self.effective_tts_engine() == "elevenlabs"))
@@ -441,7 +465,6 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
-fn default_standalone_wake() -> String { "jarvis".into() }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -522,11 +545,18 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
-    #[serde(default = "default_standalone_wake")]
+    /// Устаревшее поле автономного режима при загрузке старого JSON; переносится в `Profile.wake_words`.
+    #[serde(default, skip_serializing)]
     pub standalone_wake: String,
+    /// Перенос слов активации со старого формата (`standalone_wake` / `wake_word`) выполнен.
+    #[serde(default)]
+    pub wake_words_migrated: bool,
     /// Имя колонки в Bluetooth. BlueZ на колонке его не хранит, Джарвис выставляет после загрузки.
     /// Пусто — не трогаем.
     pub bt_name: String,
+    /// Локальный mDNS-домен `<имя>.local` (пусто — `yajarvis`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_domain: String,
     #[serde(default = "default_true")]
     pub native_timers: bool,
     pub offline_home_commands: bool,
@@ -601,6 +631,7 @@ impl Default for Settings {
                 idle_s: 8.0,
                 stt_silence_s: 0.7,
                 prompt: "jarvis".into(),
+                wake_words: vec!["jarvis".into()],
                 ..Default::default()
             }],
             active: "p1".into(),
@@ -634,8 +665,10 @@ impl Default for Settings {
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
-            standalone_wake: default_standalone_wake(),
+            standalone_wake: String::new(),
+            wake_words_migrated: true,
             bt_name: String::new(),
+            local_domain: String::new(),
             native_timers: true,
             offline_home_commands: false,
             standalone_clock: false,
@@ -748,10 +781,30 @@ impl Settings {
         self.is_night_in(&tz)
     }
 
-    /// Подсветка активного ассистента с общим выключателем.
-    pub fn led_for(&self) -> LedSettings {
+    pub fn profile_for_wake(&self, wake_key: &str) -> Option<Profile> {
+        let key = wake_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.wake_words.iter().any(|w| w == key))
+            .cloned()
+    }
+
+    pub fn has_profile_wake(&self, wake_key: &str) -> bool {
+        let key = wake_key.trim();
+        !key.is_empty()
+            && self
+                .profiles
+                .iter()
+                .any(|p| p.wake_words.iter().any(|w| w == key))
+    }
+
+    /// Подсветка указанного ассистента с общим выключателем и ночным режимом.
+    pub fn led_for_profile_in(&self, p: Option<&Profile>, tz: &jiff::tz::TimeZone) -> LedSettings {
         let mut l = self.led.clone();
-        if let Some(p) = self.active_profile_ref().and_then(|p| p.led.as_ref()) {
+        if let Some(p) = p.and_then(|p| p.led.as_ref()) {
             l.brightness = p.brightness;
             l.listening = p.listening.clone();
             l.thinking = p.thinking.clone();
@@ -763,23 +816,33 @@ impl Settings {
         if l.style.is_empty() {
             l.style = "builtin".into();
         }
-        if self.is_night() {
+        if self.is_night_in(tz) {
             l.brightness = l.brightness.min(self.night.bright);
         }
         l
     }
 
-    pub fn voice_volume_in(&self, tz: &jiff::tz::TimeZone) -> i64 {
+    /// Подсветка активного ассистента с общим выключателем.
+    pub fn led_for(&self) -> LedSettings {
+        let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+        self.led_for_profile_in(self.active_profile_ref(), &tz)
+    }
+
+    pub fn voice_volume_for_in(&self, p: Option<&Profile>, tz: &jiff::tz::TimeZone) -> i64 {
         let mut v = self.volume;
-        let pv = self.active_profile_ref().map_or(0, |p| p.volume);
+        let pv = p.map_or(0, |p| p.volume);
         if pv > 0 {
             v = pv;
         }
-        v *= self.active_profile_ref().map_or(1, Profile::eleven_volume_multiplier);
+        v *= p.map_or(1, Profile::eleven_volume_multiplier);
         if self.is_night_in(tz) {
             v = v.min(self.night.voice);
         }
         v
+    }
+
+    pub fn voice_volume_in(&self, tz: &jiff::tz::TimeZone) -> i64 {
+        self.voice_volume_for_in(self.active_profile_ref(), tz)
     }
 
     /// Громкость голоса активного ассистента.
@@ -819,17 +882,45 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
-        if !matches!(self.standalone_wake.as_str(), "jarvis" | "alice" | "both") {
-            self.standalone_wake = default_standalone_wake();
+        self.migrate_wake_words();
+    }
+
+    fn migrate_wake_words(&mut self) -> bool {
+        let mut changed = false;
+        for p in &mut self.profiles {
+            changed |= p.normalize_wake_words();
         }
-    }
-
-    pub fn standalone_wake_jarvis(&self) -> bool {
-        !self.standalone_no_alice || self.standalone_wake != "alice"
-    }
-
-    pub fn standalone_wake_alice(&self) -> bool {
-        self.standalone_no_alice && matches!(self.standalone_wake.as_str(), "alice" | "both")
+        let mut seen = std::collections::BTreeSet::new();
+        for p in &mut self.profiles {
+            let before_len = p.wake_words.len();
+            p.wake_words.retain(|w| seen.insert(w.clone()));
+            changed |= p.wake_words.len() != before_len;
+        }
+        if !self.wake_words_migrated {
+            let sw = self.standalone_wake.trim().to_ascii_lowercase();
+            let want_jarvis = !self.standalone_no_alice || sw != "alice";
+            let want_alice = self.standalone_no_alice && matches!(sw.as_str(), "alice" | "both");
+            if let Some(idx) = self
+                .profiles
+                .iter()
+                .position(|p| p.id == self.active)
+                .or_else(|| (!self.profiles.is_empty()).then_some(0))
+            {
+                if want_jarvis && !self.has_profile_wake("jarvis") {
+                    self.profiles[idx].wake_words.push("jarvis".into());
+                }
+                if want_alice && !self.has_profile_wake("alice") {
+                    self.profiles[idx].wake_words.push("alice".into());
+                }
+            }
+            self.standalone_wake.clear();
+            self.wake_words_migrated = true;
+            changed = true;
+        } else if !self.standalone_wake.is_empty() {
+            self.standalone_wake.clear();
+            changed = true;
+        }
+        changed
     }
 
     /// ElevenLabsKey = первый ключ с квотой; если отдыхают все — тот, что освободится раньше.
@@ -872,6 +963,7 @@ struct Hot {
     train_voice_review: AtomicBool,
     train_limit_mb: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
+    dialog_profile: RwLock<Option<String>>,
 }
 
 impl Hot {
@@ -891,6 +983,7 @@ impl Hot {
             train_voice_review: AtomicBool::new(s.train_voice_review),
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
+            dialog_profile: RwLock::new(None),
         }
     }
 
@@ -965,30 +1058,34 @@ impl Store {
         let tz = self.timezone();
         self.with(|s| s.is_night_in(&tz))
     }
+    pub fn set_dialog_profile(&self, id: Option<String>) {
+        *self.hot.dialog_profile.write().unwrap() = id;
+    }
+
+    pub fn dialog_profile_id(&self) -> Option<String> {
+        self.hot.dialog_profile.read().unwrap().clone()
+    }
+
     pub fn voice_volume(&self) -> i64 {
         let tz = self.timezone();
-        self.with(|s| s.voice_volume_in(&tz))
+        let dialog_id = self.dialog_profile_id();
+        self.with(|s| {
+            let prof = dialog_id
+                .as_deref()
+                .and_then(|id| s.profiles.iter().find(|p| p.id == id))
+                .or_else(|| s.active_profile_ref());
+            s.voice_volume_for_in(prof, &tz)
+        })
     }
     pub fn led_for(&self) -> LedSettings {
         let tz = self.timezone();
+        let dialog_id = self.dialog_profile_id();
         self.with(|s| {
-            let mut l = s.led.clone();
-            if let Some(p) = s.active_profile_ref().and_then(|p| p.led.as_ref()) {
-                l.brightness = p.brightness;
-                l.listening = p.listening.clone();
-                l.thinking = p.thinking.clone();
-                l.speaking = p.speaking.clone();
-                if !p.style.is_empty() {
-                    l.style = p.style.clone();
-                }
-            }
-            if l.style.is_empty() {
-                l.style = "builtin".into();
-            }
-            if s.is_night_in(&tz) {
-                l.brightness = l.brightness.min(s.night.bright);
-            }
-            l
+            let prof = dialog_id
+                .as_deref()
+                .and_then(|id| s.profiles.iter().find(|p| p.id == id))
+                .or_else(|| s.active_profile_ref());
+            s.led_for_profile_in(prof, &tz)
         })
     }
 
@@ -1151,9 +1248,7 @@ fn migrate(s: &mut Settings) -> bool {
         s.vol_scale = 2;
         dirty = true;
     }
-    let before_wake = s.standalone_wake.clone();
-    s.normalize();
-    if s.standalone_wake != before_wake {
+    if s.migrate_wake_words() {
         dirty = true;
     }
     dirty
@@ -1358,34 +1453,87 @@ mod tests {
     }
 
     #[test]
-    fn standalone_wake_modes_and_normalization() {
-        let mut s = Settings::default();
-        assert_eq!(s.standalone_wake, "jarvis");
-        assert!(s.standalone_wake_jarvis());
-        assert!(!s.standalone_wake_alice());
+    fn wake_words_migration_preserves_legacy_standalone_and_profile_wakes() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"standalone_no_alice":true,"standalone_wake":"both","active":"p1","profiles":[{"id":"p1","name":"Джарвис"},{"id":"p2","name":"Доп","wake_word":"yandex"}]}"#,
+        )
+        .unwrap();
+        assert!(migrate(&mut s));
+        assert!(s.wake_words_migrated);
+        assert!(s.standalone_wake.is_empty());
+        assert_eq!(s.profiles[0].wake_words, ["jarvis", "alice"]);
+        assert_eq!(s.profiles[1].wake_words, ["yandex"]);
+        assert!(s.profiles[1].wake_word.is_empty());
+        assert!(!migrate(&mut s));
 
-        for mode in ["jarvis", "alice", "both"] {
-            s.standalone_wake = mode.into();
-            assert!(s.standalone_wake_jarvis());
-            assert!(!s.standalone_wake_alice());
-        }
+        // Если пользователь позже снял все слова, повторная миграция не возвращает "jarvis"
+        s.profiles[0].wake_words.clear();
+        assert!(!migrate(&mut s));
+        assert!(s.profiles[0].wake_words.is_empty());
 
-        s.standalone_no_alice = true;
-        s.standalone_wake = "jarvis".into();
-        assert!(s.standalone_wake_jarvis());
-        assert!(!s.standalone_wake_alice());
+        // В режиме только Алисы старыйstandalone_wake="alice" не включает "jarvis"
+        let mut alice_only: Settings = serde_json::from_str(
+            r#"{"standalone_no_alice":true,"standalone_wake":"alice","active":"p1","profiles":[{"id":"p1","name":"Д"}]}"#,
+        )
+        .unwrap();
+        assert!(migrate(&mut alice_only));
+        assert_eq!(alice_only.profiles[0].wake_words, ["alice"]);
+    }
 
-        s.standalone_wake = "alice".into();
-        assert!(!s.standalone_wake_jarvis());
-        assert!(s.standalone_wake_alice());
+    #[test]
+    fn profile_wake_word_and_dialog_profile_override() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dialog-prof-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update(|s| {
+            s.profiles[0].volume = 35;
+            s.profiles[0].led = Some(LedSettings {
+                enabled: true,
+                brightness: 40,
+                listening: "#111111".into(),
+                thinking: "#222222".into(),
+                speaking: "#333333".into(),
+                style: String::new(),
+            });
+            s.profiles[0].wake_words = vec!["jarvis".into()];
+            s.profiles.push(Profile {
+                id: "p2".into(),
+                name: "Алиса GPT".into(),
+                volume: 65,
+                wake_words: vec!["alice".into()],
+                led: Some(LedSettings {
+                    enabled: true,
+                    brightness: 90,
+                    listening: "#aaaaaa".into(),
+                    thinking: "#bbbbbb".into(),
+                    speaking: "#cccccc".into(),
+                    style: String::new(),
+                }),
+                ..Default::default()
+            });
+            Ok::<(), io::Error>(())
+        }).unwrap();
 
-        s.standalone_wake = "both".into();
-        assert!(s.standalone_wake_jarvis());
-        assert!(s.standalone_wake_alice());
+        let snap = store.get();
+        assert!(snap.has_profile_wake("jarvis"));
+        assert!(snap.has_profile_wake("alice"));
+        assert!(!snap.has_profile_wake(""));
+        assert_eq!(snap.profile_for_wake("alice").unwrap().id, "p2");
 
-        s.standalone_wake = "invalid".into();
-        s.normalize();
-        assert_eq!(s.standalone_wake, "jarvis");
+        assert_eq!(store.voice_volume(), 35);
+        assert_eq!(store.led_for().listening, "#111111");
+
+        store.set_dialog_profile(Some("p2".into()));
+        assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
+        assert_eq!(store.voice_volume(), 65);
+        assert_eq!(store.led_for().listening, "#aaaaaa");
+        assert_eq!(store.led_for().brightness, 90);
+
+        store.set_dialog_profile(None);
+        assert_eq!(store.voice_volume(), 35);
+        assert_eq!(store.led_for().listening, "#111111");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
 

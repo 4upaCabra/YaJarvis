@@ -100,6 +100,11 @@ pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructi
 }
 
 pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
@@ -114,7 +119,7 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                 return Err("Войдите в ChatGPT в «Подключениях»".into());
             }
             let auth = host.provider("chatgpt")?.request("auth.token", Value::Null, Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host, auth, p, instructions, history, text, Some(tools), defs)
+            return crate::chatgpt::ask_codex_with_history_detail(host, auth, p, instructions, history, text, tools, defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -131,7 +136,7 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
         let preferred=if ["openai","live",""].contains(&p.engine.as_str()){"openai"}else{p.engine.as_str()};
         if preferred=="chatgpt" && crate::chatgpt::signed_in(&s.chatgpt){
             let auth=host.provider("chatgpt")?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,Some(tools),defs)
+            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -139,7 +144,7 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
         if id=="chatgpt" {
             if !crate::chatgpt::signed_in(&s.chatgpt){return Err("Добавьте API-ключ или войдите в ChatGPT в «Подключениях»".into());}
             let auth=host.provider(id)?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,Some(tools),defs)
+            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -259,6 +264,9 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                 Ok(AskReply { text: answer, close_dialog })
             };
         }
+        let Some(tools) = tools else {
+            return Err("Инструменты отключены".into());
+        };
         match id {
             "gemini"=>contents.push(response["candidates"][0]["content"].clone()),
             "grok"=>messages.push(response["choices"][0]["message"].clone()),
@@ -267,6 +275,9 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
         let mut gemini_results=vec![];
         for call in calls {
             let result = run_tool(tools, &defs, &call).await?;
+            if call.name == "end_conversation" && tools.is_stop_requested() {
+                return Ok(AskReply { text: String::new(), close_dialog: false });
+            }
             music_turn.observe_tool(&call.name, &call.arguments, &result);
             match id {
                 "gemini"=>{let mut value=json!({"name":call.name,"response":{"result":result}});if !call.id.is_empty(){value["id"]=call.id.into();}gemini_results.push(json!({"functionResponse":value}));},
@@ -313,7 +324,8 @@ async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str,
     Err(last)
 }
 
-async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: &Tools, defs: &[Value]) -> Result<AskReply, String> {
+#[allow(clippy::too_many_arguments)]
+async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value]) -> Result<AskReply, String> {
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({"role":"system","content":instructions}));
     for turn in history {
@@ -340,6 +352,9 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
                 close_dialog: music_turn.should_close(answer),
             });
         };
+        let Some(tools) = tools else {
+            return Err("Инструменты отключены".into());
+        };
         if calls.len() > 16 { return Err("Плагин вернул слишком много вызовов инструментов".into()); }
         let mut parsed = Vec::with_capacity(calls.len());
         let mut ids = std::collections::HashSet::new();
@@ -360,11 +375,81 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
         messages.push(json!({"role":"assistant","content":answer,"tool_calls":tool_calls}));
         for call in parsed {
             let output = run_tool(tools, defs, &call).await?;
+            if call.name == "end_conversation" && tools.is_stop_requested() {
+                return Ok(AskReply { text: String::new(), close_dialog: false });
+            }
             music_turn.observe_tool(&call.name, &call.arguments, &output);
             messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
         }
     }
     Err("Текстовый плагин не закончил за 5 шагов".into())
+}
+
+const STOP_INTENT_CLASSIFIER_PROMPT: &str = "Ты строгий классификатор намерения пользователя умной колонки. Тебе передана ОДНА последняя фраза пользователя (расшифровка речи, возможны опечатки, сленг и мат). Ответь ТОЛЬКО одним словом: YES или NO.\nОтветь YES ТОЛЬКО если пользователь в этой фразе ЯВНО просит или требует от ассистента замолчать, перестать говорить, уйти, отключиться или завершить разговор (включая разговорные, грубые, нецензурные или прощальные формы, например «завали ебало», «давай закругляться», «всё, на сегодня хватит», «можешь отдыхать»).\nОтветь NO во всех остальных случаях:\n- оскорбление, ругань, спор или недовольство БЕЗ просьбы замолчать/уйти («ты тупой», «чё за бред», «не умничай»);\n- вопрос или претензия («почему ты не замолчал?», «что ты молчишь?»);\n- просьба выключить или остановить устройство, свет, музыку, пылесос, таймер, а не сам разговор;\n- пересказ чужих слов, цитата или вопрос о переводе («он сказал закрой рот», «как по-английски заткнись»);\n- любые сомнения или двусмысленность.";
+
+fn parse_yes_no_verdict(answer: &str) -> bool {
+    let trimmed = answer
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '"' | '\'' | '`' | '«' | '»' | '.' | '!' | ',' | ':' | ';'));
+    let Some(first_raw) = trimmed.split_whitespace().next() else {
+        return false;
+    };
+    let first = first_raw
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    if first != "yes" && first != "да" {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    !lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "no" | "not" | "нет"))
+}
+
+/// Нейтральная проверка текстовой моделью: действительно ли пользователь просил остановиться.
+pub async fn verify_user_stop_intent(
+    host: &Host,
+    s: &Settings,
+    p: &Profile,
+    user_text: &str,
+    gemini_pool: Option<&crate::gemini_pool::GeminiPool>,
+) -> Result<bool, String> {
+    let clipped = crate::plugins::clip(user_text.trim(), 400);
+    if clipped.is_empty() {
+        return Ok(false);
+    }
+    let neutral = Profile {
+        engine: p.engine.clone(),
+        mode: p.mode.clone(),
+        live_model: p.live_model.clone(),
+        gemini_models: p.gemini_models.clone(),
+        llm_engine: p.llm_engine.clone(),
+        llm_model: p.llm_model.clone(),
+        llm_plugin: p.llm_plugin.clone(),
+        backend_model: p.backend_model.clone(),
+        effort: "low".into(),
+        web_search: false,
+        prompt: String::new(),
+        ..Default::default()
+    };
+    let prompt = format!("Фраза пользователя:\n«{clipped}»");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        ask_inner(
+            host,
+            s,
+            &neutral,
+            STOP_INTENT_CLASSIFIER_PROMPT,
+            &[],
+            &prompt,
+            None,
+            vec![],
+            gemini_pool,
+        ),
+    )
+    .await
+    .map_err(|_| String::from("классификатор не ответил за 10 с"))??;
+    Ok(parse_yes_no_verdict(&reply.text))
 }
 
 struct Call {name:String,arguments:String,id:String}
@@ -393,6 +478,23 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
 #[test]fn decodes_provider_tool_calls_without_speaking_thoughts(){
     let (answer,calls)=decode("gemini",&json!({"candidates":[{"content":{"parts":[{"text":"private","thought":true},{"text":"Ответ"},{"functionCall":{"name":"test","args":{"a":1},"id":"x"}}]}}]})).unwrap();assert_eq!(answer,"Ответ");assert_eq!(calls[0].name,"test");assert_eq!(calls[0].arguments,"{\"a\":1}");
     let (_,calls)=decode("openai",&json!({"output":[{"type":"function_call","name":"x","arguments":"{}","call_id":"id"}]})).unwrap();assert_eq!(calls[0].id,"id");
+}
+
+#[test]
+fn parse_yes_no_verdict_is_strict_fail_closed() {
+    assert!(parse_yes_no_verdict("YES"));
+    assert!(parse_yes_no_verdict("  **Yes.**  "));
+    assert!(parse_yes_no_verdict("Да!"));
+    assert!(parse_yes_no_verdict("YES, пользователь попросил замолчать."));
+    assert!(!parse_yes_no_verdict("NO"));
+    assert!(!parse_yes_no_verdict("No."));
+    assert!(!parse_yes_no_verdict("Нет"));
+    assert!(!parse_yes_no_verdict(""));
+    assert!(!parse_yes_no_verdict("   "));
+    assert!(!parse_yes_no_verdict("Maybe yes"));
+    assert!(!parse_yes_no_verdict("Not yes"));
+    assert!(!parse_yes_no_verdict("Yes or no"));
+    assert!(!parse_yes_no_verdict("Да, но нет"));
 }
 
     #[cfg(feature = "lua")]

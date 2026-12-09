@@ -61,6 +61,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "home_via",
         "home_use",
         "speaker_room",
+        "local_domain",
         "dev_mode",
         "language",
         "led",
@@ -70,7 +71,6 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "night",
         "radio",
         "standalone_no_alice",
-        "standalone_wake",
         "native_timers",
         "offline_home_commands",
         "standalone_clock",
@@ -151,9 +151,6 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
         return Err(invalid("Неизвестный способ управления домом"));
     }
-    if !["jarvis", "alice", "both"].contains(&next.standalone_wake.as_str()) {
-        return Err(invalid("standalone_wake должен быть jarvis, alice или both"));
-    }
     next.wake_sensitivity = next.wake_sensitivity.clamp(1, 10);
     next.mic_boost_db = next.mic_boost_db.clamp(0, 18);
     next.mic_gain_db = next.mic_gain_db.clamp(0, 30);
@@ -182,6 +179,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    next.local_domain = crate::mdns::sanitize_label(&next.local_domain).map_err(invalid)?;
     for time in [&next.night.from, &next.night.to] {
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
             return Err(invalid("Время ночного режима — HH:MM"));
@@ -198,12 +196,59 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
+    if v.get("standalone_no_alice").is_some() {
+        app.engine.listener.request_reload();
+    }
+    if v.get("local_domain").is_some() {
+        app.mdns.notify_config_change();
+    }
     if v.get("night").is_some() {
         let store = app.store.clone();
         tokio::task::spawn_blocking(move || crate::speakervol::night_cap(&store));
     }
     ok()
 }
+fn save_profile_in_store(
+    s: &mut Settings,
+    data_dir: &std::path::Path,
+    p: &mut Profile,
+) -> Result<(), std::io::Error> {
+    p.normalize_wake_words();
+    p.wake_words = crate::wake_profiles::validate_wake_words(data_dir, &p.wake_words)
+        .map_err(invalid)?;
+    if s.profiles
+        .iter()
+        .any(|x| x.id != p.id && x.name.to_lowercase() == p.name.to_lowercase())
+    {
+        return Err(invalid("Ассистент с таким именем уже есть"));
+    }
+    for word in &p.wake_words {
+        if let Some(other) = s
+            .profiles
+            .iter()
+            .find(|x| x.id != p.id && x.wake_words.iter().any(|w| w == word))
+        {
+            let label = crate::wake_profiles::phrase_for_wake_word(data_dir, word)
+                .unwrap_or_else(|| word.clone());
+            return Err(invalid(format!(
+                "Слово «{label}» уже назначено ассистенту «{}»",
+                other.name
+            )));
+        }
+    }
+    if let Some(old) = s
+        .profiles
+        .iter_mut()
+        .find(|x| !p.id.is_empty() && x.id == p.id)
+    {
+        *old = p.clone();
+    } else {
+        p.id = format!("p{}", crate::settings::rand_hex(4));
+        s.profiles.push(p.clone());
+    }
+    Ok(())
+}
+
 pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Response {
     p.name = p.name.trim().into();
     if p.name.is_empty() || p.name.chars().count() > 40 {
@@ -301,27 +346,12 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         let Some(voice) = crate::chatgpt::voice(&p.voice) else { return bad("Этот голос недоступен для подписки ChatGPT") };
         p.voice = voice;
     }
-    let result = app.store.update(|s| -> Result<(), std::io::Error> {
-        if s.profiles
-            .iter()
-            .any(|x| x.id != p.id && x.name.to_lowercase() == p.name.to_lowercase())
-        {
-            return Err(invalid("Ассистент с таким именем уже есть"));
-        }
-        if let Some(old) = s
-            .profiles
-            .iter_mut()
-            .find(|x| !p.id.is_empty() && x.id == p.id)
-        {
-            *old = p.clone();
-        } else {
-            p.id = format!("p{}", crate::settings::rand_hex(4));
-            s.profiles.push(p.clone());
-        }
-        Ok(())
-    });
+    let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
-        Ok(()) => reply(StatusCode::OK, json!({"ok":true,"id":p.id})),
+        Ok(()) => {
+            app.engine.listener.request_reload();
+            reply(StatusCode::OK, json!({"ok":true,"id":p.id}))
+        }
         Err(e) => bad(e.to_string()),
     }
 }
@@ -339,7 +369,10 @@ pub async fn delete_profile(
         s.profiles.retain(|p| &p.id != id);
         Ok(())
     }) {
-        Ok(()) => ok(),
+        Ok(()) => {
+            app.engine.listener.request_reload();
+            ok()
+        }
         Err(e) => bad(e.to_string()),
     }
 }
@@ -461,5 +494,60 @@ mod tests {
         assert_eq!(s.led.style, "system");
         assert!(patch_settings(&mut s, &json!({"led":{"style":"unknown"}})).is_err());
         assert_eq!(s.led.style, "system");
+    }
+
+    #[test]
+    fn save_profile_validates_and_rejects_duplicate_wake_word() {
+        let dir = std::env::temp_dir().join(format!("jarvis-web-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = Settings::default();
+        s.profiles = vec![
+            Profile {
+                id: "p1".into(),
+                name: "Джарвис".into(),
+                wake_words: vec!["jarvis".into()],
+                ..Profile::default()
+            },
+            Profile {
+                id: "p2".into(),
+                name: "Алиса GPT".into(),
+                wake_words: Vec::new(),
+                ..Profile::default()
+            },
+        ];
+
+        // Дубликат занятого слова другим профилем отклоняется
+        let mut dup = s.profiles[1].clone();
+        dup.wake_words = vec![" alice ".into(), " jarvis ".into()];
+        let err = save_profile_in_store(&mut s, &dir, &mut dup).unwrap_err();
+        assert!(err.to_string().contains("Джарвис"));
+
+        // Неизвестное или несуществующее custom слово отклоняется
+        let mut bad_word = s.profiles[1].clone();
+        bad_word.wake_words = vec!["custom".into()];
+        assert!(save_profile_in_store(&mut s, &dir, &mut bad_word).is_err());
+
+        // Несколько валидных слов нормализуются, дедуплицируются и сохраняются
+        let mut valid = s.profiles[1].clone();
+        valid.wake_words = vec![" alice ".into(), " yandex ".into(), "alice".into()];
+        save_profile_in_store(&mut s, &dir, &mut valid).unwrap();
+        assert_eq!(s.profiles[1].wake_words, vec!["alice", "yandex"]);
+
+        // Устаревшее поле wake_word также подхватывается при сохранении
+        let mut legacy = s.profiles[1].clone();
+        legacy.wake_words.clear();
+        legacy.wake_word = " alice ".into();
+        save_profile_in_store(&mut s, &dir, &mut legacy).unwrap();
+        assert_eq!(s.profiles[1].wake_words, vec!["alice"]);
+        assert!(s.profiles[1].wake_word.is_empty());
+
+        // Снятие всех слов тоже работает
+        valid.wake_words.clear();
+        save_profile_in_store(&mut s, &dir, &mut valid).unwrap();
+        assert!(s.profiles[1].wake_words.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

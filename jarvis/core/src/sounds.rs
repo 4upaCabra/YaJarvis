@@ -139,6 +139,169 @@ pub fn scenario_sound(data: &Path, id: &str) -> Result<Arc<DecodedSound>, String
     Ok(Arc::new(decode_custom(&bytes)?))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WifiPrompt {
+    NoConn,
+    ApReady,
+    Connecting,
+    Ok,
+    Fail,
+}
+
+impl WifiPrompt {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            WifiPrompt::NoConn => include_bytes!("../assets/wifi/wifi_no_conn.opus"),
+            WifiPrompt::ApReady => include_bytes!("../assets/wifi/wifi_ap_ready.opus"),
+            WifiPrompt::Connecting => include_bytes!("../assets/wifi/wifi_connecting.opus"),
+            WifiPrompt::Ok => include_bytes!("../assets/wifi/wifi_ok.opus"),
+            WifiPrompt::Fail => include_bytes!("../assets/wifi/wifi_fail.opus"),
+        }
+    }
+}
+
+pub fn load_wifi_prompt(kind: WifiPrompt, target_rate: usize) -> Result<DecodedSound, String> {
+    decode_ogg_opus(kind.bytes(), target_rate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpPrompt {
+    Intro,
+    Repeat,
+    Dot,
+    D0,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+    D6,
+    D7,
+    D8,
+    D9,
+}
+
+impl IpPrompt {
+    #[cfg(test)]
+    pub const fn all() -> [IpPrompt; 13] {
+        [
+            IpPrompt::Intro,
+            IpPrompt::Repeat,
+            IpPrompt::Dot,
+            IpPrompt::D0,
+            IpPrompt::D1,
+            IpPrompt::D2,
+            IpPrompt::D3,
+            IpPrompt::D4,
+            IpPrompt::D5,
+            IpPrompt::D6,
+            IpPrompt::D7,
+            IpPrompt::D8,
+            IpPrompt::D9,
+        ]
+    }
+
+    pub const fn from_digit(b: u8) -> Option<Self> {
+        match b {
+            b'0' => Some(IpPrompt::D0),
+            b'1' => Some(IpPrompt::D1),
+            b'2' => Some(IpPrompt::D2),
+            b'3' => Some(IpPrompt::D3),
+            b'4' => Some(IpPrompt::D4),
+            b'5' => Some(IpPrompt::D5),
+            b'6' => Some(IpPrompt::D6),
+            b'7' => Some(IpPrompt::D7),
+            b'8' => Some(IpPrompt::D8),
+            b'9' => Some(IpPrompt::D9),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            IpPrompt::Intro => include_bytes!("../assets/wifi/ip_intro.opus"),
+            IpPrompt::Repeat => include_bytes!("../assets/wifi/ip_repeat.opus"),
+            IpPrompt::Dot => include_bytes!("../assets/wifi/ip_dot.opus"),
+            IpPrompt::D0 => include_bytes!("../assets/wifi/ip_0.opus"),
+            IpPrompt::D1 => include_bytes!("../assets/wifi/ip_1.opus"),
+            IpPrompt::D2 => include_bytes!("../assets/wifi/ip_2.opus"),
+            IpPrompt::D3 => include_bytes!("../assets/wifi/ip_3.opus"),
+            IpPrompt::D4 => include_bytes!("../assets/wifi/ip_4.opus"),
+            IpPrompt::D5 => include_bytes!("../assets/wifi/ip_5.opus"),
+            IpPrompt::D6 => include_bytes!("../assets/wifi/ip_6.opus"),
+            IpPrompt::D7 => include_bytes!("../assets/wifi/ip_7.opus"),
+            IpPrompt::D8 => include_bytes!("../assets/wifi/ip_8.opus"),
+            IpPrompt::D9 => include_bytes!("../assets/wifi/ip_9.opus"),
+        }
+    }
+}
+
+pub fn load_ip_prompt(kind: IpPrompt, target_rate: usize) -> Result<DecodedSound, String> {
+    decode_ogg_opus(kind.bytes(), target_rate)
+}
+
+/// Собирает единый PCM-буфер: подтверждение Wi-Fi + «Мой ай-пи адрес» + цифры с точками + «Повторяю» + повтор.
+pub fn compose_wifi_connected_ip(ip: std::net::Ipv4Addr, target_rate: usize) -> Result<DecodedSound, String> {
+    let rate = normalize_opus_rate(target_rate);
+    let ok = load_wifi_prompt(WifiPrompt::Ok, rate)?;
+    let intro = load_ip_prompt(IpPrompt::Intro, rate)?;
+    let repeat = load_ip_prompt(IpPrompt::Repeat, rate)?;
+    let dot = load_ip_prompt(IpPrompt::Dot, rate)?;
+
+    let ip_str = ip.to_string();
+    let mut digits: [Option<Vec<i16>>; 10] = std::array::from_fn(|_| None);
+    for b in ip_str.bytes() {
+        if let Some(d) = IpPrompt::from_digit(b) {
+            let idx = (b - b'0') as usize;
+            if digits[idx].is_none() {
+                digits[idx] = Some(load_ip_prompt(d, rate)?.pcm);
+            }
+        }
+    }
+
+    let push_silence = |pcm: &mut Vec<i16>, ms: usize| {
+        let count = (rate * ms) / 1000;
+        if count > 0 {
+            pcm.resize(pcm.len() + count, 0);
+        }
+    };
+    let push_ip = |pcm: &mut Vec<i16>| {
+        let mut prev_digit = false;
+        for b in ip_str.bytes() {
+            if b == b'.' {
+                if prev_digit {
+                    push_silence(pcm, 110);
+                }
+                pcm.extend_from_slice(&dot.pcm);
+                push_silence(pcm, 150);
+                prev_digit = false;
+            } else if b.is_ascii_digit() {
+                if prev_digit {
+                    push_silence(pcm, 65);
+                }
+                if let Some(ref clip) = digits[(b - b'0') as usize] {
+                    pcm.extend_from_slice(clip);
+                }
+                prev_digit = true;
+            }
+        }
+    };
+
+    let mut pcm = Vec::with_capacity(rate * 18);
+    pcm.extend_from_slice(&ok.pcm);
+    push_silence(&mut pcm, 350);
+    pcm.extend_from_slice(&intro.pcm);
+    push_silence(&mut pcm, 220);
+    push_ip(&mut pcm);
+    push_silence(&mut pcm, 550);
+    pcm.extend_from_slice(&repeat.pcm);
+    push_silence(&mut pcm, 220);
+    push_ip(&mut pcm);
+    push_silence(&mut pcm, 100);
+
+    Ok(DecodedSound { pcm, rate, native: true })
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodedSound {
     pub pcm: Vec<i16>,
@@ -653,6 +816,75 @@ mod tests {
                 d24.pcm.len(),
                 d24.pcm.len() as f64 / 24_000.0
             );
+        }
+    }
+
+    #[test]
+    fn embedded_wifi_prompts_decode_and_are_compact() {
+        let all = [
+            WifiPrompt::NoConn,
+            WifiPrompt::ApReady,
+            WifiPrompt::Connecting,
+            WifiPrompt::Ok,
+            WifiPrompt::Fail,
+        ];
+        let total_bytes: usize = all.iter().map(|p| p.bytes().len()).sum();
+        assert!(total_bytes <= 96 * 1024, "Wi-Fi prompts total too big: {total_bytes} bytes");
+        for kind in all {
+            assert!(kind.bytes().starts_with(b"OggS"), "{kind:?} is not OggS");
+            for rate in [48_000usize, 16_000usize] {
+                let d = load_wifi_prompt(kind, rate).unwrap_or_else(|e| panic!("decode {kind:?}@{rate}: {e}"));
+                assert!(d.native);
+                assert_eq!(d.rate, rate);
+                let dur = d.pcm.len() as f64 / rate as f64;
+                assert!((0.8..=20.0).contains(&dur), "{kind:?}@{rate} unexpected duration: {dur:.2}s");
+                let peak = d.pcm.iter().map(|v| v.abs()).max().unwrap_or(0);
+                assert!(peak > 500, "{kind:?}@{rate} peak too low: {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_ip_prompts_decode_and_are_compact() {
+        let wifi_all = [
+            WifiPrompt::NoConn,
+            WifiPrompt::ApReady,
+            WifiPrompt::Connecting,
+            WifiPrompt::Ok,
+            WifiPrompt::Fail,
+        ];
+        let total_bytes: usize = wifi_all.iter().map(|p| p.bytes().len()).sum::<usize>()
+            + IpPrompt::all().iter().map(|p| p.bytes().len()).sum::<usize>();
+        assert!(total_bytes <= 128 * 1024, "Wi-Fi + IP prompts total too big: {total_bytes} bytes");
+        for kind in IpPrompt::all() {
+            assert!(kind.bytes().starts_with(b"OggS"), "{kind:?} is not OggS");
+            for rate in [48_000usize, 16_000usize] {
+                let d = load_ip_prompt(kind, rate).unwrap_or_else(|e| panic!("decode {kind:?}@{rate}: {e}"));
+                assert!(d.native);
+                assert_eq!(d.rate, rate);
+                let dur = d.pcm.len() as f64 / rate as f64;
+                assert!((0.2..=4.0).contains(&dur), "{kind:?}@{rate} unexpected duration: {dur:.2}s");
+                let peak = d.pcm.iter().map(|v| v.abs()).max().unwrap_or(0);
+                assert!(peak > 500, "{kind:?}@{rate} peak too low: {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn compose_wifi_connected_ip_repeats_address_cleanly() {
+        let ok = load_wifi_prompt(WifiPrompt::Ok, NATIVE_RATE).unwrap();
+        let intro = load_ip_prompt(IpPrompt::Intro, NATIVE_RATE).unwrap();
+        let repeat = load_ip_prompt(IpPrompt::Repeat, NATIVE_RATE).unwrap();
+        for addr in [
+            std::net::Ipv4Addr::new(192, 168, 2, 72),
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+        ] {
+            let full = compose_wifi_connected_ip(addr, NATIVE_RATE).unwrap();
+            assert!(full.native);
+            assert_eq!(full.rate, NATIVE_RATE);
+            assert!(full.pcm.len() > ok.pcm.len() + intro.pcm.len() + repeat.pcm.len() + NATIVE_RATE * 5);
+            let peak = full.pcm.iter().map(|v| v.abs()).max().unwrap_or(0);
+            assert!(peak > 1_000, "{addr} peak too low: {peak}");
         }
     }
 }

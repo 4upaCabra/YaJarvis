@@ -86,7 +86,7 @@ impl Classic {
             },
         };
         let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
-        self.dialog.on_user(text);
+        self.dialog.on_user_final(text);
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
@@ -143,6 +143,11 @@ impl Classic {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    if self.dialog.stop_requested() || self.dialog.close_requested() {
+                        self.dialog.finish_turn("");
+                        self.close();
+                        return Ok(());
+                    }
                     close_after = reply.close_dialog && !crate::music::wants_keep_talking(text);
                     if self.generation.load(Ordering::SeqCst)==generation{
                         let mut h=context.history.lock().unwrap();
@@ -229,6 +234,11 @@ impl Classic {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    if self.dialog.stop_requested() || self.dialog.close_requested() {
+                        self.dialog.finish_turn("");
+                        self.close();
+                        return Ok(());
+                    }
                     close_after = reply.close_dialog && !crate::music::wants_keep_talking(text);
                     if self.generation.load(Ordering::SeqCst)==generation{
                         let mut h=context.history.lock().unwrap();

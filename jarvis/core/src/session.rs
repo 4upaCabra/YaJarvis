@@ -63,6 +63,18 @@ struct DState {
     model: String,
 }
 
+/// Снимок текущей пользовательской реплики и состояния диалога.
+#[derive(Clone, Debug)]
+pub struct UserTurnSnapshot {
+    pub turn_id: i64,
+    pub text: String,
+    pub user_turns: usize,
+    pub turn_complete: bool,
+    pub user_finalized: bool,
+    pub since_last_user_chunk: Duration,
+    pub has_recent_input: bool,
+}
+
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
     journal: Arc<Journal>,
@@ -304,6 +316,25 @@ impl Dialog {
             return (0, String::new(), Duration::ZERO);
         }
         (st.turn, st.turn_user.trim().into(), st.user_end.map(|e| e.elapsed()).unwrap_or_default())
+    }
+
+    pub fn user_turn_snapshot(&self) -> UserTurnSnapshot {
+        let st = self.st.lock().unwrap();
+        let now = Instant::now();
+        UserTurnSnapshot {
+            turn_id: st.turn,
+            text: st.turn_user.trim().to_string(),
+            user_turns: st.user_turns,
+            turn_complete: st.turn_complete,
+            user_finalized: st.user_finalized,
+            since_last_user_chunk: st
+                .user_end
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or(Duration::MAX),
+            has_recent_input: st
+                .last_input
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(15)),
+        }
     }
 
     pub fn turn_text(&self) -> String {

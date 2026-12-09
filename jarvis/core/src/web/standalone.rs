@@ -185,6 +185,39 @@ pub async fn wifi_delete(Path(id): Path<u32>) -> Response {
     }
 }
 
+pub async fn wifi_setup_get(State(app): State<App>) -> Json<Value> {
+    Json(json!(app.wifi_setup.state()))
+}
+
+pub async fn wifi_setup_start(State(app): State<App>) -> Response {
+    if !cfg!(target_os = "linux") {
+        return bad("Точка доступа Wi-Fi доступна только на колонке");
+    }
+    if app.wifi_setup.is_active() {
+        return reply(
+            StatusCode::OK,
+            json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID, "already_active": true}),
+        );
+    }
+    let mgr = app.wifi_setup.clone();
+    let eng = app.engine.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if let Err(e) = mgr.start_ap(true).await {
+            log::warn!("wifi_ap: не удалось запустить точку доступа из панели: {e}");
+            eng.leds.flash_error();
+        }
+    });
+    reply(StatusCode::OK, json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID}))
+}
+
+pub async fn wifi_setup_stop(State(app): State<App>) -> Response {
+    match app.wifi_setup.stop_ap().await {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn bio_list(State(app): State<App>) -> Json<Value> {
     Json(app.bio.list_view())
 }
@@ -250,26 +283,44 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let Some(enabled) = v["enabled"].as_bool() else {
         return bad("Нужно enabled: true/false");
     };
-    // Микрофон без Алисы ведёт jarvis-vqe; без него колонка осталась бы совсем без микрофона.
-    if enabled && cfg!(unix) && app.data_dir.join("jarvisd.sh").is_file() && !app.data_dir.join("jarvis-vqe").is_file() {
-        return bad("Режим без Алисы пока недоступен на этой колонке: нет модуля микрофона jarvis-vqe. Без Алисы Джарвис перестал бы слышать.");
-    }
-    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-        s.standalone_no_alice = enabled;
-        Ok(())
-    }) {
-        return bad(e.to_string());
+    if enabled && let Err(msg) = crate::vqe_ctl::verify_no_alice_ready(&app.data_dir) {
+        return bad(msg);
     }
     #[cfg(unix)]
     {
         let script = app.data_dir.join("jarvisd.sh");
         if script.is_file() {
             let arg = if enabled { "on" } else { "off" };
-            let _ = std::process::Command::new("sh")
-                .arg(script)
+            match tokio::process::Command::new("sh")
+                .arg(&script)
                 .args(["no-alice", arg])
-                .spawn();
+                .status()
+                .await
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    return bad(format!("Служба запуска не переключила режим без Алисы ({status})"));
+                }
+                Err(e) => {
+                    return bad(format!("Не удалось запустить jarvisd.sh: {e}"));
+                }
+            }
+            let marker = app.data_dir.join("no-alice");
+            if enabled && !marker.exists() {
+                return bad("Служба запуска jarvisd.sh не создала флаг no-alice — обновите Джарвиса");
+            }
+            if !enabled && marker.exists() {
+                if let Err(e) = std::fs::remove_file(&marker) {
+                    return bad(format!("Не удалось убрать флаг no-alice: {e}"));
+                }
+            }
         }
+    }
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        s.standalone_no_alice = enabled;
+        Ok(())
+    }) {
+        return bad(e.to_string());
     }
     reply(StatusCode::OK, json!({"ok": true, "standalone_no_alice": enabled}))
 }

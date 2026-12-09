@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { api, setDirty, toast } from "#helpers/core.js";
-  import { refreshRoute, reload, S } from "#state/panelState.js";
+  import { profileWakeWords, refreshRoute, reload, S } from "#state/panelState.js";
   import { profilePath } from "#helpers/paths.js";
   import { createProfile, profilePayload } from "./profileDraft.js";
   import { availableEngines } from "./ProfileBrain/options.js";
@@ -95,6 +95,8 @@
       if (unchanged) {
         if (stored) {
           profile.name = stored.name;
+          profile.wake_words = profileWakeWords(stored);
+          basics.updateSavedWakeWords(profile.wake_words);
           brain.updateIdle(stored.idle_s);
           brain.updateSttSilence(stored.stt_silence_s);
         }
@@ -126,8 +128,11 @@
   }
 </script>
 
-<ProfileBasics bind:this={basics} initial={{ name: initial.name, color: initial.color, prompt: initial.prompt }}
-  prompts={S.prompts} {isNew} {active} onedit={edit} />
+<ProfileBasics bind:this={basics}
+  initial={{ name: initial.name, color: initial.color, prompt: initial.prompt, wake_words: profileWakeWords(initial) }}
+  prompts={S.prompts} wakeProfiles={S.wake_profiles || []} allProfiles={S.profiles || []}
+  profileId={isNew ? "" : initial.id} standalone={S.standalone || {}}
+  wakeTraining={Boolean(S.settings.wake_training)} {isNew} {active} onedit={edit} />
 <ProfileBrain bind:this={brain} {initial} {profile} {engines} {ttsProvider} {engineReady}
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />
 <ProfileVoice bind:this={voice} initial={{
@@ -145,7 +150,7 @@
   <button class="btn primary" type="button" id="p-save" disabled={Boolean(working)} onclick={save}>{isNew ? "Создать" : "Сохранить"}</button>
   {#if !isNew && !active}
     <button class="btn" type="button" id="p-activate" disabled={Boolean(working)} onclick={activate}
-      data-tip="Этот ассистент будет отвечать на «Джарвис»">Сделать активным</button>
+      data-tip="Этот ассистент будет выбран активным по умолчанию">Сделать активным</button>
     <button class="btn ghost danger" type="button" id="p-del" disabled={Boolean(working)} onclick={remove}>Удалить</button>
   {/if}
   <span class="dirty" class:hidden={!dirty} id="dirty">есть несохранённые изменения</span>

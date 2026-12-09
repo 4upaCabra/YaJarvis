@@ -161,12 +161,8 @@ impl Pool {
     }
 }
 
-pub struct Oww {
-    window: Vec<f32>,
-    mel_sparse: Vec<(usize, Vec<f32>)>, // разрежённые полосы мел-фильтра [m] -> (start_bin, weights)
-    floor: f64,
-    convs: Vec<Conv>,
-    pools: Vec<Option<Pool>>, // pools[i] — после свёртки i (0-based)
+/// Классификатор одной фразы поверх общих признаков openWakeWord.
+pub struct OwwHead {
     seq: usize,
     emb: usize,
     h: usize,
@@ -177,36 +173,160 @@ pub struct Oww {
     w3: Vec<f32>,
     b3: f32,
     thresholds: [f32; 10],
-    sensitivity: Box<dyn Fn() -> i64 + Send>,
-    buf: Vec<f32>,
-    dropped: usize,
-    pub ring: Vec<Vec<f32>>,
     cooldown: u32,
     pub last_prob: f32,
     pending: u32,
     peak: f32,
     pub last_wake_prob: f32,
-    fft: crate::Rfft,
-    frame_buf: Vec<f32>,
-    power: Vec<f32>,
-    mel_buf: Vec<f32>,
     h1: Vec<f32>,
 }
 
-impl Oww {
-    /// feat: oww.bin (мел и сеть отпечатков), head: wake_oww.bin (наша сеть «Джарвис»).
-    pub fn load(feat: &[u8], head: &[u8], sensitivity: Box<dyn Fn() -> i64 + Send>) -> Result<Oww, String> {
-        let feat_compact = match feat.get(..4) {
-            Some(b"OWW1") => false,
-            Some(b"OWW2") => true,
-            _ => return Err("не те файлы модели openWakeWord".into()),
-        };
+impl OwwHead {
+    pub fn parse(head: &[u8]) -> Result<OwwHead, String> {
         let head_compact = match head.get(..4) {
             Some(b"OWWH") => false,
             Some(b"OWH2") => true,
             _ => return Err("не те файлы модели openWakeWord".into()),
         };
-        if feat.len() < 8 || head.len() < 16 {
+        if head.len() < 16 {
+            return Err("не те файлы модели openWakeWord".into());
+        }
+        let mut hr = Bin::new(&head[4..]);
+        let (seq, emb, h) = (hr.u32(), hr.u32(), hr.u32());
+        let expected_head_len = if head_compact {
+            16 + 4 * (10 + 5 * h + 1) + 2 * (h * seq * emb + h * h)
+        } else {
+            16 + 4 * (10 + h * seq * emb + h * h + 3 * h + 1)
+        };
+        if !(1..=40).contains(&seq) || emb != 96 || !(1..=256).contains(&h)
+            || head.len() != expected_head_len
+        {
+            return Err("Неверные размеры классификатора openWakeWord".into());
+        }
+        let th = hr.f32s(10);
+        let w1 = if head_compact { hr.i16s_scaled(h, seq * emb) } else { hr.f32s(h * seq * emb) };
+        let b1 = hr.f32s(h);
+        let w2 = if head_compact { hr.i16s_scaled(h, h) } else { hr.f32s(h * h) };
+        let b2 = hr.f32s(h);
+        let w3 = hr.f32s(h);
+        let b3 = hr.f32s(1)[0];
+        if hr.err || !b3.is_finite() || th.iter().any(|p| !(0.0..=1.0).contains(p))
+            || w1.len() != h * seq * emb || w2.len() != h * h
+            || w1.iter().chain(&w2).chain(&w3).chain(&b1).chain(&b2).any(|v| !v.is_finite())
+        {
+            return Err("модель «Джарвис» повреждена".into());
+        }
+        let mut thresholds = [0f32; 10];
+        thresholds.copy_from_slice(&th);
+        Ok(OwwHead {
+            seq,
+            emb,
+            h,
+            w1,
+            b1,
+            w2,
+            b2,
+            w3,
+            b3,
+            thresholds,
+            cooldown: 0,
+            last_prob: 0.0,
+            pending: 0,
+            peak: 0.0,
+            last_wake_prob: 0.0,
+            h1: vec![0.0; h],
+        })
+    }
+
+    pub fn seq(&self) -> usize {
+        self.seq
+    }
+
+    pub fn eval(&mut self, ring: &[Vec<f32>], sensitivity: i64) -> bool {
+        if ring.len() < self.seq {
+            return false;
+        }
+        let window = &ring[ring.len() - self.seq..];
+        let inp = self.emb * self.seq;
+        for (j, out) in self.h1.iter_mut().enumerate() {
+            let mut acc = self.b1[j];
+            let wj = &self.w1[j * inp..(j + 1) * inp];
+            for (t, v) in window.iter().enumerate() {
+                acc += dot(v, &wj[t * self.emb..(t + 1) * self.emb]);
+            }
+            *out = acc.max(0.0);
+        }
+        let mut acc = self.b3;
+        for j in 0..self.h {
+            let a = (self.b2[j] + dot(&self.h1, &self.w2[j * self.h..(j + 1) * self.h])).max(0.0);
+            acc += a * self.w3[j];
+        }
+        let p = (1.0 / (1.0 + (-(acc as f64)).exp())) as f32;
+        self.detect(p, sensitivity)
+    }
+
+    fn detect(&mut self, p: f32, sensitivity: i64) -> bool {
+        self.last_prob = p;
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return false;
+        }
+        if self.pending > 0 {
+            self.peak = self.peak.max(p);
+            self.pending -= 1;
+            if self.pending == 0 {
+                self.last_wake_prob = self.peak;
+                self.cooldown = 21;
+                return true;
+            }
+            return false;
+        }
+        let s = sensitivity.clamp(1, 10) as usize;
+        if p >= self.thresholds[s - 1] {
+            // ждём 1 кадр (80 мс) на хвост/пик слова вместо 240 мс
+            self.pending = 1;
+            self.peak = p;
+        }
+        false
+    }
+
+    pub fn reset(&mut self) {
+        // сеть потоковая: сброс контекста давал ~2,5 с «глухоты»; подавляем лишь повторный оклик
+        self.cooldown = 12;
+        self.pending = 0;
+    }
+
+    pub fn suppress(&mut self, frames: u32) {
+        self.cooldown = self.cooldown.max(frames);
+        self.pending = 0;
+    }
+}
+
+/// Общий экстрактор отпечатков openWakeWord (мел-спектр + 20 свёрток).
+pub struct OwwFeatures {
+    window: Vec<f32>,
+    mel_sparse: Vec<(usize, Vec<f32>)>, // разрежённые полосы мел-фильтра [m] -> (start_bin, weights)
+    floor: f64,
+    convs: Vec<Conv>,
+    pools: Vec<Option<Pool>>, // pools[i] — после свёртки i (0-based)
+    buf: Vec<f32>,
+    dropped: usize,
+    pub ring: Vec<Vec<f32>>,
+    max_seq: usize,
+    fft: crate::Rfft,
+    frame_buf: Vec<f32>,
+    power: Vec<f32>,
+    mel_buf: Vec<f32>,
+}
+
+impl OwwFeatures {
+    pub fn load(feat: &[u8], max_seq: usize) -> Result<OwwFeatures, String> {
+        let feat_compact = match feat.get(..4) {
+            Some(b"OWW1") => false,
+            Some(b"OWW2") => true,
+            _ => return Err("не те файлы модели openWakeWord".into()),
+        };
+        if feat.len() < 8 {
             return Err("не те файлы модели openWakeWord".into());
         }
         let mut r = Bin::new(&feat[4..]);
@@ -306,76 +426,50 @@ impl Oww {
         }
         convs.last_mut().unwrap().act = false;
 
-        let mut hr = Bin::new(&head[4..]);
-        let (seq, emb, h) = (hr.u32(), hr.u32(), hr.u32());
-        let expected_head_len = if head_compact {
-            16 + 4 * (10 + 5 * h + 1) + 2 * (h * seq * emb + h * h)
-        } else {
-            16 + 4 * (10 + h * seq * emb + h * h + 3 * h + 1)
-        };
-        if !(1..=40).contains(&seq) || emb != 96 || !(1..=256).contains(&h)
-            || head.len() != expected_head_len
-        {
-            return Err("Неверные размеры классификатора openWakeWord".into());
-        }
-        let th = hr.f32s(10);
-        let w1 = if head_compact { hr.i16s_scaled(h, seq * emb) } else { hr.f32s(h * seq * emb) };
-        let b1 = hr.f32s(h);
-        let w2 = if head_compact { hr.i16s_scaled(h, h) } else { hr.f32s(h * h) };
-        let b2 = hr.f32s(h);
-        let w3 = hr.f32s(h);
-        let b3 = hr.f32s(1)[0];
-        if hr.err || !b3.is_finite() || th.iter().any(|p| !(0.0..=1.0).contains(p))
-            || w1.len() != h * seq * emb || w2.len() != h * h
-            || w1.iter().chain(&w2).chain(&w3).chain(&b1).chain(&b2).any(|v| !v.is_finite()) {
-
-            return Err("модель «Джарвис» повреждена".into());
-        }
-        let mut thresholds = [0f32; 10];
-        thresholds.copy_from_slice(&th);
+        let max_seq = max_seq.max(1);
         let frames_per_step = STEP / HOP;
-        Ok(Oww {
+        Ok(OwwFeatures {
             window,
             mel_sparse,
             floor,
             convs,
             pools,
-            seq,
-            emb,
-            h,
-            w1,
-            b1,
-            w2,
-            b2,
-            w3,
-            b3,
-            thresholds,
-            sensitivity,
             buf: vec![0.0; CTX],
             dropped: 0,
-            ring: Vec::with_capacity(seq),
-            cooldown: 0,
-            last_prob: 0.0,
-            pending: 0,
-            peak: 0.0,
-            last_wake_prob: 0.0,
+            ring: Vec::with_capacity(max_seq),
+            max_seq,
             fft: crate::Rfft::new(NFFT),
             frame_buf: vec![0.0; NFFT],
             power: vec![0.0; BINS],
             mel_buf: vec![0.0; frames_per_step * MELS],
-            h1: vec![0.0; h],
         })
     }
 
-    fn stream(&mut self, pcm: &[i16], mut emit: impl FnMut(&mut Self, usize)) {
+    fn reset_stream(&mut self) {
+        self.buf.resize(CTX, 0.0);
+        self.buf.fill(0.0);
+        self.dropped = 0;
+        for convolution in &mut self.convs {
+            convolution.reset();
+        }
+        for pool in self.pools.iter_mut().flatten() {
+            pool.reset();
+        }
+        self.ring.clear();
+    }
+
+    pub fn stream(&mut self, pcm: &[i16], mut emit: impl FnMut(&mut Self, usize)) {
         for (index, &sample) in pcm.iter().enumerate() {
             self.buf.push(sample as f32);
-            if self.buf.len() != CTX + STEP { continue; }
+            if self.buf.len() != CTX + STEP {
+                continue;
+            }
             let n = self.mel();
             for t in 0..n {
                 if self.dropped < DROP {
                     self.dropped += 1;
                 } else if self.push_mel(t) {
+                    self.push_embedding();
                     emit(self, index + 1);
                 }
             }
@@ -384,21 +478,14 @@ impl Oww {
         }
     }
 
-    /// Feature extraction for enrollment. Each recording starts with independent DSP state.
-    pub fn embeddings(&mut self, pcm: &[i16]) -> Vec<(usize, Vec<f32>)> {
-        self.buf.resize(CTX, 0.0);
-        self.buf.fill(0.0);
-        self.dropped = 0;
-        for convolution in &mut self.convs { convolution.reset(); }
-        for pool in self.pools.iter_mut().flatten() { pool.reset(); }
-        self.ring.clear();
-        self.cooldown = 0;
-        self.pending = 0;
-        let mut features = Vec::with_capacity(pcm.len() / STEP);
-        self.stream(pcm, |me, end| {
-            features.push((end, me.convs.last().unwrap().out.clone()));
-        });
-        features
+    fn push_embedding(&mut self) {
+        let e = &self.convs.last().unwrap().out;
+        if self.ring.len() < self.max_seq {
+            self.ring.push(e.clone());
+        } else {
+            self.ring.rotate_left(1);
+            self.ring.last_mut().unwrap().copy_from_slice(e);
+        }
     }
 
     fn mel(&mut self) -> usize {
@@ -464,82 +551,147 @@ impl Oww {
         }
         true
     }
+}
 
-    /// Новый отпечаток в `convs.last().unwrap().out`: по последним seq считаем вероятность «Джарвис».
-    fn head_current(&mut self) -> bool {
-        let e = &self.convs.last().unwrap().out;
-        if self.ring.len() < self.seq {
-            self.ring.push(e.clone());
-        } else {
-            self.ring.rotate_left(1);
-            self.ring.last_mut().unwrap().copy_from_slice(e);
-        }
-        if self.ring.len() < self.seq {
-            return false;
-        }
-        let inp = self.emb * self.seq;
-        for (j, out) in self.h1.iter_mut().enumerate() {
-            let mut acc = self.b1[j];
-            let wj = &self.w1[j * inp..(j + 1) * inp];
-            for (t, v) in self.ring.iter().enumerate() {
-                acc += dot(v, &wj[t * self.emb..(t + 1) * self.emb]);
-            }
-            *out = acc.max(0.0);
-        }
-        let mut acc = self.b3;
-        for j in 0..self.h {
-            let a = (self.b2[j] + dot(&self.h1, &self.w2[j * self.h..(j + 1) * self.h])).max(0.0);
-            acc += a * self.w3[j];
-        }
-        let p = (1.0 / (1.0 + (-(acc as f64)).exp())) as f32;
-        self.detect(p)
+pub struct Oww {
+    features: OwwFeatures,
+    head: OwwHead,
+    sensitivity: Box<dyn Fn() -> i64 + Send>,
+}
+
+impl Oww {
+    /// feat: oww.bin (мел и сеть отпечатков), head: wake_oww.bin (наша сеть «Джарвис»).
+    pub fn load(feat: &[u8], head: &[u8], sensitivity: Box<dyn Fn() -> i64 + Send>) -> Result<Oww, String> {
+        let head = OwwHead::parse(head)?;
+        let features = OwwFeatures::load(feat, head.seq())?;
+        Ok(Oww { features, head, sensitivity })
     }
 
-    fn detect(&mut self, p: f32) -> bool {
-        self.last_prob = p;
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            return false;
-        }
-        if self.pending > 0 {
-            self.peak = self.peak.max(p);
-            self.pending -= 1;
-            if self.pending == 0 {
-                self.last_wake_prob = self.peak;
-                self.cooldown = 21;
-                return true;
-            }
-            return false;
-        }
-        let s = (self.sensitivity)().clamp(1, 10) as usize;
-        if p >= self.thresholds[s - 1] {
-            // ждём 1 кадр (80 мс) на хвост/пик слова вместо 240 мс
-            self.pending = 1;
-            self.peak = p;
-        }
-        false
+    /// Feature extraction for enrollment. Each recording starts with independent DSP state.
+    pub fn embeddings(&mut self, pcm: &[i16]) -> Vec<(usize, Vec<f32>)> {
+        self.features.reset_stream();
+        self.head.cooldown = 0;
+        self.head.pending = 0;
+        let mut features = Vec::with_capacity(pcm.len() / STEP);
+        self.features.stream(pcm, |feats, end| {
+            features.push((end, feats.convs.last().unwrap().out.clone()));
+        });
+        features
     }
 }
 
 impl crate::Wake for Oww {
     fn feed(&mut self, pcm: &[i16]) -> bool {
         let mut hit = false;
-        self.stream(pcm, |model, _| hit |= model.head_current());
+        let head = &mut self.head;
+        let sens_fn = &self.sensitivity;
+        self.features.stream(pcm, |feats, _| {
+            let sens = sens_fn();
+            hit |= head.eval(&feats.ring, sens);
+        });
         hit
     }
 
     fn reset(&mut self) {
-        // сеть потоковая: сброс контекста давал ~2,5 с «глухоты»; подавляем лишь повторный оклик
-        self.cooldown = 12;
-        self.pending = 0;
+        self.head.reset();
     }
 
     fn last_prob(&self) -> f32 {
-        self.last_prob
+        self.head.last_prob
     }
 
     fn wake_prob(&self) -> f32 {
+        self.head.last_wake_prob
+    }
+}
+
+/// Один общий поток признаков openWakeWord для нескольких фраз одновременно.
+pub struct MultiOww {
+    features: OwwFeatures,
+    heads: Vec<OwwHead>,
+    sensitivity: Box<dyn Fn() -> i64 + Send>,
+    last_prob: f32,
+    last_wake_prob: f32,
+}
+
+impl MultiOww {
+    pub fn load(
+        feat: &[u8],
+        heads: &[&[u8]],
+        sensitivity: Box<dyn Fn() -> i64 + Send>,
+    ) -> Result<MultiOww, String> {
+        if heads.is_empty() {
+            return Err("Нужна хотя бы одна модель фразы openWakeWord".into());
+        }
+        let mut parsed = Vec::with_capacity(heads.len());
+        let mut max_seq = 1usize;
+        for raw in heads {
+            let head = OwwHead::parse(raw)?;
+            max_seq = max_seq.max(head.seq());
+            parsed.push(head);
+        }
+        let features = OwwFeatures::load(feat, max_seq)?;
+        Ok(MultiOww {
+            features,
+            heads: parsed,
+            sensitivity,
+            last_prob: 0.0,
+            last_wake_prob: 0.0,
+        })
+    }
+
+    pub fn feed(&mut self, pcm: &[i16]) -> Option<(usize, f32)> {
+        let mut best_hit: Option<(usize, f32)> = None;
+        let heads = &mut self.heads;
+        let sens_fn = &self.sensitivity;
+        let last_prob = &mut self.last_prob;
+        let last_wake_prob = &mut self.last_wake_prob;
+        self.features.stream(pcm, |feats, _| {
+            let sens = sens_fn();
+            let mut max_p = 0.0f32;
+            let mut step_best: Option<(usize, f32)> = None;
+            for (idx, head) in heads.iter_mut().enumerate() {
+                let hit = head.eval(&feats.ring, sens);
+                max_p = max_p.max(head.last_prob);
+                if hit {
+                    let wp = head.last_wake_prob;
+                    if step_best.is_none_or(|(_, prev)| wp > prev) {
+                        step_best = Some((idx, wp));
+                    }
+                }
+            }
+            *last_prob = max_p;
+            if let Some((win_idx, win_prob)) = step_best {
+                for (idx, head) in heads.iter_mut().enumerate() {
+                    if idx != win_idx {
+                        head.suppress(21);
+                    }
+                }
+                *last_wake_prob = win_prob;
+                if best_hit.is_none_or(|(_, prev)| win_prob > prev) {
+                    best_hit = Some((win_idx, win_prob));
+                }
+            }
+        });
+        best_hit
+    }
+
+    pub fn reset(&mut self) {
+        for head in &mut self.heads {
+            head.reset();
+        }
+    }
+
+    pub fn last_prob(&self) -> f32 {
+        self.last_prob
+    }
+
+    pub fn last_wake_prob(&self) -> f32 {
         self.last_wake_prob
+    }
+
+    pub fn head_last_prob(&self, idx: usize) -> f32 {
+        self.heads.get(idx).map_or(0.0, |h| h.last_prob)
     }
 }
 
@@ -573,9 +725,9 @@ mod tests {
                 *s = (seed >> 16) as u16 as i16;
             }
             o.feed(&pcm);
-            if let Some(last) = o.ring.last() {
+            if let Some(last) = o.features.ring.last() {
                 values.extend_from_slice(last);
-                values.push(o.last_prob);
+                values.push(o.last_prob());
             }
         }
         eprintln!("80 шагов (6,4 с звука) за {:?}", t0.elapsed());
@@ -622,16 +774,50 @@ mod tests {
         let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
         let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
         let mut oww = Oww::load(&feat, &head, Box::new(|| 5)).unwrap();
-        let thr = oww.thresholds[4];
-        assert!(!oww.detect(0.01));
-        assert!(!oww.detect((thr - 0.01).max(0.0)));
-        assert!(!oww.detect(thr));
-        assert!(oww.detect(0.99));
+        let thr = oww.head.thresholds[4];
+        assert!(!oww.head.detect(0.01, 5));
+        assert!(!oww.head.detect((thr - 0.01).max(0.0), 5));
+        assert!(!oww.head.detect(thr, 5));
+        assert!(oww.head.detect(0.99, 5));
         assert_eq!(oww.wake_prob(), 0.99);
         for _ in 0..21 {
-            assert!(!oww.detect(0.99));
+            assert!(!oww.head.detect(0.99, 5));
         }
-        assert!(!oww.detect(0.99));
-        assert!(oww.detect(0.99));
+        assert!(!oww.head.detect(0.99, 5));
+        assert!(oww.head.detect(0.99, 5));
+    }
+
+    #[test]
+    fn multi_oww_matches_single_head_and_suppresses_competing_heads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
+        let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
+        assert!(MultiOww::load(&feat, &[], Box::new(|| 5)).is_err());
+
+        let mut single = Oww::load(&feat, &head, Box::new(|| 5)).unwrap();
+        let mut multi = MultiOww::load(&feat, &[&head, &head], Box::new(|| 5)).unwrap();
+        let mut seed: u32 = 42;
+        let mut pcm = vec![0i16; STEP];
+        for _ in 0..30 {
+            for s in pcm.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = (seed >> 16) as u16 as i16;
+            }
+            single.feed(&pcm);
+            multi.feed(&pcm);
+            assert!((single.last_prob() - multi.head_last_prob(0)).abs() < 1e-6);
+            assert!((single.last_prob() - multi.head_last_prob(1)).abs() < 1e-6);
+            assert!((multi.last_prob() - single.last_prob()).abs() < 1e-6);
+        }
+
+        // Different sensitivities/thresholds: winning head suppresses sibling cooldown
+        multi.heads[0].thresholds[4] = 0.2;
+        multi.heads[1].thresholds[4] = 0.5;
+        assert!(!multi.heads[0].detect(0.6, 5));
+        assert!(!multi.heads[1].detect(0.4, 5));
+        // Next frame: head 0 fires at 0.7; manually emulate suppression check
+        assert!(multi.heads[0].detect(0.7, 5));
+        multi.heads[1].suppress(21);
+        assert!(!multi.heads[1].detect(0.9, 5));
     }
 }

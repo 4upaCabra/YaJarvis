@@ -20,7 +20,7 @@
   import { onMount } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import { api, toast, upload } from "#helpers/core.js";
-  import { reload } from "#state/panelState.js";
+  import { profileWakeWords, reload, S } from "#state/panelState.js";
   import { PROFILES, loadWakeProfiles, modelLabel, recordWakeSample, selectWakeProfile, wakeSampleUrl } from "#helpers/wake-training.js";
   import styles from "./WakeTraining.module.css";
 
@@ -192,13 +192,14 @@
           </select>
         </div>
         {#each data.profiles.filter((profile) => profile.id) as profile (profile.id)}
+          {@const owner = (S?.profiles || []).find((p) => profileWakeWords(p).includes("profile:" + profile.id))}
           <div class="row">
-            <span class={styles.savedPhrase}>{profile.phrase}</span>
+            <span class={styles.savedPhrase}>{profile.phrase}{#if owner} <small class="muted">→ {owner.name}</small>{/if}</span>
             {#if data.training}
               <button class="btn" type="button" disabled={!!busy} onclick={() => testProfile(profile)}>Проверить</button>
               <span role="status">{results.get(profile.id) || ""}</span>
             {/if}
-            {#if profile.id !== data.selected}
+            {#if profile.id !== data.selected && !owner}
               <button class="btn" type="button" disabled={!!busy} onclick={() => removeProfile(profile)}>Удалить</button>
             {/if}
           </div>

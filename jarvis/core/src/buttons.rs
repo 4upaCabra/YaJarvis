@@ -3,7 +3,10 @@
 //! не дольше 1,5 с. Случайно так не нажать, а громкость в итоге остаётся прежней.
 //! Кнопки читаем из /dev/input без захвата — Алиса их тоже видит, как обычно.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 #[cfg(not(target_os = "linux"))]
 use std::{
@@ -18,6 +21,8 @@ const KEY_PLAYPAUSE: u16 = 164;
 const KEY_MICMUTE: u16 = 248;
 const KEY_ACTION: u16 = 582;
 const RESET_PRESSES: usize = 8;
+const WIFI_SETUP_PRESSES: usize = 5;
+const WIFI_SETUP_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonAction {
@@ -27,6 +32,7 @@ pub enum ButtonAction {
     PlayPause,
     BluetoothPair,
     PasswordReset,
+    WifiSetup,
 }
 
 #[derive(Default)]
@@ -34,6 +40,7 @@ pub struct ButtonResolver {
     seq: Seq,
     hold_down: Option<(u16, Instant)>,
     pair_fired: bool,
+    mute_taps: VecDeque<Instant>,
 }
 
 impl ButtonResolver {
@@ -43,21 +50,29 @@ impl ButtonResolver {
             1 => {
                 match code {
                     KEY_VOLUME_UP => {
+                        self.mute_taps.clear();
                         out.push(ButtonAction::VolumeUp);
                         if self.seq.press(code, now) {
                             out.push(ButtonAction::PasswordReset);
                         }
                     }
                     KEY_VOLUME_DOWN => {
+                        self.mute_taps.clear();
                         out.push(ButtonAction::VolumeDown);
                         if self.seq.press(code, now) {
                             out.push(ButtonAction::PasswordReset);
                         }
                     }
                     KEY_PLAYPAUSE => {
+                        self.mute_taps.clear();
                         out.push(ButtonAction::PlayPause);
                     }
-                    KEY_MUTE | KEY_MICMUTE | KEY_ACTION => {
+                    KEY_ACTION => {
+                        self.mute_taps.clear();
+                        self.hold_down = Some((code, now));
+                        self.pair_fired = false;
+                    }
+                    KEY_MUTE | KEY_MICMUTE => {
                         self.hold_down = Some((code, now));
                         self.pair_fired = false;
                     }
@@ -71,6 +86,7 @@ impl ButtonResolver {
                     && now.duration_since(t0) >= Duration::from_secs(2)
                 {
                     self.pair_fired = true;
+                    self.mute_taps.clear();
                     out.push(ButtonAction::BluetoothPair);
                 }
             }
@@ -81,11 +97,26 @@ impl ButtonResolver {
                     && !self.pair_fired
                 {
                     if now.duration_since(t0) >= Duration::from_secs(2) {
+                        self.mute_taps.clear();
                         out.push(ButtonAction::BluetoothPair);
                     } else if code == KEY_ACTION {
+                        self.mute_taps.clear();
                         out.push(ButtonAction::PlayPause);
                     } else {
-                        out.push(ButtonAction::MuteToggle);
+                        while let Some(&front) = self.mute_taps.front() {
+                            if now.saturating_duration_since(front) > WIFI_SETUP_WINDOW {
+                                self.mute_taps.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.mute_taps.push_back(now);
+                        if self.mute_taps.len() >= WIFI_SETUP_PRESSES {
+                            self.mute_taps.clear();
+                            out.push(ButtonAction::WifiSetup);
+                        } else {
+                            out.push(ButtonAction::MuteToggle);
+                        }
                     }
                 }
             }
@@ -355,5 +386,48 @@ mod tests {
         // два «громче» подряд — сначала
         let mut s = Seq::default();
         assert!(!(0..8).any(|i| s.press(KEY_VOLUME_UP, at(i * 300))));
+    }
+
+    #[test]
+    fn five_mute_taps_trigger_wifi_setup_and_preserve_mute_parity() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let tap = |r: &mut ButtonResolver, code: u16, start_ms: u64| -> Vec<ButtonAction> {
+            let mut acts = r.handle(code, 1, at(start_ms));
+            acts.extend(r.handle(code, 0, at(start_ms + 80)));
+            acts
+        };
+
+        let mut r = ButtonResolver::default();
+        let mut all = vec![];
+        for i in 0..4 {
+            all.extend(tap(&mut r, KEY_MICMUTE, i * 400));
+        }
+        assert_eq!(all, vec![ButtonAction::MuteToggle; 4]);
+        // 5-е нажатие в пределах 3 с включает настройку Wi-Fi без 5-го переключения mute
+        assert_eq!(tap(&mut r, KEY_MICMUTE, 1600), vec![ButtonAction::WifiSetup]);
+
+        // 5 нажатий с большими паузами — только переключения mute
+        let mut r = ButtonResolver::default();
+        let mut spaced = vec![];
+        for i in 0..5 {
+            spaced.extend(tap(&mut r, KEY_MUTE, i * 1000));
+        }
+        assert_eq!(spaced, vec![ButtonAction::MuteToggle; 5]);
+
+        // Прерывание другой кнопкой сбрасывает счётчик
+        let mut r = ButtonResolver::default();
+        for i in 0..3 {
+            assert_eq!(tap(&mut r, KEY_MUTE, i * 300), vec![ButtonAction::MuteToggle]);
+        }
+        assert_eq!(r.handle(KEY_VOLUME_UP, 1, at(1000)), vec![ButtonAction::VolumeUp]);
+        for i in 0..4 {
+            assert_eq!(tap(&mut r, KEY_MUTE, 1200 + i * 300), vec![ButtonAction::MuteToggle]);
+        }
+        // Долгое удержание вызывает BluetoothPair и сбрасывает счётчик
+        assert_eq!(r.handle(KEY_MUTE, 1, at(3000)), vec![]);
+        assert_eq!(r.handle(KEY_MUTE, 2, at(5100)), vec![ButtonAction::BluetoothPair]);
+        assert_eq!(r.handle(KEY_MUTE, 0, at(5200)), vec![]);
+        assert_eq!(tap(&mut r, KEY_MUTE, 5400), vec![ButtonAction::MuteToggle]);
     }
 }

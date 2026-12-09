@@ -26,19 +26,27 @@ pub struct ActiveWake {
     pub prob: f32,
 }
 
+pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<bool, String>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct VoiceSessionContext {
     pub close_after_reply: Arc<dyn Fn() + Send + Sync>,
+    pub stop_session: Arc<dyn Fn() + Send + Sync>,
+    pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
+    pub user_turn: Arc<dyn Fn() -> crate::session::UserTurnSnapshot + Send + Sync>,
+    pub verify_stop_intent: Option<StopIntentVerifier>,
     pub wake: Option<ActiveWake>,
 }
 
 pub struct VoiceSessionGuard {
     slot: Arc<Mutex<Option<VoiceSessionContext>>>,
+    denied: Arc<Mutex<Option<(i64, String)>>>,
 }
 
 impl Drop for VoiceSessionGuard {
     fn drop(&mut self) {
         *self.slot.lock().unwrap() = None;
+        *self.denied.lock().unwrap() = None;
     }
 }
 
@@ -61,6 +69,7 @@ pub struct Tools {
     /// Локальные таймеры, будильники и напоминания.
     pub timers: Option<Arc<crate::timers::Timers>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
+    last_stop_denied: Arc<Mutex<Option<(i64, String)>>>,
 }
 
 const DAYS: [&str; 7] = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
@@ -298,12 +307,29 @@ impl Tools {
             memory: None,
             timers: None,
             session_ctx: Arc::default(),
+            last_stop_denied: Arc::default(),
         }
     }
 
     pub fn enter_voice_session(&self, ctx: VoiceSessionContext) -> VoiceSessionGuard {
+        *self.last_stop_denied.lock().unwrap() = None;
         *self.session_ctx.lock().unwrap() = Some(ctx);
-        VoiceSessionGuard { slot: self.session_ctx.clone() }
+        VoiceSessionGuard {
+            slot: self.session_ctx.clone(),
+            denied: self.last_stop_denied.clone(),
+        }
+    }
+
+    pub fn has_voice_session(&self) -> bool {
+        self.session_ctx.lock().unwrap().is_some()
+    }
+
+    pub fn is_stop_requested(&self) -> bool {
+        self.session_ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|ctx| ctx.stop_requested.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn request_close_after_reply(&self) {
@@ -756,6 +782,9 @@ impl Tools {
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
+        if self.has_voice_session() {
+            defs.push(def("end_conversation"));
+        }
         defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
@@ -819,6 +848,87 @@ impl Tools {
                 let words: Vec<String> = a.get("words").and_then(Value::as_array).map(|w| w.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
                 return m.edit(&field("forget"), &field("remember"), &words);
             }
+        }
+        if name == "end_conversation" {
+            let ctx = self.session_ctx.lock().unwrap().clone();
+            let Some(ctx) = ctx else {
+                return "Завершение разговора доступно только во время голосового диалога.".into();
+            };
+            const DENIED: &str = "Отказ: в последней реплике пользователя нет просьбы остановиться или завершить разговор. Завершать разговор по своей инициативе запрещено — продолжай отвечать пользователю.";
+            let mut snap = (ctx.user_turn)();
+            if !snap.user_finalized && !snap.turn_complete {
+                if snap.text.is_empty() && snap.has_recent_input {
+                    for _ in 0..7 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        snap = (ctx.user_turn)();
+                        if !snap.text.is_empty() || snap.user_finalized || snap.turn_complete {
+                            break;
+                        }
+                    }
+                }
+                if !snap.text.is_empty()
+                    && !fastcmd::has_user_stop_intent(&snap.text)
+                    && !fastcmd::has_stop_negation(&snap.text)
+                    && snap.since_last_user_chunk < Duration::from_millis(200)
+                {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    snap = (ctx.user_turn)();
+                }
+            }
+            if snap.user_turns == 0
+                || snap.text.is_empty()
+                || snap.turn_complete
+                || snap.since_last_user_chunk > Duration::from_secs(15)
+                || fastcmd::has_stop_negation(&snap.text)
+            {
+                log::info!(
+                    "end_conversation отклонён (turn={}, turns={}, complete={}, text=«{}»)",
+                    snap.turn_id,
+                    snap.user_turns,
+                    snap.turn_complete,
+                    crate::plugins::clip(&snap.text, 120)
+                );
+                return DENIED.into();
+            }
+            let approved = if fastcmd::has_user_stop_intent(&snap.text) {
+                true
+            } else if self
+                .last_stop_denied
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(id, t)| *id == snap.turn_id && t == &snap.text)
+            {
+                false
+            } else if let Some(verify) = &ctx.verify_stop_intent {
+                match verify(snap.text.clone()).await {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        *self.last_stop_denied.lock().unwrap() = Some((snap.turn_id, snap.text.clone()));
+                        false
+                    }
+                    Err(e) => {
+                        log::warn!("end_conversation: проверка реплики не удалась ({e}) — отклоняю");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if approved {
+                log::info!(
+                    "end_conversation подтверждён по реплике пользователя: «{}»",
+                    crate::plugins::clip(&snap.text, 120)
+                );
+                ctx.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                (ctx.stop_session)();
+                return "Разговор остановлен по просьбе пользователя. Молчи.".into();
+            }
+            log::info!(
+                "end_conversation отклонён: реплика пользователя «{}» не содержит просьбы остановиться",
+                crate::plugins::clip(&snap.text, 120)
+            );
+            return DENIED.into();
         }
         if name == "switch_profile" {
             return match self.switch_profile(&field("profile")) {
@@ -1053,9 +1163,31 @@ fn device_matches_command(text: &str, device: &Value) -> bool {
 mod tests {
     use super::*;
 
+    fn test_voice_ctx(
+        close_after_reply: Arc<dyn Fn() + Send + Sync>,
+        wake: Option<ActiveWake>,
+    ) -> VoiceSessionContext {
+        VoiceSessionContext {
+            close_after_reply,
+            stop_session: Arc::new(|| {}),
+            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                turn_id: 0,
+                text: String::new(),
+                user_turns: 0,
+                turn_complete: false,
+                user_finalized: false,
+                since_last_user_chunk: Duration::MAX,
+                has_recent_input: false,
+            }),
+            verify_stop_intent: None,
+            wake,
+        }
+    }
+
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "schedule", "bluetooth"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
@@ -1110,13 +1242,13 @@ mod tests {
             let f = switched_flag.clone();
             Arc::new(move || f.store(true, std::sync::atomic::Ordering::SeqCst))
         });
-        let _guard = tools.enter_voice_session(VoiceSessionContext {
-            close_after_reply: {
+        let _guard = tools.enter_voice_session(test_voice_ctx(
+            {
                 let f = close_flag.clone();
                 Arc::new(move || f.store(true, std::sync::atomic::Ordering::SeqCst))
             },
-            wake: None,
-        });
+            None,
+        ));
 
         assert!(tools.definitions().await.iter().any(|d| d["name"] == "switch_profile"));
         assert!(tools.context().await.contains("Детский"));
@@ -1176,10 +1308,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let _guard = tools.enter_voice_session(VoiceSessionContext {
-            close_after_reply: Arc::new(|| {}),
-            wake: None,
-        });
+        let _guard = tools.enter_voice_session(test_voice_ctx(Arc::new(|| {}), None));
         assert!(!tools.has_active_wake_review());
         let res_no_wake = tools.call("review_current_wake", r#"{"label":"false"}"#).await;
         assert!(res_no_wake.contains("отмечать нечего"));
@@ -1230,5 +1359,144 @@ mod tests {
         assert_eq!(combined.route, "Умный дом");
         assert!(combined.ok && combined.silent);
         assert_eq!(combined.answer, "Готово.");
+    }
+
+    #[tokio::test]
+    async fn end_conversation_guards_against_self_initiated_stop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-stop-guard-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+
+        // 1. Hidden outside voice session and refused on direct call.
+        assert!(!tools.definitions().await.iter().any(|d| d["name"] == "end_conversation"));
+        let out_res = tools.call("end_conversation", "{}").await;
+        assert!(out_res.contains("только во время голосового"));
+
+        let mk_snap = |turn_id: i64, text: &str| crate::session::UserTurnSnapshot {
+            turn_id,
+            text: text.to_string(),
+            user_turns: 1,
+            turn_complete: false,
+            user_finalized: true,
+            since_last_user_chunk: Duration::from_millis(400),
+            has_recent_input: true,
+        };
+
+        let snap_state = Arc::new(Mutex::new(mk_snap(1, "")));
+        let stop_fired = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let verifier_result = Arc::new(Mutex::new(Ok(false)));
+
+        let _guard = tools.enter_voice_session(VoiceSessionContext {
+            close_after_reply: Arc::new(|| {}),
+            stop_session: {
+                let sf = stop_fired.clone();
+                Arc::new(move || sf.store(true, Ordering::SeqCst))
+            },
+            stop_requested: stop_requested.clone(),
+            user_turn: {
+                let s = snap_state.clone();
+                Arc::new(move || s.lock().unwrap().clone())
+            },
+            verify_stop_intent: Some({
+                let calls = verifier_calls.clone();
+                let res = verifier_result.clone();
+                Arc::new(move |_text| {
+                    let calls = calls.clone();
+                    let res = res.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        res.lock().unwrap().clone()
+                    })
+                })
+            }),
+            wake: None,
+        });
+        assert!(tools.definitions().await.iter().any(|d| d["name"] == "end_conversation"));
+
+        // 2. Explicit slang stop phrase approved by Layer 1 with 0 Layer-2 calls.
+        *snap_state.lock().unwrap() = mk_snap(2, "Бля, ебало завали своё.");
+        let r2 = tools.call("end_conversation", "{}").await;
+        assert!(r2.contains("остановлен"), "{r2}");
+        assert!(stop_requested.load(Ordering::SeqCst));
+        assert!(stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 0);
+
+        // Reset session flags for subsequent subcases.
+        stop_requested.store(false, Ordering::SeqCst);
+        stop_fired.store(false, Ordering::SeqCst);
+
+        // 3. Creative phrase approved by Layer 2 verifier.
+        *snap_state.lock().unwrap() = mk_snap(3, "давай закругляться на сегодня");
+        *verifier_result.lock().unwrap() = Ok(true);
+        let r3 = tools.call("end_conversation", "{}").await;
+        assert!(r3.contains("остановлен"), "{r3}");
+        assert!(stop_requested.load(Ordering::SeqCst));
+        assert!(stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Non-stop insults/words rejected even with spoofed tool args, and cached for same turn.
+        stop_requested.store(false, Ordering::SeqCst);
+        stop_fired.store(false, Ordering::SeqCst);
+        *verifier_result.lock().unwrap() = Ok(false);
+        *snap_state.lock().unwrap() = mk_snap(4, "правша");
+        let r4a = tools.call("end_conversation", r#"{"reason":"пользователь сказал замолчи"}"#).await;
+        assert!(r4a.starts_with("Отказ:"), "{r4a}");
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
+
+        *snap_state.lock().unwrap() = mk_snap(5, "ты тупой");
+        let r4b = tools.call("end_conversation", r#"{"reason":"пользователь сказал замолчи"}"#).await;
+        assert!(r4b.starts_with("Отказ:"), "{r4b}");
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Repeat retry on same (turn_id, text) hits denial cache without calling Layer 2 again.
+        let r5 = tools.call("end_conversation", "{}").await;
+        assert!(r5.starts_with("Отказ:"), "{r5}");
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 3);
+
+        // 6. Negated stop ("не замолкай") rejected immediately without calling Layer 2.
+        *verifier_result.lock().unwrap() = Ok(true);
+        *snap_state.lock().unwrap() = mk_snap(6, "не замолкай");
+        let r6 = tools.call("end_conversation", "{}").await;
+        assert!(r6.starts_with("Отказ:"), "{r6}");
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 3);
+
+        // 7. Reject turn_complete == true, empty transcript, user_turns == 0, or stale chunk (>15s).
+        for mut bad in [
+            mk_snap(7, "замолчи"),
+            mk_snap(8, ""),
+            mk_snap(9, "замолчи"),
+            mk_snap(10, "замолчи"),
+        ] {
+            match bad.turn_id {
+                7 => bad.turn_complete = true,
+                9 => bad.user_turns = 0,
+                10 => bad.since_last_user_chunk = Duration::from_secs(20),
+                _ => {}
+            }
+            *snap_state.lock().unwrap() = bad;
+            let r7 = tools.call("end_conversation", "{}").await;
+            assert!(r7.starts_with("Отказ:"), "{r7}");
+            assert!(!stop_fired.load(Ordering::SeqCst));
+        }
+
+        // 8. Layer 2 error fails closed.
+        *snap_state.lock().unwrap() = mk_snap(11, "хмм интересно");
+        *verifier_result.lock().unwrap() = Err("timeout".into());
+        let r8 = tools.call("end_conversation", "{}").await;
+        assert!(r8.starts_with("Отказ:"), "{r8}");
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
