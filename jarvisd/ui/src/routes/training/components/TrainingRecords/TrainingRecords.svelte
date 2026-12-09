@@ -10,6 +10,16 @@
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
   import {
+    BADGES,
+    applyReviewAnswer,
+    buildHudSnapshot,
+    createSessionTracker,
+    launchConfetti,
+    loadGamifyState,
+    playSfx,
+    saveGamifyState,
+  } from "./gamify.js";
+  import {
     clearClipCache,
     clipDownloadName,
     clipDownloadUrl,
@@ -44,6 +54,14 @@
   let archivePlaying = $state(false);
   let reviewHistory = $state.raw([]);
   let revisit = $state.raw(null);
+  let visitToken = $state(0);
+  let gamifyState = $state.raw(loadGamifyState());
+  const gamifySession = createSessionTracker();
+  let sessionTick = $state(0);
+  let confettiCanvas = $state();
+  let lastFeedback = $state.raw(null);
+  let feedbackSeq = 0;
+  let feedbackTimer = null;
   const moveQueue = [];
   const pendingDeletes = [];
   let drainingMoves = false;
@@ -76,6 +94,10 @@
   ]);
   let busy = $derived(pending || Boolean(error));
   let maxLimit = $derived(data?.max_limit_mb ?? 100);
+  let gamifyHud = $derived.by(() => {
+    void sessionTick;
+    return buildHudSnapshot(gamifyState, gamifySession, remainingCount);
+  });
   let limitOptions = $derived.by(() => {
     const options = storageLimits.filter((megabytes) => megabytes <= maxLimit);
     if (maxLimit >= 1 && !options.includes(maxLimit)) options.push(maxLimit);
@@ -85,19 +107,22 @@
 
   onMount(() => {
     window.addEventListener("pagehide", flushPendingDeletesKeepalive);
+    window.addEventListener("keydown", handleDoneKey, { capture: true });
     void run(refresh);
     return () => {
       window.removeEventListener("pagehide", flushPendingDeletesKeepalive);
+      window.removeEventListener("keydown", handleDoneKey, { capture: true });
       flushPendingDeletesKeepalive();
       clearTimeout(syncTimer);
+      clearTimeout(feedbackTimer);
       clearClipCache();
       controller.abort();
     };
   });
 
   $effect(() => {
-    const upcoming = queue.slice(0, 6);
-    if (upcoming.length) prefetchQueue(upcoming, 6);
+    const upcoming = queue.slice(0, 12);
+    if (upcoming.length) prefetchQueue(upcoming, 12);
   });
 
   function sameClipRef(a, b) {
@@ -220,9 +245,15 @@
         try {
           await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
         } catch (failure) {
+          const msg = failure?.message || "";
+          const missing = /не найдена|not found|404/i.test(msg);
+          if (missing) {
+            if (!signal.aborted) toast("Одна запись уже была перемещена — пропускаю");
+            continue;
+          }
           failed = true;
           moveQueue.length = 0;
-          if (!signal.aborted) toast(failure.message, true);
+          if (!signal.aborted) toast(msg, true);
           break;
         }
       }
@@ -371,8 +402,60 @@
     }
   }
 
+  function toggleGamifySound() {
+    const next = { ...gamifyState, soundEnabled: !gamifyState.soundEnabled };
+    gamifyState = next;
+    saveGamifyState(next);
+  }
+
+  function showFloatingFeedback(action, text, durationMs = 700) {
+    clearTimeout(feedbackTimer);
+    lastFeedback = { id: ++feedbackSeq, action, text };
+    feedbackTimer = setTimeout(() => {
+      lastFeedback = null;
+    }, durationMs);
+  }
+
+  function emitGamifyFeedback(targetClip, action, remainingAfter) {
+    const res = applyReviewAnswer(gamifyState, gamifySession, {
+      clipKey: clipKey(targetClip),
+      action,
+      remainingAfter,
+    });
+    gamifyState = res.state;
+    sessionTick++;
+
+    if (res.done || res.rankedUp || res.goalHit || res.milestone || res.newBadges.length) {
+      playSfx("milestone", res.state.soundEnabled);
+      launchConfetti(confettiCanvas);
+    } else if (action !== "skip") {
+      playSfx(action, res.state.soundEnabled);
+    }
+
+    let floatText = res.xpGained > 0
+      ? (res.multiplier > 1 ? `+${res.xpGained} XP · ×${res.multiplier}` : `+${res.xpGained} XP`)
+      : "";
+    if (res.rankedUp && res.newRank) {
+      floatText = `Новый ранг: ${res.newRank.title}!`;
+      toast(`Поздравляем! Новый ранг: ${res.newRank.title}`);
+    } else if (res.newBadges.length) {
+      floatText = `Достижение: ${res.newBadges[0].title}!`;
+      toast(`Открыто достижение: ${res.newBadges[0].title}`);
+    } else if (res.goalHit) {
+      floatText = `Цель дня выполнена · +25 XP!`;
+      toast(`Цель дня выполнена! Следующая цель: ${res.state.dailyGoal}`);
+    }
+    if (floatText) {
+      showFloatingFeedback(action, floatText, res.rankedUp || res.newBadges.length ? 1100 : 650);
+    } else if (action !== "skip") {
+      showFloatingFeedback(action, "", 220);
+    }
+  }
+
   function answer(to) {
     if (busy || !activeClip) return;
+    const targetClip = activeClip;
+    let answered = false;
     autoplay = true;
     stopArchive();
     if (revisit) {
@@ -381,54 +464,63 @@
       if (entry.action === "pos" || entry.action === "false") {
         if (to === entry.currentClip.kind) {
           pushHistory({ ...entry, action: to });
-          return;
-        }
-        if (to === "skip") {
+          answered = true;
+        } else if (to === "skip") {
           pushHistory(entry);
-          return;
-        }
-        if (to === "delete") {
+          answered = true;
+        } else if (to === "delete") {
           if (deferReviewDelete(entry.currentClip)) {
             pushHistory({ ...entry, action: "delete" });
+            answered = true;
           }
-          return;
-        }
-        const nextClip = moveClipOptimistic(entry.currentClip, to, { keepCached: true });
-        if (nextClip) {
-          pushHistory({ ...entry, action: to, currentClip: nextClip });
-        }
-        return;
-      }
-      const target = findClipInList(data?.clips, entry.currentClip) || activeClip;
-      if (to === "skip") {
-        saveView({ skipped: new Set(view.skipped).add(clipKey(target)) });
-        pushHistory({ action: "skip", origKind: entry.origKind, currentClip: target });
-      } else if (to === "delete") {
-        if (deferReviewDelete(target)) {
-          pushHistory({ action: "delete", origKind: entry.origKind, currentClip: target });
+        } else {
+          const nextClip = moveClipOptimistic(entry.currentClip, to, { keepCached: true });
+          if (nextClip) {
+            pushHistory({ ...entry, action: to, currentClip: nextClip });
+            answered = true;
+          }
         }
       } else {
-        const nextClip = moveClipOptimistic(target, to, { keepCached: true });
-        if (nextClip) {
-          pushHistory({ action: to, origKind: entry.origKind, currentClip: nextClip });
+        const target = findClipInList(data?.clips, entry.currentClip) || targetClip;
+        if (to === "skip") {
+          saveView({ skipped: new Set(view.skipped).add(clipKey(target)) });
+          pushHistory({ action: "skip", origKind: entry.origKind, currentClip: target });
+          answered = true;
+        } else if (to === "delete") {
+          if (deferReviewDelete(target)) {
+            pushHistory({ action: "delete", origKind: entry.origKind, currentClip: target });
+            answered = true;
+          }
+        } else {
+          const nextClip = moveClipOptimistic(target, to, { keepCached: true });
+          if (nextClip) {
+            pushHistory({ action: to, origKind: entry.origKind, currentClip: nextClip });
+            answered = true;
+          }
         }
       }
-      return;
-    }
-
-    const origKind = activeClip.kind;
-    if (to === "skip") {
-      saveView({ skipped: new Set(view.skipped).add(clipKey(activeClip)) });
-      pushHistory({ action: "skip", origKind, currentClip: activeClip });
-    } else if (to === "delete") {
-      if (deferReviewDelete(activeClip)) {
-        pushHistory({ action: "delete", origKind, currentClip: activeClip });
-      }
     } else {
-      const nextClip = moveClipOptimistic(activeClip, to, { keepCached: true });
-      if (nextClip) {
-        pushHistory({ action: to, origKind, currentClip: nextClip });
+      const origKind = targetClip.kind;
+      if (to === "skip") {
+        saveView({ skipped: new Set(view.skipped).add(clipKey(targetClip)) });
+        pushHistory({ action: "skip", origKind, currentClip: targetClip });
+        answered = true;
+      } else if (to === "delete") {
+        if (deferReviewDelete(targetClip)) {
+          pushHistory({ action: "delete", origKind, currentClip: targetClip });
+          answered = true;
+        }
+      } else {
+        const nextClip = moveClipOptimistic(targetClip, to, { keepCached: true });
+        if (nextClip) {
+          pushHistory({ action: to, origKind, currentClip: nextClip });
+          answered = true;
+        }
       }
+    }
+    if (answered) {
+      const remainingAfter = reviewQueue(data?.clips || [], view.skipped).length;
+      emitGamifyFeedback(targetClip, to, remainingAfter);
     }
   }
 
@@ -479,15 +571,17 @@
     }
     reviewHistory = stack;
     revisit = nextRevisit;
+    visitToken++;
   }
 
   function handleDoneKey(event) {
     if (activeClip || !canGoBack || busy) return;
-    if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey
+    if (event.altKey || event.ctrlKey || event.metaKey
         || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
     if (event.key === "Backspace") {
       event.preventDefault();
-      goBack();
+      event.stopPropagation();
+      if (!event.repeat) goBack();
     }
   }
 
@@ -534,7 +628,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleDoneKey} />
+<canvas bind:this={confettiCanvas} class={styles.confetti} aria-hidden="true"></canvas>
 
 {#if error}
   <div class="row" role="status">
@@ -574,8 +668,8 @@
       {/if}
       <p class="note">
         {hasCloud
-          ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 20 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
-          : "Подключите Яндекс Диск ниже одной кнопкой, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 20 свежих записей для быстрой проверки."}
+          ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 100 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
+          : "Подключите Яндекс Диск ниже одной кнопкой, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 100 свежих записей для быстрой проверки."}
         {hasCloud && data.remote ? ` На Диске: ${data.remote}.` : ""}
         {offload.running ? " Выгружаю…" : ""}
         {offload.sent ? ` Выгружено за сеанс: ${offload.sent}.` : ""}
@@ -590,38 +684,55 @@
   <section class="sec">
     <div class="sec-h">
       <h2>Проверка записей «Джарвис»</h2>
-      <p>Прослушайте сохранённые записи и отметьте, где был оклик. Клавиши 1 и 2 отмечают ответ, пробел ставит запись на паузу, Backspace возвращает к предыдущей.</p>
+      <p>Прослушайте сохранённые записи и отметьте, где был оклик. Клавиши 1 и 2 отмечают ответ, R включает с 0.0 с, пробел ставит на паузу, Backspace возвращает назад.</p>
     </div>
     <div class="sec-b">
       {#if activeClip}
-        {#key `${clipKey(activeClip)}:${revisit ? "revisit" : "queue"}`}
-          <RecordReview
-            clip={activeClip}
-            remaining={remainingCount}
-            {autoplay}
-            {archivePlaying}
-            {busy}
-            {canGoBack}
-            previousAnswer={revisit ? previousAnswerLabel(revisit) : ""}
-            originalKind={revisit ? revisit.origKind : ""}
-            onanswer={answer}
-            onback={goBack}
-            onplay={() => { autoplay = true; stopArchive(); }}
-          />
-        {/key}
+        <RecordReview
+          clip={activeClip}
+          {visitToken}
+          remaining={remainingCount}
+          {autoplay}
+          {archivePlaying}
+          {busy}
+          {canGoBack}
+          previousAnswer={revisit ? previousAnswerLabel(revisit) : ""}
+          originalKind={revisit ? revisit.origKind : ""}
+          gamify={gamifyHud}
+          {lastFeedback}
+          {counts}
+          ontogglesound={toggleGamifySound}
+          onanswer={answer}
+          onback={goBack}
+          onplay={() => { autoplay = true; stopArchive(); }}
+        />
       {:else}
-        <div class={styles.done}>
-          {@html icon("done")}
-          <b>Всё проверено</b>
-          {#if canGoBack}
-            <span class="spacer"></span>
-            <button
-              class="btn sm ghost {styles.backDone}"
-              type="button"
-              disabled={busy}
-              onclick={goBack}
-              title="Вернуться к предыдущей записи (Backspace)"
-            >{@html icon("left")} Назад <kbd>⌫</kbd></button>
+        <div class={styles.doneBox}>
+          <div class={styles.done}>
+            {@html icon("done")}
+            <b>Всё проверено</b>
+            {#if canGoBack}
+              <span class="spacer"></span>
+              <button
+                class="btn sm ghost {styles.backDone}"
+                type="button"
+                disabled={busy}
+                onclick={goBack}
+                title="Вернуться к предыдущей записи (Backspace)"
+              >{@html icon("left")} Назад <kbd>⌫</kbd></button>
+            {/if}
+          </div>
+          <div class={styles.doneMeta}>
+            <span>Ранг: <b>{gamifyHud.rank.title}</b> ({gamifyHud.xp} XP)</span>
+            <span>Сегодня: <b>{gamifyHud.todayCount}</b></span>
+            <span>Лучшая серия: <b>{gamifyHud.bestStreak}</b></span>
+          </div>
+          {#if gamifyHud.unlockedBadges.length > 0}
+            <div class={styles.doneBadges}>
+              {#each BADGES.filter((b) => gamifyHud.unlockedBadges.includes(b.id)) as badge (badge.id)}
+                <span class={styles.doneBadge} title={badge.hint}>{badge.title}</span>
+              {/each}
+            </div>
           {/if}
         </div>
       {/if}

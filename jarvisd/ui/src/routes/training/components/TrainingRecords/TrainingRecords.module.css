@@ -1,7 +1,49 @@
+.confetti {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 90;
+}
+
+.doneBox {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+}
+
 .done {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+.doneMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12.5px;
+  color: var(--fg2);
+  font-variant-numeric: tabular-nums;
+}
+
+.doneBadges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.doneBadge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, var(--line));
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+  font-size: 11.5px;
 }
 
 .done :global(.ic) {

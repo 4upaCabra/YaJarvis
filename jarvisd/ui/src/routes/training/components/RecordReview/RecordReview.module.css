@@ -1,33 +1,324 @@
 .player {
+  position: relative;
   display: grid;
-  gap: 16px;
+  gap: 12px;
   min-width: 0;
-  padding: 16px;
+  padding: 14px 16px 16px;
   border: 1px solid var(--line2);
   border-radius: 14px;
   background: var(--card);
+  transition: border-color .16s ease, box-shadow .22s ease;
+}
+
+.flashPos {
+  border-color: color-mix(in srgb, var(--acc) 75%, var(--line2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--acc) 35%, transparent), 0 0 24px color-mix(in srgb, var(--acc) 16%, transparent);
+}
+
+.flashFalse {
+  border-color: color-mix(in srgb, var(--ok) 65%, var(--line2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 30%, transparent), 0 0 22px color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.flashDel {
+  border-color: color-mix(in srgb, var(--bad) 60%, var(--line2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 25%, transparent);
+}
+
+.hudRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  min-height: 30px;
+  overflow: hidden;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rankPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.xpTrack {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--raise2);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.xpFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--acc);
+  transition: width .24s var(--ease);
+}
+
+.comboPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 72px;
+  justify-content: center;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--fg3);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color .18s ease, color .18s ease, box-shadow .22s ease;
+}
+
+.comboWarm {
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+}
+
+.comboHot {
+  background: color-mix(in srgb, var(--acc) 26%, var(--raise));
+  color: var(--acc-ink);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--acc) 24%, transparent);
+}
+
+.comboMax {
+  background: color-mix(in srgb, var(--warn) 26%, var(--raise));
+  color: var(--warn);
+  box-shadow: 0 0 16px color-mix(in srgb, var(--warn) 32%, transparent);
+}
+
+.goalPill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 78px;
+  justify-content: center;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--fg2);
+  overflow: hidden;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.goalBar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  pointer-events: none;
+  transition: width .24s var(--ease);
+}
+
+.goalText {
+  position: relative;
+  z-index: 1;
+}
+
+.pace {
+  color: var(--fg3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.hudBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--fg2);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color .15s ease, color .15s ease, background-color .15s ease;
+}
+
+.hudBtn:hover {
+  border-color: var(--line3);
+  color: var(--fg);
+}
+
+.hudBtnOn {
+  border-color: color-mix(in srgb, var(--acc) 55%, var(--line));
+  color: var(--acc-ink);
+  background: var(--acc-soft);
+}
+
+.soundBtn {
+  width: 26px;
+  padding: 0;
+  justify-content: center;
+}
+
+.soundBtn :global(.ic) {
+  width: 14px;
+  height: 14px;
+}
+
+.balanceTrack {
+  display: flex;
+  height: 3px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--raise2);
+}
+
+.balPos {
+  height: 100%;
+  background: var(--acc);
+  transition: width .24s var(--ease);
+}
+
+.balFalse {
+  height: 100%;
+  background: var(--ok);
+  transition: width .24s var(--ease);
+}
+
+.badgePopover {
+  position: absolute;
+  top: 48px;
+  left: 16px;
+  right: 16px;
+  z-index: 15;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line3);
+  background: var(--bg0);
+  box-shadow: 0 14px 36px rgb(0 0 0 / .45);
+}
+
+.badgeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--fg2);
+}
+
+.badgeGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.badgeCard {
+  display: grid;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  opacity: .52;
+}
+
+.badgeUnlocked {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--acc) 50%, var(--line2));
+  background: color-mix(in srgb, var(--acc) 9%, var(--card));
+}
+
+.badgeCard b {
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.badgeCard small {
+  font-size: 11px;
+  color: var(--fg3);
+}
+
+.xpFloat {
+  position: absolute;
+  right: 20px;
+  top: 154px;
+  z-index: 12;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--acc);
+  color: var(--on-acc);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--acc) 45%, transparent);
+  animation: floatXp .65s cubic-bezier(.22, 1, .36, 1) forwards;
+}
+
+@keyframes floatXp {
+  0% { opacity: 0; transform: translateY(8px) scale(.9); }
+  20% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-24px) scale(.98); }
 }
 
 .head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px 12px;
+  gap: 8px;
+  height: 28px;
+  min-height: 28px;
+  overflow: hidden;
   font-size: 13px;
 }
 
 .head .guess {
-  white-space: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .triggerChip {
+  min-width: 96px;
+  text-align: center;
+  justify-content: center;
   color: var(--acc-ink);
   background: var(--acc-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.headWhen {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .prevChip {
   color: var(--fg2);
   background: var(--raise2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .controls {
@@ -35,6 +326,7 @@
   grid-template-columns: 44px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
+  height: 56px;
 }
 
 .wave {
@@ -43,6 +335,11 @@
   align-items: center;
   gap: 1px;
   height: 56px;
+  transition: opacity .14s ease;
+}
+
+.waveLoading {
+  opacity: .42;
 }
 
 .wave i {
@@ -54,7 +351,7 @@
   min-height: 3px;
   border-radius: 2px;
   background: var(--raise2);
-  transition: background-color .12s linear, height .3s var(--ease);
+  transition: background-color .08s linear, height .14s ease-out;
 }
 
 .wave i:global(.filled) {
@@ -106,29 +403,66 @@
   cursor: pointer;
 }
 
-.metaRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
 .wave:focus-within {
   outline: 2px solid var(--acc);
   outline-offset: 2px;
 }
 
 .time {
-  min-width: 72px;
+  min-width: 88px;
   color: var(--fg2);
   text-align: right;
   font-size: 12px;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  min-height: 28px;
+  overflow: hidden;
+  font-size: 12px;
+}
+
+.metaLeft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metaErr {
+  color: var(--bad);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metaBtnHidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.metaRow kbd {
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font: 10px var(--mono);
+  color: inherit;
+  opacity: .55;
 }
 
 .question {
   font-size: 18px;
+  line-height: 24px;
   font-weight: 500;
 }
 
@@ -141,6 +475,12 @@
 .answers button {
   height: 44px;
   font-size: 15px;
+  transition: transform .1s ease, filter .12s ease;
+}
+
+.keyPulse {
+  transform: scale(.975);
+  filter: brightness(1.12);
 }
 
 .answers kbd {
@@ -194,16 +534,52 @@
 }
 
 @media (max-width: 560px) {
+  .hudRow {
+    gap: 6px;
+  }
+
+  .rankPill, .comboPill, .goalPill, .hudBtn {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .xpTrack {
+    display: none;
+  }
+
+  .pace {
+    display: none;
+  }
+
+  .badgeGrid {
+    grid-template-columns: 1fr;
+  }
+
   .answers {
     grid-template-columns: 1fr;
   }
 
   .controls {
     grid-template-columns: 44px minmax(0, 1fr);
+    grid-template-rows: 40px 16px;
+    height: auto;
     gap: 4px 12px;
+  }
+
+  .wave {
+    height: 40px;
   }
 
   .time {
     grid-column: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave i, .xpFill, .goalBar, .balPos, .balFalse {
+    transition: none;
+  }
+  .xpFloat {
+    animation: none;
   }
 }

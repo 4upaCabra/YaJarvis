@@ -49,8 +49,8 @@ export function reviewQueue(clips, skipped) {
 export const barCount = 72;
 export const emptyWave = Array(barCount).fill(12);
 
-const MAX_CACHE = 12;
-const PREFETCH_CONCURRENCY = 2;
+const MAX_CACHE = 32;
+const PREFETCH_CONCURRENCY = 3;
 const clipCache = new Map();
 const prefetchWaiting = [];
 const prefetchQueuedKeys = new Set();

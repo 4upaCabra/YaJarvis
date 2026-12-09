@@ -23,7 +23,7 @@ const DEFAULT_DISK_BASE: &str = "https://cloud-api.yandex.net/v1/disk";
 
 const LIST_CACHE_TTL: Duration = Duration::from_secs(60);
 const QUOTA_CACHE_TTL: Duration = Duration::from_secs(300);
-const CLIP_CACHE_CAP: usize = 8;
+const CLIP_CACHE_CAP: usize = 32;
 const MAX_LIST_PAGES: usize = 5;
 const LIST_PAGE_LIMIT: usize = 1000;
 
@@ -1106,12 +1106,32 @@ impl YandexDisk {
                     ],
                 )
                 .await?;
-            if resp.status() == StatusCode::CONFLICT && attempt == 0 {
+            let status = resp.status();
+            if status == StatusCode::CONFLICT && attempt == 0 {
                 self.ensure_folders().await?;
                 continue;
             }
-            if !resp.status().is_success() {
-                return Err(disk_error(resp.status()));
+            if matches!(status, StatusCode::LOCKED | StatusCode::TOO_MANY_REQUESTS)
+                && attempt == 0
+            {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+            if status == StatusCode::NOT_FOUND {
+                let exists = self
+                    .api_request(
+                        Method::GET,
+                        "/resources",
+                        &[("path", to_path.as_str()), ("fields", "name")],
+                    )
+                    .await
+                    .is_ok_and(|check| check.status().is_success());
+                if exists {
+                    break;
+                }
+            }
+            if !status.is_success() {
+                return Err(disk_error(status));
             }
             break;
         }

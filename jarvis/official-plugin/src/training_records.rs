@@ -25,8 +25,8 @@ pub const MAX_LIMIT_MB: i64 = 100;
 const MIN_FREE_MB: u64 = 5;
 const MIN_FREE_BYTES: u64 = MIN_FREE_MB << 20;
 const SNAPSHOT_CLIPS_LIMIT: usize = 2500;
-const LOCAL_KEEP_REVIEW: usize = 20;
-const PREFETCH_CONCURRENCY: usize = 2;
+const LOCAL_KEEP_REVIEW: usize = 100;
+const PREFETCH_CONCURRENCY: usize = 4;
 pub(crate) const KINDS: [&str; 4] = ["pos", "false", "near", "bg"];
 const CLIPS: &str = "rust-clips";
 const OLD_CLIPS: &str = "clips";
@@ -302,16 +302,24 @@ impl Records {
             let Some((clip, path, bytes)) = next else {
                 return Ok((sent, false));
             };
+            let expected_len = bytes.len() as u64;
             self.yadisk
                 .upload_clip(&clip.kind, &clip.name, bytes, clip.time)
                 .await?;
             let records = self.clone();
             tokio::task::spawn_blocking(move || {
                 let _lock = records.files.lock().unwrap();
-                if let Err(error) = fs::remove_file(&path)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error.to_string());
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_file() && meta.len() == expected_len => {
+                        if let Err(error) = fs::remove_file(&path)
+                            && error.kind() != io::ErrorKind::NotFound
+                        {
+                            return Err(error.to_string());
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
                 }
                 Ok(())
             })
@@ -489,27 +497,66 @@ impl Records {
             };
             let records = self.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let compressed = compress(&wav).unwrap_or_else(|_| wav.clone());
-                let bytes = if compressed.len() < wav.len() {
-                    compressed
-                } else {
-                    wav
-                };
-                let _lock = records.files.lock().unwrap();
-                if let Some(free) = crate::storage::free_bytes(&records.root)
-                    && free < MIN_FREE_BYTES.saturating_add(bytes.len() as u64)
-                {
-                    return;
-                }
-                if let Ok(path) = records.path(REVIEW_CACHE, &kind, &name) {
-                    if let Some(parent) = path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = write_atomic(&path, &bytes, 0o600);
-                }
+                records.cache_review_clip(&kind, &name, &wav);
             })
             .await;
         }
+    }
+
+    fn cache_review_clip(&self, kind: &str, name: &str, wav: &[u8]) {
+        if !needs_review_clip(kind, name.ends_with("_r.wav")) {
+            return;
+        }
+        let compressed = compress(wav).unwrap_or_else(|_| wav.to_vec());
+        let bytes = if compressed.len() < wav.len() {
+            compressed
+        } else {
+            wav.to_vec()
+        };
+        let _lock = self.files.lock().unwrap();
+        if let Some(free) = crate::storage::free_bytes(&self.root)
+            && free < MIN_FREE_BYTES.saturating_add(bytes.len() as u64)
+        {
+            return;
+        }
+        if let Ok(path) = self.path(REVIEW_CACHE, kind, name) {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = write_atomic(&path, &bytes, 0o600);
+        }
+    }
+
+    fn read_local_any(&self, kind: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let _lock = self.files.lock().unwrap();
+        for candidate in std::iter::once(name.to_owned()).chain(alt_review_name(name)) {
+            if let Ok((path, _)) = self.locate(kind, &candidate) {
+                return read_clip(&path).map(Some);
+            }
+            if let Ok(cache_path) = self.path(REVIEW_CACHE, kind, &candidate)
+                && let Some(wav) = read_clip_if_present(&cache_path)?
+            {
+                return Ok(Some(wav));
+            }
+        }
+        if kind != "bg" {
+            let stem = clip_stem(name);
+            for dir in [CLIPS, OLD_CLIPS, REVIEW_CACHE] {
+                for other_kind in ["pos", "false", "near"] {
+                    if other_kind == kind {
+                        continue;
+                    }
+                    for candidate in [format!("{stem}.wav"), format!("{stem}_r.wav")] {
+                        if let Ok(path) = self.path(dir, other_kind, &candidate)
+                            && let Some(wav) = read_clip_if_present(&path)?
+                        {
+                            return Ok(Some(wav));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn path(&self, dir: &str, kind: &str, name: &str) -> Result<PathBuf, String> {
@@ -768,28 +815,68 @@ impl Records {
     }
 
     pub async fn read(self: &Arc<Self>, kind: &str, name: &str) -> Result<Vec<u8>, String> {
+        if !KINDS.contains(&kind) || !valid_name(name) {
+            return Err("Неверное имя записи".into());
+        }
         let records = self.clone();
         let kind_owned = kind.to_owned();
         let name_owned = name.to_owned();
-        let local = tokio::task::spawn_blocking(move || {
-            let _lock = records.files.lock().unwrap();
-            if let Ok((path, _)) = records.locate(&kind_owned, &name_owned) {
-                return read_clip(&path).map(Some);
-            }
-            if let Ok(cache_path) = records.path(REVIEW_CACHE, &kind_owned, &name_owned)
-                && let Some(wav) = read_clip_if_present(&cache_path)?
-            {
-                return Ok(Some(wav));
-            }
-            Ok(None)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let local =
+            tokio::task::spawn_blocking(move || records.read_local_any(&kind_owned, &name_owned))
+                .await
+                .map_err(|e| e.to_string())??;
         if let Some(wav) = local {
             return Ok(wav);
         }
         if self.yadisk.is_connected() {
-            return self.yadisk.download_clip(kind, name).await;
+            match self.yadisk.download_clip(kind, name).await {
+                Ok(wav) => {
+                    let records = self.clone();
+                    let k = kind.to_owned();
+                    let n = name.to_owned();
+                    let w = wav.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        records.cache_review_clip(&k, &n, &w);
+                    })
+                    .await;
+                    return Ok(wav);
+                }
+                Err(err) if err.contains("не найдена") => {
+                    if let Some(alt) = alt_review_name(name)
+                        && let Ok(wav) = self.yadisk.download_clip(kind, &alt).await
+                    {
+                        let records = self.clone();
+                        let k = kind.to_owned();
+                        let w = wav.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            records.cache_review_clip(&k, &alt, &w);
+                        })
+                        .await;
+                        return Ok(wav);
+                    }
+                    if kind != "bg" {
+                        let stem = clip_stem(name);
+                        let cached_match = self.yadisk.cached_clips().into_iter().find(|rc| {
+                            rc.kind != "bg" && rc.kind != kind && clip_stem(&rc.name) == stem
+                        });
+                        if let Some(rc) = cached_match
+                            && let Ok(wav) = self.yadisk.download_clip(&rc.kind, &rc.name).await
+                        {
+                            let records = self.clone();
+                            let w = wav.clone();
+                            let k = rc.kind;
+                            let n = rc.name;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                records.cache_review_clip(&k, &n, &w);
+                            })
+                            .await;
+                            return Ok(wav);
+                        }
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         Err("Запись не найдена".into())
     }
@@ -817,20 +904,37 @@ impl Records {
         let to_owned = to.to_owned();
         let moved_local = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             let _lock = records.files.lock().unwrap();
-            if let Ok(cache_path) = records.path(REVIEW_CACHE, &kind_owned, &name_owned) {
-                let _ = fs::remove_file(cache_path);
+            for candidate in std::iter::once(name_owned.clone()).chain(alt_review_name(&name_owned)) {
+                if let Ok(cache_path) = records.path(REVIEW_CACHE, &kind_owned, &candidate) {
+                    let _ = fs::remove_file(cache_path);
+                }
             }
-            let Ok((source, dir)) = records.locate(&kind_owned, &name_owned) else {
+            let found = records.locate(&kind_owned, &name_owned).ok().or_else(|| {
+                alt_review_name(&name_owned).and_then(|alt| records.locate(&kind_owned, &alt).ok())
+            });
+            let Some((source, dir)) = found else {
+                if to_owned != "delete" {
+                    let stem = clip_stem(&name_owned);
+                    let reviewed_name = format!("{stem}_r.wav");
+                    if records.locate(&to_owned, &reviewed_name).is_ok() {
+                        return Ok(Some(reviewed_name));
+                    }
+                }
                 return Ok(None);
             };
             if to_owned == "delete" {
                 fs::remove_file(source).map_err(|e| e.to_string())?;
                 return Ok(Some(String::new()));
             }
-            let stem = name_owned.trim_end_matches(".wav").trim_end_matches("_r");
+            let stem = clip_stem(&name_owned);
             let mut target = records.path(dir, &to_owned, &format!("{stem}_r.wav"))?;
             if target == source {
-                return Ok(Some(name_owned));
+                return Ok(Some(
+                    source
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("{stem}_r.wav")),
+                ));
             }
             if target.exists() {
                 target = records.path(
@@ -864,16 +968,30 @@ impl Records {
             return Ok(new_name);
         }
         if self.yadisk.is_connected() {
-            self.yadisk.move_clip(kind, name, to).await?;
+            let reviewed_name = format!("{}_r.wav", clip_stem(name));
+            let res = self.yadisk.move_clip(kind, name, to).await;
+            match res {
+                Ok(()) => {}
+                Err(ref err) if err.contains("не найдена") && to != "delete" => {
+                    let recovered = if let Some(alt) = alt_review_name(name) {
+                        self.yadisk.move_clip(kind, &alt, to).await.is_ok()
+                    } else {
+                        false
+                    };
+                    if !recovered && !self.yadisk.has_cached_clip(to, &reviewed_name) {
+                        return res.map(|_| String::new());
+                    }
+                }
+                Err(err) => return Err(err),
+            }
             let cached = self.yadisk.cached_clips();
             if !cached.is_empty() {
                 self.start_prefetch(cached);
             }
-            let stem = name.trim_end_matches(".wav").trim_end_matches("_r");
             return Ok(if to == "delete" {
                 String::new()
             } else {
-                format!("{stem}_r.wav")
+                reviewed_name
             });
         }
         Err("Запись не найдена".into())
@@ -1268,6 +1386,20 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn clip_stem(name: &str) -> &str {
+    let s = name.strip_suffix(".wav").unwrap_or(name);
+    s.strip_suffix("_r").unwrap_or(s)
+}
+
+fn alt_review_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".wav")?;
+    if let Some(base) = stem.strip_suffix("_r") {
+        Some(format!("{base}.wav"))
+    } else {
+        Some(format!("{stem}_r.wav"))
+    }
+}
+
 pub(crate) fn decode_clip_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.len() as u64 > MAX_CLIP {
         return Err("Запись слишком большая".into());
@@ -1571,9 +1703,10 @@ mod tests {
         assert!(zip.by_name("bg/local_bg.wav").is_ok());
         drop(zip);
 
-        // Now add 23 unreviewed clips (10 near, 10 pos, 3 false) + verify 3 lowest-priority (false) offload
-        // while 20 stay on speaker, and prefetch caches those remote unreviewed clips up to 20 after reviewing one!
-        for i in 0..10 {
+        // Now add LOCAL_KEEP_REVIEW + 3 unreviewed clips (50 near, 50 pos, 3 false) + verify 3 lowest-priority (false)
+        // offload while LOCAL_KEEP_REVIEW (100) stay on speaker, and prefetch caches those remote unreviewed clips up to
+        // LOCAL_KEEP_REVIEW after reviewing one!
+        for i in 0..50 {
             fs::write(near.join(format!("n{i:02}_t2800.wav")), &compressed).unwrap();
             fs::write(pos.join(format!("p{i:02}_t2900.wav")), &compressed).unwrap();
         }
@@ -1582,21 +1715,21 @@ mod tests {
         for i in 0..3 {
             fs::write(false_dir.join(format!("f{i:02}_t2500.wav")), &compressed).unwrap();
         }
-        assert_eq!(records.list_dir(CLIPS).len(), 23);
+        assert_eq!(records.list_dir(CLIPS).len(), LOCAL_KEEP_REVIEW + 3);
         let (sent_overflow, has_more_overflow) = records.offload_pending().await.unwrap();
         assert_eq!(sent_overflow, 3);
         assert!(!has_more_overflow);
         let left_local = records.list_dir(CLIPS);
-        assert_eq!(left_local.len(), 20);
+        assert_eq!(left_local.len(), LOCAL_KEEP_REVIEW);
         assert!(left_local.iter().all(|c| c.kind != "false"));
         assert!(left_local.iter().all(|c| c.trigger_ms.is_some()));
 
-        // Fetch remote list & review 1 local clip -> remaining local = 19 -> prefetch fills 1 false clip into review-cache.
+        // Fetch remote list & review 1 local clip -> remaining local = 99 -> prefetch fills 1 false clip into review-cache.
         records.move_clip("near", "n00_t2800.wav", "pos").await.unwrap();
         let _ = records.offload_pending().await.unwrap();
-        assert_eq!(records.list_dir(CLIPS).len(), 19);
+        assert_eq!(records.list_dir(CLIPS).len(), LOCAL_KEEP_REVIEW - 1);
         let snap2 = records.snapshot(true, false, 10, false, true).await;
-        assert_eq!(snap2["local"], 20); // 19 in CLIPS + 1 legacy local_bg.wav in OLD_CLIPS
+        assert_eq!(snap2["local"], LOCAL_KEEP_REVIEW); // 99 in CLIPS + 1 legacy local_bg.wav in OLD_CLIPS
         for _ in 0..40 {
             if records.list_dir(REVIEW_CACHE).len() >= 1 {
                 break;
@@ -1607,6 +1740,162 @@ mod tests {
         // Disable server after prefetch so reading proves it comes from local review-cache without network!
         fail_upload.store(true, Ordering::Relaxed);
         assert_eq!(records.read("false", "f02_t2500.wav").await.unwrap(), wav);
+
+        server.abort();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn read_writes_through_review_cache_and_remote_move_is_idempotent() {
+        let files = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_d = base.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/disk",
+                get(|| async {
+                    jbody(json!({
+                        "total_space": 10u64 << 30,
+                        "used_space": 1u64 << 30,
+                        "user": {"login": "u", "display_name": "U"}
+                    }))
+                }),
+            )
+            .route(
+                "/v1/disk/resources",
+                put(|| async { StatusCode::CREATED }).get(
+                    |State(st): State<Arc<Mutex<BTreeMap<String, Vec<u8>>>>>, uri: Uri| async move {
+                        let q = qmap(&uri);
+                        let req_path = q.get("path").cloned().unwrap_or_default();
+                        let s = st.lock().unwrap();
+                        if q.contains_key("fields") {
+                            return match s.get(&req_path) {
+                                Some(v) => (
+                                    StatusCode::OK,
+                                    ([(header::CONTENT_TYPE, "application/json")], json!({"name": req_path, "size": v.len()}).to_string()),
+                                ),
+                                None => (
+                                    StatusCode::NOT_FOUND,
+                                    ([(header::CONTENT_TYPE, "application/json")], "{}".to_string()),
+                                ),
+                            };
+                        }
+                        let prefix = format!("{req_path}/");
+                        let items: Vec<Value> = s
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                let name = k.strip_prefix(&prefix)?;
+                                if name.contains('/') {
+                                    return None;
+                                }
+                                Some(json!({
+                                    "name": name,
+                                    "size": v.len(),
+                                    "modified": "2026-11-25T10:00:00+00:00"
+                                }))
+                            })
+                            .collect();
+                        let total = items.len();
+                        (
+                            StatusCode::OK,
+                            ([(header::CONTENT_TYPE, "application/json")], json!({"_embedded": {"items": items, "total": total}}).to_string()),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/disk/resources/download",
+                get(move |uri: Uri| {
+                    let base = base_d.clone();
+                    async move {
+                        let q = qmap(&uri);
+                        let encoded = q
+                            .get("path")
+                            .cloned()
+                            .unwrap_or_default()
+                            .trim_start_matches("app:/")
+                            .replace('/', "__");
+                        jbody(json!({"href": format!("{base}/t/{encoded}")}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/disk/resources/move",
+                post(
+                    |State(st): State<Arc<Mutex<BTreeMap<String, Vec<u8>>>>>, uri: Uri| async move {
+                        let q = qmap(&uri);
+                        let mut s = st.lock().unwrap();
+                        let from = q.get("from").cloned().unwrap_or_default();
+                        let to = q.get("path").cloned().unwrap_or_default();
+                        if let Some(d) = s.remove(&from) {
+                            s.insert(to, d);
+                            StatusCode::CREATED
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/t/{key}",
+                get(
+                    |State(st): State<Arc<Mutex<BTreeMap<String, Vec<u8>>>>>,
+                     AxumPath(key): AxumPath<String>| async move {
+                        let path = format!("app:/{}", key.replace("__", "/"));
+                        match st.lock().unwrap().get(&path).cloned() {
+                            Some(b) => (StatusCode::OK, b),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    },
+                ),
+            )
+            .with_state(files.clone());
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("jarvis-yd-wt-{}", rand_hex(5)));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("yandex-disk.json"),
+            json!({"access_token": "tok"}).to_string(),
+        )
+        .unwrap();
+        let yadisk = YandexDisk::with_endpoints(
+            root.join("yandex-disk.json"),
+            root.join("background-cloud.json"),
+            &base,
+            &format!("{base}/v1/disk"),
+            true,
+        );
+        let records = Records::with_yadisk(root.clone(), yadisk);
+        let wav = pcm_wav(&[123; 16_000]);
+        let compressed = compress(&wav).unwrap();
+
+        // Populate remote unreviewed clip + already-moved target clip.
+        {
+            let mut s = files.lock().unwrap();
+            s.insert("app:/clips/near/wt01_t2500.wav".into(), compressed.clone());
+            s.insert("app:/clips/pos/already_r.wav".into(), compressed);
+        }
+
+        // Reading remote unreviewed clip caches it in REVIEW_CACHE locally.
+        assert_eq!(records.read("near", "wt01_t2500.wav").await.unwrap(), wav);
+        assert!(root.join(REVIEW_CACHE).join("near").join("wt01_t2500.wav").is_file());
+
+        // Reading with stale filename or reviewed suffix falls back smoothly without NotFound.
+        assert_eq!(records.read("near", "wt01_t2500_r.wav").await.unwrap(), wav);
+
+        // Moving a clip that was already moved to `to_path` on Yandex Disk succeeds idempotently instead of 404.
+        let moved_name = records
+            .move_clip_returning_name("near", "already.wav", "pos")
+            .await
+            .unwrap();
+        assert_eq!(moved_name, "already_r.wav");
 
         server.abort();
         let _ = fs::remove_dir_all(root);
