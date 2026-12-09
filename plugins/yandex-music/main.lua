@@ -544,9 +544,49 @@ local function api_playlists()
 end
 
 local function api_playlist_tracks(owner_uid, kind)
-  local path = "/users/" .. tostring(owner_uid) .. "/playlists/" .. tostring(kind)
+  local path = "/users/" .. jarvis.urlencode(tostring(owner_uid)) .. "/playlists/" .. jarvis.urlencode(tostring(kind))
   local r = api_request("GET", path)
-  return parse_tracks_array(r.tracks)
+  return parse_tracks_array(r.tracks), trim(r.title)
+end
+
+local function api_playlist_tracks_by_uuid(uuid)
+  local path = "/playlist/" .. jarvis.urlencode(tostring(uuid))
+  local r = api_request("GET", path)
+  return parse_tracks_array(r.tracks), trim(r.title)
+end
+
+local function api_album_tracks(album_id)
+  local path = "/albums/" .. jarvis.urlencode(tostring(album_id)) .. "/with-tracks"
+  local r = api_request("GET", path)
+  local out = {}
+  if type(r.volumes) == "table" then
+    for _, vol in ipairs(r.volumes) do
+      if type(vol) == "table" then
+        for _, v in ipairs(vol) do
+          local tr = parse_track(v)
+          if tr then out[#out + 1] = tr end
+        end
+      end
+    end
+  end
+  return out, trim(r.title)
+end
+
+local function play_track_batch(tracks, title_key, title_val, empty_err, shuffle, queue_only)
+  if #tracks == 0 then
+    error(empty_err)
+  end
+  if shuffle then shuffle_list(tracks) end
+  if queue_only and is_active() then
+    for _, t in ipairs(tracks) do state.queue[#state.queue + 1] = t end
+    local res = { track = tracks[1], queued = true }
+    if title_val ~= "" then res[title_key] = title_val end
+    return res
+  end
+  local first = begin_batch(tracks, false, "", true)
+  local res = { track = first }
+  if title_val ~= "" then res[title_key] = title_val end
+  return res
 end
 
 local function api_track_by_id(track_id)
@@ -1001,7 +1041,38 @@ function music(req)
   elseif op == "play_liked" then
     return ok_reply(play_liked(args.shuffle == true, args.queue == true))
   elseif op == "play_playlist" then
-    return ok_reply(play_playlist(trim(args.query), args.shuffle == true, args.queue == true))
+    local shuffle = args.shuffle == true
+    local queue_only = args.queue == true
+    local owner_str = trim(args.owner)
+    local kind_str = trim(args.kind)
+    if (owner_str == "" or kind_str == "") and trim(args.id) ~= "" then
+      local p_owner, p_kind = parse_playlist_id(args.id)
+      if p_owner and p_kind then
+        owner_str = tostring(p_owner)
+        kind_str = tostring(p_kind)
+      end
+    end
+    local uuid_str = trim(args.uuid)
+    if owner_str ~= "" and kind_str ~= "" then
+      local tracks, pl_title = api_playlist_tracks(owner_str, kind_str)
+      return ok_reply(play_track_batch(tracks, "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only))
+    elseif uuid_str ~= "" then
+      local tracks, pl_title = api_playlist_tracks_by_uuid(uuid_str)
+      return ok_reply(play_track_batch(tracks, "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only))
+    end
+    return ok_reply(play_playlist(trim(args.query), shuffle, queue_only))
+  elseif op == "play_album" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан id альбома") end
+    local tracks, al_title = api_album_tracks(id)
+    return ok_reply(play_track_batch(
+      tracks,
+      "album",
+      al_title,
+      "В альбоме #" .. tostring(id) .. " нет доступных треков",
+      args.shuffle == true,
+      args.queue == true
+    ))
   elseif op == "pause" then
     if state.phase == "playing" or state.phase == "buffering" then
       halt(true)

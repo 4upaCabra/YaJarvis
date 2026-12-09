@@ -239,6 +239,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
             | "play_id"
             | "play_liked"
             | "play_playlist"
+            | "play_album"
             | "enqueue"
             | "propose"
             | "related"
@@ -395,7 +396,7 @@ impl Music {
         let target = self.resolve_provider(host, source)?;
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
         );
         match self.call_resolved(host, target.clone(), op, args, switch_active).await {
             Err(ref err) if op == "dislike" && is_unsupported_op(err) => {
@@ -546,7 +547,7 @@ impl Music {
         })?;
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
@@ -563,7 +564,7 @@ impl Music {
         }
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
@@ -640,7 +641,7 @@ impl Music {
                 }
             } else if matches!(
                 op,
-                "play" | "play_id" | "play_liked" | "play_playlist" | "resume_saved"
+                "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved"
             ) {
                 let val = out.get("value").unwrap_or(&out);
                 let track = val.get("track").unwrap_or(val);
@@ -1557,11 +1558,191 @@ pub fn allow_alice_music(providers: &[MusicProvider], yandex_music: bool, text: 
     yandex_music && match_source_hint(providers, text).is_none()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlarmStreamTarget {
+    pub provider_id: &'static str,
+    pub op: &'static str,
+    pub args: Value,
+    pub canonical_url: String,
+}
+
+fn valid_yt_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+fn valid_yt_playlist_id(id: &str) -> bool {
+    (2..=180).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn is_digits_id(id: &str) -> bool {
+    (1..=24).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn valid_ym_owner(owner: &str) -> bool {
+    (1..=128).contains(&owner.len())
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+fn valid_ym_uuid(uuid: &str) -> bool {
+    (1..=128).contains(&uuid.len())
+        && uuid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Разбирает ссылку на YouTube или Яндекс Музыку для стриминга в будильнике.
+pub fn parse_alarm_stream_url(raw: &str) -> Result<AlarmStreamTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Укажите ссылку на трек или плейлист.".into());
+    }
+    if trimmed.chars().count() > 512 || trimmed.chars().any(char::is_control) {
+        return Err("Слишком длинная или некорректная ссылка.".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("https://{trimmed}")))
+        .map_err(|_| "Не удалось разобрать ссылку.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Разрешены только обычные http/https ссылки без пароля.".into());
+    }
+    let Some(host_raw) = url.host_str() else {
+        return Err("В ссылке отсутствует домен.".into());
+    };
+    let host = host_raw.to_ascii_lowercase();
+
+    if host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com") {
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        if host == "youtu.be" {
+            if let Some(&id) = segs.first()
+                && valid_yt_id(id)
+            {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "youtube",
+                    op: "play_id",
+                    args: json!({"id": id}),
+                    canonical_url: format!("https://www.youtube.com/watch?v={id}"),
+                });
+            }
+            return Err("Некорректная короткая ссылка YouTube.".into());
+        }
+        let path = url.path().trim_matches('/');
+        let vid = if path == "watch" {
+            url.query_pairs()
+                .find(|(k, v)| k == "v" && valid_yt_id(v))
+                .map(|(_, v)| v.into_owned())
+        } else if segs.len() >= 2
+            && matches!(segs[0], "shorts" | "live" | "embed")
+            && valid_yt_id(segs[1])
+        {
+            Some(segs[1].to_string())
+        } else {
+            None
+        };
+        if let Some(id) = vid {
+            let prefix = if host == "music.youtube.com" {
+                "https://music.youtube.com/watch?v="
+            } else {
+                "https://www.youtube.com/watch?v="
+            };
+            return Ok(AlarmStreamTarget {
+                provider_id: "youtube",
+                op: "play_id",
+                args: json!({"id": id}),
+                canonical_url: format!("{prefix}{id}"),
+            });
+        }
+        if path == "playlist" || path == "watch" {
+            if let Some(pid) = url
+                .query_pairs()
+                .find(|(k, v)| k == "list" && valid_yt_playlist_id(v))
+                .map(|(_, v)| v.into_owned())
+            {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "youtube",
+                    op: "play_playlist",
+                    args: json!({"id": pid}),
+                    canonical_url: format!("https://www.youtube.com/playlist?list={pid}"),
+                });
+            }
+        }
+        return Err("Укажите ссылку на видео, трек или плейлист YouTube.".into());
+    }
+
+    if host.starts_with("music.yandex.") && host.len() > "music.yandex.".len() {
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        match segs.as_slice() {
+            ["album", aid, "track", tid, ..] if is_digits_id(aid) && is_digits_id(tid) => {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "yandex-music",
+                    op: "play_id",
+                    args: json!({"id": tid}),
+                    canonical_url: format!("https://music.yandex.ru/album/{aid}/track/{tid}"),
+                });
+            }
+            ["track", tid, ..] if is_digits_id(tid) => {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "yandex-music",
+                    op: "play_id",
+                    args: json!({"id": tid}),
+                    canonical_url: format!("https://music.yandex.ru/track/{tid}"),
+                });
+            }
+            ["album", aid, ..] if is_digits_id(aid) => {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "yandex-music",
+                    op: "play_album",
+                    args: json!({"id": aid}),
+                    canonical_url: format!("https://music.yandex.ru/album/{aid}"),
+                });
+            }
+            ["users", owner, "playlists", kind, ..] if valid_ym_owner(owner) && is_digits_id(kind) => {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "yandex-music",
+                    op: "play_playlist",
+                    args: json!({"owner": owner, "kind": kind}),
+                    canonical_url: format!("https://music.yandex.ru/users/{owner}/playlists/{kind}"),
+                });
+            }
+            ["playlists", uuid, ..] if valid_ym_uuid(uuid) => {
+                return Ok(AlarmStreamTarget {
+                    provider_id: "yandex-music",
+                    op: "play_playlist",
+                    args: json!({"uuid": uuid}),
+                    canonical_url: format!("https://music.yandex.ru/playlists/{uuid}"),
+                });
+            }
+            _ => {
+                return Err("Укажите ссылку на трек, альбом или плейлист Яндекс Музыки.".into());
+            }
+        }
+    }
+
+    Err("Поддерживаются только ссылки на YouTube и Яндекс Музыку.".into())
+}
+
 pub fn volume_loop(
     music: Arc<Music>,
     host: Arc<Host>,
     duck: impl Fn() -> bool + Send + 'static,
     music_volume: impl Fn() -> i64 + Send + 'static,
+    gain_scale: impl Fn() -> f64 + Send + 'static,
 ) {
     tokio::spawn(async move {
         let mut playing_rx = music.playing_tx.subscribe();
@@ -1584,7 +1765,7 @@ pub fn volume_loop(
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
-                let v = music_gain(music_volume(), duck());
+                let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.05, 1.0);
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)
                     && last_vol
@@ -2305,5 +2486,70 @@ mod tests {
         });
         assert!(music.paused_at.lock().unwrap().is_none());
         assert!(!music.paused_recently());
+    }
+
+    #[test]
+    fn parse_alarm_stream_url_supports_youtube_and_yandex_links() {
+        let yt_short = parse_alarm_stream_url("https://youtu.be/dQw4w9WgXcQ?t=43").unwrap();
+        assert_eq!(yt_short.provider_id, "youtube");
+        assert_eq!(yt_short.op, "play_id");
+        assert_eq!(yt_short.args, json!({"id": "dQw4w9WgXcQ"}));
+        assert_eq!(yt_short.canonical_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let yt_music = parse_alarm_stream_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc").unwrap();
+        assert_eq!(yt_music.provider_id, "youtube");
+        assert_eq!(yt_music.op, "play_id");
+        assert_eq!(yt_music.canonical_url, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let yt_shorts = parse_alarm_stream_url("youtube.com/shorts/dQw4w9WgXcQ").unwrap();
+        assert_eq!(yt_shorts.op, "play_id");
+        assert_eq!(yt_shorts.args, json!({"id": "dQw4w9WgXcQ"}));
+
+        let yt_live = parse_alarm_stream_url("https://www.youtube.com/live/dQw4w9WgXcQ").unwrap();
+        assert_eq!(yt_live.op, "play_id");
+        assert_eq!(yt_live.args, json!({"id": "dQw4w9WgXcQ"}));
+
+        let yt_pl = parse_alarm_stream_url("https://www.youtube.com/playlist?list=PL1234567890").unwrap();
+        assert_eq!(yt_pl.provider_id, "youtube");
+        assert_eq!(yt_pl.op, "play_playlist");
+        assert_eq!(yt_pl.args, json!({"id": "PL1234567890"}));
+        assert_eq!(yt_pl.canonical_url, "https://www.youtube.com/playlist?list=PL1234567890");
+
+        let ym_album_track = parse_alarm_stream_url("https://music.yandex.ru/album/12345/track/67890?from=serp").unwrap();
+        assert_eq!(ym_album_track.provider_id, "yandex-music");
+        assert_eq!(ym_album_track.op, "play_id");
+        assert_eq!(ym_album_track.args, json!({"id": "67890"}));
+        assert_eq!(ym_album_track.canonical_url, "https://music.yandex.ru/album/12345/track/67890");
+
+        let ym_track = parse_alarm_stream_url("https://music.yandex.com/track/67890").unwrap();
+        assert_eq!(ym_track.provider_id, "yandex-music");
+        assert_eq!(ym_track.op, "play_id");
+        assert_eq!(ym_track.args, json!({"id": "67890"}));
+        assert_eq!(ym_track.canonical_url, "https://music.yandex.ru/track/67890");
+
+        let ym_album = parse_alarm_stream_url("https://music.yandex.ru/album/12345").unwrap();
+        assert_eq!(ym_album.provider_id, "yandex-music");
+        assert_eq!(ym_album.op, "play_album");
+        assert_eq!(ym_album.args, json!({"id": "12345"}));
+        assert_eq!(ym_album.canonical_url, "https://music.yandex.ru/album/12345");
+
+        let ym_user_pl = parse_alarm_stream_url("https://music.yandex.ru/users/yamusic-daily/playlists/1003").unwrap();
+        assert_eq!(ym_user_pl.provider_id, "yandex-music");
+        assert_eq!(ym_user_pl.op, "play_playlist");
+        assert_eq!(ym_user_pl.args, json!({"owner": "yamusic-daily", "kind": "1003"}));
+        assert_eq!(ym_user_pl.canonical_url, "https://music.yandex.ru/users/yamusic-daily/playlists/1003");
+
+        let ym_uuid_pl = parse_alarm_stream_url("https://music.yandex.ru/playlists/lk.ab12cd34-ef56").unwrap();
+        assert_eq!(ym_uuid_pl.provider_id, "yandex-music");
+        assert_eq!(ym_uuid_pl.op, "play_playlist");
+        assert_eq!(ym_uuid_pl.args, json!({"uuid": "lk.ab12cd34-ef56"}));
+        assert_eq!(ym_uuid_pl.canonical_url, "https://music.yandex.ru/playlists/lk.ab12cd34-ef56");
+
+        assert!(parse_alarm_stream_url("").is_err());
+        assert!(parse_alarm_stream_url("https://user:pass@youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(parse_alarm_stream_url("ftp://youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(parse_alarm_stream_url("https://example.com/song.mp3").is_err());
+        assert!(parse_alarm_stream_url("https://youtube.com/watch?v=bad").is_err());
+        assert!(parse_alarm_stream_url("https://music.yandex.ru/artist/123").is_err());
     }
 }

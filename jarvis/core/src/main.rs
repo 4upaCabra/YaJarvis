@@ -579,6 +579,14 @@ async fn run(f: Flags, store: settings::Store) {
                 }
                 e.leds.set(led::Mode::Alarm);
                 let ring_started = std::time::Instant::now();
+                if item.kind == timers::Kind::Alarm && !item.stream_url.trim().is_empty() {
+                    if e.play_alarm_stream(&item.stream_url, ring_started, item.fade_in_s) {
+                        if !e.talking() {
+                            e.leds.set(led::Mode::Off);
+                        }
+                        return;
+                    }
+                }
                 while tm_ring.is_ringing() {
                     if item.kind == timers::Kind::Alarm
                         && e.play_custom_alarm_for(Some(&item.id), ring_started, item.fade_in_s)
@@ -608,12 +616,14 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
+        let e_scale = Arc::downgrade(&engine);
         let vol_store = store.clone();
         music::volume_loop(
             music.clone(),
             host.clone(),
             move || e.upgrade().is_some_and(|e| e.ducks_music()),
             move || vol_store.with(|s| s.music_volume),
+            move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
         let e = Arc::downgrade(&engine);
         music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));

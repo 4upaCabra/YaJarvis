@@ -121,6 +121,29 @@
   color: var(--ok);
 }
 
+.pillWarn {
+  background: var(--bad-soft);
+  color: var(--warn);
+}
+
+.urlInput {
+  background: var(--bg0);
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  padding: 0 12px;
+  height: 40px;
+  width: 100%;
+  outline: none;
+  font-weight: 500;
+  color: var(--fg);
+  transition: border-color .15s, box-shadow .15s;
+}
+
+.urlInput:focus {
+  border-color: var(--acc);
+  box-shadow: 0 0 0 3px var(--acc-soft);
+}
+
 .cardActions {
   display: flex;
   flex-wrap: wrap;

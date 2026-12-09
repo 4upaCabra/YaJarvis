@@ -318,6 +318,13 @@ impl EchoWindow {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AlarmStreamState {
+    provider_id: String,
+    started: Instant,
+    fade_in_s: u16,
+}
+
 pub struct Engine {
     pub store: Store,
     pub host: Arc<Host>,
@@ -356,6 +363,8 @@ pub struct Engine {
     last_music_cmd: Mutex<Option<(&'static str, Instant)>>,
     error_speaking: AtomicBool,
     alarm_preview: AtomicBool,
+    alarm_preview_provider: Mutex<Option<String>>,
+    alarm_stream: Mutex<Option<AlarmStreamState>>,
     initial_audio: Mutex<InitialAudioDiag>,
     noise: Mutex<jarvis_dsp::audio::AmbientNoise>,
     smart_gain_bits: AtomicU64,
@@ -932,6 +941,8 @@ impl Engine {
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
+            alarm_preview_provider: Mutex::default(),
+            alarm_stream: Mutex::default(),
             initial_audio: Mutex::default(),
             noise: Mutex::new(jarvis_dsp::audio::AmbientNoise::new()),
             smart_gain_bits: AtomicU64::new(1.0f64.to_bits()),
@@ -970,12 +981,43 @@ impl Engine {
         self.alarm_blocks_voice()
     }
 
+    pub fn is_alarm_streaming(&self) -> bool {
+        self.alarm_stream.lock().unwrap().is_some()
+    }
+
+    pub fn is_alarm_previewing(&self) -> bool {
+        self.alarm_preview.load(Ordering::Acquire)
+    }
+
+    pub fn alarm_music_gain_scale(&self) -> f64 {
+        let slot = self.alarm_stream.lock().unwrap();
+        match *slot {
+            Some(ref s) => f64::from(alarm_ramp_gain(s.started.elapsed().as_secs_f64(), s.fade_in_s)),
+            None => 1.0,
+        }
+    }
+
+    pub fn stop_alarm_stream(&self) {
+        let prev = self.alarm_stream.lock().unwrap().take();
+        if let Some(st) = prev {
+            let music = self.music.clone();
+            let host = self.host.clone();
+            let pid = st.provider_id;
+            self.rt.spawn(async move {
+                let _ = music
+                    .call_provider(&host, &pid, "stop", serde_json::Value::Null)
+                    .await;
+            });
+        }
+    }
+
     /// Выключить звенящий таймер/будильник независимо от режима отключения (веб-панель).
     pub fn dismiss_timer_force(&self, reason: &str) -> bool {
         if !self.timers.dismiss() {
             return false;
         }
-        self.alarm_preview.store(false, Ordering::Release);
+        self.stop_alarm_preview();
+        self.stop_alarm_stream();
         self.player.interrupt_now();
         if !self.talking() {
             self.leds.set(Mode::Off);
@@ -1621,6 +1663,12 @@ impl Engine {
                 self.journal.note("стоп", phrase, "");
             }
             SpotAction::MusicTransport(op) => {
+                if self.alarm_blocks_voice() && self.is_alarm_streaming() {
+                    log::info!(
+                        "команды: «{phrase}» ({op}) проигнорирована — будильник выключается только кнопкой"
+                    );
+                    return;
+                }
                 if !self.claim_voice_music_transport(op) {
                     log::info!("команды: «{phrase}» ({op}) уже выполнена — пропускаю дубль");
                     return;
@@ -2305,14 +2353,199 @@ impl Engine {
     }
 
     pub fn stop_alarm_preview(&self) {
-        if self.alarm_preview.swap(false, Ordering::AcqRel) {
+        let was_preview = self.alarm_preview.swap(false, Ordering::AcqRel);
+        let prev_provider = self.alarm_preview_provider.lock().unwrap().take();
+        if was_preview {
             self.player.interrupt_now();
+        }
+        if let Some(pid) = prev_provider {
+            let music = self.music.clone();
+            let host = self.host.clone();
+            self.rt.spawn(async move {
+                let _ = music
+                    .call_provider(&host, &pid, "stop", serde_json::Value::Null)
+                    .await;
+            });
+        }
+    }
+
+    pub fn play_alarm_stream(&self, url: &str, ring_started: Instant, fade_in_s: u16) -> bool {
+        let target = match crate::music::parse_alarm_stream_url(url) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("будильник: некорректная ссылка «{url}» ({e}), включаю стандартный сигнал");
+                return false;
+            }
+        };
+        let Some(provider) = self.host.music_provider(target.provider_id) else {
+            log::warn!(
+                "будильник: плагин «{}» не запущен для «{url}», включаю стандартный сигнал",
+                target.provider_id
+            );
+            return false;
+        };
+        *self.alarm_stream.lock().unwrap() = Some(AlarmStreamState {
+            provider_id: target.provider_id.to_string(),
+            started: ring_started,
+            fade_in_s,
+        });
+        if fade_in_s > 0 {
+            let vol = crate::music::music_gain(self.store.with(|s| s.music_volume), self.ducks_music())
+                * f64::from(alarm_ramp_gain(ring_started.elapsed().as_secs_f64(), fade_in_s));
+            let p = provider.clone();
+            let _ = self
+                .rt
+                .block_on(p.runtime.notify("volume", serde_json::json!({ "v": vol })));
+        }
+        let mut restarts = 0u8;
+        loop {
+            if !self.timers.is_ringing() {
+                self.stop_alarm_stream();
+                return true;
+            }
+            let music = self.music.clone();
+            let host = self.host.clone();
+            let pid = target.provider_id;
+            let op = target.op;
+            let args = target.args.clone();
+            let launch = self.rt.block_on(async {
+                let mut fut = std::pin::pin!(music.call_provider(&host, pid, op, args));
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    tokio::select! {
+                        res = &mut fut => return Ok(res),
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                            if !self.timers.is_ringing() {
+                                return Err("dismissed");
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err("timeout");
+                            }
+                        }
+                    }
+                }
+            });
+            match launch {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    log::warn!("будильник: не удалось запустить поток ({e}), включаю стандартный сигнал");
+                    self.stop_alarm_stream();
+                    return false;
+                }
+                Err("dismissed") => {
+                    self.stop_alarm_stream();
+                    return true;
+                }
+                Err(_) => {
+                    log::warn!("будильник: таймаут запуска потока ({url}), включаю стандартный сигнал");
+                    self.stop_alarm_stream();
+                    return false;
+                }
+            }
+
+            let launched_at = Instant::now();
+            let mut playing_since: Option<Instant> = None;
+            loop {
+                if !self.timers.is_ringing() {
+                    self.stop_alarm_stream();
+                    return true;
+                }
+                let active_now = self.music.active_provider_id().as_deref() == Some(target.provider_id);
+                let st = self.music.state();
+                if active_now && st.playing {
+                    if playing_since.is_none() {
+                        playing_since = Some(Instant::now());
+                    }
+                } else if active_now && !st.active && !st.playing {
+                    if let Some(started_play) = playing_since {
+                        if started_play.elapsed() < Duration::from_secs(5) {
+                            log::warn!("будильник: поток прервался слишком быстро, включаю стандартный сигнал");
+                            self.stop_alarm_stream();
+                            return false;
+                        }
+                        break;
+                    } else if launched_at.elapsed() >= Duration::from_millis(2500) {
+                        log::warn!("будильник: провайдер не запустил воспроизведение, включаю стандартный сигнал");
+                        self.stop_alarm_stream();
+                        return false;
+                    }
+                } else if !active_now && playing_since.is_some() {
+                    log::warn!("будильник: активный источник сменился во время звонка, включаю стандартный сигнал");
+                    self.stop_alarm_stream();
+                    return false;
+                }
+                if playing_since.is_none() && launched_at.elapsed() >= Duration::from_secs(12) {
+                    log::warn!("будильник: поток не начал играть за 12 с, включаю стандартный сигнал");
+                    self.stop_alarm_stream();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if restarts >= 2 {
+                log::warn!("будильник: поток завершился после повторов, перехожу на стандартный сигнал");
+                self.stop_alarm_stream();
+                return false;
+            }
+            restarts += 1;
+        }
+    }
+
+    pub async fn start_alarm_stream_preview(self: &Arc<Self>, url: &str) -> Result<bool, String> {
+        let target = crate::music::parse_alarm_stream_url(url)?;
+        if self.host.music_provider(target.provider_id).is_none() {
+            let name = if target.provider_id == "youtube" { "YouTube" } else { "Яндекс Музыка" };
+            return Err(format!("Включите плагин «{name}» в разделе «Подключения»."));
+        }
+        if self.talking() || self.timers.is_ringing() || self.player.playing() {
+            return Err("Колонка сейчас занята.".into());
+        }
+        self.alarm_preview.store(true, Ordering::Release);
+        *self.alarm_preview_provider.lock().unwrap() = Some(target.provider_id.to_string());
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.music
+                .call_provider(&self.host, target.provider_id, target.op, target.args),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => {
+                let e = self.clone();
+                let pid = target.provider_id;
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_secs(10) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if !e.alarm_preview.load(Ordering::Acquire)
+                            || e.talking()
+                            || e.timers.is_ringing()
+                        {
+                            break;
+                        }
+                        if started.elapsed() >= Duration::from_secs(2)
+                            && (e.music.active_provider_id().as_deref() != Some(pid)
+                                || (!e.music.state().active && !e.music.state().playing))
+                        {
+                            break;
+                        }
+                    }
+                    e.stop_alarm_preview();
+                });
+                Ok(true)
+            }
+            Ok(Err(err)) => {
+                self.stop_alarm_preview();
+                Err(err)
+            }
+            Err(_) => {
+                self.stop_alarm_preview();
+                Err("Таймаут запуска потока по ссылке.".into())
+            }
         }
     }
 
     pub fn toggle_alarm_preview_for(self: &Arc<Self>, alarm_id: Option<String>) -> Result<bool, String> {
-        if self.alarm_preview.swap(false, Ordering::AcqRel) {
-            self.player.interrupt_now();
+        if self.is_alarm_previewing() {
+            self.stop_alarm_preview();
             return Ok(false);
         }
         if self.talking() || self.timers.is_ringing() || self.player.playing() {
@@ -3304,7 +3537,9 @@ impl Engine {
             return HandleResult::Pass;
         }
         let rt = &self.rt;
-        if let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd)) {
+        if !(self.alarm_blocks_voice() && self.is_alarm_streaming())
+            && let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd))
+        {
             quiet();
             note("музыка", &answer);
             return HandleResult::DoneSay(answer);
@@ -3377,6 +3612,8 @@ impl Engine {
                 }
                 quiet();
                 if was_ringing && !self.timers.is_ringing() {
+                    self.stop_alarm_stream();
+                    self.player.interrupt_now();
                     self.leds.set(Mode::Off);
                 }
                 log::info!("Джарвис: «{text}» → таймеры ({from})");
@@ -4143,6 +4380,9 @@ impl Engine {
     /// Прервать разговор и поставить активную музыку на паузу (голосовая команда «стоп»).
     pub fn stop_voice(&self, reason: &str) {
         self.end_chat(reason);
+        if self.alarm_blocks_voice() && self.is_alarm_streaming() {
+            return;
+        }
         let (music, host) = (self.music.clone(), self.host.clone());
         self.rt.spawn(async move { music.pause_all(&host).await; });
     }
@@ -4410,7 +4650,7 @@ impl Engine {
     pub fn end_chat(&self, reason: &str) {
         self.speech_epoch.fetch_add(1, Ordering::SeqCst);
         self.speech_notify.notify_waiters();
-        self.alarm_preview.store(false, Ordering::Release);
+        self.stop_alarm_preview();
         if !self.alarm_requires_button() {
             self.player.interrupt_now();
             let _ = self.dismiss_timer(reason);
@@ -4474,7 +4714,7 @@ impl Engine {
                         .lock()
                         .unwrap()
                         .is_some_and(|t| t.elapsed() < ALICE_SELF_REQ_WINDOW);
-                    if !from_jarvis {
+                    if !from_jarvis && !(e.alarm_blocks_voice() && e.is_alarm_streaming()) {
                         let st = e.music.state();
                         let alice_playing = e.music.alice.lock().unwrap().playing();
                         if should_handle_alice_player_op(op, st.playing, st.paused, alice_playing) {
@@ -5406,6 +5646,24 @@ mod tests {
         assert!(super::alarm_ramp_gain(15.0, 30) > 0.3 && super::alarm_ramp_gain(15.0, 30) < 0.5);
         assert!((super::alarm_ramp_gain(30.0, 30) - 1.0).abs() < 1e-6);
         assert!((super::alarm_ramp_gain(60.0, 30) - 1.0).abs() < 1e-6);
+
+        assert!((engine.alarm_music_gain_scale() - 1.0).abs() < 1e-6);
+        assert!(!engine.play_alarm_stream("https://example.com/bad", std::time::Instant::now(), 30));
+        assert!(!engine.play_alarm_stream("https://www.youtube.com/watch?v=dQw4w9WgXcQ", std::time::Instant::now(), 30));
+        assert!(!engine.is_alarm_streaming());
+        {
+            let mut st = engine.alarm_stream.lock().unwrap();
+            *st = Some(super::AlarmStreamState {
+                provider_id: "youtube".into(),
+                started: std::time::Instant::now(),
+                fade_in_s: 30,
+            });
+        }
+        assert!(engine.is_alarm_streaming());
+        let scaled = engine.alarm_music_gain_scale();
+        assert!((0.15..0.5).contains(&scaled), "unexpected ramp scale {scaled}");
+        engine.stop_alarm_stream();
+        assert!(!engine.is_alarm_streaming());
 
         let _ = std::fs::remove_dir_all(dir);
     }

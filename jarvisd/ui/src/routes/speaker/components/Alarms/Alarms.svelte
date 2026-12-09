@@ -42,6 +42,33 @@
   function dismissHint(mode) {
     return DISMISS_MODES.find(([id]) => id === mode)?.[2] || "";
   }
+
+  function providerLabel(id) {
+    if (id === "youtube") return "YouTube";
+    if (id === "yandex-music") return "Яндекс Музыка";
+    return id || "";
+  }
+
+  function initialSoundMode(alarm) {
+    if (alarm?.stream_url) return "link";
+    if (alarm?.sound?.custom) return "file";
+    return "default";
+  }
+
+  function streamPlaceholder(providers) {
+    const ids = new Set((providers || []).map((p) => p.id));
+    if (ids.has("youtube") && ids.has("yandex-music")) {
+      return "https://www.youtube.com/watch?v=... или https://music.yandex.ru/track/...";
+    }
+    if (ids.has("youtube")) {
+      return "https://www.youtube.com/watch?v=... или playlist?list=...";
+    }
+    return "https://music.yandex.ru/track/... или /album/... или /playlists/...";
+  }
+
+  function streamProvidersSummary(providers) {
+    return (providers || []).map((p) => providerLabel(p.id)).filter(Boolean).join(", ");
+  }
 </script>
 
 <script>
@@ -55,6 +82,7 @@
   const { signal } = controller;
 
   let items = $state.raw([]);
+  let streamProviders = $state.raw([]);
   let ringing = $state.raw(null);
   let loaded = $state(false);
   let busy = $state(false);
@@ -69,6 +97,8 @@
     repeat_days: [],
     dismiss_mode: "both",
     fade_in_s: 30,
+    sound_mode: "default",
+    stream_url: "",
   });
   let newFile = $state(null);
   let newFileInput = $state(null);
@@ -80,6 +110,8 @@
     repeat_days: [],
     dismiss_mode: "both",
     fade_in_s: 30,
+    sound_mode: "default",
+    stream_url: "",
   });
   let itemFileInput = $state(null);
   let defaultFileInput = $state(null);
@@ -122,6 +154,7 @@
       const data = await api("GET", "/api/timers", undefined, { signal });
       if (signal.aborted) return;
       items = Array.isArray(data?.items) ? data.items : [];
+      streamProviders = Array.isArray(data?.stream_providers) ? data.stream_providers : [];
       ringing = data?.ringing || null;
       loaded = true;
     } catch (error) {
@@ -155,6 +188,8 @@
       repeat_days: [],
       dismiss_mode: settings.alarm_button_only ? "button" : "both",
       fade_in_s: 30,
+      sound_mode: "default",
+      stream_url: "",
     };
   }
 
@@ -171,6 +206,8 @@
       repeat_days: Array.isArray(alarm.repeat_days) ? [...alarm.repeat_days] : [],
       dismiss_mode: alarm.dismiss_mode || "both",
       fade_in_s: Number.isFinite(alarm.fade_in_s) ? alarm.fade_in_s : 30,
+      sound_mode: initialSoundMode(alarm),
+      stream_url: alarm.stream_url || "",
     };
   }
 
@@ -179,6 +216,10 @@
     if (busy) return;
     if (!newForm.time) {
       toast("Укажите время будильника", true);
+      return;
+    }
+    if (newForm.sound_mode === "link" && !newForm.stream_url.trim()) {
+      toast("Укажите ссылку на YouTube или Яндекс Музыку", true);
       return;
     }
     busy = true;
@@ -190,9 +231,10 @@
         repeat_days: newForm.repeat_days,
         dismiss_mode: newForm.dismiss_mode,
         fade_in_s: newForm.fade_in_s,
+        ...(newForm.sound_mode === "link" ? { stream_url: newForm.stream_url.trim() } : {}),
       }, { signal });
       const createdId = res?.item?.id;
-      if (createdId && newFile) {
+      if (createdId && newForm.sound_mode === "file" && newFile) {
         await upload(
           "POST",
           "/api/timers/" + encodeURIComponent(createdId) + "/sound?name=" + encodeURIComponent(newFile.name),
@@ -217,6 +259,10 @@
       toast("Укажите время будильника", true);
       return;
     }
+    if (editForm.sound_mode === "link" && !editForm.stream_url.trim()) {
+      toast("Укажите ссылку на YouTube или Яндекс Музыку", true);
+      return;
+    }
     busy = true;
     try {
       const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), {
@@ -225,8 +271,14 @@
         repeat_days: editForm.repeat_days,
         dismiss_mode: editForm.dismiss_mode,
         fade_in_s: editForm.fade_in_s,
+        stream_url: editForm.sound_mode === "link" ? editForm.stream_url.trim() : "",
       }, { signal });
-      if (Array.isArray(res?.items)) items = res.items;
+      if (editForm.sound_mode === "default" && alarm.sound?.custom) {
+        await api("DELETE", "/api/timers/" + encodeURIComponent(alarm.id) + "/sound", undefined, { signal });
+        await fetchTimers(true);
+      } else if (Array.isArray(res?.items)) {
+        items = res.items;
+      }
       editingId = "";
       if (!signal.aborted) toast("Настройки будильника сохранены");
     } catch (error) {
@@ -336,6 +388,10 @@
         file,
         { signal }
       );
+      if (editingId === alarmId) {
+        editForm.sound_mode = "file";
+        editForm.stream_url = "";
+      }
       await fetchTimers(true);
       if (!signal.aborted) toast("Мелодия для будильника загружена");
     } catch (error) {
@@ -354,6 +410,9 @@
         testingId = "";
         clearTestTimer();
       }
+      if (editingId === alarmId) {
+        editForm.sound_mode = "default";
+      }
       await fetchTimers(true);
       if (!signal.aborted) toast("Возвращена общая мелодия по умолчанию");
     } catch (error) {
@@ -363,11 +422,48 @@
     }
   }
 
-  async function testItemSound(alarmId) {
+  async function testStreamLink(endpoint, url, testKey) {
     if (busy) return;
+    if (testingId !== testKey && !url.trim()) {
+      toast("Укажите ссылку на YouTube или Яндекс Музыку", true);
+      return;
+    }
     busy = true;
     try {
-      const res = await api("POST", "/api/timers/" + encodeURIComponent(alarmId) + "/sound/test", undefined, { signal });
+      const res = await api(
+        "POST",
+        endpoint,
+        { stream_url: testingId === testKey ? "" : url.trim() },
+        { signal }
+      );
+      testingId = res?.playing ? testKey : "";
+      if (testingId) armTestTimer();
+      else clearTestTimer();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function testItemSound(alarmId) {
+    if (busy) return;
+    if (testingId !== alarmId && editForm.sound_mode === "link") {
+      await testStreamLink(
+        "/api/timers/" + encodeURIComponent(alarmId) + "/sound/test",
+        editForm.stream_url,
+        alarmId
+      );
+      return;
+    }
+    busy = true;
+    try {
+      const res = await api(
+        "POST",
+        "/api/timers/" + encodeURIComponent(alarmId) + "/sound/test",
+        { stream_url: "" },
+        { signal }
+      );
       testingId = res?.playing ? alarmId : "";
       if (testingId) armTestTimer();
       else clearTestTimer();
@@ -511,19 +607,53 @@
 
         <div class={styles.soundSubbox}>
           <div class={styles.soundHead}>
-            <span>Своя мелодия для этого будильника: <b>{newFile ? newFile.name : "Общая по умолчанию"}</b></span>
+            <span>Музыка этого будильника</span>
           </div>
-          <input type="file" bind:this={newFileInput}
-            accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
-            hidden onchange={onPickNewFile}>
-          <div class="row">
-            <button type="button" class="btn sm" disabled={busy} onclick={() => newFileInput?.click()}>
-              {newFile ? "Выбрать другой файл" : "Выбрать файл (MP3 / WAV / Ogg)"}
-            </button>
-            {#if newFile}
-              <button type="button" class="btn sm ghost" disabled={busy} onclick={() => { newFile = null; }}>Убрать файл</button>
+          <div class="seg" role="group" aria-label="Источник музыки нового будильника">
+            <button type="button" class:on={newForm.sound_mode === "default"}
+              onclick={() => { newForm.sound_mode = "default"; }}>По умолчанию</button>
+            <button type="button" class:on={newForm.sound_mode === "file"}
+              onclick={() => { newForm.sound_mode = "file"; }}>Свой файл</button>
+            {#if streamProviders.length > 0}
+              <button type="button" class:on={newForm.sound_mode === "link"}
+                onclick={() => { newForm.sound_mode = "link"; }}>Ссылка</button>
             {/if}
           </div>
+          {#if newForm.sound_mode === "file"}
+            <div class={styles.soundHead}>
+              <span>Файл: <b>{newFile ? newFile.name : "не выбран"}</b></span>
+            </div>
+            <input type="file" bind:this={newFileInput}
+              accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+              hidden onchange={onPickNewFile}>
+            <div class="row">
+              <button type="button" class="btn sm" disabled={busy} onclick={() => newFileInput?.click()}>
+                {newFile ? "Выбрать другой файл" : "Выбрать файл (MP3 / WAV / Ogg)"}
+              </button>
+              {#if newFile}
+                <button type="button" class="btn sm ghost" disabled={busy} onclick={() => { newFile = null; }}>Убрать файл</button>
+              {/if}
+            </div>
+          {:else if newForm.sound_mode === "link"}
+            <div class="f">
+              <label for="alarm-new-stream-url">Ссылка на трек или плейлист</label>
+              <input id="alarm-new-stream-url" class={styles.urlInput} type="url"
+                placeholder={streamPlaceholder(streamProviders)} bind:value={newForm.stream_url}>
+            </div>
+            <div class="row">
+              <button type="button" class="btn sm ghost" disabled={busy}
+                onclick={() => void testStreamLink("/api/timers/alarm-sound/test", newForm.stream_url, "create")}>
+                {testingId === "create" ? "Остановить" : "Проверить"}
+              </button>
+            </div>
+            <p class="note">
+              Доступно через плагины: {streamProvidersSummary(streamProviders)}. Если поток не запустится, будильник всё равно сработает со стандартным сигналом.
+            </p>
+          {:else}
+            <p class="note">
+              Будет играть общая мелодия по умолчанию ({defaultSound.custom ? defaultSound.name : "Стандартная"}).
+            </p>
+          {/if}
         </div>
 
         <div class="row">
@@ -565,7 +695,11 @@
                 {dismissLabel(alarm.dismiss_mode)}
               </span>
               <span class={styles.pill}>{formatFade(alarm.fade_in_s)}</span>
-              {#if alarm.sound?.custom}
+              {#if alarm.stream_url}
+                <span class={[styles.pill, alarm.stream_available ? styles.pillOk : styles.pillWarn]} title={alarm.stream_url}>
+                  Стрим: {providerLabel(alarm.stream_provider)}{alarm.stream_available ? "" : " (плагин выкл.)"}
+                </span>
+              {:else if alarm.sound?.custom}
                 <span class={styles.pill} title={alarm.sound.name}>Трек: {alarm.sound.name}</span>
               {/if}
             </div>
@@ -639,31 +773,82 @@
 
                 <div class={styles.soundSubbox}>
                   <div class={styles.soundHead}>
-                    <span>
-                      Музыка этого будильника:
-                      <b>{alarm.sound?.custom ? alarm.sound.name : `По умолчанию (${defaultSound.custom ? defaultSound.name : "Стандартная"})`}</b>
-                      {#if alarm.sound?.custom && alarm.sound?.size_bytes}
-                        ({alarm.sound.format?.toUpperCase() || "AUDIO"} · {formatBytes(alarm.sound.size_bytes)})
-                      {/if}
-                    </span>
+                    <span>Музыка этого будильника</span>
                   </div>
-                  <input type="file" bind:this={itemFileInput}
-                    accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
-                    hidden onchange={(event) => void onPickItemFile(event, alarm.id)}>
-                  <div class="row">
-                    <button type="button" class="btn sm" disabled={busy} onclick={() => itemFileInput?.click()}>
-                      {alarm.sound?.custom ? "Заменить музыку" : "Загрузить свою музыку"}
-                    </button>
-                    <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
-                      {testingId === alarm.id ? "Остановить" : "Проверить"}
-                    </button>
-                    {#if alarm.sound?.custom}
-                      <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void deleteItemSound(alarm.id)}>
-                        Сбросить на общую
-                      </button>
+                  <div class="seg" role="group" aria-label="Источник музыки будильника">
+                    <button type="button" class:on={editForm.sound_mode === "default"}
+                      onclick={() => { editForm.sound_mode = "default"; }}>По умолчанию</button>
+                    <button type="button" class:on={editForm.sound_mode === "file"}
+                      onclick={() => { editForm.sound_mode = "file"; }}>Свой файл</button>
+                    {#if streamProviders.length > 0 || alarm.stream_url || editForm.sound_mode === "link"}
+                      <button type="button" class:on={editForm.sound_mode === "link"}
+                        onclick={() => { editForm.sound_mode = "link"; }}>Ссылка</button>
                     {/if}
                   </div>
-                  <p class="note">MP3, WAV или Ogg Opus до 8 МБ (хранится на колонке локально).</p>
+                  {#if editForm.sound_mode === "file"}
+                    <div class={styles.soundHead}>
+                      <span>
+                        Файл:
+                        <b>{alarm.sound?.custom ? alarm.sound.name : "Не загружен"}</b>
+                        {#if alarm.sound?.custom && alarm.sound?.size_bytes}
+                          ({alarm.sound.format?.toUpperCase() || "AUDIO"} · {formatBytes(alarm.sound.size_bytes)})
+                        {/if}
+                      </span>
+                    </div>
+                    <input type="file" bind:this={itemFileInput}
+                      accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
+                      hidden onchange={(event) => void onPickItemFile(event, alarm.id)}>
+                    <div class="row">
+                      <button type="button" class="btn sm" disabled={busy} onclick={() => itemFileInput?.click()}>
+                        {alarm.sound?.custom ? "Заменить музыку" : "Загрузить свою музыку"}
+                      </button>
+                      <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
+                        {testingId === alarm.id ? "Остановить" : "Проверить"}
+                      </button>
+                      {#if alarm.sound?.custom}
+                        <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void deleteItemSound(alarm.id)}>
+                          Сбросить на общую
+                        </button>
+                      {/if}
+                    </div>
+                    <p class="note">MP3, WAV или Ogg Opus до 8 МБ (хранится на колонке локально).</p>
+                  {:else if editForm.sound_mode === "link"}
+                    <div class="f">
+                      <label for={"alarm-stream-url-" + alarm.id}>Ссылка на трек или плейлист</label>
+                      <input id={"alarm-stream-url-" + alarm.id} class={styles.urlInput} type="url"
+                        placeholder={streamPlaceholder(streamProviders)} bind:value={editForm.stream_url}>
+                    </div>
+                    {#if alarm.stream_url && alarm.stream_available === false}
+                      <p class="note" style="color: var(--warn);">
+                        Плагин «{providerLabel(alarm.stream_provider)}» сейчас выключен. При срабатывании включится стандартный сигнал будильника.
+                      </p>
+                    {/if}
+                    <div class="row">
+                      <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
+                        {testingId === alarm.id ? "Остановить" : "Проверить"}
+                      </button>
+                      <button type="button" class="btn sm ghost" disabled={busy}
+                        onclick={() => { editForm.sound_mode = "default"; editForm.stream_url = ""; }}>
+                        Убрать ссылку
+                      </button>
+                    </div>
+                    <p class="note">
+                      {#if streamProviders.length > 0}
+                        Доступно через плагины: {streamProvidersSummary(streamProviders)}. Если стримить не получится, будильник всё равно сработает со стандартным сигналом.
+                      {:else}
+                        Активные плагины YouTube и Яндекс Музыки сейчас не найдены. Если стримить не получится, будильник сработает со стандартным сигналом.
+                      {/if}
+                    </p>
+                  {:else}
+                    <div class={styles.soundHead}>
+                      <span>Общая мелодия по умолчанию: <b>{defaultSound.custom ? defaultSound.name : "Стандартная"}</b></span>
+                    </div>
+                    <div class="row">
+                      <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void testItemSound(alarm.id)}>
+                        {testingId === alarm.id ? "Остановить" : "Проверить"}
+                      </button>
+                    </div>
+                  {/if}
                 </div>
 
                 <div class="row">

@@ -41,6 +41,29 @@ fn clean_timer_label(raw: &str) -> String {
         .to_string()
 }
 
+fn stream_providers_json(app: &App) -> Vec<Value> {
+    app.engine
+        .host
+        .music_providers()
+        .into_iter()
+        .filter(|p| matches!(p.id.as_str(), "youtube" | "yandex-music"))
+        .map(|p| json!({ "id": p.id, "name": p.name }))
+        .collect()
+}
+
+fn validate_alarm_stream_url(app: &App, raw: &str) -> Result<String, String> {
+    let target = crate::music::parse_alarm_stream_url(raw)?;
+    if app.engine.host.music_provider(target.provider_id).is_none() {
+        let name = if target.provider_id == "youtube" {
+            "YouTube"
+        } else {
+            "Яндекс Музыка"
+        };
+        return Err(format!("Включите плагин «{name}» в разделе «Подключения»."));
+    }
+    Ok(target.canonical_url)
+}
+
 fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
     let now_u = now_z.timestamp().as_second();
     let time = item_clock_hm(item.fire_at, now_z.time_zone())
@@ -51,6 +74,15 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
     } else {
         Value::Null
     };
+    let (stream_provider, stream_available) =
+        if item.kind == Kind::Alarm && !item.stream_url.trim().is_empty() {
+            match crate::music::parse_alarm_stream_url(&item.stream_url) {
+                Ok(t) => (Some(t.provider_id), app.engine.host.music_provider(t.provider_id).is_some()),
+                Err(_) => (None, false),
+            }
+        } else {
+            (None, false)
+        };
     json!({
         "id": item.id,
         "kind": item.kind,
@@ -61,6 +93,9 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
         "enabled": item.enabled,
         "dismiss_mode": item.dismiss_mode,
         "fade_in_s": item.fade_in_s,
+        "stream_url": item.stream_url,
+        "stream_provider": stream_provider,
+        "stream_available": stream_available,
         "time": time,
         "remaining_s": (item.fire_at - now_u).max(0),
         "sound": sound,
@@ -86,6 +121,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
         "default_sound": crate::sounds::alarm_sound_info(&app.data_dir),
+        "stream_providers": stream_providers_json(&app),
         "now": now_u,
     }))
 }
@@ -126,12 +162,25 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
             .map(|x| x.min(u64::from(MAX_ALARM_FADE_IN_S)) as u16)
             .unwrap_or(DEFAULT_ALARM_FADE_IN_S);
         let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let stream_url = match v.get("stream_url").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => match validate_alarm_stream_url(&app, raw) {
+                Ok(u) => u,
+                Err(msg) => return bad(msg),
+            },
+            _ => String::new(),
+        };
         let Some(fire_at) = next_clock_fire(&now_z, h, m, &days) else {
             return bad("Не удалось вычислить время будильника");
         };
-        let item = app
-            .timers
-            .add_alarm(fire_at, label, days, dismiss_mode, fade_in_s, enabled);
+        let item = app.timers.add_alarm_with_stream(
+            fire_at,
+            label,
+            days,
+            dismiss_mode,
+            fade_in_s,
+            enabled,
+            stream_url,
+        );
         return reply(
             StatusCode::OK,
             json!({
@@ -226,6 +275,18 @@ pub async fn timers_update(
         _ => None,
     };
     let new_enabled = v.get("enabled").and_then(Value::as_bool);
+    let new_stream_url = match v.get("stream_url") {
+        Some(val) if val.is_null() => Some(String::new()),
+        Some(val) => match val.as_str() {
+            Some(raw) if raw.trim().is_empty() => Some(String::new()),
+            Some(raw) => match validate_alarm_stream_url(&app, raw) {
+                Ok(u) => Some(u),
+                Err(msg) => return bad(msg),
+            },
+            None => return bad("Некорректная ссылка будильника"),
+        },
+        None => None,
+    };
 
     let updated = app.timers.update(&id, |it| {
         if let Some(l) = &new_label {
@@ -243,6 +304,9 @@ pub async fn timers_update(
         }
         if let Some(en) = new_enabled {
             it.enabled = en;
+        }
+        if let Some(su) = &new_stream_url {
+            it.stream_url = su.clone();
         }
 
         if let Some(shift) = shift_mins {
@@ -268,13 +332,18 @@ pub async fn timers_update(
     });
 
     match updated {
-        Ok(item) => reply(
-            StatusCode::OK,
-            json!({
-                "item": timer_item_json(&app, &now_z, &item),
-                "items": all_items_json(&app, &now_z),
-            }),
-        ),
+        Ok(item) => {
+            if !item.stream_url.is_empty() {
+                let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));
+            }
+            reply(
+                StatusCode::OK,
+                json!({
+                    "item": timer_item_json(&app, &now_z, &item),
+                    "items": all_items_json(&app, &now_z),
+                }),
+            )
+        }
         Err(msg) => bad(msg),
     }
 }
@@ -326,7 +395,26 @@ pub async fn alarm_sound_delete(State(app): State<App>) -> Response {
     }
 }
 
-pub async fn alarm_sound_test(State(app): State<App>) -> Response {
+fn parse_preview_stream_url(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("stream_url").and_then(Value::as_str).map(|s| s.trim().to_string()))
+}
+
+pub async fn alarm_sound_test(State(app): State<App>, bytes: axum::body::Bytes) -> Response {
+    if app.engine.is_alarm_previewing() {
+        app.engine.stop_alarm_preview();
+        return reply(StatusCode::OK, json!({"ok": true, "playing": false}));
+    }
+    if let Some(url) = parse_preview_stream_url(&bytes).filter(|u| !u.is_empty()) {
+        return match app.engine.start_alarm_stream_preview(&url).await {
+            Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+            Err(msg) => bad(msg),
+        };
+    }
     match app.engine.toggle_alarm_preview() {
         Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
         Err(msg) => bad(msg),
@@ -345,12 +433,19 @@ pub async fn alarm_item_sound_upload(
     app.engine.stop_alarm_preview();
     let name = query.name.unwrap_or_default();
     let dir = app.data_dir.clone();
+    let item_id = id.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::sounds::save_alarm_sound_for(&dir, Some(&id), &name, &bytes)
+        crate::sounds::save_alarm_sound_for(&dir, Some(&item_id), &name, &bytes)
     })
     .await
     {
-        Ok(Ok(info)) => reply(StatusCode::OK, info),
+        Ok(Ok(info)) => {
+            let _ = app.timers.update(&id, |it| {
+                it.stream_url.clear();
+                Ok(())
+            });
+            reply(StatusCode::OK, info)
+        }
         Ok(Err(msg)) => bad(msg),
         Err(e) => bad(e.to_string()),
     }
@@ -367,9 +462,24 @@ pub async fn alarm_item_sound_delete(State(app): State<App>, Path(id): Path<Stri
     }
 }
 
-pub async fn alarm_item_sound_test(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if !app.timers.get(&id).is_some_and(|it| it.kind == Kind::Alarm) {
+pub async fn alarm_item_sound_test(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let Some(item) = app.timers.get(&id).filter(|it| it.kind == Kind::Alarm) else {
         return bad("Будильник не найден");
+    };
+    if app.engine.is_alarm_previewing() {
+        app.engine.stop_alarm_preview();
+        return reply(StatusCode::OK, json!({"ok": true, "playing": false}));
+    }
+    let effective_url = parse_preview_stream_url(&bytes).unwrap_or(item.stream_url);
+    if !effective_url.trim().is_empty() {
+        return match app.engine.start_alarm_stream_preview(&effective_url).await {
+            Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+            Err(msg) => bad(msg),
+        };
     }
     match app.engine.toggle_alarm_preview_for(Some(id)) {
         Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),

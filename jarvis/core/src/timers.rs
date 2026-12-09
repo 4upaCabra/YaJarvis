@@ -62,6 +62,7 @@ pub struct Item {
     pub enabled: bool,
     pub dismiss_mode: DismissMode,
     pub fade_in_s: u16,
+    pub stream_url: String,
 }
 
 impl Default for Item {
@@ -76,6 +77,7 @@ impl Default for Item {
             enabled: true,
             dismiss_mode: DismissMode::Both,
             fade_in_s: 0,
+            stream_url: String::new(),
         }
     }
 }
@@ -199,6 +201,7 @@ impl Timers {
             enabled: true,
             dismiss_mode: DismissMode::Both,
             fade_in_s,
+            stream_url: String::new(),
         })
     }
 
@@ -211,6 +214,28 @@ impl Timers {
         fade_in_s: u16,
         enabled: bool,
     ) -> Item {
+        self.add_alarm_with_stream(
+            fire_at,
+            label,
+            repeat_days,
+            dismiss_mode,
+            fade_in_s,
+            enabled,
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_alarm_with_stream(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+        stream_url: String,
+    ) -> Item {
         self.insert_item(Item {
             id: rand_hex(4),
             kind: Kind::Alarm,
@@ -221,6 +246,7 @@ impl Timers {
             enabled,
             dismiss_mode,
             fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
+            stream_url,
         })
     }
 
@@ -1105,6 +1131,43 @@ mod tests {
             Some("Выключил сигнал.")
         );
         assert!(!t.is_ringing());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_stream_url_persists_and_legacy_json_loads_empty() {
+        let now = jiff::Timestamp::from_second(1_770_000_000)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        let now_u = now.timestamp().as_second();
+        let p = std::env::temp_dir().join(format!("jarvis-timers-stream-{}.json", rand_hex(6)));
+        std::fs::write(
+            &p,
+            r#"[{"id":"legacy1","kind":"alarm","fire_at":1770003600,"duration_s":0,"label":"Старый","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30}]"#,
+        )
+        .unwrap();
+
+        let t = Timers::open(&p);
+        let legacy = t.get("legacy1").unwrap();
+        assert_eq!(legacy.stream_url, "");
+
+        let added = t.add_alarm_with_stream(
+            now_u + 7200,
+            "Бодрое утро".into(),
+            vec![0, 1],
+            DismissMode::Button,
+            45,
+            true,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+        );
+        assert_eq!(added.stream_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let reloaded = Timers::open(&p);
+        assert_eq!(
+            reloaded.get(&added.id).unwrap().stream_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(reloaded.get("legacy1").unwrap().stream_url, "");
         let _ = std::fs::remove_file(&p);
     }
 }
