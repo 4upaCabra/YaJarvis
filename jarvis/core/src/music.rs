@@ -26,8 +26,11 @@ pub struct Remote {
     pub status: String,
 }
 
+const LOCAL_RESUME_WINDOW: Duration = Duration::from_secs(300);
+
 pub struct Music {
     state: Mutex<Remote>,
+    paused_at: Mutex<Option<Instant>>,
     active_provider: Mutex<Option<String>>,
     pub alice: Mutex<AliceMusic>,
     button: Mutex<Button>,
@@ -45,6 +48,7 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            paused_at: Mutex::default(),
             active_provider: Mutex::default(),
             alice: Mutex::default(),
             button: Mutex::default(),
@@ -259,7 +263,20 @@ impl Music {
     fn set_remote(&self, next: Remote) {
         let playing = next.playing;
         let active = next.active;
-        *self.state.lock().unwrap() = next;
+        let paused = next.paused && !next.playing;
+        {
+            let mut st = self.state.lock().unwrap();
+            let was_paused = st.paused && !st.playing;
+            *st = next;
+            let mut at = self.paused_at.lock().unwrap();
+            if paused {
+                if !was_paused || at.is_none() {
+                    *at = Some(Instant::now());
+                }
+            } else {
+                *at = None;
+            }
+        }
         let _ = self.playing_tx.send_if_modified(|cur| {
             if *cur == playing {
                 false
@@ -291,7 +308,13 @@ impl Music {
     }
 
     pub fn paused_recently(&self) -> bool {
-        self.state.lock().unwrap().paused
+        let local_recent = self.state.lock().unwrap().paused
+            && self
+                .paused_at
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < LOCAL_RESUME_WINDOW);
+        local_recent
             || self
                 .alice
                 .lock()
@@ -2248,5 +2271,39 @@ mod tests {
         ] {
             assert!(command(non_music).is_none(), "must NOT treat as music control: {non_music}");
         }
+    }
+
+    #[test]
+    fn paused_recently_expires_without_refreshing_on_heartbeats() {
+        let music = Music::default();
+        assert!(!music.paused_recently());
+
+        let paused_state = Remote {
+            playing: false,
+            active: true,
+            paused: true,
+            ..Default::default()
+        };
+        music.set_remote(paused_state.clone());
+        assert!(music.paused_recently());
+        let first_at = *music.paused_at.lock().unwrap();
+        assert!(first_at.is_some());
+
+        std::thread::sleep(Duration::from_millis(15));
+        music.set_remote(paused_state);
+        assert_eq!(*music.paused_at.lock().unwrap(), first_at);
+
+        *music.paused_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(301));
+        assert!(music.state().paused);
+        assert!(!music.paused_recently());
+
+        music.set_remote(Remote {
+            playing: true,
+            active: true,
+            paused: false,
+            ..Default::default()
+        });
+        assert!(music.paused_at.lock().unwrap().is_none());
+        assert!(!music.paused_recently());
     }
 }

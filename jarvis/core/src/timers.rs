@@ -79,6 +79,8 @@ pub fn reminder_speech(label: &str) -> String {
     }
 }
 
+pub const ALARM_BUTTON_ONLY_REPLY: &str = "Будильник выключается только кнопкой паузы на колонке.";
+
 impl Timers {
     pub fn open(path: impl AsRef<Path>) -> Arc<Self> {
         let path = path.as_ref().to_path_buf();
@@ -118,6 +120,15 @@ impl Timers {
 
     pub fn is_ringing(&self) -> bool {
         self.st.lock().unwrap().ringing.is_some()
+    }
+
+    pub fn ringing_is_alarm(&self) -> bool {
+        self.st
+            .lock()
+            .unwrap()
+            .ringing
+            .as_ref()
+            .is_some_and(|(i, _)| i.kind == Kind::Alarm)
     }
 
     pub fn ringing_item(&self) -> Option<Item> {
@@ -234,10 +245,17 @@ impl Timers {
     }
 
     pub fn handle_voice(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
+        self.handle_voice_with(text, now, true)
+    }
+
+    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, allow_alarm_dismiss: bool) -> Option<String> {
         let cmd = parse_voice_command(text, now)?;
         let now_u = now.timestamp().as_second();
         match cmd {
             TimerCmd::Dismiss => {
+                if !allow_alarm_dismiss && self.ringing_is_alarm() {
+                    return Some(ALARM_BUTTON_ONLY_REPLY.into());
+                }
                 if self.dismiss() {
                     Some("Выключил сигнал.".into())
                 } else {
@@ -314,6 +332,9 @@ impl Timers {
                 if let Some((ref item, _)) = st.ringing
                     && kind.is_none_or(|k| item.kind == k)
                 {
+                    if !allow_alarm_dismiss && item.kind == Kind::Alarm {
+                        return Some(ALARM_BUTTON_ONLY_REPLY.into());
+                    }
                     st.ringing = None;
                     return Some("Сигнал выключен.".into());
                 }
@@ -342,12 +363,20 @@ impl Timers {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_tool(&self, args: &Value, now: &jiff::Zoned) -> String {
+        self.handle_tool_with(args, now, true)
+    }
+
+    pub fn handle_tool_with(&self, args: &Value, now: &jiff::Zoned, allow_alarm_dismiss: bool) -> String {
         let act = args["action"].as_str().unwrap_or("");
         let label = args["label"].as_str().unwrap_or("").trim().to_string();
         let now_u = now.timestamp().as_second();
         match act {
             "dismiss" => {
+                if !allow_alarm_dismiss && self.ringing_is_alarm() {
+                    return ALARM_BUTTON_ONLY_REPLY.into();
+                }
                 if self.dismiss() { "Сигнал выключен.".into() } else { "Сейчас ничего не звенит.".into() }
             }
             "list" => {
@@ -899,6 +928,47 @@ mod tests {
         );
         assert_eq!(format_duration_spoken_ru(3660), "1 час 1 минута");
         assert_eq!(format_duration_spoken_ru(7500), "2 часа 5 минут");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_button_only_blocks_voice_and_tool_dismiss_for_alarm_only() {
+        let p = std::env::temp_dir().join(format!("jarvis-timers-btn-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let now = test_now();
+        let now_u = now.timestamp().as_second();
+
+        t.add(Kind::Alarm, now_u - 1, 0, "Подъём".into(), vec![]);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert!(t.ringing_is_alarm());
+
+        assert_eq!(
+            t.handle_voice_with("выключи сигнал", &now, false).as_deref(),
+            Some(ALARM_BUTTON_ONLY_REPLY)
+        );
+        assert!(t.is_ringing());
+        assert_eq!(
+            t.handle_voice_with("выключи будильник", &now, false).as_deref(),
+            Some(ALARM_BUTTON_ONLY_REPLY)
+        );
+        assert!(t.is_ringing());
+        assert_eq!(
+            t.handle_tool_with(&json!({"action": "dismiss"}), &now, false),
+            ALARM_BUTTON_ONLY_REPLY
+        );
+        assert!(t.is_ringing());
+        assert!(t.dismiss());
+        assert!(!t.is_ringing());
+
+        // Обычный таймер продолжает выключаться голосом даже при !allow_alarm_dismiss
+        t.add(Kind::Timer, now_u - 1, 5, "".into(), vec![]);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert!(!t.ringing_is_alarm());
+        assert_eq!(
+            t.handle_voice_with("отключи сигнал", &now, false).as_deref(),
+            Some("Выключил сигнал.")
+        );
+        assert!(!t.is_ringing());
         let _ = std::fs::remove_file(&p);
     }
 }

@@ -241,6 +241,14 @@ pub fn router(app: App) -> Router {
         .route("/api/memory/compact", post(memory::compact))
         .route("/api/chatgpt/newchat", post(memory::new_chat))
         .route("/api/timers", get(standalone::timers_list).post(standalone::timers_add))
+        .route(
+            "/api/timers/alarm-sound",
+            get(standalone::alarm_sound_get)
+                .post(standalone::alarm_sound_upload)
+                .delete(standalone::alarm_sound_delete)
+                .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
+        )
+        .route("/api/timers/alarm-sound/test", post(standalone::alarm_sound_test))
         .route("/api/timers/{id}", delete(standalone::timers_delete))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))

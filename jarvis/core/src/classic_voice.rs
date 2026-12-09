@@ -168,7 +168,7 @@ impl Classic {
                 } else if (context.settings.native_timers || context.settings.standalone_no_alice)
                     && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| {
                         let now = context.settings.now();
-                        tm.handle_voice(command, &now)
+                        tm.handle_voice_with(command, &now, !context.settings.alarm_button_only)
                     })
                 {
                     answer

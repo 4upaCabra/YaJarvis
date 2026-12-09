@@ -72,6 +72,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "radio",
         "standalone_no_alice",
         "native_timers",
+        "alarm_button_only",
         "offline_home_commands",
         "standalone_clock",
         "bio_enabled",

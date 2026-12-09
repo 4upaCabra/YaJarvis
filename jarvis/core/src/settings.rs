@@ -559,6 +559,8 @@ pub struct Settings {
     pub local_domain: String,
     #[serde(default = "default_true")]
     pub native_timers: bool,
+    #[serde(default)]
+    pub alarm_button_only: bool,
     pub offline_home_commands: bool,
     pub standalone_clock: bool,
     pub bio_enabled: bool,
@@ -670,6 +672,7 @@ impl Default for Settings {
             bt_name: String::new(),
             local_domain: String::new(),
             native_timers: true,
+            alarm_button_only: false,
             offline_home_commands: false,
             standalone_clock: false,
             bio_enabled: false,

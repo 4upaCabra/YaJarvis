@@ -355,6 +355,7 @@ pub struct Engine {
     last_error_notice: Mutex<Option<(String, Instant)>>,
     last_music_cmd: Mutex<Option<(&'static str, Instant)>>,
     error_speaking: AtomicBool,
+    alarm_preview: AtomicBool,
     initial_audio: Mutex<InitialAudioDiag>,
     noise: Mutex<jarvis_dsp::audio::AmbientNoise>,
     smart_gain_bits: AtomicU64,
@@ -930,6 +931,7 @@ impl Engine {
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
+            alarm_preview: AtomicBool::new(false),
             initial_audio: Mutex::default(),
             noise: Mutex::new(jarvis_dsp::audio::AmbientNoise::new()),
             smart_gain_bits: AtomicU64::new(1.0f64.to_bits()),
@@ -952,11 +954,16 @@ impl Engine {
         self.smart_gain_bits.store(gain.to_bits(), Ordering::Relaxed);
     }
 
-    /// Выключить звенящий таймер/будильник и сразу остановить плеер и индикацию.
-    pub fn dismiss_timer(&self, reason: &str) -> bool {
+    pub fn alarm_requires_button(&self) -> bool {
+        self.store.with(|s| s.alarm_button_only) && self.timers.ringing_is_alarm()
+    }
+
+    /// Выключить звенящий таймер/будильник независимо от настройки кнопки (физическая кнопка паузы / панель).
+    pub fn dismiss_timer_force(&self, reason: &str) -> bool {
         if !self.timers.dismiss() {
             return false;
         }
+        self.alarm_preview.store(false, Ordering::Release);
         self.player.interrupt_now();
         if !self.talking() {
             self.leds.set(Mode::Off);
@@ -964,6 +971,15 @@ impl Engine {
         log::info!("Джарвис: сигнал таймера выключен ({reason})");
         self.journal.note("таймер", reason, "Сигнал выключен.");
         true
+    }
+
+    /// Выключить звенящий таймер/будильник (учитывает режим выключения будильника только кнопкой).
+    pub fn dismiss_timer(&self, reason: &str) -> bool {
+        if self.alarm_requires_button() {
+            log::info!("Джарвис: будильник выключается только кнопкой паузы на колонке ({reason})");
+            return false;
+        }
+        self.dismiss_timer_force(reason)
     }
 
     /// Громкость колонки, на которой звучит напоминание (как у Алисы).
@@ -1530,6 +1546,10 @@ impl Engine {
 
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
     fn on_command(self: &Arc<Self>, phrase: &str) {
+        if self.alarm_requires_button() {
+            log::info!("команды: игнорирую «{phrase}» — будильник выключается только кнопкой паузы на колонке");
+            return;
+        }
         let talking = self.talking();
         log::info!(
             "команды: распознаватель услышал «{phrase}» (разговор={talking}, музыка={}, пауза={})",
@@ -1773,6 +1793,10 @@ impl Engine {
         target: Option<crate::plugins::wake_access::Target>,
     ) {
         if matches!(source, "слово" | "алиса" | "яндекс") && self.recording_word.load(Ordering::Acquire) {
+            return;
+        }
+        if self.alarm_requires_button() {
+            log::info!("Джарвис: активация «{source}» отклонена — будильник выключается только кнопкой паузы на колонке");
             return;
         }
         if self.dismiss_timer(source) { return; }
@@ -2135,7 +2159,7 @@ impl Engine {
                 let _ = self.player.write(&vec![0; s.rate / 10]);
                 let chunk_len = (s.rate / 20).max(1);
                 for chunk in s.pcm.chunks(chunk_len) {
-                    if !self.timers.is_ringing() || self.talking() {
+                    if !self.timers.is_ringing() || (self.talking() && !self.alarm_requires_button()) {
                         self.player.stop(true);
                         return;
                     }
@@ -2145,7 +2169,7 @@ impl Engine {
                     std::thread::sleep(Duration::from_millis(45));
                 }
                 for _ in 0..40 {
-                    if !self.timers.is_ringing() || self.talking() {
+                    if !self.timers.is_ringing() || (self.talking() && !self.alarm_requires_button()) {
                         self.player.stop(true);
                         return;
                     }
@@ -2166,6 +2190,144 @@ impl Engine {
             let wait = Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(2));
             self.player.finish(wait);
         }
+    }
+
+    fn stream_custom_alarm_while(
+        &self,
+        should_continue: impl Fn() -> bool,
+        max_duration: Option<Duration>,
+    ) -> Result<bool, String> {
+        let rate = crate::sounds::NATIVE_RATE;
+        self.player.start(rate).map_err(|e| e.to_string())?;
+        self.player.set_direct(true);
+        let _ = self.player.write(&vec![0i16; rate / 10]);
+        let started = Instant::now();
+        let mut next_write = started;
+        let mut played_any = false;
+        let mut stopped_early = false;
+        let mut scaled = Vec::<i16>::with_capacity(rate / 20);
+        let res = crate::sounds::stream_alarm_sound(&self.data, |chunk| {
+            if !should_continue() || max_duration.is_some_and(|d| started.elapsed() >= d) {
+                stopped_early = true;
+                return Ok(false);
+            }
+            while Instant::now() + Duration::from_millis(120) < next_write {
+                if !should_continue() || max_duration.is_some_and(|d| started.elapsed() >= d) {
+                    stopped_early = true;
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            scaled.clear();
+            scaled.extend(chunk.iter().map(|&s| ((i32::from(s) * 85) / 100) as i16));
+            self.player.write(&scaled).map_err(str::to_owned)?;
+            played_any = true;
+            let step = Duration::from_secs_f64(chunk.len() as f64 / rate as f64);
+            next_write = next_write.max(Instant::now()) + step;
+            Ok(true)
+        });
+        if let Err(e) = res {
+            self.player.stop(true);
+            return Err(e);
+        }
+        if stopped_early || !should_continue() || max_duration.is_some_and(|d| started.elapsed() >= d) {
+            self.player.stop(true);
+            return Ok(played_any);
+        }
+        while self.player.playing() {
+            if !should_continue() || max_duration.is_some_and(|d| started.elapsed() >= d) {
+                self.player.stop(true);
+                return Ok(played_any);
+            }
+            if Instant::now() >= next_write {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.player.finish(Duration::from_millis(600));
+        Ok(played_any)
+    }
+
+    pub fn play_custom_alarm(&self) -> bool {
+        if !crate::sounds::has_custom_alarm_sound(&self.data) {
+            return false;
+        }
+        match self.stream_custom_alarm_while(
+            || self.timers.is_ringing() && (!self.talking() || self.alarm_requires_button()),
+            None,
+        ) {
+            Ok(played) => played,
+            Err(e) => {
+                log::warn!("будильник: не удалось воспроизвести свою мелодию ({e}), включаю стандартную");
+                false
+            }
+        }
+    }
+
+    pub fn stop_alarm_preview(&self) {
+        if self.alarm_preview.swap(false, Ordering::AcqRel) {
+            self.player.interrupt_now();
+        }
+    }
+
+    pub fn toggle_alarm_preview(self: &Arc<Self>) -> Result<bool, String> {
+        if self.alarm_preview.swap(false, Ordering::AcqRel) {
+            self.player.interrupt_now();
+            return Ok(false);
+        }
+        if self.talking() || self.timers.is_ringing() || self.player.playing() {
+            return Err("Колонка сейчас занята.".into());
+        }
+        self.alarm_preview.store(true, Ordering::Release);
+        let e = self.clone();
+        std::thread::Builder::new()
+            .name("alarm-preview".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                if crate::sounds::has_custom_alarm_sound(&e.data) {
+                    if let Err(err) = e.stream_custom_alarm_while(
+                        || {
+                            e.alarm_preview.load(Ordering::Acquire)
+                                && !e.talking()
+                                && !e.timers.is_ringing()
+                        },
+                        Some(Duration::from_secs(10)),
+                    ) {
+                        log::warn!("будильник: ошибка проверки мелодии: {err}");
+                    }
+                } else {
+                    let s = crate::sounds::load(crate::sounds::Sound::Timer, crate::sounds::NATIVE_RATE);
+                    if e.player.start(s.rate).is_ok() {
+                        e.player.set_direct(s.native);
+                        let _ = e.player.write(&vec![0; s.rate / 10]);
+                        let chunk_len = (s.rate / 20).max(1);
+                        for chunk in s.pcm.chunks(chunk_len) {
+                            if !e.alarm_preview.load(Ordering::Acquire)
+                                || e.talking()
+                                || e.timers.is_ringing()
+                            {
+                                e.player.stop(true);
+                                break;
+                            }
+                            if e.player.write(chunk).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(45));
+                        }
+                        if e.alarm_preview.load(Ordering::Acquire) {
+                            e.player.finish(Duration::from_secs(2));
+                        } else {
+                            e.player.stop(true);
+                        }
+                    }
+                }
+                e.alarm_preview.store(false, Ordering::Release);
+            })
+            .map_err(|err| {
+                self.alarm_preview.store(false, Ordering::Release);
+                err.to_string()
+            })?;
+        Ok(true)
     }
 
     fn play_direct_sound(&self, s: &crate::sounds::DecodedSound, label: &str) {
@@ -3054,6 +3216,12 @@ impl Engine {
             x.dialog().finish_turn("");
         };
         if fastcmd::is_stop(&cmd) {
+            if self.alarm_requires_button() {
+                x.dialog().mute();
+                log::info!("Джарвис: «{text}» — будильник выключается только кнопкой паузы на колонке");
+                note("таймер", crate::timers::ALARM_BUTTON_ONLY_REPLY);
+                return HandleResult::Done;
+            }
             if fastcmd::is_stop_all(&cmd) {
                 self.stop_voice("голосовая команда «стоп»");
             } else {
@@ -3149,7 +3317,13 @@ impl Engine {
         if s_snap.native_timers || s_snap.standalone_no_alice {
             let now = s_snap.now();
             let was_ringing = self.timers.is_ringing();
-            if let Some(answer) = self.timers.handle_voice(&cmd, &now) {
+            if let Some(answer) = self.timers.handle_voice_with(&cmd, &now, !s_snap.alarm_button_only) {
+                if was_ringing && self.alarm_requires_button() {
+                    x.dialog().mute();
+                    log::info!("Джарвис: «{text}» → таймеры ({from})");
+                    note("таймер", &answer);
+                    return HandleResult::Done;
+                }
                 quiet();
                 if was_ringing && !self.timers.is_ringing() {
                     self.leds.set(Mode::Off);
@@ -4185,9 +4359,12 @@ impl Engine {
     pub fn end_chat(&self, reason: &str) {
         self.speech_epoch.fetch_add(1, Ordering::SeqCst);
         self.speech_notify.notify_waiters();
-        self.player.interrupt_now();
-        let _ = self.dismiss_timer(reason);
-        self.leds.set(Mode::Off);
+        self.alarm_preview.store(false, Ordering::Release);
+        if !self.alarm_requires_button() {
+            self.player.interrupt_now();
+            let _ = self.dismiss_timer(reason);
+            self.leds.set(Mode::Off);
+        }
         if self.error_speaking.load(Ordering::Relaxed) {
             std::thread::spawn(alice::cancel_vocalize);
         }
@@ -4235,7 +4412,9 @@ impl Engine {
                     let _ = e.rt.block_on(e.music.call(&e.host, "stop", serde_json::Value::Null));
                 }
                 if line.contains("Toggle play/pause") {
-                    e.rt.block_on(e.music.pause_button(&e.host));
+                    if !e.dismiss_timer_force("кнопка") {
+                        e.rt.block_on(e.music.pause_button(&e.host));
+                    }
                 }
                 if let Some(op) = parse_alice_player_frame(line) {
                     let from_jarvis = last_jarvis_req
@@ -4402,12 +4581,9 @@ fn classify_spot_command_with(
         if has("тише") {
             return SpotAction::SpeakerVolume(-1);
         }
-        if music_playing || music_paused {
-            if music_playing && (has("пауза") || has("стоп") || fastcmd::is_stop_all(phrase)) {
+        if music_playing {
+            if has("пауза") || has("стоп") || fastcmd::is_stop_all(phrase) {
                 return SpotAction::MusicTransport("pause");
-            }
-            if music_paused && (has("продолж") || has("играй") || has("сними с пауз") || has("сними пауз")) {
-                return SpotAction::MusicTransport("resume");
             }
             if has("следующ") || has("дальше") || has("пропуст") || has("переключ") {
                 return SpotAction::MusicTransport("next");
@@ -4421,6 +4597,12 @@ fn classify_spot_command_with(
             }
             if has("лайк") {
                 return SpotAction::MusicTransport("like");
+            }
+            return SpotAction::Ignore;
+        }
+        if music_paused {
+            if has("продолж") || has("играй") || has("сними с пауз") || has("сними пауз") {
+                return SpotAction::MusicTransport("resume");
             }
             return SpotAction::Ignore;
         }
@@ -4986,11 +5168,12 @@ mod tests {
 
         assert_eq!(classify_spot_command("продолжи", false, false, true), SpotAction::MusicTransport("resume"));
         assert_eq!(classify_spot_command("играй", false, false, true), SpotAction::MusicTransport("resume"));
-        assert_eq!(classify_spot_command("дальше", false, false, true), SpotAction::MusicTransport("next"));
-        assert_eq!(classify_spot_command("следующий", false, false, true), SpotAction::MusicTransport("next"));
-        assert_eq!(classify_spot_command("назад", false, false, true), SpotAction::MusicTransport("prev"));
-        assert_eq!(classify_spot_command("лайк", false, false, true), SpotAction::MusicTransport("like"));
-        assert_eq!(classify_spot_command("дизлайк", false, false, true), SpotAction::MusicTransport("dislike"));
+        assert_eq!(classify_spot_command("дальше", false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("следующий", false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("назад", false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("предыдущий", false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("лайк", false, false, true), SpotAction::Ignore);
+        assert_eq!(classify_spot_command("дизлайк", false, false, true), SpotAction::Ignore);
         assert_eq!(classify_spot_command("продолжи", false, false, false), SpotAction::Ignore);
         assert_eq!(classify_spot_command("играй", false, false, false), SpotAction::Ignore);
         assert_eq!(classify_spot_command("лайк", false, false, false), SpotAction::Ignore);
@@ -5101,6 +5284,29 @@ mod tests {
         assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
         let reply = timers.handle_voice("выключи таймер", &now).unwrap();
         assert_eq!(reply, "Сигнал выключен.");
+        assert!(!timers.is_ringing());
+
+        // Включён режим «выключать будильник только кнопкой»: голосом/словом/стопом не сбрасывается, кнопкой сбрасывается
+        store.update(|s| {
+            s.alarm_button_only = true;
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        timers.add(crate::timers::Kind::Alarm, now.timestamp().as_second() - 1, 0, "Подъём".into(), vec![]);
+        assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
+        assert!(engine.alarm_requires_button());
+        assert!(!engine.dismiss_timer("стоп"));
+        engine.on_command("стоп");
+        engine.begin_wake("слово", 0.99, None, None);
+        engine.end_chat("стоп");
+        assert!(timers.is_ringing());
+        assert!(engine.dismiss_timer_force("кнопка"));
+        assert!(!timers.is_ringing());
+
+        // Обычный таймер всё равно выключается голосом даже при alarm_button_only = true
+        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        assert!(timers.check_due(now.timestamp().as_second(), &now).is_some());
+        assert!(!engine.alarm_requires_button());
+        assert!(engine.dismiss_timer("стоп"));
         assert!(!timers.is_ringing());
 
         let _ = std::fs::remove_dir_all(dir);

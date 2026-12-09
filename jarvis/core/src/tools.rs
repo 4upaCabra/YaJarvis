@@ -1004,8 +1004,8 @@ impl Tools {
         if name == "schedule"
             && let Some(tm) = &self.timers
         {
-            let now = self.store.with(|s| s.now());
-            let reply = tm.handle_tool(&a, &now);
+            let (now, allow_alarm_dismiss) = self.store.with(|s| (s.now(), !s.alarm_button_only));
+            let reply = tm.handle_tool_with(&a, &now, allow_alarm_dismiss);
             // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
             if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
                 self.request_close_after_reply();

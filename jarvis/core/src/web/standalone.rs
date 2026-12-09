@@ -4,7 +4,7 @@ use super::{App, bad, ok, reply};
 use crate::timers::Kind;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Response,
 };
@@ -97,8 +97,47 @@ pub async fn timers_delete(State(app): State<App>, Path(id): Path<String>) -> Re
 }
 
 pub async fn timers_dismiss(State(app): State<App>) -> Json<Value> {
-    let dismissed = app.engine.dismiss_timer("панель");
+    let dismissed = app.engine.dismiss_timer_force("панель");
     Json(json!({"dismissed": dismissed}))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AlarmSoundQuery {
+    name: Option<String>,
+}
+
+pub async fn alarm_sound_get(State(app): State<App>) -> Json<Value> {
+    Json(crate::sounds::alarm_sound_info(&app.data_dir))
+}
+
+pub async fn alarm_sound_upload(
+    State(app): State<App>,
+    Query(query): Query<AlarmSoundQuery>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    app.engine.stop_alarm_preview();
+    let name = query.name.unwrap_or_default();
+    let dir = app.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::sounds::save_alarm_sound(&dir, &name, &bytes)).await {
+        Ok(Ok(info)) => reply(StatusCode::OK, info),
+        Ok(Err(msg)) => bad(msg),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+pub async fn alarm_sound_delete(State(app): State<App>) -> Response {
+    app.engine.stop_alarm_preview();
+    match crate::sounds::delete_alarm_sound(&app.data_dir) {
+        Ok(()) => reply(StatusCode::OK, json!({"custom": false})),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn alarm_sound_test(State(app): State<App>) -> Response {
+    match app.engine.toggle_alarm_preview() {
+        Ok(playing) => reply(StatusCode::OK, json!({"ok": true, "playing": playing})),
+        Err(msg) => bad(msg),
+    }
 }
 
 pub async fn bt_get(State(app): State<App>) -> Json<Value> {

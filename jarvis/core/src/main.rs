@@ -579,6 +579,15 @@ async fn run(f: Flags, store: settings::Store) {
                 }
                 e.leds.set(led::Mode::Alarm);
                 while tm_ring.is_ringing() {
+                    if item.kind == timers::Kind::Alarm && e.play_custom_alarm() {
+                        for _ in 0..5 {
+                            if !tm_ring.is_ringing() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        continue;
+                    }
                     e.play_sound(sounds::Sound::Timer);
                     for _ in 0..8 {
                         if !tm_ring.is_ringing() {
@@ -630,7 +639,7 @@ async fn run(f: Flags, store: settings::Store) {
                 let _ = speakervol::set_mute(muted);
             }
             buttons::ButtonAction::PlayPause => {
-                if app.engine.dismiss_timer("кнопка") {
+                if app.engine.dismiss_timer_force("кнопка") {
                     return;
                 }
                 let rt = app.engine.rt.clone();

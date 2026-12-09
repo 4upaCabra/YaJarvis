@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -617,6 +618,643 @@ pub fn decode_audio(data: &[u8], target_rate: usize) -> Result<DecodedSound, Str
     }
 }
 
+pub const ALARM_SOUND_MAX: usize = 8 * 1024 * 1024;
+const ALARM_SOUND_FILE: &str = "alarm-sound.bin";
+const ALARM_SOUND_META: &str = "alarm-sound.json";
+const ALARM_CHUNK_SAMPLES: usize = NATIVE_RATE / 20;
+static ALARM_SOUND_IO: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlarmFormat {
+    Mp3,
+    Wav,
+    OggOpus,
+}
+
+impl AlarmFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            AlarmFormat::Mp3 => "mp3",
+            AlarmFormat::Wav => "wav",
+            AlarmFormat::OggOpus => "ogg",
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct AlarmSoundMeta {
+    name: String,
+    format: String,
+    size_bytes: usize,
+}
+
+fn detect_alarm_format(header: &[u8]) -> AlarmFormat {
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        AlarmFormat::Wav
+    } else if header.starts_with(b"OggS") {
+        AlarmFormat::OggOpus
+    } else {
+        AlarmFormat::Mp3
+    }
+}
+
+fn clean_alarm_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Мелодия будильника".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+struct ChunkEmitter<F> {
+    buf: Vec<i16>,
+    emit: F,
+    stopped: bool,
+    emitted_any: bool,
+}
+
+impl<F: FnMut(&[i16]) -> Result<bool, String>> ChunkEmitter<F> {
+    fn new(emit: F) -> Self {
+        Self {
+            buf: Vec::with_capacity(ALARM_CHUNK_SAMPLES * 2),
+            emit,
+            stopped: false,
+            emitted_any: false,
+        }
+    }
+
+    fn push(&mut self, samples: &[i16]) -> Result<bool, String> {
+        if self.stopped || samples.is_empty() {
+            return Ok(!self.stopped);
+        }
+        self.buf.extend_from_slice(samples);
+        while self.buf.len() >= ALARM_CHUNK_SAMPLES {
+            self.emitted_any = true;
+            let keep = (self.emit)(&self.buf[..ALARM_CHUNK_SAMPLES])?;
+            self.buf.drain(..ALARM_CHUNK_SAMPLES);
+            if !keep {
+                self.stopped = true;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish_or(mut self, empty_err: &str) -> Result<bool, String> {
+        if !self.emitted_any && self.buf.is_empty() {
+            return Err(empty_err.into());
+        }
+        if !self.stopped && !self.buf.is_empty() {
+            self.emitted_any = true;
+            let keep = (self.emit)(&self.buf)?;
+            self.buf.clear();
+            if !keep {
+                self.stopped = true;
+            }
+        }
+        Ok(!self.stopped)
+    }
+}
+
+struct MonoResampler {
+    in_rate: usize,
+    pos: f64,
+    pending: Vec<i16>,
+    out: Vec<i16>,
+}
+
+impl MonoResampler {
+    fn new(in_rate: usize) -> Self {
+        Self {
+            in_rate,
+            pos: 0.0,
+            pending: Vec::with_capacity(2048),
+            out: Vec::with_capacity(2048),
+        }
+    }
+
+    fn push<F: FnMut(&[i16]) -> Result<bool, String>>(
+        &mut self,
+        input: &[i16],
+        emitter: &mut ChunkEmitter<F>,
+    ) -> Result<bool, String> {
+        if input.is_empty() {
+            return Ok(!emitter.stopped);
+        }
+        if self.in_rate == NATIVE_RATE {
+            return emitter.push(input);
+        }
+        self.pending.extend_from_slice(input);
+        let step = self.in_rate as f64 / NATIVE_RATE as f64;
+        self.out.clear();
+        while self.pos + 1.0 < self.pending.len() as f64 {
+            let idx = self.pos as usize;
+            let frac = self.pos - idx as f64;
+            let s = self.pending[idx] as f64 * (1.0 - frac) + self.pending[idx + 1] as f64 * frac;
+            self.out.push(s.round().clamp(-32768.0, 32767.0) as i16);
+            self.pos += step;
+        }
+        let drop_n = (self.pos as usize).min(self.pending.len().saturating_sub(1));
+        if drop_n > 0 {
+            self.pending.drain(..drop_n);
+            self.pos -= drop_n as f64;
+        }
+        if !self.out.is_empty() {
+            return emitter.push(&self.out);
+        }
+        Ok(!emitter.stopped)
+    }
+
+    fn flush<F: FnMut(&[i16]) -> Result<bool, String>>(
+        self,
+        emitter: &mut ChunkEmitter<F>,
+    ) -> Result<(), String> {
+        if !emitter.stopped && self.in_rate != NATIVE_RATE && !self.pending.is_empty() {
+            let idx = (self.pos as usize).min(self.pending.len() - 1);
+            let _ = emitter.push(&self.pending[idx..=idx])?;
+        }
+        Ok(())
+    }
+}
+
+fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool, String> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        match r.read(&mut buf[off..]) {
+            Ok(0) => {
+                return if off == 0 {
+                    Ok(false)
+                } else {
+                    Err("обрезанные аудиоданные".into())
+                };
+            }
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("ошибка чтения аудио: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+fn read_exact_req(r: &mut impl Read, buf: &mut [u8], label: &str) -> Result<(), String> {
+    if read_exact_or_eof(r, buf)? {
+        Ok(())
+    } else {
+        Err(label.into())
+    }
+}
+
+fn skip_bytes(r: &mut impl Read, mut n: usize) -> Result<(), String> {
+    let mut scratch = [0u8; 2048];
+    while n > 0 {
+        let take = n.min(scratch.len());
+        read_exact_req(r, &mut scratch[..take], "обрезанный контейнер аудио")?;
+        n -= take;
+    }
+    Ok(())
+}
+
+fn stream_wav_reader<R: Read, F: FnMut(&[i16]) -> Result<bool, String>>(
+    mut r: R,
+    emit: F,
+) -> Result<bool, String> {
+    let mut riff = [0u8; 12];
+    read_exact_req(&mut r, &mut riff, "обрезанный заголовок WAV")?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Err("неверный заголовок WAV".into());
+    }
+
+    let mut fmt: Option<(u16, usize, u16)> = None;
+    let mut emitter = ChunkEmitter::new(emit);
+    loop {
+        let mut ch_hdr = [0u8; 8];
+        if !read_exact_or_eof(&mut r, &mut ch_hdr)? {
+            return Err("в WAV не найдены аудиоданные".into());
+        }
+        let id = &ch_hdr[0..4];
+        let size = u32::from_le_bytes([ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7]]) as usize;
+        let pad = size & 1;
+
+        if id == b"fmt " {
+            if size < 16 || size > 4096 {
+                return Err("неподдерживаемый заголовок fmt в WAV".into());
+            }
+            let mut body = vec![0u8; size];
+            read_exact_req(&mut r, &mut body, "обрезанный блок fmt в WAV")?;
+            if pad > 0 {
+                skip_bytes(&mut r, pad)?;
+            }
+            let tag = u16::from_le_bytes([body[0], body[1]]);
+            let is_pcm = tag == 1
+                || (tag == 0xFFFE
+                    && body.len() >= 40
+                    && u16::from_le_bytes([body[24], body[25]]) == 1);
+            if !is_pcm {
+                return Err("поддерживается только несжатый PCM WAV".into());
+            }
+            let channels = u16::from_le_bytes([body[2], body[3]]) as usize;
+            let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+            let bits = u16::from_le_bytes([body[14], body[15]]);
+            if !(1..=2).contains(&channels)
+                || !(8_000..=192_000).contains(&sample_rate)
+                || !matches!(bits, 8 | 16 | 24)
+            {
+                return Err("неподдерживаемый формат WAV (нужен PCM 8/16/24-bit, моно/стерео, 8–192 кГц)".into());
+            }
+            fmt = Some((channels as u16, sample_rate, bits));
+        } else if id == b"data" {
+            let Some((ch, in_rate, bits)) = fmt else {
+                return Err("в WAV отсутствует блок fmt".into());
+            };
+            let ch = ch as usize;
+            let bytes_per_sample = (bits / 8) as usize;
+            let frame_bytes = ch * bytes_per_sample;
+            let mut rem = size;
+            let mut resampler = MonoResampler::new(in_rate);
+            let mut raw = vec![0u8; frame_bytes * 512];
+            let mut carry = Vec::<u8>::with_capacity(frame_bytes);
+            let mut mono = Vec::<i16>::with_capacity(512);
+            while rem > 0 {
+                let want = rem.min(raw.len());
+                let n = match r.read(&mut raw[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("ошибка чтения WAV: {e}")),
+                };
+                rem -= n;
+                let mut slice = &raw[..n];
+                mono.clear();
+                let decode_frame = |f: &[u8]| -> i16 {
+                    let read_ch = |off: usize| -> i32 {
+                        match bits {
+                            8 => (i32::from(f[off]) - 128) << 8,
+                            16 => i32::from(i16::from_le_bytes([f[off], f[off + 1]])),
+                            _ => i32::from(i16::from_le_bytes([f[off + 1], f[off + 2]])),
+                        }
+                    };
+                    if ch == 1 {
+                        read_ch(0) as i16
+                    } else {
+                        ((read_ch(0) + read_ch(bytes_per_sample)) / 2) as i16
+                    }
+                };
+                if !carry.is_empty() {
+                    let need = frame_bytes - carry.len();
+                    let take = need.min(slice.len());
+                    carry.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    if carry.len() == frame_bytes {
+                        mono.push(decode_frame(&carry));
+                        carry.clear();
+                    }
+                }
+                for frame in slice.chunks_exact(frame_bytes) {
+                    mono.push(decode_frame(frame));
+                }
+                let rem_tail = slice.len() % frame_bytes;
+                if rem_tail > 0 {
+                    carry.extend_from_slice(&slice[slice.len() - rem_tail..]);
+                }
+                if !resampler.push(&mono, &mut emitter)? {
+                    return Ok(false);
+                }
+            }
+            resampler.flush(&mut emitter)?;
+            return emitter.finish_or("в WAV нет аудиосэмплов");
+        } else {
+            skip_bytes(&mut r, size + pad)?;
+        }
+    }
+}
+
+fn stream_ogg_opus_reader<R: Read, F: FnMut(&[i16]) -> Result<bool, String>>(
+    mut r: R,
+    emit: F,
+) -> Result<bool, String> {
+    let mut target_serial: Option<u32> = None;
+    let mut pkt_buf: Vec<u8> = Vec::new();
+    let mut head: Option<OpusHead> = None;
+    let mut saw_tags = false;
+    let mut dec: Option<OpusDec> = None;
+    let mut frame_buf: Vec<i16> = Vec::new();
+    let mut pre_skip_rem = 0usize;
+    let mut gain = 1.0f64;
+    let mut mono = Vec::<i16>::new();
+    let mut emitter = ChunkEmitter::new(emit);
+    const MAX_FRAME_PER_CH: usize = 5760;
+
+    let mut hdr = [0u8; 27];
+    while read_exact_or_eof(&mut r, &mut hdr)? {
+        if &hdr[0..4] != b"OggS" {
+            return Err("нет сигнатуры OggS".into());
+        }
+        if hdr[4] != 0 {
+            return Err(format!("неподдерживаемая версия Ogg: {}", hdr[4]));
+        }
+        let flags = hdr[5];
+        let serial = u32::from_le_bytes(hdr[14..18].try_into().unwrap());
+        let n_segs = hdr[26] as usize;
+        let mut lacing = vec![0u8; n_segs];
+        read_exact_req(&mut r, &mut lacing, "обрезана таблица сегментов Ogg")?;
+        let body_len: usize = lacing.iter().map(|&b| b as usize).sum();
+        let mut body = vec![0u8; body_len];
+        read_exact_req(&mut r, &mut body, "обрезано тело страницы Ogg")?;
+
+        if target_serial.is_none() {
+            if (flags & 0x02) != 0 && body.starts_with(b"OpusHead") {
+                target_serial = Some(serial);
+            } else {
+                continue;
+            }
+        }
+        if target_serial != Some(serial) {
+            continue;
+        }
+
+        let mut off = 0usize;
+        for &seg in &lacing {
+            let len = seg as usize;
+            pkt_buf.extend_from_slice(&body[off..off + len]);
+            off += len;
+            if seg < 255 {
+                let pkt = std::mem::take(&mut pkt_buf);
+                if head.is_none() {
+                    let h = parse_opus_head(&pkt)?;
+                    frame_buf.resize(MAX_FRAME_PER_CH * h.channels, 0);
+                    pre_skip_rem = h.pre_skip as usize;
+                    if h.gain_q78 != 0 {
+                        gain = 10f64.powf(h.gain_q78 as f64 / (256.0 * 20.0));
+                    }
+                    dec = Some(OpusDec::new(NATIVE_RATE, h.channels)?);
+                    head = Some(h);
+                } else if !saw_tags {
+                    if pkt.len() < 8 || &pkt[..8] != b"OpusTags" {
+                        return Err("отсутствует заголовок OpusTags".into());
+                    }
+                    saw_tags = true;
+                } else if !pkt.is_empty() {
+                    let ch = head.as_ref().unwrap().channels;
+                    let n = dec.as_mut().unwrap().decode(&pkt, &mut frame_buf, MAX_FRAME_PER_CH)?;
+                    let skip = pre_skip_rem.min(n);
+                    pre_skip_rem -= skip;
+                    if skip < n {
+                        mono.clear();
+                        if ch == 1 {
+                            for &s in &frame_buf[skip..n] {
+                                let scaled = if (gain - 1.0).abs() > 1e-6 {
+                                    (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16
+                                } else {
+                                    s
+                                };
+                                mono.push(scaled);
+                            }
+                        } else {
+                            for i in skip..n {
+                                let mix = (i32::from(frame_buf[2 * i]) + i32::from(frame_buf[2 * i + 1])) / 2;
+                                let scaled = if (gain - 1.0).abs() > 1e-6 {
+                                    (mix as f64 * gain).round().clamp(-32768.0, 32767.0) as i16
+                                } else {
+                                    mix as i16
+                                };
+                                mono.push(scaled);
+                            }
+                        }
+                        if !emitter.push(&mono)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        if (flags & 0x04) != 0 {
+            break;
+        }
+    }
+
+    if head.is_none() {
+        return Err("OpusHead не найден".into());
+    }
+    emitter.finish_or("в Opus-потоке нет аудиосэмплов")
+}
+
+fn stream_mp3_reader<R: Read, F: FnMut(&[i16]) -> Result<bool, String>>(
+    mut r: R,
+    emit: F,
+) -> Result<bool, String> {
+    let mut decoder = Box::new(nanomp3::Decoder::new());
+    let mut pcm_f32 = vec![0.0f32; nanomp3::MAX_SAMPLES_PER_FRAME];
+    let mut buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut scratch = [0u8; 8192];
+    let mut eof = false;
+    let mut header_checked = false;
+    let mut id3_skip = 0usize;
+    let mut emitter = ChunkEmitter::new(emit);
+    let mut resampler: Option<MonoResampler> = None;
+    let mut mono = Vec::<i16>::with_capacity(nanomp3::MAX_SAMPLES_PER_FRAME);
+
+    loop {
+        while !eof && buf.len() < 16 * 1024 {
+            match r.read(&mut scratch) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    let mut slice = &scratch[..n];
+                    if id3_skip > 0 {
+                        let cut = id3_skip.min(slice.len());
+                        slice = &slice[cut..];
+                        id3_skip -= cut;
+                    }
+                    buf.extend_from_slice(slice);
+                    if !header_checked && buf.len() >= 10 {
+                        header_checked = true;
+                        let skip = nanomp3::id3v2_len(&buf);
+                        if skip > 0 {
+                            if skip <= buf.len() {
+                                buf.drain(..skip);
+                            } else {
+                                id3_skip = skip - buf.len();
+                                buf.clear();
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("ошибка чтения MP3: {e}")),
+            }
+        }
+        if buf.is_empty() && eof {
+            break;
+        }
+        let (consumed, res) = decoder.decode(&buf, &mut pcm_f32);
+        if consumed == 0 {
+            if eof {
+                break;
+            }
+            match r.read(&mut scratch) {
+                Ok(0) => eof = true,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("ошибка чтения MP3: {e}")),
+            }
+            continue;
+        }
+        buf.drain(..consumed);
+
+        let info = match res {
+            Ok(info) if info.samples_produced > 0 => info,
+            Ok(_) | Err(_) => continue,
+        };
+        let in_rate = info.sample_rate as usize;
+        let ch = info.channels.num() as usize;
+        let sample_count = info.samples_produced * ch;
+        if !(8_000..=96_000).contains(&in_rate) || sample_count > pcm_f32.len() {
+            continue;
+        }
+        mono.clear();
+        if ch == 1 {
+            for &s in &pcm_f32[..sample_count] {
+                mono.push((f64::from(s) * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+            }
+        } else {
+            for pair in pcm_f32[..sample_count].chunks_exact(2) {
+                let mix = (f64::from(pair[0]) + f64::from(pair[1])) * 0.5;
+                mono.push((mix * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+            }
+        }
+        let need_new = resampler.as_ref().is_none_or(|rs| rs.in_rate != in_rate);
+        if need_new {
+            if let Some(old) = resampler.take() {
+                old.flush(&mut emitter)?;
+            }
+            resampler = Some(MonoResampler::new(in_rate));
+        }
+        if !resampler.as_mut().unwrap().push(&mono, &mut emitter)? {
+            return Ok(false);
+        }
+    }
+
+    if let Some(old) = resampler.take() {
+        old.flush(&mut emitter)?;
+    }
+    emitter.finish_or("не удалось декодировать MP3")
+}
+
+fn stream_audio_reader<R: Read + Seek, F: FnMut(&[i16]) -> Result<bool, String>>(
+    mut r: R,
+    emit: F,
+) -> Result<(AlarmFormat, bool), String> {
+    let mut header = [0u8; 12];
+    let n = r.read(&mut header).map_err(|e| format!("ошибка чтения аудио: {e}"))?;
+    r.seek(SeekFrom::Start(0)).map_err(|e| format!("ошибка чтения аудио: {e}"))?;
+    let fmt = detect_alarm_format(&header[..n]);
+    let completed = match fmt {
+        AlarmFormat::Wav => stream_wav_reader(r, emit)?,
+        AlarmFormat::OggOpus => stream_ogg_opus_reader(r, emit)?,
+        AlarmFormat::Mp3 => stream_mp3_reader(r, emit)?,
+    };
+    Ok((fmt, completed))
+}
+
+pub fn has_custom_alarm_sound(data: &Path) -> bool {
+    data.join(ALARM_SOUND_FILE).is_file()
+}
+
+pub fn alarm_sound_info(data: &Path) -> Value {
+    let bin = data.join(ALARM_SOUND_FILE);
+    let Ok(file_meta) = std::fs::metadata(&bin) else {
+        return json!({"custom": false});
+    };
+    if !file_meta.is_file() {
+        return json!({"custom": false});
+    }
+    if let Ok(raw) = std::fs::read(data.join(ALARM_SOUND_META))
+        && let Ok(meta) = serde_json::from_slice::<AlarmSoundMeta>(&raw)
+    {
+        return json!({
+            "custom": true,
+            "name": meta.name,
+            "format": meta.format,
+            "size_bytes": meta.size_bytes,
+        });
+    }
+    json!({
+        "custom": true,
+        "name": "Своя мелодия",
+        "format": "audio",
+        "size_bytes": file_meta.len(),
+    })
+}
+
+pub fn save_alarm_sound(data: &Path, raw_name: &str, bytes: &[u8]) -> Result<Value, String> {
+    if bytes.is_empty() {
+        return Err("Файл будильника пустой.".into());
+    }
+    if bytes.len() > ALARM_SOUND_MAX {
+        return Err("Размер файла будильника — до 8 МБ.".into());
+    }
+    let name = clean_alarm_name(raw_name);
+    let mut probe_samples = 0usize;
+    let fmt = match stream_audio_reader(Cursor::new(bytes), |chunk| {
+        probe_samples += chunk.len();
+        Ok(probe_samples < NATIVE_RATE / 10)
+    }) {
+        Ok((fmt, _)) if probe_samples > 0 => fmt,
+        _ => {
+            return Err("Не удалось распознать аудио. Поддерживаются MP3, WAV (PCM) и Ogg Opus.".into());
+        }
+    };
+
+    let meta = AlarmSoundMeta {
+        name,
+        format: fmt.as_str().into(),
+        size_bytes: bytes.len(),
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+    let _guard = ALARM_SOUND_IO.lock().unwrap();
+    std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
+    let bin_path = data.join(ALARM_SOUND_FILE);
+    let meta_path = data.join(ALARM_SOUND_META);
+    crate::settings::write_atomic(&bin_path, bytes, 0o600).map_err(|e| e.to_string())?;
+    if let Err(e) = crate::settings::write_atomic(&meta_path, &meta_bytes, 0o600) {
+        let _ = std::fs::remove_file(&bin_path);
+        return Err(e.to_string());
+    }
+    Ok(alarm_sound_info(data))
+}
+
+pub fn delete_alarm_sound(data: &Path) -> Result<(), String> {
+    let _guard = ALARM_SOUND_IO.lock().unwrap();
+    for path in [data.join(ALARM_SOUND_FILE), data.join(ALARM_SOUND_META)] {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn stream_alarm_sound<F>(data: &Path, emit: F) -> Result<bool, String>
+where
+    F: FnMut(&[i16]) -> Result<bool, String>,
+{
+    let file = std::fs::File::open(data.join(ALARM_SOUND_FILE))
+        .map_err(|e| format!("не удалось открыть мелодию будильника: {e}"))?;
+    let reader = std::io::BufReader::new(file);
+    let (_, completed) = stream_audio_reader(reader, emit)?;
+    Ok(completed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +1524,90 @@ mod tests {
             let peak = full.pcm.iter().map(|v| v.abs()).max().unwrap_or(0);
             assert!(peak > 1_000, "{addr} peak too low: {peak}");
         }
+    }
+
+    fn build_test_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+        let bits_per_sample: u16 = 16;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let data_size = (frames * usize::from(block_align)) as u32;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..frames {
+            let s = (10_000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sample_rate)).sin()) as i16;
+            for _ in 0..channels {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        wav
+    }
+
+    #[test]
+    fn custom_alarm_sound_validates_streams_and_deletes_wav_and_opus() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-sound-{}", crate::settings::rand_hex(6)));
+        assert_eq!(alarm_sound_info(&dir)["custom"], false);
+        assert!(!has_custom_alarm_sound(&dir));
+
+        assert!(save_alarm_sound(&dir, "bad.mp3", b"not audio at all").is_err());
+        assert!(!has_custom_alarm_sound(&dir));
+
+        let too_big = vec![0u8; ALARM_SOUND_MAX + 1];
+        assert!(save_alarm_sound(&dir, "huge.wav", &too_big).is_err());
+        assert!(!has_custom_alarm_sound(&dir));
+
+        let wav = build_test_wav(2, 22_050, 11_025); // 0.5s stereo 22.05 kHz
+        let info = save_alarm_sound(&dir, "C:\\fakepath\\morning.wav", &wav).unwrap();
+        assert_eq!(info["custom"], true);
+        assert_eq!(info["name"], "morning.wav");
+        assert_eq!(info["format"], "wav");
+        assert_eq!(info["size_bytes"], wav.len());
+        assert!(has_custom_alarm_sound(&dir));
+
+        let mut total_samples = 0usize;
+        let completed = stream_alarm_sound(&dir, |chunk| {
+            total_samples += chunk.len();
+            Ok(true)
+        })
+        .unwrap();
+        assert!(completed);
+        assert!((23_000..=25_000).contains(&total_samples), "unexpected resampled WAV length: {total_samples}");
+
+        // Early stop stops cleanly and returns Ok(false)
+        let mut early_samples = 0usize;
+        let completed_early = stream_alarm_sound(&dir, |chunk| {
+            early_samples += chunk.len();
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!completed_early);
+        assert!(early_samples > 0 && early_samples < total_samples);
+
+        // Replacing with Ogg Opus works seamlessly
+        let ogg = build_test_ogg_opus(312, 24_000);
+        let ogg_info = save_alarm_sound(&dir, "wake.ogg", &ogg).unwrap();
+        assert_eq!(ogg_info["format"], "ogg");
+        let mut ogg_samples = 0usize;
+        assert!(stream_alarm_sound(&dir, |chunk| {
+            ogg_samples += chunk.len();
+            Ok(true)
+        }).unwrap());
+        assert!((24_000..=26_500).contains(&ogg_samples), "unexpected Ogg Opus length: {ogg_samples}");
+
+        delete_alarm_sound(&dir).unwrap();
+        assert!(!has_custom_alarm_sound(&dir));
+        assert_eq!(alarm_sound_info(&dir)["custom"], false);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
