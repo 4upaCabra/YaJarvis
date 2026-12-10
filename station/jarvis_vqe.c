@@ -670,6 +670,18 @@ static void *init_vqe(const char *preset, const char *models_dir,
     return vqe;
 }
 
+static void copy_preset_name(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    size_t n = 0;
+    if (src) {
+        while (src[n] != '\0' && n + 1 < dst_sz) {
+            dst[n] = src[n];
+            n++;
+        }
+    }
+    dst[n] = '\0';
+}
+
 static void *init_vqe_auto(const char *explicit_preset, const char *models_dir,
                            char *chosen_preset, size_t chosen_sz,
                            uint32_t *out_mics, uint32_t *out_spks,
@@ -678,15 +690,15 @@ static void *init_vqe_auto(const char *explicit_preset, const char *models_dir,
     char cands[16][64];
     int count = collect_preset_candidates(explicit_preset, cands);
     if (count > 0) {
-        snprintf(chosen_preset, chosen_sz, "%s", cands[0]);
+        copy_preset_name(chosen_preset, chosen_sz, cands[0]);
     } else if (chosen_sz > 0) {
-        snprintf(chosen_preset, chosen_sz, "%s",
-                 (explicit_preset && *explicit_preset) ? explicit_preset : "yandexmicro");
+        copy_preset_name(chosen_preset, chosen_sz,
+                         (explicit_preset && *explicit_preset) ? explicit_preset : "yandexmicro");
     }
     for (int i = 0; i < count; i++) {
         void *vqe = init_vqe(cands[i], models_dir, out_mics, out_spks, out_in_rate, out_out_rate, out_chunk);
         if (vqe) {
-            snprintf(chosen_preset, chosen_sz, "%s", cands[i]);
+            copy_preset_name(chosen_preset, chosen_sz, cands[i]);
             return vqe;
         }
     }
