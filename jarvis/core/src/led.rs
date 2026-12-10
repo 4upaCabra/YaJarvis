@@ -398,6 +398,47 @@ fn write(p: &Path, v: i64) {
     }
 }
 
+/// Без Алисы никто не гасит кольцо после загрузки: на Лайт 2 оно остаётся фиолетовым (issue #94).
+/// Кольцо там — крошечный фреймбуфер («YNDX LED ring», 3x1), запись нулей его гасит.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn clear_boot_ring() {
+    let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"));
+    if n > 0 {
+        log::info!("подсветка: погасил кольцо после загрузки ({n})");
+    }
+}
+
+fn clear_led_framebuffers(sys: &Path, dev: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut done = 0;
+    for e in dir.flatten() {
+        let fb = e.file_name();
+        let base = e.path();
+        let name = std::fs::read_to_string(base.join("name")).unwrap_or_default();
+        if !name.to_lowercase().contains("led") {
+            continue;
+        }
+        let rows = std::fs::read_to_string(base.join("virtual_size"))
+            .ok()
+            .and_then(|s| s.trim().split(',').nth(1).and_then(|h| h.trim().parse::<usize>().ok()))
+            .unwrap_or(0);
+        let stride = read_int(&base.join("stride")).max(0) as usize;
+        let bytes = stride * rows;
+        // только светодиодные буферы на пару пикселей, экран не трогаем
+        if bytes == 0 || bytes > 4096 {
+            continue;
+        }
+        let ok = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dev.join(&fb))
+            .and_then(|mut f| f.write_all(&vec![0u8; bytes]));
+        if ok.is_ok() {
+            done += 1;
+        }
+    }
+    done
+}
+
 fn current_trigger(raw: &str) -> &str {
     raw.split_whitespace().find(|f| f.starts_with('[') && f.ends_with(']')).map(|f| f.trim_matches(['[', ']'])).unwrap_or("")
 }
@@ -1143,6 +1184,28 @@ mod tests {
         assert_eq!(m[3], [true, true, true, true, true, true, false]);
         assert_eq!(clock_seg_lit("a0", false, &m), Some(false));
         assert_eq!(clock_seg_lit("b0", false, &m), Some(true));
+    }
+
+    #[test]
+    fn boot_ring_framebuffer_is_cleared_but_screen_is_not() {
+        let dir = std::env::temp_dir().join(format!("jarvis-fb-test-{}", crate::settings::rand_hex(6)));
+        let (sys, dev) = (dir.join("sys"), dir.join("dev"));
+        for (fb, name, size, stride) in [("fb0", "YNDX LED ring", "3,1", "9"), ("fb1", "osd", "800,480", "3200")] {
+            std::fs::create_dir_all(sys.join(fb)).unwrap();
+            std::fs::write(sys.join(fb).join("name"), format!("{name}
+")).unwrap();
+            std::fs::write(sys.join(fb).join("virtual_size"), format!("{size}
+")).unwrap();
+            std::fs::write(sys.join(fb).join("stride"), format!("{stride}
+")).unwrap();
+        }
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("fb0"), [0x80, 0, 0xff, 0x80, 0, 0xff, 0x80, 0, 0xff]).unwrap();
+        std::fs::write(dev.join("fb1"), [7u8; 16]).unwrap();
+        assert_eq!(super::clear_led_framebuffers(&sys, &dev), 1);
+        assert_eq!(std::fs::read(dev.join("fb0")).unwrap(), vec![0u8; 9]);
+        assert_eq!(std::fs::read(dev.join("fb1")).unwrap(), vec![7u8; 16]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

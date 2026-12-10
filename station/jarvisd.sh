@@ -56,15 +56,49 @@ mic_on() {
     fi
 }
 
+# Старые установки (до 0.10.16) обновляются из панели без jarvis-supervisor: ядро кладёт
+# новую версию в $RUN/jarvisd.next и выходит, а цикл ниже подменяет файл. Этот скрипт
+# приходит на такие колонки обновлением, поэтому без supervisor он обязан работать по-старому,
+# иначе после перезагрузки Джарвис не запускается (issue #101).
+apply_update() {
+    [ -f "$RUN/jarvisd.next" ] || return 0
+    echo "$(date) обновление: ставлю новую версию" >>"$LOG"
+    rm -f "$D/jarvisd"
+    if cp "$RUN/jarvisd.next" "$D/jarvisd" && chmod 755 "$D/jarvisd"; then
+        rm -f "$RUN/jarvisd.next"
+    else
+        echo "$(date) обновление: не удалось скопировать — пробую ещё раз" >>"$LOG"
+        sleep 2
+        rm -f "$D/jarvisd"
+        cp "$RUN/jarvisd.next" "$D/jarvisd" && chmod 755 "$D/jarvisd" && rm -f "$RUN/jarvisd.next"
+    fi
+    sync
+}
+
+legacy_loop() {
+    while [ ! -f "$D/disabled" ]; do
+        [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
+        apply_update
+        "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
+        echo $! > "$PID"
+        wait $!
+        sleep 3
+    done
+}
+
 loop() {
-    exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+    if [ -x "$D/jarvis-supervisor" ]; then
+        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+    fi
+    echo "$(date) запуск без jarvis-supervisor (старая установка)" >>"$LOG"
+    legacy_loop
 }
 
 start() {
     mkdir -p "$RUN"
     [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
-    [ -x "$D/jarvis-supervisor" ] || return 1
+    [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
     start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
 }

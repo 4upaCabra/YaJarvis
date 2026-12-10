@@ -738,6 +738,16 @@ async fn identify(path: &Path) -> Result<Image, String> {
 mod tests {
     use super::*;
     #[test]
+    fn published_jarvisd_sh_still_runs_legacy_installs() {
+        // Ядро 0.10.36+ ставит этот скрипт обновлением и на колонки без jarvis-supervisor (#101).
+        let script = include_str!("../../../station/jarvisd.sh");
+        assert!(script.contains("apply_update") && script.contains("jarvisd.next"), "старая схема обновления");
+        assert!(script.contains("legacy_loop"), "запуск без jarvis-supervisor");
+        assert!(script.contains("no_alice_on") && script.contains("jarvis-vqe"), "режим без Алисы");
+        assert!(!script.contains('\r'));
+    }
+
+    #[test]
     fn selects_only_the_exact_installed_module_set() {
         let mk = |arch: &str, bytes, ids: &[&str]| Build {
             arch: arch.into(),

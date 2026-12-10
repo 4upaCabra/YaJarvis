@@ -558,6 +558,10 @@ async fn run(f: Flags, store: settings::Store) {
     #[cfg(unix)]
     speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
     #[cfg(unix)]
+    if store.with(|s| s.standalone_no_alice) {
+        led::clear_boot_ring();
+    }
+    #[cfg(unix)]
     bluetooth::keep_name(store.clone());
     #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
