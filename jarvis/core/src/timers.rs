@@ -591,17 +591,36 @@ impl Timers {
                 timer_set_reply(secs, &label)
             }
             "set_alarm" => {
-                let Some(t) = args["time"].as_str().and_then(parse_hhmm) else {
-                    return "Укажи время будильника ЧЧ:ММ.".into();
-                };
                 let days: Vec<u8> = args["repeat_days"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|v| v.as_u64().and_then(|d| u8::try_from(d).ok()).filter(|d| *d < 7))
                     .collect();
-                let Some(fire_at) = next_clock_fire(now, t.0, t.1, &days) else {
-                    return "Не удалось вычислить время будильника.".into();
+                let rel_secs = args["seconds"].as_i64().unwrap_or(0)
+                    + args["minutes"].as_i64().unwrap_or(0) * 60
+                    + args["in_minutes"].as_i64().unwrap_or(0) * 60
+                    + args["hours"].as_i64().unwrap_or(0) * 3600;
+                let (fire_at, hour, minute) = if let Some(t) = args["time"].as_str().and_then(parse_hhmm) {
+                    let Some(ts) = next_clock_fire(now, t.0, t.1, &days) else {
+                        return "Не удалось вычислить время будильника.".into();
+                    };
+                    (ts, t.0, t.1)
+                } else if (1..=86400).contains(&rel_secs) {
+                    let target = (now.timestamp() + jiff::Span::new().seconds(rel_secs))
+                        .to_zoned(now.time_zone().clone());
+                    let (h, m) = (target.hour() as u8, target.minute() as u8);
+                    let fire = if days.is_empty() {
+                        now_u + rel_secs
+                    } else {
+                        let Some(ts) = next_clock_fire(now, h, m, &days) else {
+                            return "Не удалось вычислить время будильника.".into();
+                        };
+                        ts
+                    };
+                    (fire, h, m)
+                } else {
+                    return "Укажи время будильника ЧЧ:ММ или через сколько разбудить (hours/minutes).".into();
                 };
                 let volume = args["volume"]
                     .as_i64()
@@ -617,7 +636,7 @@ impl Timers {
                     String::new(),
                     volume,
                 );
-                format!("Будильник поставлен на {:02}:{:02}.", t.0, t.1)
+                format!("Будильник поставлен на {hour:02}:{minute:02}.")
             }
             "set_reminder" => {
                 let fire_at = if let Some(mins) = args["in_minutes"].as_i64().filter(|m| *m > 0) {
@@ -917,12 +936,20 @@ fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h as u8, m as u8, used))
 }
 
+/// Возвращает `true`, если во фразе просят именно разбудить / поставить будильник, а не таймер.
+pub fn wants_alarm_not_timer(text: &str) -> bool {
+    let n = norm(text);
+    let asks_wake = n.contains("разбуд") || n.contains("будильник");
+    let asks_timer = n.contains("таймер") || n.contains("засек");
+    asks_wake && !asks_timer
+}
+
 pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     let raw = norm(text);
     let mut words: Vec<&str> = raw.split_whitespace().collect();
     while words
         .first()
-        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "пожалуйста"))
+        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "алиса" | "пожалуйста"))
     {
         words.remove(0);
     }
@@ -986,7 +1013,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if clean.contains("будильник") || clean.starts_with("разбуди") {
+    if clean.contains("будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -1250,6 +1277,48 @@ mod tests {
         let items = t.list();
         assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.volume == 7));
         assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.id.len() == 8 && it.volume == 10));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn relative_wakeup_sets_alarm_instead_of_timer() {
+        let now_1300: jiff::Zoned = "2026-12-10T13:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        let now_u = now_1300.timestamp().as_second();
+
+        assert_eq!(
+            parse_voice_command("Jarvis, разбуди меня через 10 часов.", &now_1300),
+            Some(TimerCmd::SetAlarm {
+                hour: 23,
+                minute: 0,
+                repeat_days: vec![],
+                label: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_voice_command("можешь разбудить меня через 2 часа 30 минут", &now_1300),
+            Some(TimerCmd::SetAlarm {
+                hour: 15,
+                minute: 30,
+                repeat_days: vec![],
+                label: String::new(),
+            })
+        );
+
+        assert!(wants_alarm_not_timer("Jarvis, разбуди меня через 10 часов."));
+        assert!(!wants_alarm_not_timer("поставь таймер на 10 часов"));
+
+        let p = std::env::temp_dir().join(format!("jarvis-timers-relalarm-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let reply = t.handle_tool_with(
+            &json!({"action": "set_alarm", "hours": 10}),
+            &now_1300,
+            DismissMode::Both,
+        );
+        assert_eq!(reply, "Будильник поставлен на 23:00.");
+        let items = t.list();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Alarm);
+        assert_eq!(items[0].fire_at, now_u + 36_000);
         let _ = std::fs::remove_file(&p);
     }
 }

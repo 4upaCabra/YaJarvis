@@ -383,7 +383,7 @@
   "type": "function"
  },
  "schedule": {
-  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). Также action=\"set_default_alarm_music\" ставит текущую играющую песню стандартной мелодией будильника по умолчанию. Передай action и нужные поля.",
+  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). ВАЖНО: на любую просьбу «разбуди ...» или «поставь будильник ...» (включая относительное время вроде «разбуди меня через 10 часов» или «разбуди через полчаса») ВСЕГДА вызывай action=\"set_alarm\" (передай time=\"ЧЧ:ММ\" от текущего времени ИЛИ hours/minutes), НИКОГДА не используй set_timer вместо будильника. action=\"set_timer\" — только когда явно просят таймер или засечь время. Также action=\"set_default_alarm_music\" ставит текущую играющую песню стандартной мелодией будильника по умолчанию. Передай action и нужные поля.",
   "name": "schedule",
   "parameters": {
    "properties": {
@@ -400,7 +400,7 @@
      "type": "string"
     },
     "hours": {
-     "description": "часы таймера (для set_timer)",
+     "description": "часы (для set_timer, или через сколько часов разбудить для set_alarm)",
      "type": "integer"
     },
     "id": {
@@ -408,7 +408,7 @@
      "type": "string"
     },
     "in_minutes": {
-     "description": "через сколько минут напомнить (для set_reminder)",
+     "description": "через сколько минут (для set_reminder или set_alarm)",
      "type": "integer"
     },
     "kind": {
@@ -425,7 +425,7 @@
      "type": "string"
     },
     "minutes": {
-     "description": "минуты таймера (для set_timer)",
+     "description": "минуты (для set_timer, или через сколько минут разбудить для set_alarm)",
      "type": "integer"
     },
     "repeat_days": {
@@ -436,11 +436,11 @@
      "type": "array"
     },
     "seconds": {
-     "description": "секунды таймера (для set_timer)",
+     "description": "секунды (для set_timer, или относительный сдвиг в секундах для set_alarm)",
      "type": "integer"
     },
     "time": {
-     "description": "время ЧЧ:ММ для set_alarm или set_reminder",
+     "description": "время ЧЧ:ММ для set_alarm (альтернатива hours/minutes) или set_reminder",
      "type": "string"
     },
     "volume": {

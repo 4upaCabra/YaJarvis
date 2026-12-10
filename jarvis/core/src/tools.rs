@@ -1042,13 +1042,26 @@ impl Tools {
                 };
             }
             if let Some(tm) = &self.timers {
+                let mut sched_args = a.clone();
+                let user_text = self
+                    .session_ctx
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|ctx| (ctx.user_turn)().text);
+                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) {
+                    log::info!(
+                        "schedule: перенаправляю ошибочный set_timer → set_alarm (фраза: «{}»)",
+                        crate::plugins::clip(user_text.as_deref().unwrap_or(""), 80)
+                    );
+                }
                 let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
                 let default_dismiss = if alarm_button_only {
                     crate::timers::DismissMode::Button
                 } else {
                     crate::timers::DismissMode::Both
                 };
-                let reply = tm.handle_tool_with(&a, &now, default_dismiss);
+                let reply = tm.handle_tool_with(&sched_args, &now, default_dismiss);
                 // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
                 if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
                     self.request_close_after_reply();
@@ -1757,4 +1770,31 @@ mod tests {
             "мои лайки"
         );
     }
+
+    #[test]
+    fn normalize_schedule_args_coerces_wakeup_timer_into_alarm() {
+        let mut wake = json!({"action": "set_timer", "hours": 10});
+        assert!(normalize_schedule_args(&mut wake, Some("Jarvis, разбуди меня через 10 часов.")));
+        assert_eq!(wake["action"], "set_alarm");
+
+        let mut timer = json!({"action": "set_timer", "hours": 10});
+        assert!(!normalize_schedule_args(&mut timer, Some("поставь таймер на 10 часов")));
+        assert_eq!(timer["action"], "set_timer");
+
+        let mut labeled = json!({"action": "set_timer", "hours": 1, "label": "разбуди меня"});
+        assert!(normalize_schedule_args(&mut labeled, None));
+        assert_eq!(labeled["action"], "set_alarm");
+    }
+}
+
+pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>) -> bool {
+    if args["action"].as_str() != Some("set_timer") {
+        return false;
+    }
+    let label = args["label"].as_str().unwrap_or("");
+    if crate::timers::wants_alarm_not_timer(label) || user_text.is_some_and(crate::timers::wants_alarm_not_timer) {
+        args["action"] = json!("set_alarm");
+        return true;
+    }
+    false
 }

@@ -712,7 +712,7 @@ mod tests {
         assert!(host.call_tool("flip_coin", "{}").await.is_some());
         host.uninstall("lua-coin").await.unwrap();
         assert!(host.tools().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
@@ -763,7 +763,7 @@ mod tests {
         host.set_enabled("remote", false).await.unwrap();
         assert!(host.card_action("remote", "pair", submit("", "")).await.is_err());
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn lifecycle_tools_commands_and_settings() {
@@ -801,7 +801,7 @@ mod tests {
             Some("решка!")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn rejects_missing_permissions_and_core_tool_names() {
@@ -817,7 +817,7 @@ mod tests {
             let (host, dir) = fixture(src, perms).await;
             assert_eq!(host.list()[0]["running"], false);
             assert!(!host.list()[0]["error"].as_str().unwrap().is_empty());
-            std::fs::remove_dir_all(dir).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
     #[tokio::test]
@@ -841,7 +841,7 @@ mod tests {
         );
         assert_eq!(host.call_tool("ok", "{}").await.as_deref(), Some("alive"));
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn storage_persists_and_timer_callbacks_stop_with_plugin() {
@@ -876,7 +876,7 @@ mod tests {
         host.set_enabled("demo", true).await.unwrap();
         assert_eq!(host.call_tool("stored", "{}").await.as_deref(), Some("2"));
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn http_checks_redirect_permissions_and_honors_blocked_vpn() {
@@ -921,7 +921,7 @@ mod tests {
         );
         server.await.unwrap();
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let hooks = Hooks {
             network: Box::new(|| json!({"error":"VPN blocked"})),
             ..Default::default()
@@ -934,7 +934,7 @@ mod tests {
                 .contains("VPN blocked")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn bundled_lua_plugins_preserve_commands_and_tool_results() {
@@ -960,7 +960,7 @@ mod tests {
         );
         assert_eq!(host.command("переведи слово погода").await, None);
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let currency = concat!(
             r#"jarvis.fetch=function(url) return {ok=true,status=200,body=jarvis.json.encode({Valute={USD={Value=90,Nominal=1},EUR={Value=100,Nominal=1}}})} end
         "#,
@@ -979,7 +979,7 @@ mod tests {
                 .contains("90")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(
             include_str!("../../../../plugins/dice/main.lua"),
             vec!["tools", "commands"],
@@ -998,7 +998,7 @@ mod tests {
                 .starts_with("Выпало ")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1054,7 +1054,7 @@ mod tests {
         assert_eq!(out["body_base64"], "AQIDBA==");
         server.await.unwrap();
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1092,7 +1092,7 @@ mod tests {
         let voices = host.plugin_tts_voices("custom-av").await.unwrap();
         assert_eq!(voices[0]["id"], "v1");
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1333,14 +1333,14 @@ mod tests {
 
         host.stop_all().await;
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn ask_and_transcribe_respect_permissions() {
         let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
         assert_eq!(host_none.list()[0]["running"], false);
-        std::fs::remove_dir_all(dir_none).unwrap();
+        let _ = std::fs::remove_dir_all(dir_none);
 
         let (host_tr_only, dir_tr_only) = fixture(
             r#"return { tools = {{
@@ -1357,7 +1357,7 @@ mod tests {
         let out = host_tr_only.call_tool("probe", "{}").await.unwrap();
         assert!(out.starts_with("false:"), "{out}");
         host_tr_only.stop_all().await;
-        std::fs::remove_dir_all(dir_tr_only).unwrap();
+        let _ = std::fs::remove_dir_all(dir_tr_only);
 
         let hooks = Hooks {
             ask: Box::new(|id, text, speak| {
@@ -1391,7 +1391,7 @@ mod tests {
         let res = host_ask.call_tool("probe", r#"{"q":"привет"}"#).await.unwrap();
         assert_eq!(res, "ogg:T0dH|demo:привет:true|false:нет ключа");
         host_ask.stop_all().await;
-        std::fs::remove_dir_all(dir_ask).unwrap();
+        let _ = std::fs::remove_dir_all(dir_ask);
     }
 
     #[tokio::test]
@@ -1598,7 +1598,7 @@ mod tests {
         assert_eq!(tg_item["values"]["bot_token"], json!("•••абвг"));
 
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1682,7 +1682,7 @@ mod tests {
 
         host.stop_all().await;
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1696,7 +1696,7 @@ mod tests {
         assert_eq!(host.command_outcome("pass me", None).await, super::super::CommandOutcome::Passthrough);
         assert_eq!(host.command("pass me").await, None);
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1722,7 +1722,7 @@ mod tests {
         let got = host.call_tool("get_log", "{}").await.unwrap();
         assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(music.active_provider_id(), None);
 
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1940,6 +1940,6 @@ mod tests {
         assert!(need_tok.contains("OAuth-токен"));
 
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
