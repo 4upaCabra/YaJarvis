@@ -85,6 +85,7 @@
   let wakeBusy = $state(false);
   let wakeTimer = null;
   let settings = $derived(state.settings);
+  let word = $derived(settings.wake_word || "Джарвис");
   let alarmSound = $derived(state.standalone?.alarm_sound || { custom: false });
   let timezone = $derived(settings.timezone || "UTC");
   let language = $derived(settings.language ?? "ru");
