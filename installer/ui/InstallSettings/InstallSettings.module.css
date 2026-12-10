@@ -9,6 +9,77 @@
   font-size: 15px;
 }
 
+.tzAttention {
+  border-color: var(--bad);
+  box-shadow: 0 0 0 3px #fa8e8e26;
+}
+
+.tzSuggest {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid #f77b2c55;
+  border-radius: 10px;
+  background: #f77b2c14;
+  color: #ffd5ba;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+
+.tzSuggest:hover:not(:disabled) {
+  background: #f77b2c24;
+  border-color: var(--acc);
+}
+
+.tzSuggest:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.tzTime {
+  color: var(--ok);
+  font-size: 13px;
+}
+
+.utcWarn {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #fa8e8e55;
+  border-radius: 12px;
+  background: #fa8e8e14;
+  color: #ffd7d7;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.utcCheck {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.utcCheck input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin-top: 2px;
+  padding: 0;
+  flex: none;
+  accent-color: var(--acc);
+  cursor: pointer;
+}
+
 .passwordRow {
   display: grid;
   grid-template-columns: 1fr 1fr;

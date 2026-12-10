@@ -44,6 +44,7 @@ pub const AP_FREQ_MHZ: u32 = 2437;
 #[cfg(target_os = "linux")]
 pub const AP_TIMEOUT: Duration = Duration::from_secs(600);
 pub const BOOT_NO_WIFI_DELAY: Duration = Duration::from_secs(120);
+const WIFI_WATCHDOG_POLL: Duration = Duration::from_secs(10);
 const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 #[cfg(target_os = "linux")]
 const STA_WPA_PID: &str = "/var/run/wpa_supplicant.pid";
@@ -95,21 +96,78 @@ impl Default for Inner {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoWifiAction {
+    Started,
+    Waiting,
+    ShouldAnnounce,
+    AlreadyAnnounced,
+}
+
+#[derive(Default)]
+struct NoWifiTracker {
+    offline_since: Option<std::time::Instant>,
+    announced: bool,
+}
+
+impl NoWifiTracker {
+    fn reset(&mut self) {
+        self.offline_since = None;
+        self.announced = false;
+    }
+
+    fn was_offline(&self) -> bool {
+        self.offline_since.is_some()
+    }
+
+    fn on_offline(&mut self, now: std::time::Instant, delay: Duration) -> NoWifiAction {
+        let Some(since) = self.offline_since else {
+            self.offline_since = Some(now);
+            return NoWifiAction::Started;
+        };
+        if self.announced {
+            return NoWifiAction::AlreadyAnnounced;
+        }
+        if now.saturating_duration_since(since) >= delay {
+            NoWifiAction::ShouldAnnounce
+        } else {
+            NoWifiAction::Waiting
+        }
+    }
+
+    fn mark_announced(&mut self) {
+        self.announced = true;
+    }
+}
+
 pub struct WifiSetupManager {
     engine: Arc<Engine>,
     mdns: Arc<MdnsResponder>,
+    maintenance: crate::web::sale_prep::MaintenanceCtx,
     inner: Mutex<Inner>,
     op_lock: tokio::sync::Mutex<()>,
 }
 
 impl WifiSetupManager {
-    pub fn new(engine: Arc<Engine>, mdns: Arc<MdnsResponder>) -> Arc<Self> {
+    pub(crate) fn new(
+        engine: Arc<Engine>,
+        mdns: Arc<MdnsResponder>,
+        maintenance: crate::web::sale_prep::MaintenanceCtx,
+    ) -> Arc<Self> {
         Arc::new(Self {
             engine,
             mdns,
+            maintenance,
             inner: Mutex::default(),
             op_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    fn effective_panel_port(&self) -> u16 {
+        match self.mdns.panel_port() {
+            0 => 8080,
+            p => p,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -128,39 +186,70 @@ impl WifiSetupManager {
     }
 
     pub fn portal_status(&self) -> Value {
+        let password_required = self.maintenance.store.with(|s| !s.password_hash.is_empty());
         let st = self.inner.lock().unwrap();
         json!({
             "phase": st.phase,
             "networks": st.cached_scan,
             "error": st.last_error,
+            "password_required": password_required,
+            "panel_port": self.effective_panel_port(),
+            "mdns_domain": self.mdns.active_domain(),
         })
     }
 
-    /// Проверяет Wi-Fi через 2 минуты после запуска колонки; если сети нет — мигает жёлтым и подсказывает настройку.
+    /// Следит за подключением к Wi-Fi; если сети нет непрерывно 2 минуты — мигает жёлтым и подсказывает настройку.
     pub fn spawn_boot_watchdog(self: &Arc<Self>) {
         if !cfg!(target_os = "linux") {
             return;
         }
         let mgr = self.clone();
         self.engine.rt.spawn(async move {
-            tokio::time::sleep(BOOT_NO_WIFI_DELAY).await;
-            if mgr.is_active() {
-                return;
-            }
-            let ip = tokio::task::spawn_blocking(wifi::has_ipv4_on_wlan0)
-                .await
-                .ok()
-                .flatten();
-            if ip.is_none() && !mgr.is_active() {
-                log::warn!("wifi_ap: через 2 минуты после старта нет IPv4 на wlan0 — озвучиваю подсказку");
-                let eng = mgr.engine.clone();
-                eng.leds.show(Mode::Bluetooth, "#f59e0b", 65, Duration::from_secs(8));
-                let _ = tokio::task::spawn_blocking(move || {
-                    if !eng.talking() {
-                        eng.play_wifi_prompt(WifiPrompt::NoConn);
+            log::info!("wifi_ap: запущен контроль подключения Wi-Fi (подсказка через 2 минуты без сети)");
+            let mut tracker = NoWifiTracker::default();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                if mgr.is_active() {
+                    tracker.reset();
+                    tokio::time::sleep(WIFI_WATCHDOG_POLL).await;
+                    continue;
+                }
+                let (ip, diag) = tokio::task::spawn_blocking(wifi::connected_sta_ipv4)
+                    .await
+                    .unwrap_or((None, "check-error".into()));
+                if let Some(ip) = ip {
+                    if tracker.was_offline() {
+                        log::info!("wifi_ap: подключение к Wi-Fi восстановлено ({ip})");
                     }
-                })
-                .await;
+                    tracker.reset();
+                } else {
+                    match tracker.on_offline(std::time::Instant::now(), BOOT_NO_WIFI_DELAY) {
+                        NoWifiAction::Started => {
+                            log::info!(
+                                "wifi_ap: нет подключения к Wi-Fi ({diag}) — жду {} с перед голосовой подсказкой",
+                                BOOT_NO_WIFI_DELAY.as_secs()
+                            );
+                        }
+                        NoWifiAction::ShouldAnnounce => {
+                            if mgr.is_active() {
+                                tracker.reset();
+                            } else if !mgr.engine.talking() && !mgr.engine.timers.is_ringing() {
+                                tracker.mark_announced();
+                                log::warn!(
+                                    "wifi_ap: нет подключения к Wi-Fi уже 2 минуты ({diag}) — озвучиваю подсказку"
+                                );
+                                let eng = mgr.engine.clone();
+                                eng.leds.show(Mode::Bluetooth, "#f59e0b", 65, Duration::from_secs(8));
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    eng.play_wifi_prompt(WifiPrompt::NoConn);
+                                })
+                                .await;
+                            }
+                        }
+                        NoWifiAction::Waiting | NoWifiAction::AlreadyAnnounced => {}
+                    }
+                }
+                tokio::time::sleep(WIFI_WATCHDOG_POLL).await;
             }
         });
     }
@@ -324,6 +413,18 @@ impl WifiSetupManager {
         Ok(())
     }
 
+    pub async fn stop_servers_for_reboot(&self) {
+        let _guard = self.op_lock.lock().await;
+        self.teardown_servers().await;
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.phase = SetupPhase::Idle;
+            st.prev_wpa_conf = None;
+            st.last_error = None;
+        }
+        self.mdns.set_ap_active(false);
+    }
+
     async fn teardown_servers(&self) {
         let (tx, tasks) = {
             let mut st = self.inner.lock().unwrap();
@@ -441,8 +542,9 @@ impl WifiSetupManager {
         }
 
         if connected {
+            let panel_port = self.effective_panel_port();
             if let Some(ip) = connected_ip {
-                log::info!("wifi_ap: успешно подключено к «{ssid}», IP {ip}");
+                log::info!("wifi_ap: успешно подключено к «{ssid}», IP {ip}:{panel_port}");
             } else {
                 log::info!("wifi_ap: успешно подключено к «{ssid}»");
             }
@@ -455,7 +557,7 @@ impl WifiSetupManager {
             self.mdns.notify_network_change();
             self.engine.leds.show(Mode::Bluetooth, "#22c55e", 70, Duration::from_secs(4));
             let eng = self.engine.clone();
-            let _ = tokio::task::spawn_blocking(move || eng.play_wifi_connected(connected_ip)).await;
+            let _ = tokio::task::spawn_blocking(move || eng.play_wifi_connected(connected_ip, panel_port)).await;
         } else {
             log::warn!("wifi_ap: не удалось подключиться к «{ssid}», откатываю wpa_supplicant.conf и возвращаю точку настройки");
             let restore_conf = backup;
@@ -1419,6 +1521,20 @@ async fn portal_cancel_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Resp
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 
+async fn portal_rebind_alice_handler(
+    State(mgr): State<Arc<WifiSetupManager>>,
+    Json(req): Json<crate::web::sale_prep::RebindAliceReq>,
+) -> Response {
+    crate::web::sale_prep::execute_alice_rebind(mgr.maintenance.clone(), mgr.clone(), req, true).await
+}
+
+async fn portal_sale_prep_handler(
+    State(mgr): State<Arc<WifiSetupManager>>,
+    Json(req): Json<crate::web::sale_prep::PrepareForSaleReq>,
+) -> Response {
+    crate::web::sale_prep::execute_sale_prep(mgr.maintenance.clone(), mgr.clone(), req, true).await
+}
+
 pub fn portal_router(mgr: Arc<WifiSetupManager>, allow_loopback: bool) -> Router {
     Router::new()
         .route("/", get(portal_root))
@@ -1426,6 +1542,8 @@ pub fn portal_router(mgr: Arc<WifiSetupManager>, allow_loopback: bool) -> Router
         .route("/setup/wifi/rescan", post(portal_rescan_handler))
         .route("/setup/wifi/connect", post(portal_connect_handler))
         .route("/setup/wifi/cancel", post(portal_cancel_handler))
+        .route("/setup/alice/rebind", post(portal_rebind_alice_handler))
+        .route("/setup/sale-prep", post(portal_sale_prep_handler))
         .route("/hotspot-detect.html", get(portal_probe))
         .route("/library/test/success.html", get(portal_probe))
         .route("/generate_204", get(portal_probe))
@@ -1597,6 +1715,20 @@ input::placeholder{color:var(--fg3);opacity:1}
 }
 .gate-card h2{margin:4px 0 0;font-size:18px;line-height:24px;font-weight:600}
 .gate-card p{margin:0;color:var(--fg2);font-size:13.5px;line-height:20px;max-width:320px}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:4px}
+.tab{height:34px;border:0;border-radius:7px;background:transparent;color:var(--fg2);font-size:12.5px;font-weight:600;cursor:pointer;transition:background-color .14s var(--ease),color .14s var(--ease)}
+.tab.on{background:var(--raise2);color:var(--fg)}
+.note-box{padding:10px 12px;border-radius:10px;border:1px solid rgb(226 163 54/.35);background:rgb(226 163 54/.09);font-size:12.5px;line-height:18px;color:var(--fg2);display:grid;gap:3px}
+.note-box b{color:var(--fg);font-weight:600}
+.info-txt{margin:0;font-size:12.5px;line-height:18px;color:var(--fg2)}
+.info-txt b{color:var(--fg)}
+.sub-opts{display:grid;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.sub-opts .opt-row{padding:10px 12px;border-top:1px solid var(--line)}
+.sub-opts .opt-row:first-child{border-top:0}
+.chk-row{display:flex;align-items:flex-start;gap:9px;font-size:12.5px;line-height:18px;color:var(--fg);cursor:pointer;user-select:none}
+.chk-row input{width:16px;height:16px;margin-top:2px;flex:none;accent-color:var(--acc)}
+.btn.danger{background:var(--bad-soft);border-color:rgb(255 138 128/.45);color:var(--bad);font-weight:600;height:42px}
+.btn.danger:hover:not(:disabled){background:rgb(255 138 128/.22);border-color:var(--bad);color:#ffb8b2}
 #main{display:grid;gap:12px}
 #statusCard{display:none}
 </style>
@@ -1682,6 +1814,71 @@ input::placeholder{color:var(--fg3);opacity:1}
       </label>
     </section>
 
+    <section class="card">
+      <button type="button" class="net" id="svcBtn" aria-expanded="false">
+        <svg class="ic sig-ic" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+        </svg>
+        <span class="ssid">Аккаунт Алисы и продажа</span>
+        <span class="rmeta">
+          <span class="band">Сброс</span>
+          <svg class="ic chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </span>
+      </button>
+      <div id="svcForm" class="expand" style="display:none">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab on" id="tabRebind" role="tab" aria-selected="true">Перепривязка Алисы</button>
+          <button type="button" class="tab" id="tabSale" role="tab" aria-selected="false">Подготовка к продаже</button>
+        </div>
+
+        <div class="note-box">
+          <b>Сначала удалите Станцию из «Дома с Алисой» прежнего владельца</b>
+          <span>Иначе облако Яндекса не разрешит привязать колонку к новому аккаунту.</span>
+        </div>
+
+        <div id="paneRebind" style="display:grid;gap:10px">
+          <p class="info-txt">
+            <b>Сохранит Джарвиса:</b> пароль панели, ключи ИИ, ассистенты, память, будильники, плагины, root и ADB останутся.<br>
+            <b>Сбросит:</b> привязку аккаунта Яндекса, Bluetooth и Wi-Fi, перезапустит колонку в режим настройки через «Дом с Алисой».
+          </p>
+        </div>
+
+        <div id="paneSale" style="display:none;gap:10px">
+          <p class="info-txt">
+            <b>Сотрёт личные данные:</b> пароль панели, ключи ИИ, чаты, память, таймеры, будильники и секреты плагинов.<br>
+            <b>Сохранит:</b> root-доступ, активный ADB, защиту от обновлений и сам Джарвис.
+          </p>
+          <div class="sub-opts">
+            <label class="opt-row">
+              <span class="sw"><input type="checkbox" id="spAlice" checked><span class="tr"></span></span>
+              <span class="opt-txt"><b>Сбросить Алису и Bluetooth</b><small>Отвяжет аккаунт Яндекса и сопряжения</small></span>
+            </label>
+            <label class="opt-row">
+              <span class="sw"><input type="checkbox" id="spWifi" checked disabled><span class="tr"></span></span>
+              <span class="opt-txt"><b>Стереть домашний Wi-Fi</b><small id="spWifiHint">При сбросе Алисы стирается автоматически</small></span>
+            </label>
+            <label class="opt-row">
+              <span class="sw"><input type="checkbox" id="spPlugins"><span class="tr"></span></span>
+              <span class="opt-txt"><b>Удалить все плагины</b><small>Если выключено — сотрутся только их токены и данные</small></span>
+            </label>
+          </div>
+        </div>
+
+        <div id="svcPwWrap" class="pw-wrap" style="display:none">
+          <input id="svcPw" type="password" placeholder="Текущий пароль панели Джарвиса" autocomplete="current-password">
+          <button type="button" class="eye-btn" id="svcEye" aria-label="Показать пароль"></button>
+        </div>
+
+        <label class="chk-row">
+          <input type="checkbox" id="svcConfirm">
+          <span id="svcConfirmLbl">Понимаю, что привязка к «Дому с Алисой», Bluetooth и сохранённые сети Wi-Fi будут сброшены, а колонка перезагрузится</span>
+        </label>
+
+        <div id="svcErr" class="err" role="alert"></div>
+        <button type="button" class="btn danger full" id="svcGo" disabled>Сбросить привязку и перезагрузить</button>
+      </div>
+    </section>
+
     <button type="button" class="btn ghost full muted-btn" id="canBtn">Отменить и вернуть прежний Wi-Fi</button>
   </main>
 </div>
@@ -1693,6 +1890,11 @@ const $ = (id) => document.getElementById(id);
 let selected = null;
 let nets = [];
 let rescanning = false;
+let passwordRequired = false;
+let panelPort = 8080;
+let mdnsDomain = "yajarvis.local";
+let svcMode = "rebind";
+let svcBusy = false;
 
 function svgEl(tag, attrs, children) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -1798,7 +2000,7 @@ async function connectTo(ssid, psk, btn) {
     }
     showStatus(
       "Подключаюсь к «" + ssid + "»",
-      "Колонка проверяет пароль, после подключения продиктует свой IP-адрес и станет доступна на http://yajarvis.local.",
+      "Колонка проверяет пароль, после подключения продиктует свой IP-адрес и порт " + panelPort + " и станет доступна на http://" + mdnsDomain + ".",
       true
     );
   } catch {
@@ -1917,11 +2119,101 @@ function setBusyScan(busy) {
   $("refIc").setAttribute("class", "ic" + (busy ? " spinning" : ""));
 }
 
+function applyMeta(d) {
+  if (!d) return;
+  if (typeof d.password_required === "boolean") {
+    passwordRequired = d.password_required;
+    $("svcPwWrap").style.display = passwordRequired ? "flex" : "none";
+  }
+  if (typeof d.panel_port === "number" && d.panel_port > 0) panelPort = d.panel_port;
+  if (typeof d.mdns_domain === "string" && d.mdns_domain) mdnsDomain = d.mdns_domain;
+  updateSvcState();
+}
+
+function showSvcErr(msg) {
+  const el = $("svcErr");
+  el.textContent = msg || "";
+  el.style.display = msg ? "block" : "none";
+}
+
+function updateSvcState() {
+  const alice = $("spAlice").checked;
+  $("spWifi").disabled = alice || svcBusy;
+  if (alice) $("spWifi").checked = true;
+  $("spWifiHint").textContent = alice ? "При сбросе Алисы стирается автоматически" : "Удалит пароль домашнего Wi-Fi с колонки";
+  const needPw = !passwordRequired || $("svcPw").value.length > 0;
+  $("svcGo").disabled = svcBusy || !$("svcConfirm").checked || !needPw;
+  $("svcGo").textContent = svcBusy
+    ? "Выполняю и перезагружаю…"
+    : (svcMode === "rebind" ? "Сбросить привязку и перезагрузить" : "Стереть данные и перезагрузить");
+}
+
+function setSvcMode(mode) {
+  if (svcBusy) return;
+  svcMode = mode;
+  $("tabRebind").classList.toggle("on", mode === "rebind");
+  $("tabRebind").setAttribute("aria-selected", String(mode === "rebind"));
+  $("tabSale").classList.toggle("on", mode === "sale");
+  $("tabSale").setAttribute("aria-selected", String(mode === "sale"));
+  $("paneRebind").style.display = mode === "rebind" ? "grid" : "none";
+  $("paneSale").style.display = mode === "sale" ? "grid" : "none";
+  $("svcConfirm").checked = false;
+  $("svcConfirmLbl").textContent = mode === "rebind"
+    ? "Понимаю, что привязка к «Дому с Алисой», Bluetooth и сохранённые сети Wi-Fi будут сброшены, а колонка перезагрузится"
+    : "Понимаю, что все мои данные, ключи, Wi-Fi и привязка аккаунта будут безвозвратно удалены";
+  showSvcErr("");
+  updateSvcState();
+}
+
+async function runMaintenance() {
+  if (svcBusy || !$("svcConfirm").checked) return;
+  svcBusy = true;
+  showSvcErr("");
+  updateSvcState();
+  const isRebind = svcMode === "rebind";
+  const url = isRebind ? "/setup/alice/rebind" : "/setup/sale-prep";
+  const body = isRebind
+    ? { password: $("svcPw").value, confirm: true }
+    : {
+        password: $("svcPw").value,
+        confirm: true,
+        reset_alice: $("spAlice").checked,
+        reset_wifi: $("spAlice").checked || $("spWifi").checked,
+        remove_plugins: $("spPlugins").checked,
+      };
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showSvcErr(d.error || "Не удалось выполнить сброс");
+      svcBusy = false;
+      updateSvcState();
+      return;
+    }
+    showStatus(
+      isRebind ? "Сбрасываю привязку Алисы…" : "Стираю данные и перезагружаю…",
+      isRebind
+        ? "Настройки Джарвиса сохранены. После перезагрузки настройте Wi-Fi и новый аккаунт через приложение «Дом с Алисой»."
+        : "Личные данные стёрты, root и Джарвис сохранены. После перезагрузки новый владелец сможет привязать Станцию в «Доме с Алисой».",
+      true
+    );
+  } catch {
+    showSvcErr("Потеряна связь с колонкой");
+    svcBusy = false;
+    updateSvcState();
+  }
+}
+
 async function load() {
   try {
     const r = await fetch("/setup/wifi/status");
     const d = await r.json();
     nets = d.networks || [];
+    applyMeta(d);
     showErr(d.error || "");
     render(false);
   } catch {
@@ -1952,6 +2244,21 @@ async function rescan() {
 }
 
 wireEye($("hidEye"), $("hidPsk"));
+wireEye($("svcEye"), $("svcPw"));
+$("svcBtn").onclick = () => {
+  const f = $("svcForm");
+  const open = f.style.display === "none";
+  f.style.display = open ? "grid" : "none";
+  $("svcBtn").classList.toggle("on", open);
+  $("svcBtn").setAttribute("aria-expanded", String(open));
+};
+$("tabRebind").onclick = () => setSvcMode("rebind");
+$("tabSale").onclick = () => setSvcMode("sale");
+$("spAlice").onchange = updateSvcState;
+$("spWifi").onchange = updateSvcState;
+$("svcConfirm").onchange = updateSvcState;
+$("svcPw").oninput = updateSvcState;
+$("svcGo").onclick = runMaintenance;
 $("hidBtn").onclick = () => {
   const f = $("hidForm");
   const open = f.style.display === "none";
@@ -1985,9 +2292,11 @@ try {
   if (initRaw.startsWith("{")) {
     const d = JSON.parse(initRaw);
     if (Array.isArray(d.networks)) nets = d.networks;
+    applyMeta(d);
     if (d.error) showErr(d.error);
   }
 } catch {}
+setSvcMode("rebind");
 render(false);
 if (!nets.length) load();
 </script>
@@ -1996,12 +2305,7 @@ if (!nets.length) load();
 "#;
 
 pub fn parse_usable_sta_ipv4(raw: &str) -> Option<Ipv4Addr> {
-    let ip: Ipv4Addr = raw.trim().parse().ok()?;
-    let oct = ip.octets();
-    if ip.is_loopback() || ip.is_unspecified() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
-        return None;
-    }
-    Some(ip)
+    wifi::parse_usable_sta_ipv4(raw)
 }
 
 #[cfg(test)]
@@ -2104,6 +2408,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jarvis-wifi-ap-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let pass_hash = bcrypt::hash("portal-secret", 4).unwrap();
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.password_hash = pass_hash;
+                Ok(())
+            })
+            .unwrap();
         let host = crate::plugins::Host::new(dir.clone(), crate::plugins::Hooks::default());
         let proxy = crate::vpn::Proxy::new(store.clone());
         let mic = crate::audio::Mic::new(dir.join("mic.sock"), Box::new(|| 0));
@@ -2120,6 +2431,12 @@ mod tests {
         let bio = Arc::new(crate::bio::BioStore::open(&dir));
         let raw_mic = crate::audio::spawn_raw_mic(dir.join("raw_mic.sock"));
         let mdns = MdnsResponder::new(store.clone());
+        let maintenance = crate::web::sale_prep::MaintenanceCtx {
+            store: store.clone(),
+            plugins: host.clone(),
+            data_dir: dir.clone(),
+            sale_prep_lock: Arc::new(tokio::sync::Mutex::new(())),
+        };
         let engine = Engine::new(
             tokio::runtime::Handle::current(),
             store,
@@ -2137,7 +2454,7 @@ mod tests {
             bio,
             raw_mic,
         );
-        let mgr = WifiSetupManager::new(engine, mdns);
+        let mgr = WifiSetupManager::new(engine, mdns, maintenance);
         mgr.inner.lock().unwrap().cached_scan = vec![
             ScanEntry {
                 ssid: "HomeTest".into(),
@@ -2196,6 +2513,7 @@ mod tests {
         let root = send_http("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n").await;
         assert!(root.starts_with("HTTP/1.1 200"));
         assert!(root.contains("Настройка Wi-Fi · Я-Джарвис"));
+        assert!(root.contains("Аккаунт Алисы и продажа"));
         assert!(root.contains("HomeTest"));
         assert!(!root.contains("Evil</script>WiFi"));
         assert!(root.contains("Evil\\u003c/script\\u003eWiFi"));
@@ -2203,13 +2521,62 @@ mod tests {
         let status = send_http("GET /setup/wifi/status HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n").await;
         assert!(status.starts_with("HTTP/1.1 200"));
         assert!(status.contains("HomeTest"));
+        assert!(status.contains("\"password_required\":true"));
+        assert!(status.contains("\"panel_port\":8080"));
 
         let rescan = send_http("POST /setup/wifi/rescan HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         assert!(rescan.starts_with("HTTP/1.1 200"));
         assert!(rescan.contains("HomeTest"));
 
+        let rebind_no_confirm_body = r#"{"password":"portal-secret","confirm":false}"#;
+        let rebind_no_confirm = send_http(&format!(
+            "POST /setup/alice/rebind HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rebind_no_confirm_body.len(),
+            rebind_no_confirm_body
+        )).await;
+        assert!(rebind_no_confirm.starts_with("HTTP/1.1 400"));
+
+        let rebind_bad_pw_body = r#"{"password":"wrong","confirm":true}"#;
+        let rebind_bad_pw = send_http(&format!(
+            "POST /setup/alice/rebind HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rebind_bad_pw_body.len(),
+            rebind_bad_pw_body
+        )).await;
+        assert!(rebind_bad_pw.starts_with("HTTP/1.1 403"));
+
+        let sale_bad_pw_body = r#"{"password":"wrong","confirm":true}"#;
+        let sale_bad_pw = send_http(&format!(
+            "POST /setup/sale-prep HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sale_bad_pw_body.len(),
+            sale_bad_pw_body
+        )).await;
+        assert!(sale_bad_pw.starts_with("HTTP/1.1 403"));
+
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_wifi_tracker_handles_delay_busy_retry_and_reconnect() {
+        let mut t = NoWifiTracker::default();
+        let t0 = std::time::Instant::now();
+        let delay = Duration::from_secs(120);
+
+        assert_eq!(t.on_offline(t0, delay), NoWifiAction::Started);
+        assert!(t.was_offline());
+        assert_eq!(t.on_offline(t0 + Duration::from_secs(60), delay), NoWifiAction::Waiting);
+        // По достижении 120 с, пока говорящий занят, не помечаем announced и повторяем
+        assert_eq!(t.on_offline(t0 + Duration::from_secs(120), delay), NoWifiAction::ShouldAnnounce);
+        assert_eq!(t.on_offline(t0 + Duration::from_secs(130), delay), NoWifiAction::ShouldAnnounce);
+        t.mark_announced();
+        assert_eq!(t.on_offline(t0 + Duration::from_secs(140), delay), NoWifiAction::AlreadyAnnounced);
+
+        // Переподключение или AP сбрасывают таймер — следующее отключение снова предупредит через 120 с
+        t.reset();
+        assert!(!t.was_offline());
+        let t1 = t0 + Duration::from_secs(200);
+        assert_eq!(t.on_offline(t1, delay), NoWifiAction::Started);
+        assert_eq!(t.on_offline(t1 + Duration::from_secs(120), delay), NoWifiAction::ShouldAnnounce);
     }
 
     fn test_push_nla(out: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {

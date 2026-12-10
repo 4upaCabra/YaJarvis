@@ -15,9 +15,18 @@
   let current = $derived(state?.track || {});
   let queued = $derived(state?.queue || 0);
   let next = $derived(yandex ? [] : state?.next || []);
-  let history = $derived((state?.history || []).filter((track) => !(playing && !yandex && track.ID === current.ID)).slice(0, 12));
-  // Источник для поля «Что включить»: YouTube или музыкальный плагин (#58). Пусто — как решит ядро.
   let sources = $derived(state?.sources || []);
+  let history = $derived(
+    (state?.history || [])
+      .filter((track) => {
+        if (!playing || yandex) return true;
+        const tSrc = track?.source || (isYoutubeTrack(track) ? "youtube" : "");
+        const cSrc = state?.source || "youtube";
+        return !(track.ID === current.ID && (!tSrc || tSrc === cSrc));
+      })
+      .slice(0, 12),
+  );
+  // Источник для поля «Что включить»: YouTube или музыкальный плагин (#58). Пусто — как решит ядро.
   let source = $state("");
   let sourceName = $derived(sources.find((s) => s.id === source)?.name || "");
   let youtubeSigned = $derived(Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)));
@@ -58,11 +67,7 @@
 
   function play(track, index) {
     if (!track.ID) return;
-    const explicitSource = isYoutubeTrack(track)
-      ? "youtube"
-      : state?.source && state.source !== "yandex"
-        ? state.source
-        : undefined;
+    const explicitSource = trackSource(track);
     const via = explicitSource ? { source: explicitSource } : {};
     void run(async () => {
       if (index != null && !(await music({ action: "unqueue", index, ...via }))) return;
@@ -81,12 +86,26 @@
     void run(() => setYoutubeLike(track.ID, liked, track, event?.currentTarget));
   }
 
+  function sourceLabel(src) {
+    if (!src) return "";
+    if (src === "youtube") return "YouTube";
+    if (src === "yandex-music" || src === "yandex") return "Яндекс Музыка";
+    return sources.find((s) => s.id === src)?.name || src;
+  }
+
+  function trackSource(track) {
+    if (track?.source && track.source !== "yandex") return track.source;
+    if (isYoutubeTrack(track)) return "youtube";
+    return state?.source && state.source !== "yandex" ? state.source : undefined;
+  }
+
   function isYoutubeTrack(track) {
+    if (track?.source) return track.source === "youtube";
     return Boolean(!yandex && (!state?.source || state.source === "youtube") && track?.ID && !/^\d+$/.test(track.ID));
   }
 
   function thumbnail(track) {
-    if (track?.Art || track?.art) return track.Art || track.art;
+    if (track?.Art || track?.art || track?.Thumb) return track.Art || track.art || track.Thumb;
     return isYoutubeTrack(track) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
   }
 </script>
@@ -181,12 +200,14 @@
 </section>
 
 <section class="card" aria-labelledby="player-history-title">
-  <div class="card-head"><h2 id="player-history-title">Недавно играло</h2><span class="meta">YouTube · нажмите, чтобы включить</span></div>
+  <div class="card-head"><h2 id="player-history-title">Недавно играло</h2><span class="meta">Все источники · нажмите, чтобы включить</span></div>
   {#if history.length}
     <ul class={styles.list}>
-      {#each history as track}{@render row(track)}{/each}
+      {#each history as track (`${track?.source || ""}:${track?.ID || ""}`)}
+        {@render row(track, track.source_name || sourceLabel(track.source))}
+      {/each}
     </ul>
   {:else if state}
-    <p class="empty">Здесь появится то, что включали с YouTube</p>
+    <p class="empty">Здесь появится то, что включали на колонке</p>
   {/if}
 </section>

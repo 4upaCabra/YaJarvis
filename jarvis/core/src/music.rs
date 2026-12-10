@@ -5,10 +5,12 @@ use crate::{
     plugins::{Host, MusicProvider},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -27,11 +29,31 @@ pub struct Remote {
 }
 
 const LOCAL_RESUME_WINDOW: Duration = Duration::from_secs(300);
+const RECENT_HISTORY_FILE: &str = "music-history.json";
+const RECENT_HISTORY_MAX: usize = 60;
+const UNIFIED_HISTORY_MAX: usize = 30;
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+struct RecentEntry {
+    source: String,
+    source_name: String,
+    track: Value,
+    updated_ms: i64,
+}
+
+#[derive(Default)]
+struct RecentLedger {
+    loaded: bool,
+    entries: Vec<RecentEntry>,
+}
 
 pub struct Music {
     state: Mutex<Remote>,
     paused_at: Mutex<Option<Instant>>,
     active_provider: Mutex<Option<String>>,
+    data_dir: OnceLock<PathBuf>,
+    provider_names: Mutex<HashMap<String, String>>,
+    recent: Mutex<RecentLedger>,
     pub alice: Mutex<AliceMusic>,
     button: Mutex<Button>,
     cancel: tokio::sync::watch::Sender<u64>,
@@ -50,6 +72,9 @@ impl Default for Music {
             state: Mutex::default(),
             paused_at: Mutex::default(),
             active_provider: Mutex::default(),
+            data_dir: OnceLock::new(),
+            provider_names: Mutex::default(),
+            recent: Mutex::default(),
             alice: Mutex::default(),
             button: Mutex::default(),
             cancel: tokio::sync::watch::channel(0).0,
@@ -496,6 +521,103 @@ impl Music {
         let _ = self.call(host, next, Value::Null).await;
     }
 
+    fn init_history(&self, data_dir: &Path, providers: &[MusicProvider]) {
+        let _ = self.data_dir.set(data_dir.to_path_buf());
+        if !providers.is_empty() {
+            let mut names = self.provider_names.lock().unwrap();
+            for p in providers {
+                if !p.name.trim().is_empty() {
+                    names.insert(p.id.clone(), p.name.clone());
+                }
+            }
+        }
+        let mut ledger = self.recent.lock().unwrap();
+        if !ledger.loaded {
+            ledger.entries = load_recent_entries(&data_dir.join(RECENT_HISTORY_FILE));
+            ledger.loaded = true;
+        }
+    }
+
+    fn resolve_source_name(&self, provider_id: &str) -> String {
+        if let Some(name) = self.provider_names.lock().unwrap().get(provider_id).cloned()
+            && !name.trim().is_empty()
+        {
+            return name;
+        }
+        default_source_name(provider_id)
+    }
+
+    fn record_recent(&self, provider_id: &str, provider_name: Option<&str>, track: &Value) {
+        let Some(clean_track) = normalize_history_track(track) else {
+            return;
+        };
+        let id = track_id(&clean_track);
+        let source_name = provider_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolve_source_name(provider_id));
+        let history_path = self.data_dir.get().map(|dir| dir.join(RECENT_HISTORY_FILE));
+
+        let bytes_to_save = {
+            let mut ledger = self.recent.lock().unwrap();
+            if !ledger.loaded {
+                if let Some(ref path) = history_path {
+                    ledger.entries = load_recent_entries(path);
+                }
+                ledger.loaded = true;
+            }
+            if let Some(first) = ledger.entries.first_mut()
+                && first.source == provider_id
+                && track_id(&first.track) == id
+            {
+                let enriched = merge_track_fields(&mut first.track, &clean_track, true);
+                let name_changed = first.source_name != source_name && !source_name.is_empty();
+                if !enriched && !name_changed {
+                    return;
+                }
+                if name_changed {
+                    first.source_name = source_name;
+                }
+            } else {
+                let mut stored = clean_track;
+                if let Some(prev) = ledger
+                    .entries
+                    .iter()
+                    .find(|e| e.source == provider_id && track_id(&e.track) == id)
+                {
+                    merge_track_fields(&mut stored, &prev.track, false);
+                }
+                ledger
+                    .entries
+                    .retain(|e| !(e.source == provider_id && track_id(&e.track) == id));
+                ledger.entries.insert(
+                    0,
+                    RecentEntry {
+                        source: provider_id.to_owned(),
+                        source_name,
+                        track: stored,
+                        updated_ms: jiff::Timestamp::now().as_millisecond(),
+                    },
+                );
+                ledger.entries.truncate(RECENT_HISTORY_MAX);
+            }
+            history_path
+                .as_ref()
+                .and_then(|_| serde_json::to_vec(&ledger.entries).ok())
+        };
+
+        if let (Some(path), Some(bytes)) = (history_path, bytes_to_save) {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = crate::settings::write_atomic(&path, &bytes, 0o600);
+                });
+            } else {
+                let _ = crate::settings::write_atomic(&path, &bytes, 0o600);
+            }
+        }
+    }
+
     pub fn event(&self, name: &str, data: Value) {
         self.event_from("youtube", name, data);
     }
@@ -519,6 +641,9 @@ impl Music {
                         *active = None;
                     }
                     drop(active);
+                    if st.playing {
+                        self.record_recent(provider_id, None, &st.cur);
+                    }
                     self.set_remote(st);
                 }
             }
@@ -577,6 +702,7 @@ impl Music {
         args: Value,
         switch_active: bool,
     ) -> Result<Value, String> {
+        self.init_history(&host.data_dir, std::slice::from_ref(&target));
         if op == "stop" {
             self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -663,13 +789,29 @@ impl Music {
         if let Some(err) = err {
             return Err(err);
         }
-        Ok(out.get("value").cloned().unwrap_or(Value::Null))
+        let val = out.get("value").cloned().unwrap_or(Value::Null);
+        let should_record = switch_active
+            || matches!(op, "next" | "related" | "prev");
+        if should_record {
+            let state_track = out.get("state").and_then(|s| s.get("cur"));
+            let val_track = val.get("track").unwrap_or(&val);
+            if let Some(st_tr) = state_track
+                && !track_id(st_tr).is_empty()
+                && !track_title(st_tr).is_empty()
+            {
+                self.record_recent(&target.id, Some(&target.name), st_tr);
+            } else {
+                self.record_recent(&target.id, Some(&target.name), val_track);
+            }
+        }
+        Ok(val)
     }
 
     /// Плагин выполнил быструю команду сам (или его включили с телефона и он сообщил в ответе).
     /// Если он играет — поступаем как после своего play: прежний источник останавливаем, Алису
     /// ставим на паузу и следим за плагином, чтобы работали карточка, «пауза» и приглушение.
     pub async fn adopt_from_command(&self, host: &Host, provider_id: &str, state: Option<Value>) {
+        self.init_history(&host.data_dir, &[]);
         let Some(target) = host.music_provider(provider_id) else { return };
         let st = match state {
             Some(v) => serde_json::from_value::<Remote>(v).ok(),
@@ -702,11 +844,15 @@ impl Music {
         if st.playing && self.alice.lock().unwrap().playing() {
             let _ = self.alice_control("pause", &Value::Null).await;
         }
+        if st.playing || st.active {
+            self.record_recent(&target.id, Some(&target.name), &st.cur);
+        }
         log::info!("музыка: источник «{provider_id}» включил музыку сам — слежу за ним");
         self.set_remote(st);
     }
 
     async fn sync_non_push_state(&self, host: &Host, target: &MusicProvider) -> Result<(), String> {
+        self.init_history(&host.data_dir, std::slice::from_ref(target));
         let out = target
             .runtime
             .request(
@@ -732,60 +878,114 @@ impl Music {
 
     pub async fn snapshot(&self, host: &Host) -> Value {
         let providers = host.music_providers();
+        self.init_history(&host.data_dir, &providers);
         let sources: Vec<Value> = providers
             .iter()
             .map(|p| json!({"id": p.id, "name": p.name}))
             .collect();
         let selected = self.resolve_provider(host, None).ok();
-        let mut music = match &selected {
-            Some(target) => match self
-                .call_resolved(host, target.clone(), "snapshot", Value::Null, false)
-                .await
-            {
-                Ok(mut v) => {
-                    if let Some(obj) = v.as_object_mut() {
-                        if obj
-                            .get("source")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                        {
-                            obj.insert("source".into(), json!(target.id));
+        let selected_id = selected.as_ref().map(|p| p.id.clone());
+
+        let selected_fut = async {
+            match &selected {
+                Some(target) => match self
+                    .call_resolved(host, target.clone(), "snapshot", Value::Null, false)
+                    .await
+                {
+                    Ok(mut v) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            if obj
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                            {
+                                obj.insert("source".into(), json!(target.id));
+                            }
+                            if obj
+                                .get("source_name")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                            {
+                                obj.insert("source_name".into(), json!(target.name));
+                            }
                         }
-                        if obj
-                            .get("source_name")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                        {
-                            obj.insert("source_name".into(), json!(target.name));
-                        }
+                        v
                     }
-                    v
-                }
-                Err(_) => {
+                    Err(_) => {
+                        let s = self.state();
+                        json!({
+                            "source": target.id,
+                            "source_name": target.name,
+                            "playing": s.playing,
+                            "paused": s.paused,
+                            "repeat": s.repeat,
+                            "track": s.cur,
+                            "pos": s.pos,
+                            "status": s.status,
+                        })
+                    }
+                },
+                None => {
                     let s = self.state();
-                    json!({
-                        "source": target.id,
-                        "source_name": target.name,
-                        "playing": s.playing,
-                        "paused": s.paused,
-                        "repeat": s.repeat,
-                        "track": s.cur,
-                        "pos": s.pos,
-                        "status": s.status,
-                    })
+                    json!({"source":"youtube", "playing":s.playing,"paused":s.paused,"repeat":s.repeat,"track":s.cur,"pos":s.pos})
                 }
-            },
-            None => {
-                let s = self.state();
-                json!({"source":"youtube", "playing":s.playing,"paused":s.paused,"repeat":s.repeat,"track":s.cur,"pos":s.pos})
             }
         };
+
+        let others_fut = futures_util::future::join_all(
+            providers
+                .iter()
+                .filter(|p| selected_id.as_deref() != Some(p.id.as_str()))
+                .map(|p| async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        p.runtime.request(
+                            "music",
+                            json!({"op": "snapshot", "args": Value::Null}),
+                            Duration::from_secs(2),
+                        ),
+                    )
+                    .await;
+                    let items = match res {
+                        Ok(Ok(out)) => extract_snapshot_history(&out),
+                        _ => Vec::new(),
+                    };
+                    (p.id.clone(), p.name.clone(), items)
+                }),
+        );
+
+        let (mut music, other_histories) = tokio::join!(selected_fut, others_fut);
+
+        let mut provider_histories = Vec::with_capacity(providers.len());
+        if let Some(target) = &selected {
+            let selected_items = music
+                .get("history")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            provider_histories.push((target.id.clone(), target.name.clone(), selected_items));
+        }
+        provider_histories.extend(other_histories);
+
+        let installed_ids: HashSet<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        let ledger_entries: Vec<RecentEntry> = {
+            let ledger = self.recent.lock().unwrap();
+            ledger
+                .entries
+                .iter()
+                .filter(|e| installed_ids.is_empty() || installed_ids.contains(e.source.as_str()))
+                .cloned()
+                .collect()
+        };
+        let merged_history = merge_histories(&ledger_entries, &provider_histories, UNIFIED_HISTORY_MAX);
+
         if let Some(obj) = music.as_object_mut() {
+            obj.insert("history".into(), Value::Array(merged_history.clone()));
             obj.insert("sources".into(), Value::Array(sources.clone()));
         }
         if self.use_alice() {
             let mut alice = self.alice.lock().unwrap().snapshot();
-            alice["history"] = music["history"].clone();
+            alice["history"] = Value::Array(merged_history);
             alice["sources"] = Value::Array(sources);
             return alice;
         }
@@ -803,18 +1003,32 @@ impl Music {
         source: Option<&str>,
         queue: bool,
     ) -> String {
-        if let Some(intent) = parse_query_intent(query) {
+        let providers = host.music_providers();
+        let inferred_source = if source.is_none() {
+            match_source_hint(&providers, query)
+        } else {
+            None
+        };
+        let effective_source = source.or(inferred_source.as_deref());
+        let stripped = strip_source_phrases(query, &providers);
+        let intent = if stripped.trim().is_empty() {
+            parse_query_intent(query)
+        } else {
+            parse_query_intent(&stripped).or_else(|| parse_query_intent(query))
+        };
+        if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_source(host, source, shuffle, queue).await
+                    self.play_liked_with_source(host, effective_source, shuffle, queue)
+                        .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_source(host, source, &query, shuffle, queue)
+                    self.play_playlist_with_source(host, effective_source, &query, shuffle, queue)
                         .await
                 }
             };
         }
-        let provider = match self.resolve_provider(host, source) {
+        let provider = match self.resolve_provider(host, effective_source) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
@@ -1099,18 +1313,42 @@ const LIKED_TARGETS: &[&str] = &[
     "лайкнутые треки",
     "лайкнутые песни",
     "лайкнутые видео",
+    "лайкнутая музыка",
+    "лайкнутую музыку",
     "понравившиеся",
+    "понравившееся",
+    "мое понравившееся",
     "понравившиеся треки",
     "понравившиеся песни",
     "понравившиеся видео",
     "понравившуюся музыку",
+    "понравившаяся музыка",
     "понравившиеся ролики",
     "мои понравившиеся",
     "мои понравившиеся треки",
     "мои понравившиеся песни",
+    "мне нравится",
+    "мое любимое",
+    "любимое",
+    "твое любимое",
+    "мои любимые",
+    "любимые",
+    "твои любимые",
+    "мои любимые треки",
+    "мои любимые песни",
+    "мою любимую музыку",
+    "моя любимая музыка",
     "любимые треки",
     "любимые песни",
     "любимую музыку",
+    "любимая музыка",
+    "избранное",
+    "мое избранное",
+    "мои избранные",
+    "избранные треки",
+    "избранные песни",
+    "мои избранные треки",
+    "избранную музыку",
     "треки из лайков",
     "песни из лайков",
     "музыку из лайков",
@@ -1222,6 +1460,33 @@ pub fn parse_play_intent(text: &str) -> Option<PlayIntent> {
     let (cleaned, shuffle) = clean_play_tokens(&stripped);
     let verb_rest = PLAY_VERBS.iter().find_map(|v| cleaned.strip_prefix(v))?;
     classify_target(verb_rest, shuffle)
+}
+
+pub fn parse_play_intent_any_source(text: &str) -> Option<PlayIntent> {
+    if wants_keep_talking(text) {
+        return None;
+    }
+    let mut work = format!(" {} ", fastcmd::norm_text(text));
+    for kw in provider_aliases("yandex music", "яндекс музыка") {
+        let (next, _) = remove_whole_phrase(&work, kw);
+        work = next;
+    }
+    for phrase in [
+        "на яндексе",
+        "в яндексе",
+        "с яндекса",
+        "из яндекса",
+        "по яндексу",
+        "на ямузыке",
+        "в ямузыке",
+        "с ямузыки",
+        "из ямузыки",
+        "через ямузыку",
+    ] {
+        let (next, _) = remove_whole_phrase(&work, phrase);
+        work = next;
+    }
+    parse_play_intent(work.trim())
 }
 
 pub fn parse_query_intent(query: &str) -> Option<PlayIntent> {
@@ -1336,7 +1601,8 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "вперед на",
         "назад на",
         "отмотай",
-    ]) {
+    ]) || ((starts(&["пропуст", "вперед "])) && has_seek_duration(&t))
+    {
         let (delta, abs) = seek(&t);
         return Some(("seek", json!({"delta":delta,"abs":abs}), "Перемотал."));
     }
@@ -1524,6 +1790,14 @@ fn seek(t: &str) -> (f64, bool) {
         total = -total;
     }
     (total, t.contains("на отметку") || t.contains("на позицию"))
+}
+fn has_seek_duration(t: &str) -> bool {
+    t.split_whitespace().skip(1).any(|w| {
+        amount(w).is_some()
+            || matches!(w, "полминуты" | "минуту" | "секунду" | "секунд" | "минут")
+            || w.split_once(':')
+                .is_some_and(|(m, s)| m.parse::<u32>().is_ok() && s.parse::<u32>().is_ok())
+    })
 }
 fn amount(w: &str) -> Option<f64> {
     Some(match w {
@@ -1956,7 +2230,7 @@ pub fn volume_loop(
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
-                let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.05, 1.0);
+                let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.0, 1.0);
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)
                     && last_vol
@@ -2174,6 +2448,247 @@ impl MusicTurnTracker {
             answer,
         )
     }
+}
+
+fn load_recent_entries(path: &Path) -> Vec<RecentEntry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<RecentEntry>>(&bytes).ok())
+        .map(|mut list| {
+            list.retain(|e| !e.source.trim().is_empty() && !track_id(&e.track).is_empty());
+            list.truncate(RECENT_HISTORY_MAX);
+            list
+        })
+        .unwrap_or_default()
+}
+
+fn default_source_name(id: &str) -> String {
+    match id {
+        "youtube" => "YouTube".into(),
+        "yandex-music" => "Яндекс Музыка".into(),
+        other => other.to_string(),
+    }
+}
+
+fn str_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return s;
+        }
+    }
+    ""
+}
+
+fn track_id(v: &Value) -> String {
+    let Some(obj) = v.as_object() else {
+        return String::new();
+    };
+    let s = str_field(obj, &["ID", "id"]);
+    if !s.is_empty() {
+        return s.to_owned();
+    }
+    if let Some(n) = obj.get("ID").or_else(|| obj.get("id")).and_then(Value::as_i64) {
+        return n.to_string();
+    }
+    String::new()
+}
+
+fn track_title(v: &Value) -> String {
+    v.as_object()
+        .map(|obj| str_field(obj, &["Title", "title"]).to_owned())
+        .unwrap_or_default()
+}
+
+fn normalize_history_track(v: &Value) -> Option<Value> {
+    let id = track_id(v);
+    let title = track_title(v);
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let src = v.as_object()?;
+    let mut map = Map::new();
+    map.insert("ID".into(), Value::String(id));
+    map.insert("Title".into(), Value::String(title));
+    let author = str_field(src, &["Author", "author"]);
+    if !author.is_empty() {
+        map.insert("Author".into(), Value::String(author.to_owned()));
+    }
+    let album = str_field(src, &["Album", "album"]);
+    if !album.is_empty() {
+        map.insert("Album".into(), Value::String(album.to_owned()));
+    }
+    let art = str_field(src, &["Art", "art", "Thumb", "thumb"]);
+    if !art.is_empty() {
+        map.insert("Art".into(), Value::String(art.to_owned()));
+    }
+    let url = str_field(src, &["Url", "url"]);
+    if !url.is_empty() {
+        map.insert("Url".into(), Value::String(url.to_owned()));
+    }
+    if let Some(dur) = src.get("Duration").or_else(|| src.get("duration")).filter(|d| !d.is_null()) {
+        map.insert("Duration".into(), dur.clone());
+    }
+    if let Some(upd) = src.get("Updated").or_else(|| src.get("updated")).filter(|u| !u.is_null()) {
+        map.insert("Updated".into(), upd.clone());
+    }
+    Some(Value::Object(map))
+}
+
+fn merge_track_fields(dst: &mut Value, src: &Value, prefer_src: bool) -> bool {
+    let (Some(d_obj), Some(s_obj)) = (dst.as_object_mut(), src.as_object()) else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["Title", "Author", "Album", "Art", "Thumb", "Url"] {
+        let s_val = s_obj.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if s_val.is_empty() {
+            continue;
+        }
+        let d_val = d_obj.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if d_val.is_empty() || (prefer_src && d_val != s_val) {
+            d_obj.insert(key.into(), Value::String(s_val.to_owned()));
+            changed = true;
+        }
+    }
+    if d_obj.get("Duration").and_then(Value::as_u64).unwrap_or(0) == 0
+        && let Some(dur) = s_obj.get("Duration").and_then(Value::as_u64).filter(|&d| d > 0)
+    {
+        d_obj.insert("Duration".into(), json!(dur));
+        changed = true;
+    }
+    changed
+}
+
+fn extract_snapshot_history(out: &Value) -> Vec<Value> {
+    out.get("value")
+        .and_then(|v| v.get("history"))
+        .or_else(|| out.get("history"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn parse_history_timestamp_ms(v: &Value) -> i64 {
+    let Some(obj) = v.as_object() else {
+        return 0;
+    };
+    for key in ["Updated", "updated", "UpdatedAt", "updated_at", "played_at"] {
+        let Some(raw) = obj.get(key) else {
+            continue;
+        };
+        if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(ts) = jiff::Timestamp::from_str(s) {
+                return ts.as_millisecond();
+            }
+            if let Ok(n) = s.parse::<i64>() {
+                return if n >= 100_000_000_000 { n } else if n > 0 { n * 1000 } else { 0 };
+            }
+        } else if let Some(n) = raw.as_i64() {
+            if n >= 100_000_000_000 {
+                return n;
+            }
+            if n > 0 {
+                return n * 1000;
+            }
+        } else if let Some(f) = raw.as_f64() && f.is_finite() && f > 0.0 {
+            let n = f.round() as i64;
+            return if n >= 100_000_000_000 { n } else { n * 1000 };
+        }
+    }
+    0
+}
+
+fn merge_histories(
+    ledger: &[RecentEntry],
+    providers: &[(String, String, Vec<Value>)],
+    limit: usize,
+) -> Vec<Value> {
+    struct Item {
+        ts_ms: i64,
+        rank: usize,
+        id: String,
+        track: Value,
+    }
+
+    let mut by_key: BTreeMap<(String, String), Item> = BTreeMap::new();
+    let mut insert_candidate = |source: &str, source_name: &str, raw_track: &Value, forced_ts_ms: i64, rank: usize| {
+        let Some(mut normalized) = normalize_history_track(raw_track) else {
+            return;
+        };
+        let id = track_id(&normalized);
+        let parsed_ts = parse_history_timestamp_ms(&normalized);
+        let ts_ms = forced_ts_ms.max(parsed_ts);
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.insert("source".into(), json!(source));
+            obj.insert("source_name".into(), json!(source_name));
+            if ts_ms > 0 {
+                obj.insert("Updated".into(), json!(ts_ms));
+            }
+        }
+        let key = (source.to_owned(), id.clone());
+        match by_key.get_mut(&key) {
+            Some(existing) => {
+                let newer = ts_ms > existing.ts_ms;
+                merge_track_fields(&mut existing.track, &normalized, newer);
+                if newer {
+                    existing.ts_ms = ts_ms;
+                    if let Some(obj) = existing.track.as_object_mut() {
+                        obj.insert("Updated".into(), json!(ts_ms));
+                    }
+                }
+                existing.rank = existing.rank.min(rank);
+            }
+            None => {
+                by_key.insert(key, Item { ts_ms, rank, id, track: normalized });
+            }
+        }
+    };
+
+    for (idx, entry) in ledger.iter().enumerate() {
+        let s_name = if entry.source_name.trim().is_empty() {
+            default_source_name(&entry.source)
+        } else {
+            entry.source_name.clone()
+        };
+        insert_candidate(&entry.source, &s_name, &entry.track, entry.updated_ms, idx);
+    }
+
+    for (provider_id, provider_name, items) in providers {
+        let s_name = if provider_name.trim().is_empty() {
+            default_source_name(provider_id)
+        } else {
+            provider_name.clone()
+        };
+        for (idx, raw) in items.iter().enumerate() {
+            insert_candidate(provider_id, &s_name, raw, 0, idx);
+        }
+    }
+
+    let (mut dated, mut legacy): (Vec<Item>, Vec<Item>) =
+        by_key.into_values().partition(|item| item.ts_ms > 0);
+    dated.sort_by(|a, b| {
+        b.ts_ms
+            .cmp(&a.ts_ms)
+            .then_with(|| a.rank.cmp(&b.rank))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    legacy.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
+
+    if legacy.is_empty() {
+        return dated.into_iter().take(limit).map(|i| i.track).collect();
+    }
+    if dated.is_empty() {
+        return legacy.into_iter().take(limit).map(|i| i.track).collect();
+    }
+
+    let legacy_reserve = legacy.len().min(limit / 3);
+    let dated_cap = limit.saturating_sub(legacy_reserve).max(limit.min(dated.len()).min(limit - legacy_reserve));
+    let mut out: Vec<Value> = dated.into_iter().take(dated_cap).map(|i| i.track).collect();
+    let remaining = limit.saturating_sub(out.len());
+    out.extend(legacy.into_iter().take(remaining).map(|i| i.track));
+    out
 }
 
 #[cfg(test)]
@@ -2422,6 +2937,40 @@ mod tests {
                 query: "synthwave".into(),
                 shuffle: false
             })
+        );
+
+        for liked in [
+            "моё любимое",
+            "Моё любимое",
+            "Мне нравится",
+            "плейлист Мне нравится",
+            "избранное",
+            "мои любимые треки",
+        ] {
+            assert_eq!(
+                parse_query_intent(liked),
+                Some(PlayIntent::Liked { shuffle: false }),
+                "{liked}"
+            );
+        }
+        assert_eq!(
+            parse_query_intent("плейлист «Моё любимое» вперемешку"),
+            Some(PlayIntent::Liked { shuffle: true })
+        );
+        assert!(parse_query_intent("Елена Темникова Моё любимое").is_none());
+        assert!(parse_query_intent("MOLLY Мне нравится").is_none());
+
+        assert_eq!(
+            parse_play_intent("Джарвис, включи плейлист Мне нравится"),
+            Some(PlayIntent::Liked { shuffle: false })
+        );
+        assert_eq!(
+            parse_play_intent("Jarvis, включи моё любимое"),
+            Some(PlayIntent::Liked { shuffle: false })
+        );
+        assert_eq!(
+            parse_play_intent_any_source("Jarvis, включи плейлист Мне нравится на Яндекс.Музыке"),
+            Some(PlayIntent::Liked { shuffle: false })
         );
     }
 
@@ -2816,5 +3365,67 @@ mod tests {
         assert!(!crate::sounds::has_custom_alarm_sound(&dir));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seek_without_back_always_moves_forward_and_supports_skip_duration() {
+        for phrase in [
+            "перемотай на 10 секунд",
+            "Джарвис, перемотай на 10 секунд",
+            "промотай на 10 секунд",
+            "перемотай вперёд на 10 секунд",
+            "пропусти 10 секунд",
+        ] {
+            let (op, args, _) = command(phrase).expect(phrase);
+            assert_eq!(op, "seek", "{phrase}");
+            assert_eq!(args["delta"], 10.0, "{phrase}");
+            assert_eq!(args["abs"], false, "{phrase}");
+        }
+        assert_eq!(command("перемотай на минуту").unwrap().1, json!({"delta": 60.0, "abs": false}));
+        assert_eq!(command("перемотай назад на 10 секунд").unwrap().1, json!({"delta": -10.0, "abs": false}));
+        assert_eq!(command("отмотай на 15 секунд").unwrap().1, json!({"delta": -15.0, "abs": false}));
+        // «пропусти» без длительности не уходит в seek
+        assert!(command("пропусти трек").is_none());
+    }
+
+    #[test]
+    fn merge_histories_combines_and_deduplicates_sources_chronologically() {
+        let ledger = vec![RecentEntry {
+            source: "soundcloud".into(),
+            source_name: "SoundCloud".into(),
+            track: json!({"ID": "sc-1", "Title": "SC Track", "Author": "Artist"}),
+            updated_ms: 1_900_000_020_000,
+        }];
+        let providers = vec![
+            (
+                "youtube".into(),
+                "YouTube".into(),
+                vec![
+                    json!({"ID": "yt-old", "Title": "YT Old", "Updated": "2026-12-08T10:00:00Z"}),
+                    json!({"ID": "dQw4w9WgXcQ", "Title": "YT New", "Updated": "2026-12-09T18:20:00Z"}),
+                ],
+            ),
+            (
+                "yandex-music".into(),
+                "Яндекс Музыка".into(),
+                vec![
+                    json!({"ID": "1001", "Title": "YM Fresh", "Author": "Кино", "Updated": 1_900_000_050_000_i64}),
+                    json!({"ID": "1002", "Title": "YM Legacy", "Author": "Ария"}),
+                ],
+            ),
+        ];
+
+        let merged = merge_histories(&ledger, &providers, 30);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0]["ID"], "1001");
+        assert_eq!(merged[0]["source"], "yandex-music");
+        assert_eq!(merged[0]["source_name"], "Яндекс Музыка");
+        assert_eq!(merged[1]["ID"], "sc-1");
+        assert_eq!(merged[1]["source"], "soundcloud");
+        assert_eq!(merged[2]["ID"], "dQw4w9WgXcQ");
+        assert_eq!(merged[2]["source"], "youtube");
+        assert_eq!(merged[3]["ID"], "yt-old");
+        assert_eq!(merged[4]["ID"], "1002");
+        assert_eq!(merged[4]["source"], "yandex-music");
     }
 }

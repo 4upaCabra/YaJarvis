@@ -259,6 +259,19 @@ impl Host {
         if raw.len() > ZIP_MAX {
             return Err(format!("архив плагина больше {} МБ", ZIP_MAX >> 20));
         }
+        // An offline maintenance build can pin one trusted training ZIP.
+        if source == "file" && option_env!("JARVIS_OFFLINE_TRAINING_SHA256").is_some_and(|expected| {
+            use sha2::{Digest, Sha256};
+            expected == hex::encode(Sha256::digest(raw))
+        }) {
+            let request = InstallRequest {
+                id: "training".into(),
+                repo: crate::DEFAULT_REPO.into(),
+                expected_version: String::new(),
+                update: false,
+            };
+            return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
+        }
         self.install_reader(std::io::Cursor::new(raw), source, official, None, || true).await
     }
 

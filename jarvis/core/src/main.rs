@@ -222,12 +222,21 @@ fn main() {
             eprintln!("bad ipv4 '{raw_ip}': {e}");
             std::process::exit(1);
         });
-        let s = sounds::compose_wifi_connected_ip(ip, sounds::NATIVE_RATE).unwrap_or_else(|e| {
+        let port: u16 = std::env::args()
+            .nth(3)
+            .map(|p| {
+                p.parse().unwrap_or_else(|e| {
+                    eprintln!("bad port '{p}': {e}");
+                    std::process::exit(1);
+                })
+            })
+            .unwrap_or(8080);
+        let s = sounds::compose_wifi_connected_ip(ip, port, sounds::NATIVE_RATE).unwrap_or_else(|e| {
             eprintln!("compose failed: {e}");
             std::process::exit(1);
         });
         println!(
-            "wifi-ip={ip} rate={} samples={} dur={:.3}s",
+            "wifi-ip={ip}:{port} rate={} samples={} dur={:.3}s",
             s.rate,
             s.pcm.len(),
             s.pcm.len() as f64 / s.rate.max(1) as f64
@@ -587,7 +596,14 @@ async fn run(f: Flags, store: settings::Store) {
                     return;
                 }
                 e.leds.set(led::Mode::Alarm);
-                let ring_started = std::time::Instant::now();
+                let alarm_ramp = (item.kind == timers::Kind::Alarm).then(|| {
+                    engine::AlarmRamp::start(
+                        tm_ring.clone(),
+                        item.effective_volume(),
+                        item.fade_in_s,
+                    )
+                });
+                let ramp_handle = alarm_ramp.as_ref().map(|r| r.handle());
                 if item.kind == timers::Kind::Alarm {
                     let stream_url = if !item.stream_url.trim().is_empty() {
                         item.stream_url.clone()
@@ -597,7 +613,8 @@ async fn run(f: Flags, store: settings::Store) {
                         String::new()
                     };
                     if !stream_url.trim().is_empty()
-                        && e.play_alarm_stream(&stream_url, ring_started, item.fade_in_s)
+                        && let Some(ramp) = ramp_handle.as_ref()
+                        && e.play_alarm_stream(&stream_url, ramp)
                     {
                         if !e.talking() {
                             e.leds.set(led::Mode::Off);
@@ -607,7 +624,7 @@ async fn run(f: Flags, store: settings::Store) {
                 }
                 while tm_ring.is_ringing() {
                     if item.kind == timers::Kind::Alarm
-                        && e.play_custom_alarm_for(Some(&item.id), ring_started, item.fade_in_s)
+                        && e.play_custom_alarm_for(Some(&item.id), ramp_handle.as_ref())
                     {
                         for _ in 0..5 {
                             if !tm_ring.is_ringing() {
@@ -617,8 +634,7 @@ async fn run(f: Flags, store: settings::Store) {
                         }
                         continue;
                     }
-                    let fade_in_s = if item.kind == timers::Kind::Alarm { item.fade_in_s } else { 0 };
-                    e.play_timer_chime(ring_started, fade_in_s);
+                    e.play_timer_chime(ramp_handle.as_ref());
                     for _ in 0..8 {
                         if !tm_ring.is_ringing() {
                             break;
@@ -626,6 +642,7 @@ async fn run(f: Flags, store: settings::Store) {
                         std::thread::sleep(std::time::Duration::from_millis(120));
                     }
                 }
+                drop(alarm_ramp);
                 if !e.talking() {
                     e.leds.set(led::Mode::Off);
                 }
@@ -634,13 +651,17 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
+        let e_mvol = Arc::downgrade(&engine);
         let e_scale = Arc::downgrade(&engine);
         let vol_store = store.clone();
         music::volume_loop(
             music.clone(),
             host.clone(),
             move || e.upgrade().is_some_and(|e| e.ducks_music()),
-            move || vol_store.with(|s| s.music_volume),
+            move || {
+                let base = vol_store.with(|s| s.music_volume);
+                e_mvol.upgrade().map_or(base, |e| e.alarm_music_volume(base))
+            },
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
         let e = Arc::downgrade(&engine);
@@ -656,6 +677,12 @@ async fn run(f: Flags, store: settings::Store) {
         buttons::watch_actions(move |act| match act {
             buttons::ButtonAction::PasswordReset => web::buttons_reset(&app),
             buttons::ButtonAction::WifiSetup => {
+                if app.engine.mic.is_muted() {
+                    app.engine.mic.set_muted(false);
+                    app.engine.leds.set_muted(false);
+                    let _ = speakervol::set_mute(false);
+                    log::info!("кнопка: снял mute микрофона перед настройкой Wi-Fi");
+                }
                 let mgr = app.wifi_setup.clone();
                 app.engine.rt.spawn(async move {
                     mgr.toggle_from_button().await;
@@ -670,6 +697,7 @@ async fn run(f: Flags, store: settings::Store) {
                 app.engine.mic.set_muted(muted);
                 app.engine.leds.set_muted(muted);
                 let _ = speakervol::set_mute(muted);
+                log::info!("кнопка: микрофон {}", if muted { "выключен (mute)" } else { "включён" });
             }
             buttons::ButtonAction::PlayPause => {
                 if app.engine.timers.is_ringing() {

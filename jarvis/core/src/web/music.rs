@@ -56,7 +56,7 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
         ),
         "queue" => (
             "enqueue",
-            json!({"query":query,"title":v["title"],"author":v["author"]}),
+            json!({"id":v["id"],"query":query,"title":v["title"],"author":v["author"]}),
         ),
         "like" | "unlike" => (
             "like",
@@ -86,6 +86,20 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                     "id": id,
                     "query": query,
                     "index": v.get("index").and_then(Value::as_u64),
+                    "shuffle": v["shuffle"] == true,
+                    "queue": v["queue"] == true
+                }),
+            )
+        }
+        "album" => {
+            let id = v["id"].as_str().unwrap_or("").trim();
+            if id.is_empty() {
+                return bad("Укажите альбом");
+            }
+            (
+                "play_album",
+                json!({
+                    "id": id,
                     "shuffle": v["shuffle"] == true,
                     "queue": v["queue"] == true
                 }),
@@ -258,6 +272,69 @@ pub async fn youtube_search(
     });
     match app.engine.music.call_provider(&app.plugins, "youtube", "search", args).await {
         Ok(value) => reply(StatusCode::OK, value),
+        Err(error) => bad(error),
+    }
+}
+
+pub async fn music_search(
+    State(app): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let query = q.get("q").map(|s| s.trim()).unwrap_or("");
+    if query.is_empty() {
+        return bad("Введите поисковый запрос");
+    }
+    let requested = q
+        .get("source")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let target = match app.engine.music.resolve_provider(&app.plugins, requested) {
+        Ok(p) => p,
+        Err(err) => return bad(err),
+    };
+    let default_type = if target.id == "youtube" {
+        "video"
+    } else if target.id == "yandex-music" {
+        "track"
+    } else {
+        ""
+    };
+    let args = json!({
+        "query": query,
+        "type": q.get("type").map(String::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(default_type),
+        "sort": q.get("sort").map(String::as_str).unwrap_or("relevance"),
+        "date": q.get("date").map(String::as_str).unwrap_or(""),
+        "duration": q.get("duration").map(String::as_str).unwrap_or(""),
+        "live": q.get("live").is_some_and(|v| v == "1" || v == "true"),
+    });
+    match app
+        .engine
+        .music
+        .call_provider(&app.plugins, &target.id, "search", args)
+        .await
+    {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.entry("source").or_insert_with(|| json!(target.id));
+                obj.entry("source_name").or_insert_with(|| json!(target.name));
+                if !obj.contains_key("items") {
+                    obj.insert("items".into(), json!([]));
+                }
+            } else if value.is_array() {
+                value = json!({
+                    "source": target.id,
+                    "source_name": target.name,
+                    "items": value,
+                });
+            } else {
+                value = json!({
+                    "source": target.id,
+                    "source_name": target.name,
+                    "items": [],
+                });
+            }
+            reply(StatusCode::OK, value)
+        }
         Err(error) => bad(error),
     }
 }

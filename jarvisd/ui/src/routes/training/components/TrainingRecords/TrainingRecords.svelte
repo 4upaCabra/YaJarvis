@@ -9,6 +9,7 @@
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
+  import ReviewGuide from "../RecordReview/ReviewGuide.svelte";
   import {
     BADGES,
     applyReviewAnswer,
@@ -294,8 +295,8 @@
 
   function previousAnswerLabel(entry) {
     switch (entry?.action) {
-      case "pos": return "Предыдущий выбор: «Да, было»";
-      case "false": return "Предыдущий выбор: «Нет»";
+      case "pos": return "Предыдущий выбор: «Джарвис»";
+      case "false": return "Предыдущий выбор: «Не Джарвис»";
       case "skip": return "Было пропущено";
       case "delete": return "Удаление отменено";
       default: return "";
@@ -669,7 +670,7 @@
       <p class="note">
         {hasCloud
           ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 100 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
-          : "Подключите Яндекс Диск ниже одной кнопкой, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 100 свежих записей для быстрой проверки."}
+          : "Подключите Яндекс Диск в разделе ниже, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 100 свежих записей для быстрой проверки."}
         {hasCloud && data.remote ? ` На Диске: ${data.remote}.` : ""}
         {offload.running ? " Выгружаю…" : ""}
         {offload.sent ? ` Выгружено за сеанс: ${offload.sent}.` : ""}
@@ -684,7 +685,7 @@
   <section class="sec">
     <div class="sec-h">
       <h2>Проверка записей «Джарвис»</h2>
-      <p>Прослушайте сохранённые записи и отметьте, где был оклик. Клавиши 1 и 2 отмечают ответ, R включает с 0.0 с, пробел ставит на паузу, Backspace возвращает назад.</p>
+      <p>Клавиши 1 и 2 выбирают отметку, R включает запись с начала, пробел ставит на паузу, Backspace возвращает к предыдущей записи.</p>
     </div>
     <div class="sec-b">
       {#if activeClip}
@@ -796,6 +797,9 @@
           <button class="btn sm ghost danger" type="button" disabled={busy} onclick={clearRecords}>Удалить все</button>
         {/if}
       </div>
+      {#if clips.length}
+        <ReviewGuide />
+      {/if}
       <div class={styles.list}>
         {#each visibleClips.slice(0, view.limit) as clip (clipKey(clip))}
           {@const playing = selectedKey === clipKey(clip) && archivePlaying}
@@ -830,7 +834,7 @@
                 aria-label="Скачать запись"
                 title="Скачать WAV"
               >{@html icon("download")}</a>
-              <button class="ib {styles.delete}" type="button" aria-label="Удалить" disabled={busy}
+              <button class="ib {styles.delete}" type="button" aria-label="Удалить запись" title="Удалить запись" disabled={busy}
                 onclick={() => moveClipOptimistic(clip, "delete")}>{@html icon("x")}</button>
             </div>
           </div>

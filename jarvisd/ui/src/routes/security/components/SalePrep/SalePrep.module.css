@@ -1,0 +1,193 @@
+.salePrep {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.modeSwitch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgb(0 0 0 / .24);
+}
+
+.modeBtn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+
+.modeBtn:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.modeBtnActive {
+  background: var(--raise);
+  color: var(--fg);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .28);
+}
+
+@media (max-width: 560px) {
+  .modeSwitch {
+    grid-template-columns: 1fr;
+  }
+}
+
+.notice {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, var(--card));
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--fg);
+}
+
+.notice strong {
+  font-weight: 600;
+}
+
+.summary {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--fg2);
+}
+
+.summary b {
+  color: var(--fg);
+}
+
+.options {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgb(0 0 0 / .2);
+}
+
+.optionItem {
+  display: grid;
+  gap: 4px;
+}
+
+.optionHint {
+  margin: 0;
+  padding-left: 44px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg3);
+}
+
+.swDisabled {
+  opacity: .75;
+  cursor: default;
+}
+
+.confirmBox {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+  background: color-mix(in srgb, var(--bad) 9%, var(--card));
+}
+
+.confirmLead {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--fg);
+}
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 13.5px;
+  line-height: 19px;
+  color: var(--fg);
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex: none;
+  accent-color: var(--bad);
+  cursor: pointer;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.dangerFill {
+  border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+  background: color-mix(in srgb, var(--bad) 16%, var(--raise));
+  color: var(--bad);
+}
+
+.dangerFill:hover:not(:disabled) {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 24%, var(--raise));
+  color: #ffb8b2;
+}
+
+.doneCard {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, transparent);
+  background: color-mix(in srgb, var(--acc) 10%, var(--card));
+  font-size: 13.5px;
+  line-height: 20px;
+}
+
+.doneTitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.doneCard p {
+  margin: 0;
+  color: var(--fg2);
+}
+
+.doneCard ol {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+  color: var(--fg2);
+}
+
+.doneCard code {
+  color: var(--fg);
+}

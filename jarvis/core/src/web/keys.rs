@@ -39,7 +39,8 @@ pub async fn put(State(app):State<App>,Json(v):Json<Value>)->Response {
         let capability=if service=="yandex"{"yandexhome"}else{service.as_str()};
         let provider=match app.plugins.provider(capability){Ok(p)=>p,Err(e)=>return bad(e)};
         let params=if service=="yandex"{json!({"op":"settings.validate","token":key})}else{json!({"op":"settings.validate","key":key})};
-        if let Err(e)=provider.request(capability,params,Duration::from_secs(20)).await{return bad(e);}
+        let timeout = if service == "gemini" { Duration::from_secs(25) } else { Duration::from_secs(20) };
+        if let Err(e)=provider.request(capability,params,timeout).await{return bad(e);}
     }
     let gemini_key_for_pool = (service == "gemini").then(|| key.clone());
     match app.store.update(|s|->Result<(),std::io::Error>{

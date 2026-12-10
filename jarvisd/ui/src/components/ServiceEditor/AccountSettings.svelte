@@ -6,7 +6,7 @@
   let { id, state, action, keydown } = $props();
   let account = $derived(state[id] || {});
   let ym = $derived(state.yandex_music || {});
-  let ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+  const ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
   let login = $derived(account.login || {});
   let devices = $derived(account.devices || []);
   let local = $derived(devices.filter((device) => device.local).length);
@@ -85,33 +85,31 @@
     <div class="cn-ok">
       {@html icon("done")}
       <span>
-        Яндекс Музыка подключена{#if ym.token_tail} · <small>{ym.token_tail}</small>{/if}
+        Данные входа сохранены
         {#if ym.status}<small>{ym.status}</small>{/if}
       </span>
     </div>
-  {/if}
-  <ol class="how cn-steps">
-    <li>Откройте <a href={ymAuthUrl} target="_blank" rel="noopener">страницу входа Яндекса</a> и разрешите доступ.</li>
-    <li>Скопируйте токен <code>y0_…</code> или всю итоговую ссылку из адресной строки и вставьте ниже.</li>
-  </ol>
-  <div class="f">
-    <label for="ym-token">OAuth-токен Яндекс Музыки</label>
     <div class="row">
-      <input type="password" id="ym-token" placeholder={ym.configured ? "Вставьте новый токен, чтобы заменить" : "y0_… или вся ссылка после входа"} autocomplete="off" spellcheck="false" onkeydown={keydown}>
-      <button type="button" class="btn primary" id="ym-save" onclick={action}>{ym.configured ? "Заменить" : "Сохранить"}</button>
+      <button type="button" class="btn primary" id="ym-wave" onclick={action}>Включить Мою волну</button>
+      <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
-  </div>
-  <div class="f">
-    <label for="ym-quality">Качество звука</label>
-    <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
-      <option value="high">high — до 320 кбит/с MP3</option>
-      <option value="normal">normal — 192 кбит/с MP3</option>
-    </select>
-  </div>
-  <div class="row">
-    <button type="button" class="btn" id="ym-check" onclick={action}>Проверить аккаунт</button>
-    <button type="button" class="btn" id="ym-wave" onclick={action}>Включить Мою волну</button>
-  </div>
+    <details class="mini">
+      <summary>Войти в другой аккаунт</summary>
+      {@render yandexSignIn()}
+    </details>
+    <details class="mini">
+      <summary>Качество звука</summary>
+      <div class="f">
+        <label for="ym-quality">Качество звука</label>
+        <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
+          <option value="high">Высокое (до 320 кбит/с)</option>
+          <option value="normal">Обычное (192 кбит/с)</option>
+        </select>
+      </div>
+    </details>
+  {:else}
+    {@render yandexSignIn()}
+  {/if}
 {:else if account.signed_in}
   <div class="cn-ok">{@html icon("done")}<span>Колонка вошла в {smartLife ? "Smart Life" : "Xiaomi Home"}{#if !smartLife && account.region}
     <small>{account.region.includes(",") ? "серверы" : "сервер"} {account.region}</small>
@@ -169,6 +167,20 @@
   {/if}
   <VpnSwitch {id} {state} {action} />
 {/if}
+
+{#snippet yandexSignIn()}
+  <div class="row">
+    <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
+  </div>
+  <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
+  <div class="f">
+    <label for="ym-token">Ссылка после входа</label>
+    <div class="row">
+      <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
+      <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
+    </div>
+  </div>
+{/snippet}
 
 <style>
 .cg-accounts {display:grid;gap:8px;margin-bottom:18px}

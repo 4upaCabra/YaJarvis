@@ -4,7 +4,7 @@
 use regex_lite::Regex;
 use std::sync::LazyLock;
 
-const LEAD: &str = r"^(?:(?:эй|слушай|так|ну)\s+)?(?:(?:джарвис|алиса)\s+)?";
+const LEAD: &str = r"^(?:(?:эй|слушай|так|ну)\s+)?(?:(?:джарвис|jarvis|алиса)\s+)?";
 const L: &str = "[а-яa-z]";
 
 macro_rules! re {

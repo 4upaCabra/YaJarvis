@@ -1,7 +1,7 @@
 {
   "id": "smartlife",
   "name": "Smart Life",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Устройства и команды Smart Life (Tuya) через облако и домашнюю сеть.",
   "kind": "rust",
   "main": "plugin",

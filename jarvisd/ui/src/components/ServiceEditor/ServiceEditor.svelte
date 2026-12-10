@@ -100,5 +100,5 @@
 {:else if id === "youtube" && snapshot.youtube?.set}
   {@render drop("yt-clear", "Убрать куки")}
 {:else if id === "yandex-music" && snapshot.yandex_music?.configured}
-  {@render drop("ym-clear", "Убрать токен")}
+  {@render drop("ym-clear", "Выйти")}
 {/if}

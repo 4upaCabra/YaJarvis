@@ -160,6 +160,7 @@ local function load_history()
           Art = trim(t.Art),
           Url = trim(t.Url),
           Duration = tonumber(t.Duration) or 0,
+          Updated = tonumber(t.Updated) or 0,
         }
         if #out >= 40 then break end
       end
@@ -175,9 +176,19 @@ end
 
 local function record_history(track)
   if not track or trim(track.ID) == "" then return end
-  local next_hist = { track }
+  local entry = {
+    ID = trim(track.ID),
+    Title = trim(track.Title),
+    Author = trim(track.Author),
+    Album = trim(track.Album),
+    Art = trim(track.Art),
+    Url = trim(track.Url),
+    Duration = tonumber(track.Duration) or 0,
+    Updated = jarvis.now(),
+  }
+  local next_hist = { entry }
   for _, old in ipairs(state.history) do
-    if old.ID ~= track.ID then
+    if old.ID ~= entry.ID then
       next_hist[#next_hist + 1] = old
       if #next_hist >= 40 then break end
     end
@@ -369,16 +380,143 @@ local function parse_tracks_array(arr_in)
   return out
 end
 
-local function api_search(query, limit)
+local function track_count_label(n)
+  local count = math.floor(tonumber(n) or 0)
+  if count <= 0 then return "" end
+  local mod100 = count % 100
+  local mod10 = count % 10
+  local word = "треков"
+  if mod100 < 11 or mod100 > 19 then
+    if mod10 == 1 then word = "трек"
+    elseif mod10 >= 2 and mod10 <= 4 then word = "трека" end
+  end
+  return tostring(count) .. " " .. word
+end
+
+local function parse_artists(artists)
+  local authors = {}
+  if type(artists) == "table" then
+    for _, a in ipairs(artists) do
+      if type(a) == "table" then
+        local an = trim(a.name)
+        if an ~= "" then authors[#authors + 1] = an end
+      end
+    end
+  end
+  return table.concat(authors, ", ")
+end
+
+local function parse_album_item(v)
+  if type(v) ~= "table" then return nil end
+  local id = value_id_str(v.id or v.ID)
+  if id == "" then return nil end
+  if v.available == false then return nil end
+  local base_title = trim(v.title or v.Title)
+  if base_title == "" then return nil end
+  local version = trim(v.version)
+  local title = version ~= "" and (base_title .. " (" .. version .. ")") or base_title
+  local author = parse_artists(v.artists)
+  if author == "" then author = trim(v.Author or v.author) end
+  local art_raw = trim(v.coverUri)
+  if art_raw == "" then art_raw = trim(v.ogImage) end
+  local art = cover_url(art_raw)
+  local year = tonumber(v.year)
+  return {
+    kind = "album",
+    ID = id,
+    Title = title,
+    Author = author,
+    Count = track_count_label(v.trackCount),
+    Year = (year and year > 0) and tostring(math.floor(year)) or "",
+    Art = art,
+    Thumb = art,
+    Url = "https://music.yandex.ru/album/" .. id,
+  }
+end
+
+local function parse_playlist_item(v)
+  if type(v) ~= "table" then return nil end
+  local owner = type(v.owner) == "table" and value_id_str(v.owner.uid) or value_id_str(v.uid)
+  local kind_str = value_id_str(v.kind)
+  if owner == "" or kind_str == "" then return nil end
+  local title = trim(v.title or v.Title)
+  if title == "" then return nil end
+  local author = type(v.owner) == "table" and trim(v.owner.name ~= "" and v.owner.name or v.owner.login) or ""
+  local art_raw = ""
+  if type(v.cover) == "table" then
+    art_raw = trim(v.cover.uri or (type(v.cover.itemsUri) == "table" and v.cover.itemsUri[1] or ""))
+  end
+  if art_raw == "" then art_raw = trim(v.coverUri) end
+  if art_raw == "" then art_raw = trim(v.ogImage) end
+  local art = cover_url(art_raw)
+  local id = owner .. ":" .. kind_str
+  return {
+    kind = "playlist",
+    ID = id,
+    Title = title,
+    Author = author,
+    Count = track_count_label(v.trackCount),
+    Art = art,
+    Thumb = art,
+    Url = "https://music.yandex.ru/users/" .. owner .. "/playlists/" .. kind_str,
+  }
+end
+
+local function api_search(query, limit, kind)
   local q = trim(query)
   if q == "" then return {} end
-  local path = "/search?type=track&text=" .. jarvis.urlencode(q) .. "&page=0&nocorrect=false"
+  local search_type = trim(kind):lower()
+  if search_type == "video" or search_type == "tracks" or search_type == "" then
+    search_type = "track"
+  elseif search_type ~= "album" and search_type ~= "playlist" and search_type ~= "all" then
+    search_type = "track"
+  end
+  local path = "/search?type=" .. jarvis.urlencode(search_type) .. "&text=" .. jarvis.urlencode(q) .. "&page=0&nocorrect=false"
   local r = api_request("GET", path)
-  local results = r.tracks and r.tracks.results or {}
-  local out = parse_tracks_array(results)
   local cap = limit or 20
-  while #out > cap do
-    table.remove(out)
+  local out = {}
+  local is_all = search_type == "all"
+  local track_cap = is_all and 8 or cap
+  local album_cap = is_all and 6 or cap
+  local pl_cap = is_all and 6 or cap
+  if search_type == "track" or is_all then
+    local tracks = r.tracks and r.tracks.results or {}
+    local added = 0
+    for _, tr in ipairs(parse_tracks_array(tracks)) do
+      tr.kind = "track"
+      tr.Thumb = tr.Art
+      out[#out + 1] = tr
+      added = added + 1
+      if added >= track_cap or #out >= cap then break end
+    end
+  end
+  if search_type == "album" or is_all then
+    local albums = r.albums and r.albums.results or {}
+    if type(albums) == "table" then
+      local added = 0
+      for _, raw in ipairs(albums) do
+        local item = parse_album_item(raw)
+        if item then
+          out[#out + 1] = item
+          added = added + 1
+          if added >= album_cap or #out >= cap then break end
+        end
+      end
+    end
+  end
+  if search_type == "playlist" or is_all then
+    local pls = r.playlists and r.playlists.results or {}
+    if type(pls) == "table" then
+      local added = 0
+      for _, raw in ipairs(pls) do
+        local item = parse_playlist_item(raw)
+        if item then
+          out[#out + 1] = item
+          added = added + 1
+          if added >= pl_cap or #out >= cap then break end
+        end
+      end
+    end
   end
   return out
 end
@@ -804,6 +942,57 @@ local function is_wave_query(q)
   return false
 end
 
+local LIKED_QUERY_SET = {
+  ["мне нравится"] = true,
+  ["мое любимое"] = true,
+  ["любимое"] = true,
+  ["твое любимое"] = true,
+  ["мои любимые"] = true,
+  ["любимые"] = true,
+  ["любимые треки"] = true,
+  ["любимые песни"] = true,
+  ["любимую музыку"] = true,
+  ["мои любимые треки"] = true,
+  ["мои любимые песни"] = true,
+  ["мою любимую музыку"] = true,
+  ["мои лайки"] = true,
+  ["лайки"] = true,
+  ["лайкнутые"] = true,
+  ["лайкнутые треки"] = true,
+  ["лайкнутые песни"] = true,
+  ["понравившиеся"] = true,
+  ["понравившиеся треки"] = true,
+  ["понравившиеся песни"] = true,
+  ["понравившуюся музыку"] = true,
+  ["мои понравившиеся"] = true,
+  ["избранное"] = true,
+  ["мое избранное"] = true,
+  ["избранные треки"] = true,
+  ["избранные песни"] = true,
+}
+
+local function is_liked_query(q)
+  local n = norm(q)
+  if n == "" then return false end
+  local changed = true
+  while changed do
+    changed = false
+    for _, pref in ipairs({ "мой плейлист ", "плейлист ", "включи ", "поставь ", "запусти " }) do
+      if n:sub(1, #pref) == pref then
+        n = trim(n:sub(#pref + 1))
+        changed = true
+      end
+    end
+    for _, suf in ipairs({ " вперемешку", " перемешай", " на яндекс музыке", " в яндекс музыке", " яндекс музыка", " яндекс" }) do
+      if #n > #suf and n:sub(-#suf) == suf then
+        n = trim(n:sub(1, #n - #suf))
+        changed = true
+      end
+    end
+  end
+  return LIKED_QUERY_SET[n] == true
+end
+
 local function start_wave()
   local bid, tracks = api_wave_tracks(nil)
   local list_copy = {}
@@ -851,6 +1040,9 @@ local function match_playlist(playlists, query)
 end
 
 local function play_playlist(query, shuffle, queue_only)
+  if is_liked_query(query) then
+    return play_liked(shuffle, queue_only)
+  end
   local pls = api_playlists()
   if #pls == 0 then
     error("Не найдено ни одного плейлиста Яндекс Музыки")
@@ -923,7 +1115,7 @@ local function parse_fast_command(raw)
   local changed = true
   while changed do
     changed = false
-    for _, lead in ipairs({ "эй ", "слушай ", "джарвис ", "алиса ", "пожалуйста " }) do
+    for _, lead in ipairs({ "эй ", "слушай ", "джарвис ", "jarvis ", "алиса ", "пожалуйста " }) do
       if n:sub(1, #lead) == lead then
         n = trim(n:sub(#lead + 1))
         changed = true
@@ -950,7 +1142,7 @@ local function parse_fast_command(raw)
   end
 
   local shuffle = n:find("вперемешк", 1, true) ~= nil or n:find("перемеш", 1, true) ~= nil
-  if n:find("лайк", 1, true) or n:find("понравивш", 1, true) or n:find("любим", 1, true) or n:find("избран", 1, true) then
+  if n:find("лайк", 1, true) or n:find("понравивш", 1, true) or n:find("любим", 1, true) or n:find("избран", 1, true) or n:find("мне нравится", 1, true) then
     return { kind = "liked", shuffle = shuffle }
   end
 
@@ -1011,6 +1203,11 @@ function music(req)
       local tr = start_wave()
       return ok_reply(tr)
     end
+    if is_liked_query(q) then
+      local shuffle = norm(q):find("перемеш", 1, true) ~= nil
+      local res = play_liked(shuffle, false)
+      return ok_reply(res.track or res)
+    end
     local tracks = api_search(q, 10)
     if #tracks == 0 then
       error("Ничего не нашёл в Яндекс Музыке по запросу «" .. q .. "»")
@@ -1020,12 +1217,21 @@ function music(req)
   elseif op == "propose" then
     error("Не поддерживается")
   elseif op == "enqueue" then
+    local id = trim(args.id)
     local q = trim(args.query)
-    local tracks = api_search(q, 1)
-    if #tracks == 0 then
-      error("Не нашёл «" .. q .. "» в Яндекс Музыке")
+    if id == "" and (q:match("^%d+$") or q:match("^%d+:%d+$")) then
+      id = value_id_str(q)
     end
-    local tr = tracks[1]
+    local tr = nil
+    if id ~= "" then
+      tr = api_track_by_id(id)
+    else
+      local tracks = api_search(q, 1, "track")
+      if #tracks == 0 then
+        error("Не нашёл «" .. q .. "» в Яндекс Музыке")
+      end
+      tr = tracks[1]
+    end
     if is_active() then
       state.queue[#state.queue + 1] = tr
     else
@@ -1162,7 +1368,7 @@ function music(req)
     state.is_repeat = (on == true)
     return ok_reply(state.is_repeat)
   elseif op == "search" then
-    local items = api_search(trim(args.query), 16)
+    local items = api_search(trim(args.query), 20, args.type)
     return ok_reply({ items = arr(items) })
   elseif op == "library" then
     local pls = api_playlists()
@@ -1172,7 +1378,7 @@ function music(req)
     if not owner then error("Неверный id плейлиста") end
     local tracks = api_playlist_tracks(owner, kind)
     return ok_reply({ items = arr(tracks), tracks = arr(tracks) })
-  elseif op == "queue_remove" then
+  elseif op == "queue_remove" or op == "unqueue" then
     local idx = tonumber(args.index)
     if idx and idx >= 0 and idx < #state.queue then
       table.remove(state.queue, math.floor(idx) + 1)

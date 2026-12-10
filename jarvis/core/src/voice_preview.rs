@@ -506,6 +506,7 @@ impl Engine {
                     store: if allow_failover { Some(self.store.clone()) } else { None },
                     proxy: Some(self.proxy.clone()),
                     allow_failover,
+                    eleven_fallbacks: Vec::new(),
                 },
             ),
         }

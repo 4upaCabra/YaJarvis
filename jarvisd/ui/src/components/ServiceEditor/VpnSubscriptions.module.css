@@ -247,3 +247,23 @@
 .toggleBtn {
   justify-self: start;
 }
+
+.pickAlert {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+}
+
+.pickAlert b {
+  font-size: 13.5px;
+  color: var(--warn);
+}
+
+.pickAlert span {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--fg2);
+}

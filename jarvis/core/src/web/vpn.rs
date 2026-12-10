@@ -16,6 +16,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const GEMINI_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Probe {
     id: &'static str,
@@ -29,7 +30,10 @@ pub async fn put(State(app): State<App>, Json(input): Json<Value>) -> Response {
         return bad("Нужен параметр link");
     };
     match app.proxy.set_link(&app.plugins, link).await {
-        Ok(()) => ok(),
+        Ok(()) => {
+            app.engine.gemini_pool.clear_region_errors();
+            ok()
+        }
         Err(e) => bad(e),
     }
 }
@@ -172,16 +176,99 @@ async fn run_probe(route: Route, probe: Probe) -> (&'static str, Value) {
     (probe.id, res)
 }
 
-/// Проверить доступность настроенных сервисов (и VPN при отсутствии сервисов) через текущие маршруты.
-pub async fn test_net(State(app): State<App>) -> Response {
+fn parse_only_probe(body: &[u8]) -> Result<Option<String>, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| "Неверный JSON".to_string())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("Нужен JSON-объект".into());
+    };
+    let Some(only) = obj.get("only") else {
+        return Ok(None);
+    };
+    if only.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = only.as_str() else {
+        return Err("Поле only должно быть строкой".into());
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed))
+}
+
+async fn probe_gemini_access(plugins: &Arc<crate::plugins::Host>, key: &str) -> (&'static str, Value) {
+    let provider = match plugins.provider("gemini") {
+        Ok(p) => p,
+        Err(error) => return ("gemini", json!({"ok": false, "error": error})),
+    };
+    let started = Instant::now();
+    match provider
+        .request("gemini", json!({"op": "settings.validate", "key": key}), GEMINI_PROBE_TIMEOUT)
+        .await
+    {
+        Ok(_) => (
+            "gemini",
+            json!({"ok": true, "code": 200, "ms": started.elapsed().as_millis() as u64}),
+        ),
+        Err(error) => (
+            "gemini",
+            json!({"ok": false, "ms": started.elapsed().as_millis() as u64, "error": error}),
+        ),
+    }
+}
+
+/// Проверить доступность настроенных сервисов (или только VPN при `{"only":"vpn"}`) через текущие маршруты.
+pub async fn test_net(State(app): State<App>, body: Bytes) -> Response {
+    let only = match parse_only_probe(&body) {
+        Ok(only) => only,
+        Err(error) => return bad(error),
+    };
     let s = app.store.get();
+    if only.as_deref() == Some("vpn") {
+        let value = if s.vless.trim().is_empty() {
+            json!({
+                "ok": false,
+                "error": "VPN-сервер не выбран — откройте подписку и нажмите «Выбрать» у нужного сервера или вставьте ссылку"
+            })
+        } else {
+            let route = app.proxy.route("");
+            let (_, value) = run_probe(
+                route,
+                Probe {
+                    id: "vpn",
+                    route_svc: "",
+                    url: "https://www.gstatic.com/generate_204".into(),
+                    header: None,
+                },
+            )
+            .await;
+            value
+        };
+        return super::reply(StatusCode::OK, json!({ "vpn": value }));
+    }
     let youtube = app.plugins.provider("youtube").is_ok();
-    let probes = select_probes(&s, youtube);
+    let mut probes = select_probes(&s, youtube);
+    if let Some(filter) = &only {
+        probes.retain(|p| p.id == filter);
+    }
     let order: Vec<&'static str> = probes.iter().map(|p| p.id).collect();
     let mut set = tokio::task::JoinSet::new();
     for probe in probes {
-        let route = app.proxy.route(probe.route_svc);
-        set.spawn(run_probe(route, probe));
+        if probe.id == "gemini" {
+            let plugins = app.plugins.clone();
+            let key = s.gemini_key.clone();
+            set.spawn(async move { probe_gemini_access(&plugins, &key).await });
+        } else {
+            let route = app.proxy.route(probe.route_svc);
+            set.spawn(run_probe(route, probe));
+        }
     }
     let mut results = HashMap::with_capacity(order.len());
     while let Some(joined) = set.join_next().await {
@@ -479,7 +566,10 @@ pub async fn select_subscription_node(
         return bad(reason);
     }
     match app.proxy.set_link(&app.plugins, &link).await {
-        Ok(()) => ok(),
+        Ok(()) => {
+            app.engine.gemini_pool.clear_region_errors();
+            ok()
+        }
         Err(e) => bad(sanitize_sub_error(e, &link)),
     }
 }
@@ -797,5 +887,18 @@ mod tests {
         assert!(!res.to_string().contains("secret-uuid-999"));
         assert!(!res.to_string().contains("vless://"));
         let _ = accept.await;
+    }
+
+    #[test]
+    fn parse_only_probe_handles_empty_and_vpn_filter() {
+        assert_eq!(parse_only_probe(b"").unwrap(), None);
+        assert_eq!(parse_only_probe(b"  \n\t ").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":null}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":\"   \"}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":\"vpn\"}").unwrap().as_deref(), Some("vpn"));
+        assert_eq!(parse_only_probe(b"{\"only\":\" VPN \"}").unwrap().as_deref(), Some("vpn"));
+        assert!(parse_only_probe(b"{bad").is_err());
+        assert!(parse_only_probe(b"{\"only\":123}").is_err());
     }
 }

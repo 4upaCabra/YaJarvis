@@ -709,9 +709,9 @@ impl Tools {
             };
             let (desc, props) = if only_youtube {
                 (
-                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
+                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"моя волна\" или \"мои лайки\". Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
                     json!({
-                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «понравившиеся», или «плейлист <название>»"},
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «моя волна», или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
                         "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
                     }),
@@ -724,11 +724,11 @@ impl Tools {
                 let ids_list: Vec<&str> = music_providers.iter().map(|p| p.id.as_str()).collect();
                 (
                     format!(
-                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
+                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе вместо плейлиста найдётся отдельный трек с похожим названием. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"моя волна\" или \"мои лайки\". Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
                         sources_list.join(", ")
                     ),
                     json!({
-                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «понравившиеся», или «плейлист <название>»"},
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «моя волна», или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "source": {"type": "string", "description": format!("id источника музыки, если указан конкретный сервис (доступны: {})", ids_list.join(", "))},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
                         "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
@@ -744,14 +744,14 @@ impl Tools {
         }
         if self.music_ctl.is_some() && has_music {
             let desc = if only_youtube {
-                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет."
+                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             } else {
-                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет."
+                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             };
             defs.push(json!({"type": "function", "name": "music_control",
                 "description": desc,
                 "parameters": {"type": "object", "properties": {
-                    "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 2 минуты», «назад на 30 секунд», «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
+                    "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 10 секунд», «перемотай вперёд на 2 минуты», «назад на 30 секунд» (ТОЛЬКО если сказали «назад»/«отмотай»/«обратно»), «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
                     "required": ["command"]}}));
         }
         let local_timers = self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice);
@@ -827,14 +827,29 @@ impl Tools {
             if q.is_empty() {
                 return "Не понял, что включить.".into();
             }
+            let user_text = self
+                .session_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|ctx| (ctx.user_turn)().text);
+            let normalized = normalize_play_music_query(&q, user_text.as_deref());
+            if normalized != q
+                && let Some(u) = user_text.as_deref()
+            {
+                log::info!(
+                    "play_music: модель передала «{q}», но пользователь сказал «{}» — уточняю запрос («{normalized}»)",
+                    crate::plugins::clip(u, 80)
+                );
+            }
             let src = field("source");
             let source = (!src.is_empty()).then_some(src);
             if a.get("queue").and_then(Value::as_bool) == Some(true)
                 && let Some(mq) = &self.music_queue
             {
-                return mq(q, source).await;
+                return mq(normalized, source).await;
             }
-            return m(q, source).await;
+            return m(normalized, source).await;
         }
         if name == "music_control"
             && let Some(m) = &self.music_ctl
@@ -843,7 +858,22 @@ impl Tools {
             if c.is_empty() {
                 return "Не понял команду для музыки.".into();
             }
-            return m(c).await;
+            let user_text = self
+                .session_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|ctx| (ctx.user_turn)().text);
+            let normalized = normalize_music_control_command(&c, user_text.as_deref());
+            if normalized != c
+                && let Some(u) = user_text.as_deref()
+            {
+                log::info!(
+                    "music_control: модель передала «{c}», но пользователь сказал «{}» без «назад» — перематываю вперёд («{normalized}»)",
+                    crate::plugins::clip(u, 80)
+                );
+            }
+            return m(normalized).await;
         }
         if let Some(m) = &self.memory {
             if name == "recall_conversation" {
@@ -1183,6 +1213,120 @@ fn device_matches_command(text: &str, device: &Value) -> bool {
         }
     }
     false
+}
+
+/// Исправляет типичную ошибку англоязычных LLM: «перемотай на N секунд» модели переводят как "rewind"
+/// и шлют в `music_control` команду «назад на N секунд». Если в последней реплике пользователя
+/// просили перемотку без «назад/обратно/отмотай», меняем направление на «вперёд».
+pub(crate) fn normalize_music_control_command(command: &str, user_text: Option<&str>) -> String {
+    let trimmed = command.trim();
+    let cmd_norm = trimmed.to_lowercase().replace('ё', "е");
+    let has_back = cmd_norm.contains("назад") || cmd_norm.contains("отмотай");
+    if !has_back {
+        return trimmed.to_string();
+    }
+    let Some(user) = user_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_string();
+    };
+    let user_norm = fastcmd::norm_text(user);
+    let user_mentions_seek = ["перемот", "промот", "мотни", "пропуст", "секунд", "минут"]
+        .iter()
+        .any(|k| user_norm.contains(k));
+    let user_explicitly_back = [
+        "назад",
+        "обратн",
+        "отмот",
+        "верни",
+        "раньше",
+        "предыдущ",
+        "прошл",
+        "back",
+        "rewind",
+    ]
+    .iter()
+    .any(|k| user_norm.contains(k));
+    if !user_mentions_seek || user_explicitly_back {
+        return trimmed.to_string();
+    }
+
+    let has_seek_verb =
+        cmd_norm.contains("перемот") || cmd_norm.contains("промот") || cmd_norm.contains("мотни");
+    let forward = if has_seek_verb {
+        "вперёд"
+    } else {
+        "перемотай вперёд"
+    };
+    let fixed = cmd_norm
+        .replace("отмотай", "перемотай вперёд")
+        .replace("назад", forward);
+    fixed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Не даёт модели потерять признак плейлиста или раздела любимых треков при передаче `query` в `play_music`.
+pub(crate) fn normalize_play_music_query(query: &str, user_text: Option<&str>) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || crate::music::parse_query_intent(trimmed).is_some() {
+        return trimmed.to_string();
+    }
+    let Some(user) = user_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_string();
+    };
+    let Some(intent) = crate::music::parse_play_intent_any_source(user) else {
+        return trimmed.to_string();
+    };
+    let query_norm = fastcmd::norm_text(trimmed);
+    if query_norm.is_empty() {
+        return trimmed.to_string();
+    }
+    match intent {
+        crate::music::PlayIntent::Playlist {
+            query: user_pl,
+            shuffle,
+        } => {
+            if !user_pl.is_empty()
+                && (query_norm == user_pl
+                    || query_norm.contains(&user_pl)
+                    || user_pl.contains(&query_norm))
+                && !query_norm.starts_with("плейлист ")
+                && !query_norm.starts_with("мой плейлист ")
+            {
+                let mut out = format!("плейлист {trimmed}");
+                if shuffle
+                    && !query_norm.contains("перемеш")
+                    && !query_norm.contains("случайном порядке")
+                    && !query_norm.contains("рандом")
+                {
+                    out.push_str(" вперемешку");
+                }
+                return out;
+            }
+        }
+        crate::music::PlayIntent::Liked { shuffle } => {
+            let has_artist_sep =
+                trimmed.contains(" - ") || trimmed.contains(" — ") || trimmed.contains(" – ");
+            let liked_or_generic = [
+                "лайк",
+                "понравивш",
+                "любим",
+                "мне нравится",
+                "избран",
+                "музыка",
+                "музыку",
+                "favorites",
+                "liked",
+            ]
+            .iter()
+            .any(|k| query_norm.contains(k));
+            if !has_artist_sep && liked_or_generic {
+                return if shuffle {
+                    "мои лайки вперемешку".to_string()
+                } else {
+                    "мои лайки".to_string()
+                };
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 #[cfg(test)]
@@ -1557,5 +1701,60 @@ mod tests {
         assert!(redirect.contains("schedule"), "{redirect}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalize_music_control_turns_implied_rewind_into_forward() {
+        assert_eq!(
+            normalize_music_control_command("назад на 10 секунд", Some("Джарвис, перемотай на 10 секунд")),
+            "перемотай вперёд на 10 секунд"
+        );
+        assert_eq!(
+            normalize_music_control_command("перемотай назад на 20 секунд", Some("перемотай на 20 секунд")),
+            "перемотай вперёд на 20 секунд"
+        );
+        assert_eq!(
+            normalize_music_control_command("отмотай на минуту", Some("промотай на минуту")),
+            "перемотай вперёд на минуту"
+        );
+        assert_eq!(
+            normalize_music_control_command("назад на 10 секунд", Some("перемотай назад на 10 секунд")),
+            "назад на 10 секунд"
+        );
+        assert_eq!(
+            normalize_music_control_command("отмотай на 10 секунд", Some("отмотай на 10 секунд")),
+            "отмотай на 10 секунд"
+        );
+        assert_eq!(
+            normalize_music_control_command("назад на 10 секунд", None),
+            "назад на 10 секунд"
+        );
+    }
+
+    #[test]
+    fn normalize_play_music_preserves_playlist_and_liked_intents() {
+        assert_eq!(
+            normalize_play_music_query("В дорогу", Some("Джарвис, включи плейлист В дорогу")),
+            "плейлист В дорогу"
+        );
+        assert_eq!(
+            normalize_play_music_query("Кино", Some("включи плейлист Кино вперемешку")),
+            "плейлист Кино вперемешку"
+        );
+        assert_eq!(
+            normalize_play_music_query(
+                "Елена Темникова - Моё любимое",
+                Some("включи Елена Темникова Моё любимое")
+            ),
+            "Елена Темникова - Моё любимое"
+        );
+        assert_eq!(
+            normalize_play_music_query("Rammstein Sonne", Some("включи плейлист В дорогу")),
+            "Rammstein Sonne"
+        );
+        assert_eq!(
+            normalize_play_music_query("музыка", Some("Джарвис, включи моё любимое")),
+            "мои лайки"
+        );
     }
 }

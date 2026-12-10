@@ -120,7 +120,19 @@ impl State {
             .collect();
         let mut history: Vec<_> = self.history.values().collect();
         history.sort_by_key(|entry| std::cmp::Reverse(&entry.updated));
-        let history: Vec<_> = history.iter().take(30).map(|entry| &entry.track).collect();
+        let history: Vec<_> = history
+            .iter()
+            .take(30)
+            .map(|entry| {
+                let mut item = json!(entry.track);
+                if let Some(obj) = item.as_object_mut()
+                    && !entry.updated.is_empty()
+                {
+                    obj.insert("Updated".into(), json!(entry.updated));
+                }
+                item
+            })
+            .collect();
         let liked = active && self.liked_ids.contains(&self.track.id);
         let liked_ids: Vec<_> = self.liked_ids.iter().cloned().collect();
         json!({

@@ -13,6 +13,19 @@
     [120, "2 мин"],
   ];
   const SHIFT_STEPS = [5, 10, 15, 30];
+  const DEFAULT_ALARM_VOLUME = 10;
+
+  function normalizeVolume(volume) {
+    const n = Number(volume);
+    if (!Number.isFinite(n)) return DEFAULT_ALARM_VOLUME;
+    return Math.min(10, Math.max(1, Math.round(n)));
+  }
+
+  function fadeDurationText(sec) {
+    const s = Number(sec) || 0;
+    if (s >= 60 && s % 60 === 0) return `${s / 60} мин`;
+    return `${s} с`;
+  }
 
   function formatBytes(n) {
     if (!Number.isFinite(n) || n <= 0) return "";
@@ -28,11 +41,11 @@
     return sorted.map((d) => WEEKDAYS[d]).join(", ");
   }
 
-  function formatFade(sec) {
+  function formatFade(sec, volume = DEFAULT_ALARM_VOLUME) {
     const s = Number(sec) || 0;
-    if (s <= 0) return "Обычная громкость";
-    if (s >= 60 && s % 60 === 0) return `Плавно ${s / 60} мин`;
-    return `Плавно ${s} с`;
+    const v = normalizeVolume(volume);
+    if (s <= 0) return `Громкость ${v}/10`;
+    return `0 → ${v} за ${fadeDurationText(s)}`;
   }
 
   function dismissLabel(mode) {
@@ -105,6 +118,7 @@
     repeat_days: [],
     dismiss_mode: "both",
     fade_in_s: 30,
+    volume: DEFAULT_ALARM_VOLUME,
     sound_mode: "default",
     stream_url: "",
   });
@@ -118,6 +132,7 @@
     repeat_days: [],
     dismiss_mode: "both",
     fade_in_s: 30,
+    volume: DEFAULT_ALARM_VOLUME,
     sound_mode: "default",
     stream_url: "",
   });
@@ -210,6 +225,7 @@
       repeat_days: [],
       dismiss_mode: settings.alarm_button_only ? "button" : "both",
       fade_in_s: 30,
+      volume: DEFAULT_ALARM_VOLUME,
       sound_mode: "default",
       stream_url: "",
     };
@@ -228,6 +244,7 @@
       repeat_days: Array.isArray(alarm.repeat_days) ? [...alarm.repeat_days] : [],
       dismiss_mode: alarm.dismiss_mode || "both",
       fade_in_s: Number.isFinite(alarm.fade_in_s) ? alarm.fade_in_s : 30,
+      volume: normalizeVolume(alarm.volume),
       sound_mode: initialSoundMode(alarm),
       stream_url: alarm.stream_url || "",
     };
@@ -253,6 +270,7 @@
         repeat_days: newForm.repeat_days,
         dismiss_mode: newForm.dismiss_mode,
         fade_in_s: newForm.fade_in_s,
+        volume: normalizeVolume(newForm.volume),
         ...(newForm.sound_mode === "link" ? { stream_url: newForm.stream_url.trim() } : {}),
       }, { signal });
       const createdId = res?.item?.id;
@@ -293,6 +311,7 @@
         repeat_days: editForm.repeat_days,
         dismiss_mode: editForm.dismiss_mode,
         fade_in_s: editForm.fade_in_s,
+        volume: normalizeVolume(editForm.volume),
         stream_url: editForm.sound_mode === "link" ? editForm.stream_url.trim() : "",
       }, { signal });
       if (editForm.sound_mode === "default" && alarm.sound?.custom) {
@@ -682,6 +701,24 @@
           </div>
         </div>
 
+        <div class="f">
+          <label for="alarm-new-volume">
+            <span>Громкость будильника</span>
+            <b class="val">{normalizeVolume(newForm.volume)} из 10</b>
+          </label>
+          <input id="alarm-new-volume" type="range" min="1" max="10" step="1"
+            value={normalizeVolume(newForm.volume)}
+            oninput={(event) => { newForm.volume = normalizeVolume(event.currentTarget.value); }}>
+          <div class={styles.volScale}><span>1 (тихо)</span><span>10 (максимум)</span></div>
+          <p class="note">
+            {#if newForm.fade_in_s > 0}
+              Колонка плавно поднимет громкость с 0 до {normalizeVolume(newForm.volume)} из 10 за {fadeDurationText(newForm.fade_in_s)}, а после отключения вернёт прежнюю.
+            {:else}
+              Будильник сразу включится на {normalizeVolume(newForm.volume)} из 10, а после отключения вернёт прежнюю громкость.
+            {/if}
+          </p>
+        </div>
+
         <div class={styles.soundSubbox}>
           <div class={styles.soundHead}>
             <span>Музыка этого будильника</span>
@@ -771,7 +808,7 @@
               <span class={[styles.pill, alarm.dismiss_mode === "button" ? styles.pillAcc : alarm.dismiss_mode === "voice" ? styles.pillOk : ""]}>
                 {dismissLabel(alarm.dismiss_mode)}
               </span>
-              <span class={styles.pill}>{formatFade(alarm.fade_in_s)}</span>
+              <span class={styles.pill}>{formatFade(alarm.fade_in_s, alarm.volume)}</span>
               {#if alarm.stream_url}
                 <span class={[styles.pill, alarm.stream_available ? styles.pillOk : styles.pillWarn]} title={alarm.stream_url}>
                   Стрим: {providerLabel(alarm.stream_provider)}{alarm.stream_available ? "" : " (плагин выкл.)"}
@@ -846,6 +883,24 @@
                         onclick={() => { editForm.fade_in_s = sec; }}>{label}</button>
                     {/each}
                   </div>
+                </div>
+
+                <div class="f">
+                  <label for={"alarm-volume-" + alarm.id}>
+                    <span>Громкость будильника</span>
+                    <b class="val">{normalizeVolume(editForm.volume)} из 10</b>
+                  </label>
+                  <input id={"alarm-volume-" + alarm.id} type="range" min="1" max="10" step="1"
+                    value={normalizeVolume(editForm.volume)}
+                    oninput={(event) => { editForm.volume = normalizeVolume(event.currentTarget.value); }}>
+                  <div class={styles.volScale}><span>1 (тихо)</span><span>10 (максимум)</span></div>
+                  <p class="note">
+                    {#if editForm.fade_in_s > 0}
+                      Колонка плавно поднимет громкость с 0 до {normalizeVolume(editForm.volume)} из 10 за {fadeDurationText(editForm.fade_in_s)}, а после отключения вернёт прежнюю.
+                    {:else}
+                      Будильник сразу включится на {normalizeVolume(editForm.volume)} из 10, а после отключения вернёт прежнюю громкость.
+                    {/if}
+                  </p>
                 </div>
 
                 <div class={styles.soundSubbox}>

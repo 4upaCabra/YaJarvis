@@ -11,7 +11,8 @@
   let { plugin, services, training } = $props();
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
-  let fields = $derived(installed?.settings || []);
+  let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
+  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
   let update = $derived(installed && plCatItem(installed));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
@@ -139,16 +140,16 @@
       {#each services as service (service.id)}
         <button class="cx-link" type="button" data-goto={"svc:" + service.id} onclick={() => openRelatedService(service.id)}>
           <span class="char-av cn-av">{#if service.icon}{@html icon(service.icon)}{:else}{service.mono}{/if}</span>
-          <span>{service.name}<small>{service.state}</small></span>{@html icon("right")}
+          <span>{guidedYandex && !service.on ? "Подключить Яндекс Музыку" : service.name}<small>{service.state}</small></span>{@html icon("right")}
         </button>
       {/each}
     </div>
   {:else if training !== undefined}
     {#if training}<div><a class="btn primary" href="/training">Открыть обучение</a></div>{/if}
-  {:else if !fields.length && !installed.actions?.length}
+  {:else if !guidedYandex && !fields.length && !installed.actions?.length}
     <p class="note">У этого плагина нет настроек: он просто работает. Выключить или удалить его можно ниже.</p>
   {/if}
-  {#if installed.running && installed.actions?.length}
+  {#if !guidedYandex && installed.running && installed.actions?.length}
     {#key installed.id + ":" + installed.version}
       <CardActions id={installed.id} actions={installed.actions} />
     {/key}

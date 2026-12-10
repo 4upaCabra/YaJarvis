@@ -1300,6 +1300,29 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn normalize_sh_script(script: &str) -> String {
+    script.replace("\r\n", "\n")
+}
+
+fn script_exec_command(stage: &str, name: &str) -> String {
+    format!("sh {stage}/{name}")
+}
+
+async fn run_script(
+    app: &Setup,
+    target: SocketAddrV4,
+    stage: &str,
+    temp: &Path,
+    name: &str,
+    script: &str,
+) -> Result<String, String> {
+    let unix = normalize_sh_script(script);
+    let local = temp.join(name);
+    jarvis_station::atomic(&local, unix.as_bytes()).map_err(|e| e.to_string())?;
+    app.push(target, &local, &format!("{stage}/{name}")).await?;
+    app.shell(target, &script_exec_command(stage, name)).await
+}
+
 async fn stage_backup_files(
     app: &Setup,
     target: SocketAddrV4,
@@ -1335,12 +1358,11 @@ async fn stage_backup_files(
         files_to_push.push((format!("{stage}/backup/{RESTORE_PLUGINS_FILE}"), local));
     }
 
-    let mut mkdir_cmd = format!("umask 077; mkdir -p {}", sh_quote(&format!("{stage}/backup")));
+    let mut mkdir_script = format!("set -eu\numask 077\nmkdir -p {}\n", sh_quote(&format!("{stage}/backup")));
     for dir in dirs {
-        mkdir_cmd.push(' ');
-        mkdir_cmd.push_str(&sh_quote(&dir));
+        mkdir_script.push_str(&format!("mkdir -p {}\n", sh_quote(&dir)));
     }
-    app.shell(target, &mkdir_cmd).await?;
+    run_script(app, target, stage, temp, "mkdir.sh", &mkdir_script).await?;
 
     for (remote, local) in files_to_push {
         app.push(target, &local, &remote).await?;
@@ -1388,7 +1410,7 @@ chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
 sync
 "$d/jarvisd.sh" start"#
     );
-    app.shell(target, &script).await?;
+    run_script(app, target, stage, temp, "restore.sh", &script).await?;
     let mut port = 8080u16;
     let mut url = format!("http://{}:{port}/", target.ip());
     if app.skip_panel_check {
@@ -1518,12 +1540,8 @@ async fn stage_install(
     )
     .await?;
     app.log("Добавляю автозапуск…");
-    let output = app
-        .shell(
-            target,
-            &install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?,
-        )
-        .await?;
+    let script = install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?;
+    let output = run_script(app, target, stage, temp, "install.sh", &script).await?;
     let manual_autostart = output.lines().any(|line| line.trim() == AUTOSTART_MANUAL);
     let tap_changed = output.lines().any(|line| line.trim() == TAP_CHANGED);
     if manual_autostart {
@@ -1947,6 +1965,14 @@ mod mic_and_script_tests {
         let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();
         assert!(with_backup.contains("cp -rf \"$s/backup/.\" \"$d/\""));
         assert!(with_backup.find("$s/backup").unwrap() < with_backup.find("$s/seed.json").unwrap());
+    }
+
+    #[test]
+    fn script_runner_normalizes_crlf_and_uses_short_adb_command() {
+        assert_eq!(normalize_sh_script("a\r\nb\r\n"), "a\nb\n");
+        let cmd = script_exec_command("/tmp/jarvis-setup-stage-0123456789abcdef", "install.sh");
+        assert_eq!(cmd, "sh /tmp/jarvis-setup-stage-0123456789abcdef/install.sh");
+        assert!(cmd.len() < 128);
     }
 
     #[test]

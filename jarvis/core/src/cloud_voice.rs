@@ -47,6 +47,7 @@ pub struct VoiceOptions {
     pub store: Option<Store>,
     pub proxy: Option<Arc<Proxy>>,
     pub allow_failover: bool,
+    pub eleven_fallbacks: Vec<(String, String)>,
 }
 
 impl Default for VoiceOptions {
@@ -56,6 +57,7 @@ impl Default for VoiceOptions {
             store: None,
             proxy: None,
             allow_failover: true,
+            eleven_fallbacks: Vec::new(),
         }
     }
 }
@@ -197,11 +199,25 @@ impl Voice {
                 )
                 .await;
         }
+        if self.id == "elevenlabs" {
+            return self
+                .run_elevenlabs(
+                    provider,
+                    tools,
+                    settings,
+                    p,
+                    instructions,
+                    ready,
+                    &mut commands,
+                    opts,
+                    &tz,
+                )
+                .await;
+        }
 
         let key = match self.id.as_str() {
             "openai" => settings.openai_key.clone(),
             "grok" => settings.grok_key.clone(),
-            "elevenlabs" => settings.elevenlabs_key.clone(),
             _ => return Err("Этот движок требует классический режим".into()),
         };
         let prepare = async {
@@ -210,27 +226,14 @@ impl Voice {
                 None => (String::new(), vec![]),
             }
         };
-        let ((context, defs), socket) = if self.id == "elevenlabs" {
-            let (context, defs) = prepare.await;
-            let session = eleven_session(&p, &settings.language, &format!("{instructions}\n{context}"), &defs);
-            let socket = match Link::open(provider, &key, session).await {
-                Ok(s) => s,
-                Err(err) => {
-                    self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
-                    return Err(err);
-                }
-            };
-            ((context, defs), socket)
-        } else {
-            match tokio::try_join!(
-                async { Ok::<_, String>(prepare.await) },
-                Link::open(provider, &key, Value::Null)
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
-                    return Err(err);
-                }
+        let ((context, defs), socket) = match tokio::try_join!(
+            async { Ok::<_, String>(prepare.await) },
+            Link::open(provider, &key, Value::Null)
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
+                return Err(err);
             }
         };
 
@@ -264,17 +267,153 @@ impl Voice {
             socket,
             &key,
             model,
-            Some(start).filter(|_| self.id != "elevenlabs"),
+            Some(start),
             tools,
             defs,
             ready,
             &mut commands,
             None,
             None,
+            None,
             &tz,
             &vpn_blocked,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_elevenlabs(
+        &self,
+        provider: Runtime,
+        tools: Option<Arc<Tools>>,
+        settings: Settings,
+        p: Profile,
+        instructions: String,
+        ready: SyncSender<Result<(), String>>,
+        commands: &mut tokio::sync::mpsc::Receiver<String>,
+        opts: VoiceOptions,
+        tz: &jiff::tz::TimeZone,
+    ) -> Result<(), String> {
+        let vpn_blocked = || {
+            opts.proxy
+                .as_ref()
+                .is_some_and(|proxy| matches!(proxy.route("elevenlabs"), Route::Blocked(_)))
+        };
+        let key = if !settings.elevenlabs_key.trim().is_empty() {
+            settings.elevenlabs_key.trim().to_string()
+        } else {
+            settings
+                .eleven_keys
+                .iter()
+                .map(|k| k.key.trim())
+                .find(|k| !k.is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+        if key.is_empty() {
+            let failure = classify(
+                "elevenlabs",
+                Stage::Config,
+                "Добавьте ключ ElevenLabs в «Подключениях»",
+                None,
+                false,
+            );
+            self.set_failure(failure.clone());
+            return Err(failure.detail);
+        }
+
+        let (context, defs) = match &tools {
+            Some(tools) => tools.prepare().await,
+            None => (String::new(), vec![]),
+        };
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        let mut push_candidate = |label: String, text: String| {
+            if !candidates.iter().any(|(_, existing)| existing == &text) {
+                candidates.push((label, text));
+            }
+        };
+        push_candidate("полный промпт".into(), format!("{instructions}\n{context}"));
+        for (label, alt) in &opts.eleven_fallbacks {
+            push_candidate(label.clone(), format!("{alt}\n{context}"));
+        }
+        if !context.trim().is_empty() {
+            if let Some((_, last_alt)) = opts.eleven_fallbacks.last() {
+                push_candidate("базовый промпт без контекста".into(), last_alt.clone());
+            } else {
+                push_candidate("промпт без контекста".into(), instructions);
+            }
+        }
+
+        let model = match p.live_model.as_str() {
+            "eleven_realtime_v1_max" => "eleven_realtime_v1_max",
+            _ => "eleven_realtime_v1_mini",
+        };
+        let total = candidates.len();
+        for (attempt_idx, (label, cand_instructions)) in candidates.iter().enumerate() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let next_label = candidates.get(attempt_idx + 1).map(|(lbl, _)| lbl.as_str());
+            let session = eleven_session(&p, &settings.language, cand_instructions, &defs);
+            let mut socket = match Link::open(provider.clone(), &key, session).await {
+                Ok(s) => s,
+                Err(err) => {
+                    if is_eleven_policy_error(&err)
+                        && let Some(next_lbl) = next_label
+                    {
+                        log::warn!(
+                            "ElevenLabs: фильтр Prohibited Uses Policy отклонил {label} — пробую {next_lbl}"
+                        );
+                        continue;
+                    }
+                    self.set_failure(classify("elevenlabs", Stage::Connect, &err, None, vpn_blocked()));
+                    return Err(err);
+                }
+            };
+            match wait_eleven_setup(&mut socket, &key).await {
+                Ok(negotiated_rate) => {
+                    self.dialog.set_model(model);
+                    if attempt_idx > 0 {
+                        log::info!("ElevenLabs: разговор открыт после упрощения промпта ({label})");
+                    }
+                    let _ = ready.try_send(Ok(()));
+                    return self
+                        .drive_socket(
+                            socket,
+                            &key,
+                            model,
+                            None,
+                            tools,
+                            defs,
+                            ready,
+                            commands,
+                            None,
+                            Some(true),
+                            negotiated_rate,
+                            tz,
+                            &vpn_blocked,
+                        )
+                        .await;
+                }
+                Err((ws_code, err_msg)) => {
+                    if is_eleven_policy_error(&err_msg)
+                        && let Some(next_lbl) = next_label
+                    {
+                        log::warn!(
+                            "ElevenLabs: фильтр Prohibited Uses Policy отклонил {label} — пробую {next_lbl}"
+                        );
+                        continue;
+                    }
+                    let failure = classify("elevenlabs", Stage::Connect, &err_msg, ws_code, vpn_blocked());
+                    self.set_failure(failure);
+                    return Err(err_msg);
+                }
+            }
+        }
+        debug_assert!(total > 0);
+        let err = "ElevenLabs отклонил голосовую сессию".to_string();
+        self.set_failure(classify("elevenlabs", Stage::Connect, &err, None, vpn_blocked()));
+        Err(err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -428,6 +567,7 @@ impl Voice {
                             commands,
                             opts.gemini_pool.as_ref().map(|p| (p.clone(), cand.key_index)),
                             Some(true),
+                            None,
                             tz,
                             &vpn_blocked,
                         )
@@ -493,6 +633,7 @@ impl Voice {
         commands: &mut tokio::sync::mpsc::Receiver<String>,
         gemini_ctx: Option<(Arc<GeminiPool>, usize)>,
         already_started: Option<bool>,
+        initial_input_rate: Option<u64>,
         tz: &jiff::tz::TimeZone,
         vpn_blocked: &impl Fn() -> bool,
     ) -> Result<(), String> {
@@ -528,11 +669,11 @@ impl Voice {
         let mut gemini_nudged_turn = 0i64;
         let mut diag = SessionDiag::new(
             &self.id,
-            if matches!(self.id.as_str(), "grok" | "elevenlabs") {
+            initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
                 24_000
             } else {
                 16_000
-            },
+            }),
         );
         loop {
             tokio::select! {
@@ -942,6 +1083,52 @@ impl Voice {
     }
 }
 
+fn is_eleven_policy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("prohibited uses policy")
+        || lower.contains("submit a request to appeal")
+        || lower.contains("content policy")
+        || (lower.contains("violate") && lower.contains("policy"))
+}
+
+async fn wait_eleven_setup(socket: &mut Link, key: &str) -> Result<Option<u64>, (Option<u16>, String)> {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), socket.events.recv())
+            .await
+            .map_err(|_| (None, "ElevenLabs не ответил на setup вовремя".to_string()))?;
+        let Some(msg) = msg else {
+            return Err((None, "ElevenLabs закрыл соединение до начала разговора".into()));
+        };
+        let mut msg = msg.map_err(|e| (None, e))?;
+        if let Some(close) = msg["close"].as_str() {
+            let code = msg["code"].as_u64().map(|c| c as u16);
+            let detail: String = close.replace(key, "***").chars().take(220).collect();
+            let text = if detail.is_empty() {
+                format!(
+                    "elevenlabs закрыл голосовое соединение до начала разговора (код {})",
+                    code.unwrap_or(1006)
+                )
+            } else {
+                format!("elevenlabs: {detail}")
+            };
+            return Err((code, text));
+        }
+        let event = msg["event"].take();
+        let kind = event["type"].as_str().unwrap_or("");
+        if ["session.created", "session.started", "session.updated"].contains(&kind) {
+            return Ok(negotiated_input_rate(&event));
+        }
+        if kind == "error" || event.get("error").is_some() {
+            let message = event
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("ElevenLabs отклонил голосовую сессию");
+            let text: String = message.replace(key, "***").chars().take(240).collect();
+            return Err((None, format!("elevenlabs: {text}")));
+        }
+    }
+}
+
 async fn wait_gemini_setup(socket: &mut Link, key: &str) -> Result<(), (Option<u16>, String)> {
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(10), socket.events.recv())
@@ -1199,6 +1386,16 @@ mod tests {
         assert!(!is_empty_promise_reply("Проверил, всё чисто."));
         assert!(!is_empty_promise_reply("Не нашёл."));
         assert!(!is_empty_promise_reply("Какой именно сервер проверить?"));
+    }
+
+    #[test]
+    fn eleven_policy_error_detection_matches_only_policy_rejections() {
+        assert!(is_eleven_policy_error(
+            "elevenlabs: Agent prompt and/or first message seems to violate Prohibited Uses Policy. Agent owner can submit a request to appeal."
+        ));
+        assert!(is_eleven_policy_error("Request rejected due to content policy"));
+        assert!(!is_eleven_policy_error("Нет соединения с провайдером: ошибка TLS-соединения"));
+        assert!(!is_eleven_policy_error("elevenlabs ответил 401: invalid api key"));
     }
 }
 

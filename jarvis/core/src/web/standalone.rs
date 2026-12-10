@@ -2,8 +2,9 @@
 
 use super::{App, bad, ok, reply};
 use crate::timers::{
-    DEFAULT_ALARM_FADE_IN_S, DismissMode, Item, Kind, MAX_ALARM_FADE_IN_S, item_clock_hm,
-    next_clock_fire, next_repeat_fire, parse_hhmm,
+    DEFAULT_ALARM_FADE_IN_S, DEFAULT_ALARM_VOLUME, DismissMode, Item, Kind, MAX_ALARM_FADE_IN_S,
+    MAX_ALARM_VOLUME, MIN_ALARM_VOLUME, item_clock_hm, next_clock_fire, next_repeat_fire,
+    parse_hhmm,
 };
 use axum::{
     Json,
@@ -29,6 +30,16 @@ fn parse_repeat_days(v: &Value) -> Result<Vec<u8>, String> {
     }
     days.sort_unstable();
     Ok(days)
+}
+
+fn parse_alarm_volume(v: &Value) -> Result<u8, &'static str> {
+    let Some(n) = v.as_i64() else {
+        return Err("Укажите громкость будильника от 1 до 10");
+    };
+    if !(i64::from(MIN_ALARM_VOLUME)..=i64::from(MAX_ALARM_VOLUME)).contains(&n) {
+        return Err("Укажите громкость будильника от 1 до 10");
+    }
+    Ok(n as u8)
 }
 
 fn clean_timer_label(raw: &str) -> String {
@@ -114,6 +125,7 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
         "enabled": item.enabled,
         "dismiss_mode": item.dismiss_mode,
         "fade_in_s": item.fade_in_s,
+        "volume": item.effective_volume(),
         "stream_url": item.stream_url,
         "stream_provider": stream_provider,
         "stream_available": stream_available,
@@ -182,6 +194,13 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
             .and_then(Value::as_u64)
             .map(|x| x.min(u64::from(MAX_ALARM_FADE_IN_S)) as u16)
             .unwrap_or(DEFAULT_ALARM_FADE_IN_S);
+        let volume = match v.get("volume") {
+            Some(val) if !val.is_null() => match parse_alarm_volume(val) {
+                Ok(lvl) => lvl,
+                Err(msg) => return bad(msg),
+            },
+            _ => DEFAULT_ALARM_VOLUME,
+        };
         let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let stream_url = match v.get("stream_url").and_then(Value::as_str) {
             Some(raw) if !raw.trim().is_empty() => match validate_alarm_stream_url(&app, raw) {
@@ -193,7 +212,7 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
         let Some(fire_at) = next_clock_fire(&now_z, h, m, &days) else {
             return bad("Не удалось вычислить время будильника");
         };
-        let item = app.timers.add_alarm_with_stream(
+        let item = app.timers.add_alarm_with_options(
             fire_at,
             label,
             days,
@@ -201,6 +220,7 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
             fade_in_s,
             enabled,
             stream_url,
+            volume,
         );
         return reply(
             StatusCode::OK,
@@ -281,6 +301,13 @@ pub async fn timers_update(
         },
         _ => None,
     };
+    let new_volume = match v.get("volume") {
+        Some(val) if !val.is_null() => match parse_alarm_volume(val) {
+            Ok(lvl) => Some(lvl),
+            Err(msg) => return bad(msg),
+        },
+        _ => None,
+    };
     let new_time = match v.get("time") {
         Some(val) if !val.is_null() => match val.as_str().and_then(parse_hhmm) {
             Some(hm) => Some(hm),
@@ -322,6 +349,9 @@ pub async fn timers_update(
         }
         if let Some(fade) = new_fade {
             it.fade_in_s = fade;
+        }
+        if let Some(vol) = new_volume {
+            it.volume = vol;
         }
         if let Some(en) = new_enabled {
             it.enabled = en;

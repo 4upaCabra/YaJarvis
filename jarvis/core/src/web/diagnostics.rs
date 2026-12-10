@@ -199,6 +199,7 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
     #[derive(Clone, Copy)]
     enum Kind {
         WholeToken,
+        GoogleAuthKey,
         UrlWithAuth,
         KeepPrefix,
         Jwt,
@@ -216,6 +217,7 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         ("trojan://", Kind::WholeToken),
         ("ss://", Kind::WholeToken),
         ("aiza", Kind::WholeToken),
+        ("aq.", Kind::GoogleAuthKey),
         ("sk-", Kind::WholeToken),
         ("xai-", Kind::WholeToken),
         ("eyj", Kind::Jwt),
@@ -253,6 +255,17 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         let after_pat = start + plen;
         let (repl_start, repl_end) = match kind {
             Kind::WholeToken => (start, token_end(&out, after_pat)),
+            Kind::GoogleAuthKey => {
+                let end = token_end(&out, start);
+                let tok = &out[start..end];
+                let prev_ok = start == 0 || !out.as_bytes()[start - 1].is_ascii_alphanumeric();
+                if prev_ok && tok.starts_with("AQ.") && tok.len() >= 20 {
+                    (start, end)
+                } else {
+                    cursor = after_pat;
+                    continue;
+                }
+            }
             Kind::UrlWithAuth => {
                 let end = token_end(&out, after_pat);
                 let authority = out[after_pat..end]
@@ -778,6 +791,7 @@ pub(crate) struct ReportData {
     pub model_id: String,
     pub uptime_s: u64,
     pub mic_online: bool,
+    pub mic_muted: bool,
     pub mic_why: String,
     pub mic_seen: String,
     pub mic_diag: String,
@@ -845,6 +859,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "model: {} ({})", data.model_name, data.model_id);
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
     let _ = writeln!(out, "mic_online: {}", data.mic_online);
+    let _ = writeln!(out, "mic_muted: {}", data.mic_muted);
     if !data.mic_why.is_empty() {
         let _ = writeln!(out, "mic_why: {}", redact_secrets(&data.mic_why, extra_secrets));
     }
@@ -1058,6 +1073,7 @@ pub async fn report(State(app): State<App>) -> Response {
         model_id: model.id.to_string(),
         uptime_s: app.started.elapsed().as_secs(),
         mic_online: app.engine.mic.online(),
+        mic_muted: app.engine.mic.is_muted(),
         mic_why: app.engine.mic.why(),
         mic_seen,
         mic_diag,
@@ -1243,6 +1259,13 @@ mod tests {
         }
         assert!(proxy_red.contains("ok_http=http://192.168.1.10:8080"));
         assert!(proxy_red.contains("ok_https=https://api.openai.com/v1/models"));
+
+        let aq_log = "err FAQ. check faq.html key=AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXExample aq=AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXAnother end";
+        let aq_red = redact_secrets(aq_log, &[]);
+        assert!(aq_red.contains("FAQ."));
+        assert!(aq_red.contains("faq.html"));
+        assert!(!aq_red.contains("AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXExample"));
+        assert!(!aq_red.contains("AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXAnother"));
     }
 
     #[test]
@@ -1301,6 +1324,7 @@ mod tests {
             model_id: "yandexmini_2".into(),
             uptime_s: 42,
             mic_online: true,
+            mic_muted: false,
             mic_why: String::new(),
             mic_seen: "6 0 160".into(),
             mic_diag: "init vqe_sym=1 force_alsa=0 alsa=111".into(),

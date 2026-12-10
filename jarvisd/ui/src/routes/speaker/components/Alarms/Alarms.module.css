@@ -252,6 +252,14 @@
   border-color: var(--line2);
 }
 
+.volScale {
+  display: flex;
+  justify-content: space-between;
+  color: var(--fg3);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .soundSubbox {
   background: var(--bg);
   border: 1px solid var(--line);

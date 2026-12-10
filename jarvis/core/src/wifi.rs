@@ -253,6 +253,15 @@ pub fn write_wpa_supplicant_conf(path: &std::path::Path, content: &str) -> Resul
         .map_err(|e| format!("запись {}: {e}", path.display()))
 }
 
+pub fn parse_usable_sta_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
+    let oct = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
+        return None;
+    }
+    Some(ip)
+}
+
 pub fn parse_wlan0_ipv4(ip_output: &str) -> Option<String> {
     for line in ip_output.lines() {
         let mut tokens = line.split_whitespace();
@@ -262,29 +271,100 @@ pub fn parse_wlan0_ipv4(ip_output: &str) -> Option<String> {
             }
             let Some(cidr) = tokens.next() else { break };
             let ip_str = cidr.split('/').next().unwrap_or("");
-            let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else { continue };
-            let oct = ip.octets();
-            if ip.is_loopback() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
-                continue;
+            if let Some(ip) = parse_usable_sta_ipv4(ip_str) {
+                return Some(ip.to_string());
             }
-            return Some(ip.to_string());
         }
     }
     None
 }
 
-pub fn has_ipv4_on_wlan0() -> Option<String> {
+fn read_wlan0_ipv4_output() -> Option<String> {
     if !cfg!(unix) {
         return None;
     }
-    let out = Command::new("ip")
+    let bin = if std::path::Path::new("/sbin/ip").exists() {
+        "/sbin/ip"
+    } else {
+        "ip"
+    };
+    let out = Command::new(bin)
         .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    parse_wlan0_ipv4(&String::from_utf8_lossy(&out.stdout))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn has_ipv4_on_wlan0() -> Option<String> {
+    read_wlan0_ipv4_output().as_deref().and_then(parse_wlan0_ipv4)
+}
+
+pub fn evaluate_sta_connectivity(
+    wpa: Option<&WifiStatus>,
+    ip_stdout: Option<&str>,
+    operstate: Option<&str>,
+    carrier: Option<&str>,
+) -> Option<std::net::Ipv4Addr> {
+    if let Some(st) = wpa
+        && st.supported
+    {
+        if !st.connected {
+            return None;
+        }
+    } else {
+        let up = operstate.map(str::trim) == Some("up");
+        let link = carrier.map(str::trim) == Some("1");
+        if !up || !link {
+            return None;
+        }
+    }
+    ip_stdout
+        .and_then(parse_wlan0_ipv4)
+        .and_then(|s| parse_usable_sta_ipv4(&s))
+        .or_else(|| wpa.and_then(|s| parse_usable_sta_ipv4(&s.ip)))
+}
+
+pub fn connected_sta_ipv4() -> (Option<std::net::Ipv4Addr>, String) {
+    if !cfg!(unix) {
+        return (None, "non-unix".into());
+    }
+    let wpa = run_wpa(&["status"]).ok().map(|raw| parse_status(&raw));
+    let ip_stdout = read_wlan0_ipv4_output();
+    let operstate = std::fs::read_to_string("/sys/class/net/wlan0/operstate").ok();
+    let carrier = std::fs::read_to_string("/sys/class/net/wlan0/carrier").ok();
+
+    let ip = evaluate_sta_connectivity(
+        wpa.as_ref(),
+        ip_stdout.as_deref(),
+        operstate.as_deref(),
+        carrier.as_deref(),
+    );
+    let diag = if let Some(ref st) = wpa
+        && st.supported
+    {
+        let ip_diag = if ip.is_some() {
+            "ok"
+        } else if st.connected {
+            "no-ipv4"
+        } else {
+            "disconnected"
+        };
+        format!(
+            "wpa_state={},{}",
+            if st.state.is_empty() { "?" } else { st.state.as_str() },
+            ip_diag
+        )
+    } else {
+        format!(
+            "operstate={},carrier={}",
+            operstate.as_deref().map(str::trim).unwrap_or("?"),
+            carrier.as_deref().map(str::trim).unwrap_or("?")
+        )
+    };
+    (ip, diag)
 }
 
 fn run_wpa(args: &[&str]) -> Result<String, String> {
@@ -506,6 +586,66 @@ network={
         assert_eq!(
             parse_wlan0_ipv4("1: lo       inet 127.0.0.1/8 scope host lo\n"),
             None
+        );
+    }
+
+    #[test]
+    fn evaluate_sta_connectivity_ignores_stale_ip_when_disconnected() {
+        let ip_out = "3: wlan0    inet 192.168.2.72/24 brd 192.168.2.255 scope global wlan0\n";
+        let disconn = WifiStatus {
+            supported: true,
+            connected: false,
+            ssid: String::new(),
+            ip: "192.168.2.72".into(),
+            state: "DISCONNECTED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&disconn), Some(ip_out), Some("down"), Some("0")),
+            None
+        );
+
+        let scanning = WifiStatus {
+            state: "SCANNING".into(),
+            ..disconn.clone()
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&scanning), Some(ip_out), Some("up"), Some("1")),
+            None
+        );
+
+        let ap_ip = WifiStatus {
+            supported: true,
+            connected: true,
+            ssid: "Home".into(),
+            ip: "192.168.4.1".into(),
+            state: "COMPLETED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&ap_ip), Some("3: wlan0 inet 192.168.4.1/24"), None, None),
+            None
+        );
+
+        let ok = WifiStatus {
+            supported: true,
+            connected: true,
+            ssid: "Home".into(),
+            ip: String::new(),
+            state: "COMPLETED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&ok), Some(ip_out), None, None),
+            Some(std::net::Ipv4Addr::new(192, 168, 2, 72))
+        );
+
+        // wpa_cli недоступен: проверяем operstate + carrier
+        let unsupported = WifiStatus::default();
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&unsupported), Some(ip_out), Some("down"), Some("0")),
+            None
+        );
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&unsupported), Some(ip_out), Some("up\n"), Some("1\n")),
+            Some(std::net::Ipv4Addr::new(192, 168, 2, 72))
         );
     }
 }

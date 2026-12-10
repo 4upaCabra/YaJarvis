@@ -31,6 +31,8 @@ pub enum FailureKind {
     MissingConfig,
     AuthInvalid,
     AccessDenied,
+    PolicyBlocked,
+    RegionBlocked,
     QuotaMinute,
     QuotaDaily,
     QuotaUnknown,
@@ -50,6 +52,8 @@ impl FailureKind {
             FailureKind::MissingConfig => "missing_config",
             FailureKind::AuthInvalid => "auth_invalid",
             FailureKind::AccessDenied => "access_denied",
+            FailureKind::PolicyBlocked => "policy_blocked",
+            FailureKind::RegionBlocked => "region_blocked",
             FailureKind::QuotaMinute => "quota_minute",
             FailureKind::QuotaDaily => "quota_daily",
             FailureKind::QuotaUnknown => "quota_exceeded",
@@ -128,6 +132,12 @@ impl VoiceFailure {
             }
             FailureKind::AccessDenied => {
                 format!("{svc} отказал в доступе. Проверьте аккаунт и настройки подключения.")
+            }
+            FailureKind::PolicyBlocked => {
+                format!("{svc} отклонил промпт ассистента по правилам безопасности. Смягчите характер или очистите память в настройках.")
+            }
+            FailureKind::RegionBlocked => {
+                format!("{svc} недоступен из этого региона. Включите VPN для {svc_gen} в настройках.")
             }
             FailureKind::QuotaMinute => {
                 let wait = self
@@ -379,6 +389,23 @@ struct SecretSpan {
     replacement: &'static str,
 }
 
+fn find_aq_marker(s: &str) -> Option<(usize, usize, &'static str)> {
+    for (idx, _) in s.match_indices("AQ.") {
+        if idx > 0 && s.as_bytes()[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let tail = &s[idx + 3..];
+        let token_len = tail
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'&' | b'"' | b'\'' | b',' | b')' | b']'))
+            .count();
+        if token_len >= 12 {
+            return Some((idx, 3, "***"));
+        }
+    }
+    None
+}
+
 fn find_secret_marker(s: &str) -> Option<SecretSpan> {
     let patterns: &[(&str, &'static str)] = &[
         ("AIza", "***"),
@@ -388,7 +415,7 @@ fn find_secret_marker(s: &str) -> Option<SecretSpan> {
         ("Bearer ", "Bearer ***"),
         ("bearer ", "bearer ***"),
     ];
-    let mut best: Option<(usize, usize, &'static str)> = None;
+    let mut best: Option<(usize, usize, &'static str)> = find_aq_marker(s);
     for &(prefix, repl) in patterns {
         if let Some(idx) = s.find(prefix) {
             if best.is_none_or(|(b, _, _)| idx < b) {
@@ -625,11 +652,41 @@ pub fn classify(
         return mk(stage, kind, retry_after_s, action, true);
     }
 
+    // Отклонение промпта / первого сообщения / памяти политикой безопасности (до 403/network).
+    if lower.contains("prohibited uses policy")
+        || lower.contains("submit a request to appeal")
+        || lower.contains("content policy")
+        || (lower.contains("violate") && lower.contains("policy"))
+    {
+        return mk(
+            Stage::Connect,
+            FailureKind::PolicyBlocked,
+            None,
+            "Провайдер отклонил промпт ассистента или фрагмент памяти по правилам безопасности. Упростите характер ассистента или очистите спорные записи в памяти.",
+            false,
+        );
+    }
+
+    // Геоблокировка (нельзя банить валидный ключ или считать его отозванным).
+    if lower.contains("location is not supported")
+        || lower.contains("unsupported_country_region_territory")
+        || lower.contains("not available in your country")
+        || lower.contains("not supported in your region")
+        || lower.contains("country, region, or territory not supported")
+    {
+        return mk(
+            Stage::Vpn,
+            FailureKind::RegionBlocked,
+            None,
+            "Регион заблокирован провайдером. Выберите рабочий узел VPN и включите VPN для этого сервиса в «Подключениях → VPN».",
+            true,
+        );
+    }
+
     // 403 / регион / запрет доступа (не утверждаем, что это квота!)
     if contains_http(&lower, "403")
         || lower.contains("forbidden")
         || lower.contains("permission_denied")
-        || lower.contains("location is not supported")
         || lower.contains("region")
         || lower.contains("access denied")
     {
@@ -730,8 +787,15 @@ mod tests {
         assert!(auth.detail.contains("***"));
 
         let forbidden = classify("gemini", Stage::Connect, "gemini ответил 403: User location is not supported", None, false);
-        assert_eq!(forbidden.kind, FailureKind::AccessDenied);
-        assert!(!forbidden.alice_phrase(&tz).contains("лимит"));
+        assert_eq!(forbidden.kind, FailureKind::RegionBlocked);
+        let region_phrase = forbidden.alice_phrase(&tz);
+        assert!(region_phrase.contains("VPN"), "{region_phrase}");
+        assert!(region_phrase.contains("региона"), "{region_phrase}");
+        assert!(!region_phrase.contains("лимит"), "{region_phrase}");
+        assert!(!region_phrase.contains("отклонены"), "{region_phrase}");
+
+        let perm = classify("gemini", Stage::Connect, "gemini ответил 403: PERMISSION_DENIED", None, false);
+        assert_eq!(perm.kind, FailureKind::AccessDenied);
 
         // Обычный таймаут БЕЗ подтверждения от Proxy::route не должен винить VPN!
         let timeout = classify("openai", Stage::Connect, "Провайдер не ответил вовремя", None, false);
@@ -757,12 +821,26 @@ mod tests {
 
         let audio = classify("gemini", Stage::Audio, "aplay failed", None, false);
         assert_eq!(audio.kind, FailureKind::AudioError);
+
+        let policy = classify(
+            "elevenlabs",
+            Stage::Connect,
+            "elevenlabs: Agent prompt and/or first message seems to violate Prohibited Uses Policy. Agent owner can submit a request to appeal.",
+            Some(1008),
+            false,
+        );
+        assert_eq!(policy.kind, FailureKind::PolicyBlocked);
+        let policy_phrase = policy.alice_phrase(&tz);
+        assert!(policy_phrase.contains("правилам безопасности"), "{policy_phrase}");
+        assert!(!policy_phrase.contains("ВПН"), "{policy_phrase}");
     }
 
     #[test]
     fn sanitizes_secrets_and_extracts_retry_durations() {
-        let s = sanitize_detail("err ?key=AIzaSySecret12345&x=1 Bearer tok_abc999 sk-proj-999");
+        let s = sanitize_detail("FAQ. err ?key=AIzaSySecret12345&x=1 AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXExample Bearer tok_abc999 sk-proj-999");
+        assert!(s.contains("FAQ."));
         assert!(!s.contains("AIzaSySecret12345"));
+        assert!(!s.contains("AQ.Ab8RN6Ip6wBOyP0oGNwgsd0JXExample"));
         assert!(!s.contains("tok_abc999"));
         assert!(!s.contains("sk-proj-999"));
         assert_eq!(extract_retry_seconds("429 [retry=37s]"), Some(37));

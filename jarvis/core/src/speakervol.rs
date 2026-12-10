@@ -26,6 +26,36 @@ pub fn direct_master_pct(lvl: i64) -> i64 {
     DIRECT_MASTER_PCT[lvl.clamp(0, 10) as usize]
 }
 
+/// Плавное отображение уровня громкости 0.0..10.0 в проценты ALSA Master (линейная интерполяция шагов).
+pub fn direct_master_pct_f(level: f64) -> i64 {
+    let lvl = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
+    let lo = (lvl.floor() as usize).min(9);
+    let hi = lo + 1;
+    let frac = (lvl - lo as f64).clamp(0.0, 1.0);
+    let p0 = DIRECT_MASTER_PCT[lo] as f64;
+    let p1 = DIRECT_MASTER_PCT[hi] as f64;
+    (p0 + (p1 - p0) * frac).round() as i64
+}
+
+/// Целевой уровень громкости колонки (0.0..10.0) для плавного будильника в момент `elapsed_s`.
+pub fn alarm_ramp_level(elapsed_s: f64, fade_in_s: u16, target_level: u8) -> f64 {
+    let target = f64::from(target_level.clamp(1, 10));
+    if fade_in_s == 0 {
+        return target;
+    }
+    let t = if elapsed_s.is_finite() {
+        (elapsed_s / f64::from(fade_in_s)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    target * t
+}
+
+/// Процент ALSA Master в момент `elapsed_s` для плавного будильника (от 0% до `target_level`).
+pub fn alarm_ramp_master_pct(elapsed_s: f64, fade_in_s: u16, target_level: u8) -> i64 {
+    direct_master_pct_f(alarm_ramp_level(elapsed_s, fade_in_s, target_level))
+}
+
 pub fn master_level_from_pct(pct: i64) -> f64 {
     DIRECT_MASTER_PCT
         .iter()
@@ -219,6 +249,9 @@ fn recent(t: Option<Instant>, d: Duration) -> bool {
 
 /// Громкость колонки 0..10 (None — неизвестна).
 pub fn speaker_volume() -> Option<i64> {
+    if let Some(level) = alarm_active_level() {
+        return Some(level.round() as i64);
+    }
     if let Some(level) = ducked_level() {
         return Some(level.round() as i64);
     }
@@ -478,7 +511,7 @@ pub fn duck_gain() -> Option<f64> {
 
 /// Убавить Master на время разговора. false — на этой колонке так нельзя (или уже тихо).
 pub fn duck_begin() -> bool {
-    if is_muted() || bypass_pcm().is_none() {
+    if is_alarm_vol_active() || is_muted() || bypass_pcm().is_none() {
         return false;
     }
     if DUCK.lock().unwrap().is_some() {
@@ -587,9 +620,16 @@ fn save_volume(lvl: i64) {
 }
 
 pub fn set_direct_volume(lvl: i64) -> Result<(), String> {
+    set_direct_volume_inner(lvl, true)
+}
+
+fn set_direct_volume_inner(lvl: i64, user_initiated: bool) -> Result<(), String> {
     let lvl = lvl.clamp(0, 10);
     let pct = direct_master_pct(lvl);
     amixer_set(&[&format!("{pct}%")])?;
+    if user_initiated {
+        mark_alarm_vol_overridden();
+    }
     save_volume(lvl);
     let now = Instant::now();
     *LIVE_VOL.lock().unwrap() = Some((lvl as f64, now));
@@ -606,6 +646,13 @@ pub fn set_direct_volume(lvl: i64) -> Result<(), String> {
 }
 
 pub fn set_mute(mute: bool) -> Result<(), String> {
+    set_mute_inner(mute, true)
+}
+
+fn set_mute_inner(mute: bool, user_initiated: bool) -> Result<(), String> {
+    if user_initiated {
+        mark_alarm_vol_overridden();
+    }
     MUTED.store(mute, Ordering::Release);
     crate::vqe_ctl::set_mute(mute);
     amixer_set(&[if mute { "mute" } else { "unmute" }])
@@ -613,6 +660,184 @@ pub fn set_mute(mute: bool) -> Result<(), String> {
 
 pub fn is_muted() -> bool {
     MUTED.load(Ordering::Acquire)
+}
+
+struct AlarmVol {
+    pre_master_pct: Option<i64>,
+    last_master_pct: Option<i64>,
+    last_step_at: Instant,
+    current_level: f64,
+    reached_target: bool,
+    pre_level: Option<i64>,
+    pre_muted: bool,
+    used_alice_fallback: bool,
+    target_level: u8,
+    user_overrode: bool,
+}
+
+static ALARM_VOL: Mutex<Option<AlarmVol>> = Mutex::new(None);
+
+pub fn is_alarm_vol_active() -> bool {
+    ALARM_VOL.lock().unwrap().is_some()
+}
+
+fn alarm_active_level() -> Option<f64> {
+    let st = ALARM_VOL.lock().unwrap();
+    st.as_ref()
+        .filter(|a| !a.user_overrode && a.last_master_pct.is_some())
+        .map(|a| a.current_level)
+}
+
+fn mark_alarm_vol_overridden() {
+    if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
+        a.user_overrode = true;
+    }
+}
+
+/// Подготавливает громкость колонки к будильнику: запоминает исходную громкость (не перезаписывая
+/// сохранённую на диске), снимает mute и при наличии ALSA Master выставляет стартовый уровень
+/// (`0%` при `fade_in_s > 0` или сразу `target_level`). Возвращает `true`, если активен аппаратный ramp.
+pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
+    let target_level = target_level.clamp(1, 10);
+    if is_ducked() {
+        duck_end();
+    }
+    let existing = {
+        let st = ALARM_VOL.lock().unwrap();
+        st.as_ref().map(|a| (a.pre_master_pct, a.pre_level, a.pre_muted))
+    };
+    let (pre_master_pct, pre_level, pre_muted) = match existing {
+        Some(prev) => prev,
+        None => (master_percent(), speaker_volume(), is_muted()),
+    };
+    if pre_muted {
+        let _ = set_mute_inner(false, false);
+    }
+    let start_level = if fade_in_s > 0 { 0.0 } else { f64::from(target_level) };
+    let start_pct = direct_master_pct_f(start_level);
+    let hw_ok = pre_master_pct.is_some() && amixer_set(&[&format!("{start_pct}%")]).is_ok();
+    if hw_ok {
+        crate::vqe_ctl::set_volume(start_level.round() as i64);
+        let now = Instant::now();
+        *ALARM_VOL.lock().unwrap() = Some(AlarmVol {
+            pre_master_pct,
+            last_master_pct: Some(start_pct),
+            last_step_at: now,
+            current_level: start_level,
+            reached_target: fade_in_s == 0,
+            pre_level,
+            pre_muted,
+            used_alice_fallback: false,
+            target_level,
+            user_overrode: false,
+        });
+        if fade_in_s > 0 {
+            log::info!(
+                "будильник: плавная громкость 0 → {target_level} за {fade_in_s} с (Master {start_pct}% → {}%)",
+                direct_master_pct(i64::from(target_level))
+            );
+        } else {
+            log::info!("будильник: громкость {target_level} (Master {start_pct}%)");
+        }
+        return true;
+    }
+
+    let mut used_alice = false;
+    if is_alice_available() {
+        used_alice = set_alice_volume_inner(i64::from(target_level), false).is_ok();
+    }
+    *ALARM_VOL.lock().unwrap() = Some(AlarmVol {
+        pre_master_pct,
+        last_master_pct: None,
+        last_step_at: Instant::now(),
+        current_level: f64::from(target_level),
+        reached_target: true,
+        pre_level,
+        pre_muted,
+        used_alice_fallback: used_alice,
+        target_level,
+        user_overrode: false,
+    });
+    false
+}
+
+/// Делает шаг плавного повышения громкости ALSA Master для будильника.
+pub fn alarm_vol_step(elapsed_s: f64, fade_in_s: u16) {
+    let (target_level, last_pct, last_step_at, reached_target) = {
+        let st = ALARM_VOL.lock().unwrap();
+        let Some(a) = st.as_ref() else { return };
+        if a.user_overrode {
+            return;
+        }
+        let Some(last_pct) = a.last_master_pct else { return };
+        (a.target_level, last_pct, a.last_step_at, a.reached_target)
+    };
+    let level = alarm_ramp_level(elapsed_s, fade_in_s, target_level);
+    let next_pct = direct_master_pct_f(level);
+    let done = fade_in_s == 0 || elapsed_s >= f64::from(fade_in_s);
+    if (reached_target && next_pct == last_pct)
+        || (!done && (next_pct == last_pct || last_step_at.elapsed() < Duration::from_millis(200)))
+    {
+        return;
+    }
+    if amixer_set(&[&format!("{next_pct}%")]).is_err() {
+        return;
+    }
+    crate::vqe_ctl::set_volume(level.round() as i64);
+    let now = Instant::now();
+    let mut st = ALARM_VOL.lock().unwrap();
+    let Some(a) = st.as_mut() else { return };
+    if a.user_overrode {
+        return;
+    }
+    let first_reach = done && !a.reached_target;
+    a.last_master_pct = Some(next_pct);
+    a.last_step_at = now;
+    a.current_level = level;
+    if done {
+        a.reached_target = true;
+    }
+    if first_reach {
+        log::info!("будильник: громкость достигла {} (Master {next_pct}%)", a.target_level);
+    }
+}
+
+/// Возвращает исходную громкость и состояние mute колонки после завершения будильника
+/// (если пользователь не менял громкость вручную во время звонка).
+pub fn alarm_vol_end() {
+    let Some(a) = ALARM_VOL.lock().unwrap().take() else { return };
+    if a.user_overrode {
+        log::info!("будильник: громкость меняли вручную, оставляю текущую");
+        return;
+    }
+    if a.last_master_pct.is_some()
+        && let Some(pre_pct) = a.pre_master_pct
+    {
+        let _ = amixer_set(&[&format!("{pre_pct}%")]);
+        let restore_lvl = a
+            .pre_level
+            .unwrap_or_else(|| master_level_from_pct(pre_pct).round() as i64);
+        crate::vqe_ctl::set_volume(restore_lvl);
+        let now = Instant::now();
+        *LIVE_VOL.lock().unwrap() = Some((restore_lvl as f64, now));
+        {
+            let mut v = VOL.lock().unwrap();
+            v.set = Some(restore_lvl);
+            v.set_at = Some(now);
+            v.busy = false;
+            v.pct = Some(restore_lvl as f64);
+            v.pct_at = Some(now);
+        }
+        log::info!("будильник: громкость колонки возвращена к {restore_lvl} (Master {pre_pct}%)");
+    } else if a.used_alice_fallback
+        && let Some(pre_lvl) = a.pre_level
+    {
+        let _ = set_alice_volume_inner(pre_lvl, false);
+        log::info!("будильник: громкость колонки возвращена к {pre_lvl}");
+    }
+    if a.pre_muted {
+        let _ = set_mute_inner(true, false);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,10 +930,17 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
 /// в панели просто меняют цель. Шаги — «громче»/«тише»: их Алиса выполняет на колонке сама, без облака
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
+    set_alice_volume_inner(lvl, true)
+}
+
+fn set_alice_volume_inner(lvl: i64, user_initiated: bool) -> Result<(), String> {
     let lvl = lvl.clamp(0, 10);
     crate::vqe_ctl::set_volume(lvl);
     if !is_alice_available() {
-        return set_direct_volume(lvl);
+        return set_direct_volume_inner(lvl, user_initiated);
+    }
+    if user_initiated {
+        mark_alarm_vol_overridden();
     }
     let start = {
         let mut v = VOL.lock().unwrap();
@@ -801,6 +1033,9 @@ pub fn voice_trim(level: f64) -> f64 {
 
 /// Громкость колонки 0..10 для поправки голоса: читается в фоне не чаще раза в 3 с — звук не ждёт amixer.
 pub fn speaker_level() -> f64 {
+    if let Some(level) = alarm_active_level() {
+        return level;
+    }
     if let Some(level) = ducked_level() {
         return level;
     }
@@ -830,6 +1065,9 @@ pub fn speaker_level() -> f64 {
 
 /// Ночью громкость колонки (Алиса, музыка) не выше заданной.
 pub fn night_cap(store: &Store) {
+    if is_alarm_vol_active() {
+        return;
+    }
     let (night, cap) = store.with(|s| (s.is_night(), s.night.speaker));
     if !night {
         return;
@@ -962,6 +1200,29 @@ pcm.dmix_spk {
         assert_eq!(parse_volume_command("выключи звук"), Some(VolumeAction::Mute(true)));
         assert_eq!(parse_volume_command("включи звук"), Some(VolumeAction::Mute(false)));
         assert_eq!(parse_volume_command("почему громкость такая?"), None);
+    }
+
+    #[test]
+    fn alarm_ramp_maps_zero_to_target_master_pct() {
+        assert_eq!(direct_master_pct_f(0.0), 0);
+        assert_eq!(direct_master_pct_f(5.0), 55);
+        assert_eq!(direct_master_pct_f(7.0), 75);
+        assert_eq!(direct_master_pct_f(10.0), 100);
+        assert_eq!(direct_master_pct_f(0.5), 8);
+
+        assert!((alarm_ramp_level(0.0, 0, 10) - 10.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(0.0, 0, 7) - 7.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(0.0, 30, 10) - 0.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(15.0, 30, 10) - 5.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(30.0, 30, 10) - 10.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(90.0, 30, 10) - 10.0).abs() < 1e-9);
+        assert!((alarm_ramp_level(15.0, 30, 7) - 3.5).abs() < 1e-9);
+        assert!((alarm_ramp_level(30.0, 30, 0) - 1.0).abs() < 1e-9);
+        assert_eq!(alarm_ramp_master_pct(0.0, 30, 10), 0);
+        assert_eq!(alarm_ramp_master_pct(15.0, 30, 10), 55);
+        assert_eq!(alarm_ramp_master_pct(30.0, 30, 10), 100);
+        assert_eq!(alarm_ramp_master_pct(30.0, 30, 7), 75);
+        assert_eq!(alarm_ramp_master_pct(0.0, 0, 8), 85);
     }
 }
 

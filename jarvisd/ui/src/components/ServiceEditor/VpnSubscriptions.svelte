@@ -5,6 +5,7 @@
   let { state: snapshot, refresh } = $props();
 
   let subs = $derived(snapshot.vpn_subscriptions || []);
+  let hasActiveVpn = $derived(Boolean(snapshot.vless?.set));
   let url = $state("");
   let name = $state("");
   let sendHwid = $state(false);
@@ -78,12 +79,31 @@
       url = "";
       name = "";
       sendHwid = false;
-      if (res.subscription?.id) {
-        expanded = { ...expanded, [res.subscription.id]: true };
+      const addedSub = res.subscription;
+      const supported = (addedSub?.nodes || []).filter((n) => n.supported);
+      if (addedSub?.id) {
+        expanded = { ...expanded, [addedSub.id]: true };
       }
       const skipped = res.skipped_other > 0 ? ` (пропущено других протоколов: ${res.skipped_other})` : "";
-      toast(`Подписка добавлена · узлов: ${res.subscription?.count || 0}${skipped}`);
-      await refresh();
+      if (!hasActiveVpn && supported.length === 1) {
+        const onlyNode = supported[0];
+        try {
+          await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(addedSub.id)}/select`, {
+            node_id: onlyNode.id,
+          });
+          toast(`Подписка добавлена · выбран узел: ${onlyNode.name || onlyNode.host}${skipped}`);
+          await refresh();
+        } catch (selectErr) {
+          toast(`Подписка добавлена · выберите узел вручную (${selectErr.message})`, true);
+          await refresh();
+        }
+      } else {
+        toast(`Подписка добавлена · узлов: ${addedSub?.count || 0}${skipped}`);
+        await refresh();
+        if (!hasActiveVpn && addedSub?.id && supported.length > 1) {
+          void pingSub(addedSub);
+        }
+      }
     } catch (error) {
       toast(error.message, true);
     } finally {
@@ -219,6 +239,12 @@
   </form>
 
   {#if subs.length > 0}
+    {#if !hasActiveVpn}
+      <div class={styles.pickAlert} role="alert">
+        <b>Сервер VPN ещё не выбран</b>
+        <span>Подписка добавлена, но без выбора сервера колонка ходит в интернет напрямую. Нажмите «Выбрать» напротив нужного сервера ниже.</span>
+      </div>
+    {/if}
     <div class={styles.list}>
       {#each subs as sub (sub.id)}
         {@const open = isExpanded(sub)}

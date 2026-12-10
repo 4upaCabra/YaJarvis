@@ -64,7 +64,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Smart Life",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "icon": "home",
       "description": "Устройства и команды Smart Life (Tuya) через облако и домашнюю сеть.",
       "min_core": "0.10.0"
@@ -74,7 +74,7 @@
       "kind": "rust",
       "category": "home",
       "name": "Xiaomi Home",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "icon": "home",
       "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
       "min_core": "0.10.0"
@@ -114,7 +114,7 @@
       "kind": "rust",
       "category": "system",
       "name": "Обучение слова",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "icon": "mic",
       "description": "Смена фразы активации, голосовая и ручная разметка срабатываний, обучение и экспорт примеров.",
       "min_core": "0.10.0"

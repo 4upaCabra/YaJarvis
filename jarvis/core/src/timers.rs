@@ -47,7 +47,14 @@ impl DismissMode {
 
 pub const DEFAULT_ALARM_FADE_IN_S: u16 = 30;
 pub const MAX_ALARM_FADE_IN_S: u16 = 300;
+pub const MIN_ALARM_VOLUME: u8 = 1;
+pub const MAX_ALARM_VOLUME: u8 = 10;
+pub const DEFAULT_ALARM_VOLUME: u8 = 10;
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
+
+fn default_alarm_volume() -> u8 {
+    DEFAULT_ALARM_VOLUME
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,6 +70,15 @@ pub struct Item {
     pub dismiss_mode: DismissMode,
     pub fade_in_s: u16,
     pub stream_url: String,
+    #[serde(default = "default_alarm_volume")]
+    pub volume: u8,
+}
+
+impl Item {
+    /// Целевая громкость будильника (1..=10).
+    pub fn effective_volume(&self) -> u8 {
+        self.volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME)
+    }
 }
 
 impl Default for Item {
@@ -78,6 +94,7 @@ impl Default for Item {
             dismiss_mode: DismissMode::Both,
             fade_in_s: 0,
             stream_url: String::new(),
+            volume: DEFAULT_ALARM_VOLUME,
         }
     }
 }
@@ -122,10 +139,13 @@ pub const ALARM_BUTTON_ONLY_REPLY: &str = "Будильник выключает
 impl Timers {
     pub fn open(path: impl AsRef<Path>) -> Arc<Self> {
         let path = path.as_ref().to_path_buf();
-        let items: Vec<Item> = std::fs::read(&path)
+        let mut items: Vec<Item> = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        for item in &mut items {
+            item.volume = item.effective_volume();
+        }
         Arc::new(Self {
             path,
             st: Mutex::new(State { items, ringing: None }),
@@ -202,6 +222,7 @@ impl Timers {
             dismiss_mode: DismissMode::Both,
             fade_in_s,
             stream_url: String::new(),
+            volume: DEFAULT_ALARM_VOLUME,
         })
     }
 
@@ -236,6 +257,30 @@ impl Timers {
         enabled: bool,
         stream_url: String,
     ) -> Item {
+        self.add_alarm_with_options(
+            fire_at,
+            label,
+            repeat_days,
+            dismiss_mode,
+            fade_in_s,
+            enabled,
+            stream_url,
+            DEFAULT_ALARM_VOLUME,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_alarm_with_options(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+        stream_url: String,
+        volume: u8,
+    ) -> Item {
         self.insert_item(Item {
             id: rand_hex(4),
             kind: Kind::Alarm,
@@ -247,6 +292,7 @@ impl Timers {
             dismiss_mode,
             fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
             stream_url,
+            volume: volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME),
         })
     }
 
@@ -557,13 +603,19 @@ impl Timers {
                 let Some(fire_at) = next_clock_fire(now, t.0, t.1, &days) else {
                     return "Не удалось вычислить время будильника.".into();
                 };
-                self.add_alarm(
+                let volume = args["volume"]
+                    .as_i64()
+                    .map(|v| v.clamp(i64::from(MIN_ALARM_VOLUME), i64::from(MAX_ALARM_VOLUME)) as u8)
+                    .unwrap_or(DEFAULT_ALARM_VOLUME);
+                self.add_alarm_with_options(
                     fire_at,
                     label,
                     days,
                     default_alarm_dismiss,
                     DEFAULT_ALARM_FADE_IN_S,
                     true,
+                    String::new(),
+                    volume,
                 );
                 format!("Будильник поставлен на {:02}:{:02}.", t.0, t.1)
             }
@@ -1168,6 +1220,36 @@ mod tests {
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         );
         assert_eq!(reloaded.get("legacy1").unwrap().stream_url, "");
+        assert_eq!(reloaded.get("legacy1").unwrap().volume, DEFAULT_ALARM_VOLUME);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_volume_defaults_clamps_and_persists() {
+        let p = std::env::temp_dir().join(format!("jarvis-timers-vol-{}.json", rand_hex(6)));
+        std::fs::write(
+            &p,
+            r#"[
+              {"id":"leg","kind":"alarm","fire_at":1770003600,"duration_s":0,"label":"Старый","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30},
+              {"id":"low","kind":"alarm","fire_at":1770007200,"duration_s":0,"label":"Тихий","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30,"volume":0},
+              {"id":"high","kind":"alarm","fire_at":1770010800,"duration_s":0,"label":"Громкий","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30,"volume":99}
+            ]"#,
+        )
+        .unwrap();
+        let t = Timers::open(&p);
+        assert_eq!(t.get("leg").unwrap().volume, DEFAULT_ALARM_VOLUME);
+        assert_eq!(t.get("leg").unwrap().effective_volume(), 10);
+        assert_eq!(t.get("low").unwrap().volume, 1);
+        assert_eq!(t.get("low").unwrap().effective_volume(), 1);
+        assert_eq!(t.get("high").unwrap().volume, 10);
+        assert_eq!(t.get("high").unwrap().effective_volume(), 10);
+
+        let now = test_now();
+        t.handle_tool_with(&json!({"action": "set_alarm", "time": "07:15", "volume": 7}), &now, DismissMode::Both);
+        t.handle_tool_with(&json!({"action": "set_alarm", "time": "08:00"}), &now, DismissMode::Both);
+        let items = t.list();
+        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.volume == 7));
+        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.id.len() == 8 && it.volume == 10));
         let _ = std::fs::remove_file(&p);
     }
 }

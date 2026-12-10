@@ -3,6 +3,7 @@
   import { S, reload } from "#state/panelState.js";
   import { wizOpen } from "#state/wizard.js";
   import Backup from "./Backup/Backup.svelte";
+  import SalePrep from "./SalePrep/SalePrep.svelte";
   import Updates from "./Updates/Updates.svelte";
 
   let currentPassword = $state("");
@@ -139,6 +140,14 @@
     <p>Настройки, ключи, память и данные плагинов в одном архиве</p>
   </div>
   <div class="sec-b"><Backup /></div>
+</section>
+
+<section class="sec">
+  <div class="sec-h">
+    <h2>Аккаунт Алисы и подготовка к продаже</h2>
+    <p>Перепривязать колонку к другому «Дому с Алисой» или полностью стереть личные данные перед передачей, сохранив root, ADB и Джарвиса</p>
+  </div>
+  <div class="sec-b"><SalePrep /></div>
 </section>
 
 <section class="sec">

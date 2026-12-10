@@ -1,6 +1,7 @@
 <script module>
   const backgroundUrl = "/api/train/background";
   const cloudUrl = backgroundUrl + "/cloud";
+  const activationUrl = "https://ya.ru/device";
 
   function formatSpace(mb) {
     if (!Number.isFinite(mb) || mb <= 0) return "";
@@ -172,7 +173,7 @@
       </form>
     {:else if login?.code}
       <div class="ycode">
-        <span>Откройте <a href={login.url || "https://ya.ru/device"} target="_blank" rel="noopener noreferrer">{(login.url || "https://ya.ru/device").replace("https://", "")}</a> и введите код</span>
+        <span>Откройте <a href={login.url || activationUrl} target="_blank" rel="noopener noreferrer">страницу ввода кода</a> под тем же Яндекс ID, что и на Диске. Введите код и разрешите доступ к папке приложения.</span>
         <b class="code-big" role="button" tabindex="0" title="Нажмите, чтобы скопировать"
           onclick={() => copyCode(login.code)}
           onkeydown={(event) => {
@@ -181,17 +182,19 @@
               void copyCode(login.code);
             }
           }}>{login.code}</b>
-        <small class="muted">окно само увидит подключение</small>
+        <small class="muted">Статус подключения обновится автоматически.</small>
       </div>
       <div class="row">
         <button type="button" class="btn ghost" disabled={pending} onclick={disconnect}>Отмена</button>
       </div>
     {:else if result}
       {#if login?.error}<p class="note err" role="status">{login.error}</p>{/if}
+      <p class="note">Если вы ещё не пользовались Диском, откройте его, войдите с Яндекс ID и пройдите шаги первого входа, которые покажет Яндекс. Когда откроется список файлов, вернитесь и нажмите «Подключить Яндекс Диск». Если Диск уже открывается, можно подключить его сразу.</p>
       <div class="row">
+        <a class="btn" href="https://disk.yandex.ru/" target="_blank" rel="noopener noreferrer">Открыть Яндекс Диск</a>
         <button type="button" class="btn primary" disabled={pending} onclick={connect}>Подключить Яндекс Диск</button>
       </div>
-      <p class="note">Вход по коду в Яндекс ID. Колонка видит только свою папку «Приложения / YaJarvis» и не получает доступа к остальным файлам на Диске.</p>
+      <p class="note">Колонка получит доступ только к папке «Приложения / YaJarvis». Папка появится автоматически после подключения.</p>
     {:else if !error}
       <p class="note" role="status">Проверяю подключение…</p>
     {/if}

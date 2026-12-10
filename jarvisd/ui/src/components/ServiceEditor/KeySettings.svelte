@@ -100,6 +100,7 @@
     <input type="password" id={"k-" + id} placeholder={service.place} autocomplete="off" onkeydown={keydown}>
     <button type="button" class="btn primary" data-key={id} onclick={action}>{append ? "Добавить" : service.on ? "Заменить" : "Сохранить"}</button>
   </div>
+  <p class="err" role="alert" data-key-err></p>
 </div>
 {#if id !== "elevenlabs"}
   <details open={!service.on}>

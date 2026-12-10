@@ -596,6 +596,11 @@ impl YandexDisk {
             .send()
             .await
             .map_err(|e| format!("Нет связи с Яндекс Диском: {}", short(&e)))?;
+        // Account and quota metadata can have a separate permission. The login
+        // still checks write access to app:/ before saving the token.
+        if response.status() == StatusCode::FORBIDDEN {
+            return Ok(Default::default());
+        }
         if !response.status().is_success() {
             return Err(disk_error(response.status()));
         }
@@ -1240,6 +1245,8 @@ mod tests {
         files: BTreeMap<String, Vec<u8>>,
         dirs: Vec<String>,
         fail_first_401: bool,
+        deny_disk_info: bool,
+        deny_app_folder: bool,
     }
 
     async fn spawn_mock() -> (String, Arc<Mutex<MockServer>>, JoinHandle<()>) {
@@ -1314,6 +1321,9 @@ mod tests {
                         if auth != format!("OAuth {}", s.token) {
                             return jresp(StatusCode::UNAUTHORIZED, json!({}));
                         }
+                        if s.deny_disk_info {
+                            return jresp(StatusCode::FORBIDDEN, json!({}));
+                        }
                         jresp(
                             StatusCode::OK,
                             json!({
@@ -1331,6 +1341,9 @@ mod tests {
                     |State(st): State<Arc<Mutex<MockServer>>>, uri: Uri| async move {
                         let q = qmap(&uri);
                         let mut s = st.lock().unwrap();
+                        if s.deny_app_folder {
+                            return StatusCode::FORBIDDEN;
+                        }
                         if let Some(p) = q.get("path") {
                             s.dirs.push(p.clone());
                         }
@@ -1470,6 +1483,47 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (base, state, handle)
+    }
+
+    #[tokio::test]
+    async fn device_login_requires_the_app_folder_but_not_disk_metadata() {
+        for deny_folder in [false, true] {
+            let (base, server_state, server) = spawn_mock().await;
+            {
+                let mut state = server_state.lock().unwrap();
+                state.deny_disk_info = true;
+                state.deny_app_folder = deny_folder;
+            }
+            let dir = std::env::temp_dir().join(format!("jarvis-yd-scope-{}", rand_hex(5)));
+            let auth = dir.join("yandex-disk.json");
+            let disk = YandexDisk::with_endpoints(
+                auth.clone(),
+                dir.join("background-cloud.json"),
+                &base,
+                &format!("{base}/v1/disk"),
+                true,
+            );
+            disk.begin_login().await.unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let status = disk.status();
+                    if disk.is_connected() || status["login"]["error"].as_str().is_some_and(|s| !s.is_empty()) {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(disk.is_connected(), !deny_folder);
+            assert_eq!(auth.is_file(), !deny_folder);
+            if deny_folder {
+                assert_eq!(status["login"]["error"], "Яндекс Диск не разрешил доступ к папке приложения");
+            } else {
+                assert!(server_state.lock().unwrap().dirs.iter().any(|dir| dir == "app:/clips"));
+            }
+            disk.disconnect().await.unwrap();
+            server.abort();
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

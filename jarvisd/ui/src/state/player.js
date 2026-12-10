@@ -136,7 +136,8 @@ export function musicAct(a, b, { disableControl = true } = {}) {
       .then((ok) => ok && toast(M.repeat ? "Повтор трека включён" : "Повтор выключен"));
   }
   if (a === "prev" && (!M.source || M.source === "youtube")) {
-    const previous = M.history?.[1];
+    const ytHistory = (M.history || []).filter((t) => !t?.source || t.source === "youtube");
+    const previous = ytHistory.find((t) => t?.ID && t.ID !== M.track?.ID) || ytHistory[1];
     if (previous) {
       return music({
         action: "id",
@@ -301,10 +302,13 @@ export async function music(body, btn) {
 export async function playMusicAction(body) {
   const before = M;
   const source = typeof body?.source === "string" ? body.source.trim() : "";
+  const resolvedName =
+    before?.sources?.find((s) => s.id === source)?.name ||
+    (source === "youtube" ? "YouTube" : source === "yandex-music" ? "Яндекс Музыка" : before?.source_name);
   const loading = {
     ...before,
     loading: true,
-    ...(source ? { source, source_name: source === "youtube" ? "YouTube" : before?.source_name } : {}),
+    ...(source ? { source, source_name: resolvedName } : {}),
   };
   M = loading;
   renderMusic();
@@ -328,6 +332,26 @@ export function youtubePlaylistItems(id, refresh = false) {
   return api("GET", `/api/youtube/playlist/${encodeURIComponent(id)}${refresh ? "?refresh=1" : ""}`);
 }
 
+export function musicSearch({
+  source = "",
+  q,
+  type = "",
+  sort = "relevance",
+  date = "",
+  duration = "",
+  live = false,
+} = {}, { signal } = {}) {
+  const params = new URLSearchParams();
+  if (source) params.set("source", source);
+  params.set("q", String(q || "").trim());
+  if (type) params.set("type", type);
+  if (sort) params.set("sort", sort);
+  if (date) params.set("date", date);
+  if (duration && type !== "playlist") params.set("duration", duration);
+  if (live && type !== "playlist") params.set("live", "1");
+  return api("GET", `/api/music/search?${params.toString()}`, undefined, { signal });
+}
+
 export function youtubeSearch({
   q,
   type = "video",
@@ -336,14 +360,22 @@ export function youtubeSearch({
   duration = "",
   live = false,
 } = {}, { signal } = {}) {
-  const params = new URLSearchParams();
-  params.set("q", String(q || "").trim());
-  if (type) params.set("type", type);
-  if (sort) params.set("sort", sort);
-  if (date) params.set("date", date);
-  if (duration && type !== "playlist") params.set("duration", duration);
-  if (live && type !== "playlist") params.set("live", "1");
-  return api("GET", `/api/youtube/search?${params.toString()}`, undefined, { signal });
+  return musicSearch({ source: "youtube", q, type, sort, date, duration, live }, { signal });
+}
+
+export async function setMusicLike(source, id, liked, track = null, btn = null) {
+  if (!source || source === "youtube") {
+    return setYoutubeLike(id, liked, track, btn);
+  }
+  const ok = await music({
+    action: liked ? "like" : "unlike",
+    source,
+    id: id || "",
+    title: track?.Title || "",
+    author: track?.Author || "",
+  }, btn);
+  if (ok) toast(liked ? "Лайк поставлен" : "Лайк убран");
+  return ok ? { id, liked: Boolean(liked) } : null;
 }
 
 export async function setYoutubeLike(id, liked, track = null, btn = null) {

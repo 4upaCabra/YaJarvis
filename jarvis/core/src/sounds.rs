@@ -170,6 +170,7 @@ pub enum IpPrompt {
     Intro,
     Repeat,
     Dot,
+    Port,
     D0,
     D1,
     D2,
@@ -184,11 +185,12 @@ pub enum IpPrompt {
 
 impl IpPrompt {
     #[cfg(test)]
-    pub const fn all() -> [IpPrompt; 13] {
+    pub const fn all() -> [IpPrompt; 14] {
         [
             IpPrompt::Intro,
             IpPrompt::Repeat,
             IpPrompt::Dot,
+            IpPrompt::Port,
             IpPrompt::D0,
             IpPrompt::D1,
             IpPrompt::D2,
@@ -223,6 +225,7 @@ impl IpPrompt {
             IpPrompt::Intro => include_bytes!("../assets/wifi/ip_intro.opus"),
             IpPrompt::Repeat => include_bytes!("../assets/wifi/ip_repeat.opus"),
             IpPrompt::Dot => include_bytes!("../assets/wifi/ip_dot.opus"),
+            IpPrompt::Port => include_bytes!("../assets/wifi/ip_port.opus"),
             IpPrompt::D0 => include_bytes!("../assets/wifi/ip_0.opus"),
             IpPrompt::D1 => include_bytes!("../assets/wifi/ip_1.opus"),
             IpPrompt::D2 => include_bytes!("../assets/wifi/ip_2.opus"),
@@ -241,17 +244,25 @@ pub fn load_ip_prompt(kind: IpPrompt, target_rate: usize) -> Result<DecodedSound
     decode_ogg_opus(kind.bytes(), target_rate)
 }
 
-/// Собирает единый PCM-буфер: подтверждение Wi-Fi + «Мой ай-пи адрес» + цифры с точками + «Повторяю» + повтор.
-pub fn compose_wifi_connected_ip(ip: std::net::Ipv4Addr, target_rate: usize) -> Result<DecodedSound, String> {
+/// Собирает единый PCM-буфер: подтверждение Wi-Fi + «Мой ай-пи адрес» + цифры с точками + порт + «Повторяю» + повтор.
+pub fn compose_wifi_connected_ip(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    target_rate: usize,
+) -> Result<DecodedSound, String> {
     let rate = normalize_opus_rate(target_rate);
     let ok = load_wifi_prompt(WifiPrompt::Ok, rate)?;
     let intro = load_ip_prompt(IpPrompt::Intro, rate)?;
     let repeat = load_ip_prompt(IpPrompt::Repeat, rate)?;
     let dot = load_ip_prompt(IpPrompt::Dot, rate)?;
+    let port_clip = (port > 0)
+        .then(|| load_ip_prompt(IpPrompt::Port, rate))
+        .transpose()?;
 
     let ip_str = ip.to_string();
+    let port_str = if port > 0 { port.to_string() } else { String::new() };
     let mut digits: [Option<Vec<i16>>; 10] = std::array::from_fn(|_| None);
-    for b in ip_str.bytes() {
+    for b in ip_str.bytes().chain(port_str.bytes()) {
         if let Some(d) = IpPrompt::from_digit(b) {
             let idx = (b - b'0') as usize;
             if digits[idx].is_none() {
@@ -266,7 +277,7 @@ pub fn compose_wifi_connected_ip(ip: std::net::Ipv4Addr, target_rate: usize) -> 
             pcm.resize(pcm.len() + count, 0);
         }
     };
-    let push_ip = |pcm: &mut Vec<i16>| {
+    let push_ip_and_port = |pcm: &mut Vec<i16>| {
         let mut prev_digit = false;
         for b in ip_str.bytes() {
             if b == b'.' {
@@ -286,18 +297,35 @@ pub fn compose_wifi_connected_ip(ip: std::net::Ipv4Addr, target_rate: usize) -> 
                 prev_digit = true;
             }
         }
+        if let Some(ref pclip) = port_clip {
+            push_silence(pcm, 240);
+            pcm.extend_from_slice(&pclip.pcm);
+            push_silence(pcm, 160);
+            let mut prev = false;
+            for b in port_str.bytes() {
+                if b.is_ascii_digit() {
+                    if prev {
+                        push_silence(pcm, 65);
+                    }
+                    if let Some(ref clip) = digits[(b - b'0') as usize] {
+                        pcm.extend_from_slice(clip);
+                    }
+                    prev = true;
+                }
+            }
+        }
     };
 
-    let mut pcm = Vec::with_capacity(rate * 18);
+    let mut pcm = Vec::with_capacity(rate * 22);
     pcm.extend_from_slice(&ok.pcm);
     push_silence(&mut pcm, 350);
     pcm.extend_from_slice(&intro.pcm);
     push_silence(&mut pcm, 220);
-    push_ip(&mut pcm);
+    push_ip_and_port(&mut pcm);
     push_silence(&mut pcm, 550);
     pcm.extend_from_slice(&repeat.pcm);
     push_silence(&mut pcm, 220);
-    push_ip(&mut pcm);
+    push_ip_and_port(&mut pcm);
     push_silence(&mut pcm, 100);
 
     Ok(DecodedSound { pcm, rate, native: true })
@@ -1607,10 +1635,12 @@ mod tests {
             std::net::Ipv4Addr::new(192, 168, 2, 72),
             std::net::Ipv4Addr::new(10, 0, 0, 1),
         ] {
-            let full = compose_wifi_connected_ip(addr, NATIVE_RATE).unwrap();
+            let no_port = compose_wifi_connected_ip(addr, 0, NATIVE_RATE).unwrap();
+            let full = compose_wifi_connected_ip(addr, 8080, NATIVE_RATE).unwrap();
             assert!(full.native);
             assert_eq!(full.rate, NATIVE_RATE);
             assert!(full.pcm.len() > ok.pcm.len() + intro.pcm.len() + repeat.pcm.len() + NATIVE_RATE * 5);
+            assert!(full.pcm.len() > no_port.pcm.len() + NATIVE_RATE * 2);
             let peak = full.pcm.iter().map(|v| v.abs()).max().unwrap_or(0);
             assert!(peak > 1_000, "{addr} peak too low: {peak}");
         }

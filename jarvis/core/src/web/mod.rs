@@ -7,8 +7,9 @@
 //!   - ключи и ссылка VLESS обратно в браузер не отдаются — только «задан, …1234»;
 //!   - строгий CSP, запрет встраивания во фреймы.
 
-mod auth;
+pub(crate) mod auth;
 pub(crate) mod backup;
+pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
 mod diagnostics;
@@ -65,6 +66,7 @@ pub struct Web {
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
+    pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -84,12 +86,21 @@ impl Web {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
         let mdns = crate::mdns::MdnsResponder::new(store.clone());
-        let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone());
+        let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let maintenance = sale_prep::MaintenanceCtx {
+            store: store.clone(),
+            plugins: plugins.clone(),
+            data_dir: data_dir.clone(),
+            sale_prep_lock: sale_prep_lock.clone(),
+        };
+        let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
-            wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
+            wake_update: Arc::default(),
+            sale_prep_lock,
+            started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
     }
 }
@@ -142,6 +153,8 @@ pub fn router(app: App) -> Router {
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
         .route("/api/security/access/{id}", put(remote_access::change))
+        .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
+        .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
         .route("/api/update/check", post(update::check))
         .route("/api/update/install", post(update::install))
@@ -220,6 +233,7 @@ pub fn router(app: App) -> Router {
         .route("/api/journal", get(talk::journal))
         .route("/api/speaker/volume", post(talk::volume))
         .route("/api/music", get(music::get).post(music::post))
+        .route("/api/music/search", get(music::music_search))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))

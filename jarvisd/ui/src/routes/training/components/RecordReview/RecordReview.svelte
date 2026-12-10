@@ -11,6 +11,7 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { icon } from "#helpers/core.js";
+  import ReviewGuide from "./ReviewGuide.svelte";
   import { BADGES } from "../TrainingRecords/gamify.js";
   import {
     CLIP_LEAD_SEC,
@@ -467,20 +468,21 @@
     >Сначала (0.0 с) <kbd>R</kbd></button>
   </div>
 
-  <b class={styles.question}>Было слово «Джарвис»?</b>
+  <b class={styles.question}>Обращались к колонке словом «Джарвис»?</b>
+  <ReviewGuide />
   <div class={styles.answers}>
     <button
       class="btn primary {pressedKey === 'pos' ? styles.keyPulse : ''}"
       type="button"
       disabled={busy}
       onclick={(e) => handleAnswerClick(e, "pos")}
-    >Да, было <kbd>1</kbd></button>
+    >Джарвис <kbd>1</kbd></button>
     <button
       class="btn {pressedKey === 'false' ? styles.keyPulse : ''}"
       type="button"
       disabled={busy}
       onclick={(e) => handleAnswerClick(e, "false")}
-    >Нет <kbd>2</kbd></button>
+    >Не Джарвис <kbd>2</kbd></button>
   </div>
 
   <div class={styles.actions}>
@@ -511,6 +513,6 @@
       type="button"
       disabled={busy}
       onclick={(e) => handleAnswerClick(e, "delete")}
-    >Не уверен — удалить</button>
+    >Удалить запись</button>
   </div>
 </div>

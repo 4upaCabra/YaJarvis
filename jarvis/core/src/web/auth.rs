@@ -116,7 +116,7 @@ pub struct PasswordReq {
     password: String,
 }
 
-async fn verify(password: String, hash: String) -> bool {
+pub(crate) async fn verify(password: String, hash: String) -> bool {
     tokio::task::spawn_blocking(move || !hash.is_empty() && bcrypt::verify(password, &hash).unwrap_or(false))
         .await
         .unwrap_or(false)
