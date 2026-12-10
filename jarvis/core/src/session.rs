@@ -44,6 +44,10 @@ pub trait Session: Send + Sync {
     }
 }
 
+/// Сколько ждать первый ответ модели после реплики человека, даже если в профиле
+/// тишина короче.
+const REPLY_WAIT_S: f64 = 8.0;
+
 #[derive(Default)]
 struct DState {
     last_activity: Option<Instant>,
@@ -418,6 +422,11 @@ impl Dialog {
 
     fn idle_at(&self, mut idle_s: f64, now: Instant) -> bool {
         let st = self.st.lock().unwrap();
+        // Человек договорил, а модель ещё не начала отвечать: короткая «тишина» из
+        // настроек (2 с) не должна закрывать разговор, пока Grok или Gemini думает.
+        if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && st.turn_bot.trim().is_empty() {
+            idle_s = idle_s.max(REPLY_WAIT_S);
+        }
         let bot = st.turn_bot.trim();
         if !bot.is_empty() && !bot.contains('?') {
             let last = last_sentence(bot).to_lowercase();
@@ -546,6 +555,19 @@ mod tests {
         let (second, text, _) = dialog.utterance();
         assert_ne!(first, second);
         assert!(crate::fastcmd::is_stop(&text));
+    }
+
+    #[test]
+    fn short_idle_waits_for_the_first_model_reply() {
+        let dialog = Dialog::new(Arc::new(Journal::default()), "Grok", "");
+        dialog.on_user("Какая погода?");
+        let spoke = dialog.st.lock().unwrap().last_activity.unwrap();
+        assert!(!dialog.idle_at(2.0, spoke + Duration::from_secs(3)));
+        assert!(dialog.idle_at(2.0, spoke + Duration::from_secs(9)));
+        dialog.on_bot("Сейчас плюс пять.");
+        dialog.provider_turn_complete();
+        let answered = dialog.st.lock().unwrap().last_activity.unwrap();
+        assert!(dialog.idle_at(2.0, answered + Duration::from_secs(3)));
     }
 
     #[test]

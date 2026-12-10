@@ -556,7 +556,7 @@ async fn run(f: Flags, store: settings::Store) {
         raw_mic,
     );
     #[cfg(unix)]
-    speakervol::restore_saved_volume(&f.data);
+    speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
     #[cfg(unix)]
     bluetooth::keep_name(store.clone());
     #[cfg(unix)]

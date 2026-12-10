@@ -13,9 +13,35 @@ end
 local function place(city)
   local name=city or '';if name=='' then name=jarvis.settings.city or '' end;if name=='' then name=jarvis.info.city or '' end
   name=name:match('^%s*(.-)%s*$');assert(name~='','Укажите город в настройках ассистента или плагина')
-  local key='geo:'..jarvis.normalize(name);local cached=jarvis.store.get(key);if cached then return cached end
-  local data=get('https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&name='..jarvis.urlencode(name))
-  local hit=data.results and data.results[1];assert(hit,'Не нашёл город «'..name..'»')
+  -- Координаты «53.2, 45.0» — без поиска: так можно указать любую точку.
+  local lat,lon=name:match('^(%-?%d+%.?%d*)%s*[,; ]%s*(%-?%d+%.?%d*)$')
+  if lat and tonumber(lat) and math.abs(tonumber(lat))<=90 and math.abs(tonumber(lon))<=180 then
+    return {name=(jarvis.info.city or '')~='' and jarvis.info.city or 'Ваш район',lat=tonumber(lat),lon=tonumber(lon)}
+  end
+  local key='geo2:'..jarvis.normalize(name);local cached=jarvis.store.get(key);if cached then return cached end
+  -- «Заречный, Пензенская область»: ищем город, а уточнение сверяем с областью и районом.
+  local town,region=name:match('^([^,]+),(.+)$');town=(town or name):match('^%s*(.-)%s*$')
+  local data=get('https://geocoding-api.open-meteo.com/v1/search?count=10&language=ru&name='..jarvis.urlencode(town))
+  local results=data.results or {};assert(results[1],'Не нашёл город «'..town..'»')
+  local hit=results[1]
+  if region then
+    local skip={['область']=true,['обл']=true,['край']=true,['республика']=true,['район']=true,['округ']=true,['автономный']=true}
+    local stems={}
+    for w in jarvis.normalize(region):gmatch('%S+') do
+      if not skip[w] and utf8.len(w) and utf8.len(w)>=4 then
+        local cut=utf8.offset(w,6);stems[#stems+1]=cut and w:sub(1,cut-1) or w
+      end
+    end
+    local best
+    for _,r in ipairs(results) do
+      local where=jarvis.normalize((r.admin1 or '')..' '..(r.admin2 or '')..' '..(r.admin3 or '')..' '..(r.country or ''))
+      local ok=#stems>0
+      for _,s in ipairs(stems) do if not where:find(s,1,true) then ok=false end end
+      if ok then best=r;break end
+    end
+    assert(best,'Не нашёл «'..town..'» в «'..region:match('^%s*(.-)%s*$')..'». Можно указать координаты: 53.2, 45.0')
+    hit=best
+  end
   local result={name=hit.name,lat=hit.latitude,lon=hit.longitude};jarvis.store.set(key,result);return result
 end
 local function forecast(city,day)

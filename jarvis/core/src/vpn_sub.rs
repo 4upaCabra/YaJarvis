@@ -282,11 +282,11 @@ pub fn parse_node_fallback(link: &str) -> VpnSubNode {
     }
 }
 
-fn build_client(tunnel: Option<&crate::vpn::Tunnel>) -> Result<reqwest::Client, String> {
+fn build_client(tunnel: Option<&crate::vpn::Tunnel>, agent: &str) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent(format!("YaJarvis/{}", crate::version()))
+        .user_agent(agent)
         .connect_timeout(Duration::from_secs(8))
         .timeout(FETCH_TIMEOUT);
     if let Some(t) = tunnel {
@@ -353,20 +353,54 @@ pub async fn fetch_subscription(
 ) -> Result<(String, Option<String>, ParsedSubscription), String> {
     let url = validate_sub_url(raw_url)?;
     let default_name = url.host_str().unwrap_or("VPN подписка").to_string();
-    let direct = build_client(None)?;
-    let (title, body) = match send_fetch(&direct, &url, headers).await {
+    let (title, parsed) = match fetch_as_clients(None, &url, headers).await {
         Ok(res) => res,
         Err((retryable, err)) => {
             if retryable && let crate::vpn::Route::Tunnel(t) = proxy.route("") {
-                let tunneled = build_client(Some(&t))?;
-                send_fetch(&tunneled, &url, headers).await.map_err(|(_, e2)| e2)?
+                fetch_as_clients(Some(&t), &url, headers).await.map_err(|(_, e2)| e2)?
             } else {
                 return Err(err);
             }
         }
     };
-    let parsed = parse_body(&body)?;
     Ok((default_name, title, parsed))
+}
+
+/// Клиенты, под которых панели (Remnawave, Marzban и подобные) охотно отдают список
+/// ссылок. Незнакомому User-Agent часть панелей отвечает 403 или страницей для браузера.
+const SUB_CLIENT_AGENTS: [&str; 2] = ["v2rayNG/1.10.5", "Happ/3.2.1"];
+
+/// Ответ похож на отказ незнакомому клиенту, а не на неверную ссылку или сбой сети.
+fn rejected_client(err: &str) -> bool {
+    ["401", "403", "404", "406"].iter().any(|code| err.ends_with(&format!("ответил {code}")))
+}
+
+async fn fetch_as_clients(
+    tunnel: Option<&crate::vpn::Tunnel>,
+    url: &reqwest::Url,
+    headers: Option<&SubHeaders>,
+) -> Result<(Option<String>, ParsedSubscription), (bool, String)> {
+    let own = format!("YaJarvis/{}", crate::version());
+    let mut first: Option<String> = None;
+    for agent in std::iter::once(own.as_str()).chain(SUB_CLIENT_AGENTS) {
+        let client = build_client(tunnel, agent).map_err(|e| (false, e))?;
+        let err = match send_fetch(&client, url, headers).await {
+            Ok((title, body)) => match parse_body(&body) {
+                Ok(parsed) => {
+                    if agent != own {
+                        log::info!("VPN-подписка: сервер отдал список только как {agent}");
+                    }
+                    return Ok((title, parsed));
+                }
+                Err(e) => e,
+            },
+            Err((false, e)) if rejected_client(&e) => e,
+            Err(e) => return Err(e),
+        };
+        first.get_or_insert(err);
+    }
+    let err = first.unwrap_or_default();
+    Err((false, format!("{err} (пробовал и как v2rayNG, и как Happ)")))
 }
 
 async fn validate_nodes_with_provider(
@@ -1350,6 +1384,55 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
 
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn retries_subscription_as_known_client_after_403() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        let body = "vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?type=tcp&security=tls#Berlin\n";
+        let app = Router::new().route(
+            "/sub/ua",
+            get(move |h: HeaderMap| async move {
+                let ua = h.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if ua.starts_with("v2rayNG/") {
+                    (StatusCode::OK, body.to_string())
+                } else {
+                    (StatusCode::FORBIDDEN, "forbidden".to_string())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("jarvis-sub-ua-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+
+        let (_, _, parsed) = fetch_subscription(&format!("http://{addr}/sub/ua"), &proxy, None)
+            .await
+            .unwrap();
+        assert_eq!(parsed.links.len(), 1);
+        let err = fetch_subscription(&format!("http://{addr}/nope"), &proxy, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ответил 404") && err.contains("v2rayNG"), "{err}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_client_rejections_trigger_agent_retry() {
+        assert!(rejected_client("сервер подписки ответил 403"));
+        assert!(rejected_client("сервер подписки ответил 404"));
+        assert!(!rejected_client("сервер подписки ответил 500"));
+        assert!(!rejected_client("connection refused"));
     }
 
     #[tokio::test]

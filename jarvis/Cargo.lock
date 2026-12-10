@@ -1281,7 +1281,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-chatgpt"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-cloud"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-dsp"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "serde",
  "serde_json",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-home-common"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-homeassistant"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "axum",
  "futures-util",
@@ -1381,14 +1381,14 @@ dependencies = [
 
 [[package]]
 name = "jarvis-native-plugins"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "jarvis-plugin-sdk",
 ]
 
 [[package]]
 name = "jarvis-official-plugin"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-setup"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-smartlife"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-station"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "libc",
  "serde",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-vosk"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-vpn"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1514,14 +1514,14 @@ dependencies = [
 
 [[package]]
 name = "jarvis-wake-train"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "jarvis-dsp",
 ]
 
 [[package]]
 name = "jarvis-xiaomi"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-yandexhome"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "axum",
  "jarvis-home-common",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-youtube"
-version = "0.10.37"
+version = "0.10.38"
 dependencies = [
  "base64 0.22.1",
  "flate2",

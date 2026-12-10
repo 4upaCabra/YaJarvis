@@ -1046,8 +1046,8 @@ impl Voice {
         if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if data.len() > 128000 {
-            return Err("Слишком большой кусок PCM".into());
+        if data.len() > MAX_PCM_B64 {
+            return Err(format!("Слишком большой кусок PCM ({} КБ)", data.len() / 1024));
         }
         let bytes = B64.decode(data).map_err(|_| "Неверный голосовой PCM")?;
         if bytes.len() % 2 != 0 {
@@ -1082,6 +1082,12 @@ impl Voice {
         Ok(())
     }
 }
+
+/// Предел одного аудиособытия в base64. Grok после вызова инструмента присылает
+/// ответ одним куском на несколько секунд, а прежние 128 000 символов (~2 с при 24 кГц)
+/// обрывали фразу. Дальше кусок всё равно режется по 2400 байт, так что ~3 минуты звука
+/// здесь только защита от мусора, а не от памяти динамика.
+const MAX_PCM_B64: usize = 8 * 1024 * 1024;
 
 fn is_eleven_policy_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -1386,6 +1392,14 @@ mod tests {
         assert!(!is_empty_promise_reply("Проверил, всё чисто."));
         assert!(!is_empty_promise_reply("Не нашёл."));
         assert!(!is_empty_promise_reply("Какой именно сервер проверить?"));
+    }
+
+    #[test]
+    fn grok_tool_reply_chunk_fits_pcm_limit() {
+        // 10 с PCM16 24 кГц после get_weather, как в отчёте со Станции 2.
+        let ten_seconds_b64 = (24_000 * 2 * 10usize).div_ceil(3) * 4;
+        assert!(ten_seconds_b64 > 128_000);
+        assert!(ten_seconds_b64 <= MAX_PCM_B64);
     }
 
     #[test]

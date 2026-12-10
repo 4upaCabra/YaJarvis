@@ -937,6 +937,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn weather_picks_town_by_region_and_accepts_coordinates() {
+        let weather = concat!(
+            r#"
+          jarvis.fetch=function(url)
+            local value
+            if string.find(url,'geocoding',1,true) then
+              assert(not string.find(url,'%2C',1,true),'в поиск ушла область: '..url)
+              value={results={
+                {name='Заречный',latitude=56.8,longitude=61.3,admin1='Свердловская область'},
+                {name='Заречный',latitude=53.2,longitude=45.2,admin1='Пензенская область'}}}
+            else
+              -- температура в ответе = широта из запроса: так видно, какой город выбран
+              local lat=tonumber(url:match('latitude=([%-%d%.]+)'))
+              local lon=tonumber(url:match('longitude=([%-%d%.]+)'))
+              value={current={temperature_2m=lat,apparent_temperature=lon,weather_code=3,wind_speed_10m=5},daily={weather_code={3,61,0},temperature_2m_max={6,8,10},temperature_2m_min={1,2,3},precipitation_probability_max={10,70,0}}}
+            end
+            return {ok=true,status=200,body=jarvis.json.encode(value)}
+          end
+        "#,
+            include_str!("../../../../plugins/weather/main.lua")
+        );
+        let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
+        let penza = host
+            .call_tool("get_weather", r#"{"city":"Заречный, Пензенская область"}"#)
+            .await
+            .unwrap();
+        assert!(penza.contains("Заречный") && penza.contains("+53 "), "{penza}");
+        let first = host.call_tool("get_weather", r#"{"city":"Заречный"}"#).await.unwrap();
+        assert!(first.contains("+57 "), "{first}");
+        let missing = host
+            .call_tool("get_weather", r#"{"city":"Заречный, Тверская область"}"#)
+            .await;
+        assert!(format!("{missing:?}").contains("Тверская"), "{missing:?}");
+        let coords = host.call_tool("get_weather", r#"{"city":"55.75, 37.62"}"#).await.unwrap();
+        assert!(coords.contains("+56 ") && coords.contains("+38 "), "{coords}");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn bundled_lua_plugins_preserve_commands_and_tool_results() {
         let weather = concat!(
             r#"

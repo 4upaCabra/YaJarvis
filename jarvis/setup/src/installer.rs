@@ -540,6 +540,21 @@ fi"#).await?;
             },
             ..Default::default()
         };
+        // В дереве устройств у Станции 2 написано «Station Midi»: показываем модель по той же
+        // таблице, что и ядро, иначе владелец Станции 2 видит в установщике «Миди».
+        let ids = self
+            .shell(
+                target,
+                "tr '\\000' ' ' </proc/device-tree/compatible 2>/dev/null; echo; tr -d '\\000' </proc/device-tree/amlogic-dt-id 2>/dev/null; echo; grep -o '\"deviceType\" *: *\"[^\"]*\"' /system/vendor/quasar/quasar.cfg 2>/dev/null",
+            )
+            .await
+            .unwrap_or_default();
+        let ids: Vec<_> = ids.lines().map(str::trim).collect();
+        let id = |i: usize| ids.get(i).copied().unwrap_or("");
+        let known = jarvis_station::model::detect(id(0), id(1), id(2), &sp.model);
+        if known.id != "unknown" {
+            sp.model = known.name.into();
+        }
         let profile = self
             .shell(target, "cat /system/vendor/quasar/launch.json 2>/dev/null")
             .await

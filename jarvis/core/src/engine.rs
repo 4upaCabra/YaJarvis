@@ -1487,7 +1487,11 @@ impl Engine {
                             || e.timers.is_ringing()
                             || e.saying.load(Ordering::Relaxed)
                         {
-                            c.feed(&raw);
+                            let quiet_music = !busy && live.is_none() && e.music_playing();
+                            match spot_feed_input(&raw, e.store.mic_gain_db(), quiet_music) {
+                                Some(pcm) => c.feed(&pcm),
+                                None => c.feed(&raw),
+                            }
                         } else {
                             c.idle();
                         }
@@ -5072,6 +5076,17 @@ fn should_ignore_spot_volume(talking: bool, player_playing: bool, fresh_wake: bo
     talking && player_playing && !fresh_wake
 }
 
+/// Штатный распознаватель команд рассчитан на звук без нашего усиления микрофона.
+/// Пока играет музыка и разговора нет, отдаём ему звук без усиления: на Миди с +15 дБ
+/// остаток музыки после эхоподавления раз в несколько минут становился «громче» или «тише».
+fn spot_feed_input(raw: &[i16], gain_db: i64, quiet_music: bool) -> Option<Vec<i16>> {
+    if !quiet_music || gain_db <= 0 {
+        return None;
+    }
+    let k = 10f32.powf(-(gain_db as f32) / 20.0);
+    Some(raw.iter().map(|&v| (f32::from(v) * k).round() as i16).collect())
+}
+
 /// Классифицирует фразу локального command spotter (для тестов совместимости без звонящего таймера).
 #[cfg_attr(not(test), allow(dead_code))]
 fn classify_spot_command(
@@ -6643,6 +6658,18 @@ mod tests {
         assert!(!super::should_ignore_spot_volume(true, false, false));
         assert!(!super::should_ignore_spot_volume(false, true, false));
         assert!(!super::should_ignore_spot_volume(false, false, false));
+    }
+
+    #[test]
+    fn command_spotter_hears_music_without_our_mic_boost() {
+        let raw = [5623i16, -5623, 0, 32767];
+        // +15 дБ на Миди под музыку: распознаватель получает звук как без усиления.
+        let quiet = super::spot_feed_input(&raw, 15, true).unwrap();
+        assert!((quiet[0] - 1000).abs() <= 1 && (quiet[1] + 1000).abs() <= 1, "{quiet:?}");
+        assert_eq!(quiet[2], 0);
+        // Разговор, нет музыки или нет усиления — звук не трогаем.
+        assert!(super::spot_feed_input(&raw, 15, false).is_none());
+        assert!(super::spot_feed_input(&raw, 0, true).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

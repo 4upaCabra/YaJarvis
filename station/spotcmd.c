@@ -14,6 +14,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -24,7 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define LIBS "/system/vendor/quasar/libs/"
+#define LIBS "/system/vendor/quasar/libs"
 #define MODEL "/system/vendor/quasar/spotter_models/command"
 #define SPOTTER_JSON "/data/quasar/data/spotter.json"
 #define TYPES 6
@@ -48,6 +49,92 @@ static int failed(const char *what, P err) {
     fprintf(stderr, "spotcmd: %s: %s\n", what, m ? m : "?");
     if (err_free) err_free(err);
     return 1;
+}
+
+/* Где прошивки держат библиотеки Quasar. На Мини 3 Про и Станции 3 раскладка другая:
+ * libtflite.so может не быть, а spotter_* лежат не в libyandex_evil.so. */
+static const char *const LIB_DIRS[] = {
+    LIBS, "/system/vendor/quasar/lib", "/system/vendor/lib64", "/system/vendor/lib",
+    "/system/lib64", "/system/lib", "/usr/lib", NULL,
+};
+
+static void *open_in(const char *dir, const char *name, char *used, size_t cap) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (access(p, R_OK) != 0) return NULL;
+    void *lib = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+    if (lib && used) snprintf(used, cap, "%s", p);
+    return lib;
+}
+
+/* Зависимость грузим глобально заранее: сама библиотека spotter её не найдёт. */
+static void preload(const char *name) {
+    const char *env = getenv("JARVIS_QUASAR_LIBS");
+    if (env && *env && open_in(env, name, NULL, 0)) return;
+    for (int i = 0; LIB_DIRS[i]; i++)
+        if (open_in(LIB_DIRS[i], name, NULL, 0)) return;
+}
+
+static void *with_spotter(void *lib) {
+    if (lib && dlsym(lib, "spotter_conf_read")) return lib;
+    if (lib) dlclose(lib);
+    return NULL;
+}
+
+static int interesting(const char *name) {
+    return strstr(name, "spot") || strstr(name, "evil") || strstr(name, "kws") || strstr(name, "tflite") ||
+           strstr(name, "voice") || strstr(name, "vqe");
+}
+
+/* Ищет библиотеку со spotter_*: сначала обычное имя, потом похожие .so в папках Quasar. */
+static void *open_spotter(char *used, size_t cap) {
+    const char *env = getenv("JARVIS_SPOTTER_LIB");
+    if (env && *env) {
+        void *lib = with_spotter(dlopen(env, RTLD_NOW | RTLD_GLOBAL));
+        if (lib) {
+            snprintf(used, cap, "%s", env);
+            return lib;
+        }
+    }
+    for (int i = 0; LIB_DIRS[i]; i++) {
+        void *lib = with_spotter(open_in(LIB_DIRS[i], "libyandex_evil.so", used, cap));
+        if (lib) return lib;
+    }
+    for (int i = 0; i < 2; i++) {
+        DIR *d = opendir(LIB_DIRS[i]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            size_t n = strlen(e->d_name);
+            if (n < 4 || strcmp(e->d_name + n - 3, ".so") != 0 || !interesting(e->d_name)) continue;
+            void *lib = with_spotter(open_in(LIB_DIRS[i], e->d_name, used, cap));
+            if (lib) {
+                closedir(d);
+                return lib;
+            }
+        }
+        closedir(d);
+    }
+    return NULL;
+}
+
+/* Для отчёта: какие похожие библиотеки вообще есть в прошивке. */
+static void list_candidates(void) {
+    fprintf(stderr, "spotcmd: нет библиотеки со spotter_*; в прошивке:");
+    int shown = 0;
+    for (int i = 0; LIB_DIRS[i] && shown < 12; i++) {
+        DIR *d = opendir(LIB_DIRS[i]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) && shown < 12) {
+            if (strstr(e->d_name, ".so") && interesting(e->d_name)) {
+                fprintf(stderr, " %s/%s", LIB_DIRS[i], e->d_name);
+                shown++;
+            }
+        }
+        closedir(d);
+    }
+    fprintf(stderr, shown ? "\n" : " ничего похожего\n");
 }
 
 #define SYM(v, name)                                                    \
@@ -132,14 +219,15 @@ int main(int argc, char **argv) {
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* зависимости библиотеки лежат не на стандартном пути — грузим их заранее и глобально */
-    dlopen(LIBS "libiconv.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!dlopen(LIBS "libtflite.so", RTLD_NOW | RTLD_GLOBAL))
-        fprintf(stderr, "spotcmd: libtflite: %s\n", dlerror());
-    void *lib = dlopen(LIBS "libyandex_evil.so", RTLD_NOW | RTLD_GLOBAL);
+    preload("libiconv.so");
+    preload("libtflite.so");
+    char used[512] = "";
+    void *lib = open_spotter(used, sizeof(used));
     if (!lib) {
-        fprintf(stderr, "spotcmd: %s\n", dlerror());
+        list_candidates();
         return 2;
     }
+    if (strcmp(used, LIBS "/libyandex_evil.so") != 0) fprintf(stderr, "spotcmd: библиотека %s\n", used);
     SYM(conf_read, "spotter_conf_read");
     SYM(conf_rate, "spotter_conf_native_sample_rate");
     SYM(conf_chans, "spotter_conf_get_required_channel_count");

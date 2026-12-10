@@ -6,7 +6,7 @@
       "category": "info",
       "name": "Погода",
       "kind": "lua",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "icon": "cloud",
       "recommended": true,
       "description": "Погода сейчас и на три дня по Open-Meteo, без ключей."

@@ -1,7 +1,7 @@
 {
   "id": "weather",
   "name": "Погода",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Погода сейчас и на три дня по Open-Meteo, без ключей. «Джарвис, какая погода?», «погода завтра», «нужен ли зонт».",
   "author": "YaJarvis",
   "homepage": "https://github.com/newfpv/YaJarvis/tree/main/plugins/weather",
@@ -14,7 +14,7 @@
   "icon": "cloud",
   "provides": ["tools", "commands"],
   "settings": [
-    {"key": "city", "label": "Город", "type": "text", "hint": "Пусто — город из настроек ассистента"},
+    {"key": "city", "label": "Город", "type": "text", "hint": "Пусто — город из настроек ассистента. Можно с областью: «Заречный, Пензенская область», или координатами: 53.2, 45.0"},
     {"key": "fast", "label": "Отвечать сразу, без нейросети", "type": "bool", "default": true,
      "hint": "«Какая погода» и «погода завтра» разбирает сам плагин: быстрее и бесплатно"}
   ]

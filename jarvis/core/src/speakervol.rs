@@ -80,6 +80,22 @@ struct Vol {
     pct_busy: bool,
     log_meta: [(u64, u64); 4],
     log_cached: (Option<f64>, String),
+    // Уровень, который мы сами довели до конца, и что тогда показывали Master и журнал.
+    // На Миди Алиса не пишет «Changed volume» и не трогает Master: без этого шаг читал
+    // старую строку журнала, и «громче» с 5 ставило 3.
+    own: Option<OwnLevel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OwnLevel {
+    level: i64,
+    pct: Option<i64>,
+    stamp: String,
+}
+
+/// Наш уровень ещё действует, если с тех пор никто не менял громкость снаружи.
+fn own_level_holds(own: &OwnLevel, pct: Option<i64>, stamp: &str) -> bool {
+    own.pct == pct && own.stamp == stamp
 }
 
 static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
@@ -179,6 +195,7 @@ pub fn voice_step(dir: i64) {
                 v.set = None;
                 v.set_at = None;
             }
+            v.own = None;
             log::info!("громкость: «{word}» уже обработала Алиса, пропускаю повтор");
             return;
         }
@@ -277,6 +294,13 @@ fn current_volume() -> Option<f64> {
     let (v, stamp) = alice_volume_log();
     let pct = master_percent();
     let mut st = VOL.lock().unwrap();
+    if let Some(own) = st.own.clone() {
+        if own_level_holds(&own, pct, &stamp) {
+            return Some(own.level as f64);
+        }
+        log::info!("громкость: изменили не мы (журнал или Master), перечитываю уровень");
+        st.own = None;
+    }
     if let Some(v) = v
         && stamp != st.last_stamp
     {
@@ -340,10 +364,35 @@ fn alice_volume_log() -> (Option<f64>, String) {
             best = (Some(v), stamp);
         }
     }
+    // Строка из прошлой загрузки — не текущая громкость: Алиса могла поднять свой уровень,
+    // ничего не записав (Миди). Метку оставляем, чтобы новая строка заметилась как смена.
+    if best.0.is_some() && stamp_before_boot(&best.1) {
+        best.0 = None;
+    }
     let mut st = VOL.lock().unwrap();
     st.log_meta = meta;
     st.log_cached = best.clone();
     best
+}
+
+fn stamp_before_boot(stamp: &str) -> bool {
+    let Some(uptime) = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+    else {
+        return false;
+    };
+    let boot_ms = jiff::Timestamp::now().as_millisecond() - (uptime * 1000.0) as i64;
+    stamp_ms_before(stamp, boot_ms, &jiff::tz::TimeZone::system())
+}
+
+/// Метка журнала quasar («2026-12-10 12:13:22.272», системный пояс) раньше момента `ms`.
+fn stamp_ms_before(stamp: &str, ms: i64, tz: &jiff::tz::TimeZone) -> bool {
+    stamp
+        .parse::<jiff::civil::DateTime>()
+        .ok()
+        .and_then(|dt| dt.to_zoned(tz.clone()).ok())
+        .is_some_and(|z| z.timestamp().as_millisecond() < ms)
 }
 
 fn last_volume_in(path: &str) -> (Option<f64>, String) {
@@ -568,7 +617,7 @@ static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
 /// Без Алисы громкость после перезагрузки никто не восстанавливает: Master стартует на 100%,
 /// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
 /// После обычного перезапуска ядра (колонка работает дольше 10 минут) громкость не трогаем.
-pub fn restore_saved_volume(data: &Path) {
+pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
     let path = data.join("speaker-volume");
     let _ = SAVED_VOLUME.set(path.clone());
     let uptime = std::fs::read_to_string("/proc/uptime")
@@ -597,7 +646,21 @@ pub fn restore_saved_volume(data: &Path) {
         return;
     }
     std::thread::spawn(move || {
-        if is_alice_available() {
+        // Ядро стартует раньше Алисы. Раньше в этот момент ставили свой уровень прямо в микшер,
+        // а через ~20 с поднималась Алиса со своим уровнем (на Миди это была 2), и громкость
+        // «сама падала». С Алисой громкость — её: ждём её и ничего не трогаем.
+        let alice = if alice_expected {
+            (0..90).any(|_| {
+                let up = is_alice_available();
+                if !up {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                up
+            })
+        } else {
+            is_alice_available()
+        };
+        if alice {
             return; // Алиса сама восстановит свою громкость
         }
         match set_direct_volume(level) {
@@ -957,10 +1020,14 @@ fn set_alice_volume_inner(lvl: i64, user_initiated: bool) -> Result<(), String> 
 }
 
 fn finish() -> i64 {
+    let pct = master_percent();
+    let (_, stamp) = alice_volume_log();
     let mut v = VOL.lock().unwrap();
     v.busy = false;
     v.set_at = Some(Instant::now());
-    v.set.unwrap_or(0)
+    let level = v.set.unwrap_or(0);
+    v.own = Some(OwnLevel { level, pct, stamp });
+    level
 }
 
 fn worker() {
@@ -1229,6 +1296,26 @@ pcm.dmix_spk {
 #[cfg(test)]
 mod voice_step_tests {
     use super::*;
+
+    #[test]
+    fn volume_line_from_previous_boot_is_stale() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let boot = "2026-12-10 12:11:03".parse::<jiff::civil::DateTime>().unwrap();
+        let boot_ms = boot.to_zoned(tz.clone()).unwrap().timestamp().as_millisecond();
+        assert!(stamp_ms_before("2026-12-09 22:40:01.512", boot_ms, &tz));
+        assert!(!stamp_ms_before("2026-12-10 12:13:22.272", boot_ms, &tz));
+        assert!(!stamp_ms_before("", boot_ms, &tz));
+    }
+
+    #[test]
+    fn own_level_survives_until_someone_else_changes_volume() {
+        // Миди: после «громче» до 5 журнал и Master молчат — верим своему уровню.
+        let own = OwnLevel { level: 5, pct: Some(60), stamp: "2026-12-10 11:40:00.000".into() };
+        assert!(own_level_holds(&own, Some(60), "2026-12-10 11:40:00.000"));
+        // Алиса записала новый уровень или сдвинулся Master — значит, меняли снаружи.
+        assert!(!own_level_holds(&own, Some(60), "2026-12-10 11:52:30.000"));
+        assert!(!own_level_holds(&own, Some(40), "2026-12-10 11:40:00.000"));
+    }
 
     fn ms(s: &str) -> i64 {
         s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
