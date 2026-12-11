@@ -820,6 +820,7 @@ pub fn subscription_view(sub: &crate::settings::VpnSubscription, active_link: &s
     json!({
         "id": sub.id,
         "name": sub.name,
+        "manual": sub.url.is_empty(),
         "url_masked": mask_sub_url(&sub.url),
         "updated_at": sub.updated_at,
         "error": sub.error,

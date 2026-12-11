@@ -1,7 +1,7 @@
 <script module>
   const backgroundUrl = "/api/train/background";
   const cloudUrl = backgroundUrl + "/cloud";
-  const activationUrl = "https://ya.ru/device";
+  const activationUrl = "https://oauth.yandex.ru/device";
 
   function formatSpace(mb) {
     if (!Number.isFinite(mb) || mb <= 0) return "";
@@ -29,6 +29,15 @@
 
   let account = $derived(result?.account || null);
   let login = $derived(result?.login || null);
+  let activationPage = $derived.by(() => {
+    try {
+      const url = new URL(login?.url || activationUrl);
+      if (url.protocol === "https:" && !url.username && !url.password) return url;
+    } catch {
+      // Older versions of the plugin may omit the verification address.
+    }
+    return new URL(activationUrl);
+  });
   let accountTitle = $derived(account?.name || account?.login || "Яндекс Диск");
   let accountMeta = $derived.by(() => {
     if (!account) return "";
@@ -172,8 +181,8 @@
         </div>
       </form>
     {:else if login?.code}
-      <div class="ycode">
-        <span>Откройте <a href={login.url || activationUrl} target="_blank" rel="noopener noreferrer">страницу ввода кода</a> под тем же Яндекс ID, что и на Диске. Введите код и разрешите доступ к папке приложения.</span>
+      <div class={styles.activation}>
+        <span>Войдите под тем же Яндекс ID, что и на Диске. Введите код ниже и разрешите доступ к папке приложения.</span>
         <b class="code-big" role="button" tabindex="0" title="Нажмите, чтобы скопировать"
           onclick={() => copyCode(login.code)}
           onkeydown={(event) => {
@@ -182,10 +191,14 @@
               void copyCode(login.code);
             }
           }}>{login.code}</b>
+        <div class="row">
+          <a class={["btn primary", styles.activationLink]} href={activationPage.href} target="_blank" rel="noopener noreferrer">
+            <span>Войти в Яндекс ID</span>
+            <small>{activationPage.host}{activationPage.pathname}</small>
+          </a>
+          <button type="button" class="btn ghost" disabled={pending} onclick={disconnect}>Отмена</button>
+        </div>
         <small class="muted">Статус подключения обновится автоматически.</small>
-      </div>
-      <div class="row">
-        <button type="button" class="btn ghost" disabled={pending} onclick={disconnect}>Отмена</button>
       </div>
     {:else if result}
       {#if login?.error}<p class="note err" role="status">{login.error}</p>{/if}

@@ -446,12 +446,13 @@
     optionalServiceId = opt.id;
   }
 
-  async function finishWizard() {
+  async function finishWizard(skipped = false) {
+    if (finishing) return;
     finishing = true;
     try {
       await api("POST", "/api/onboarded");
       await reload();
-      toast("Всё готово! Можете общаться с Джарвисом.");
+      toast(skipped ? "Настройку можно продолжить в разделе «Подключения»." : "Всё готово! Можете общаться с Джарвисом.");
       closeWizard();
     } catch (error) {
       toast(error.message, true);
@@ -485,6 +486,8 @@
       </div>
       {#if isReopen}
         <button type="button" class="btn sm ghost" onclick={closeWizard}>Закрыть</button>
+      {:else}
+        <button type="button" class="btn sm ghost" disabled={finishing} onclick={() => finishWizard(true)}>Настроить позже</button>
       {/if}
     </div>
 
@@ -967,7 +970,7 @@
           type="button"
           class={["btn primary", styles.bigBtn]}
           disabled={finishing}
-          onclick={finishWizard}
+          onclick={() => finishWizard()}
         >
           {finishing ? "Завершаю…" : "Готово — открыть панель"}
         </button>

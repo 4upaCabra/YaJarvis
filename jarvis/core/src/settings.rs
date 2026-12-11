@@ -133,6 +133,7 @@ pub struct Profile {
     pub priority: bool,
     pub web_search: bool,
     pub idle_s: f64,
+    pub single_reply: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,
@@ -503,6 +504,8 @@ pub struct Settings {
     pub vpn: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub vpn_subscriptions: Vec<VpnSubscription>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub vpn_auto_switch: bool,
 
     #[serde(deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
@@ -519,6 +522,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
     pub wake_reply_enabled: bool,
+    /// Отклик сразу вместе с кольцом, без короткой паузы на случай слитной фразы.
+    pub wake_reply_instant: bool,
+    /// Чем откликаться: «voice» — фразой голосом модели из кеша, «alice» — звуком активации Алисы.
+    pub wake_reply_sound: String,
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
@@ -624,6 +631,7 @@ impl Default for Settings {
             proxy_yandex: false,
             vpn: BTreeMap::new(),
             vpn_subscriptions: vec![],
+            vpn_auto_switch: false,
             profiles: vec![Profile {
                 id: "p1".into(),
                 name: "Джарвис".into(),
@@ -633,6 +641,7 @@ impl Default for Settings {
                 priority: true,
                 web_search: true,
                 idle_s: 8.0,
+                single_reply: false,
                 stt_silence_s: 0.7,
                 prompt: "jarvis".into(),
                 wake_words: vec!["jarvis".into()],
@@ -648,6 +657,8 @@ impl Default for Settings {
             wake_interrupt: true,
             voice_barge_in: true,
             wake_reply_enabled: true,
+            wake_reply_instant: false,
+            wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
             wake_check: false,

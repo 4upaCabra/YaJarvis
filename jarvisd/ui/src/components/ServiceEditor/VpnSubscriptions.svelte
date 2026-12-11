@@ -7,6 +7,8 @@
   let subs = $derived(snapshot.vpn_subscriptions || []);
   let hasActiveVpn = $derived(Boolean(snapshot.vless?.set));
   let url = $state("");
+  let linkList = $state("");
+  let manual = $state(false);
   let name = $state("");
   let sendHwid = $state(false);
   let adding = $state(false);
@@ -16,6 +18,29 @@
   let expanded = $state({});
   let filters = $state({});
   let sortLatency = $state({});
+  let savingAutoSwitch = $state(false);
+
+  async function setAutoSwitch(event) {
+    const input = event.currentTarget;
+    const enabled = input.checked;
+    savingAutoSwitch = true;
+    try {
+      await api("PUT", "/api/settings", { vpn_auto_switch: enabled });
+      await refresh();
+    } catch (error) {
+      input.checked = Boolean(snapshot.vpn_auto_switch);
+      toast(error.message, true);
+    } finally {
+      savingAutoSwitch = false;
+    }
+  }
+
+  function pingError(error) {
+    if (error?.includes("certificate_application_verification_failed") && error?.includes("[reality_tls]")) {
+      return "Узел не подтвердил ключ REALITY. Обновите список у провайдера или выберите сервер, который проходит проверку.";
+    }
+    return error || "нет связи";
+  }
 
   function formatUpdated(ts) {
     if (!ts) return "";
@@ -64,19 +89,20 @@
   async function addSubscription(event) {
     event.preventDefault();
     if (adding) return;
-    const trimmedUrl = url.trim();
-    if (!trimmedUrl) {
-      toast("Вставьте ссылку подписки (http:// или https://)", true);
+    const source = (manual ? linkList : url).trim();
+    if (!source) {
+      toast(manual ? "Вставьте ссылки VLESS, по одной на строку" : "Вставьте URL подписки", true);
       return;
     }
     adding = true;
     try {
       const res = await api("POST", "/api/vpn/subscriptions", {
-        url: trimmedUrl,
+        ...(manual ? { links: source } : { url: source, send_hwid: sendHwid }),
         name: name.trim(),
-        send_hwid: sendHwid,
       });
+      const label = manual ? "Список добавлен" : "Подписка добавлена";
       url = "";
+      linkList = "";
       name = "";
       sendHwid = false;
       const addedSub = res.subscription;
@@ -91,14 +117,14 @@
           await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(addedSub.id)}/select`, {
             node_id: onlyNode.id,
           });
-          toast(`Подписка добавлена · выбран узел: ${onlyNode.name || onlyNode.host}${skipped}`);
+          toast(`${label} · выбран узел: ${onlyNode.name || onlyNode.host}${skipped}`);
           await refresh();
         } catch (selectErr) {
-          toast(`Подписка добавлена · выберите узел вручную (${selectErr.message})`, true);
+          toast(`${label} · выберите узел вручную (${selectErr.message})`, true);
           await refresh();
         }
       } else {
-        toast(`Подписка добавлена · узлов: ${addedSub?.count || 0}${skipped}`);
+        toast(`${label} · узлов: ${addedSub?.count || 0}${skipped}`);
         await refresh();
         if (!hasActiveVpn && addedSub?.id && supported.length > 1) {
           void pingSub(addedSub);
@@ -165,14 +191,14 @@
   }
 
   async function removeSub(sub) {
-    if (busySub[sub.id] || !confirm(`Удалить подписку «${sub.name}»?`)) return;
+    if (busySub[sub.id] || !confirm(`Удалить «${sub.name}»?`)) return;
     busySub = { ...busySub, [sub.id]: "delete" };
     try {
       await api("DELETE", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}`);
       const nextPing = { ...pingResults };
       delete nextPing[sub.id];
       pingResults = nextPing;
-      toast("Подписка удалена");
+      toast(sub.manual ? "Список удалён" : "Подписка удалена");
       await refresh();
     } catch (error) {
       toast(error.message, true);
@@ -200,15 +226,22 @@
 
 <div class={styles.wrap}>
   <div class={styles.head}>
-    <h3>Подписки по URL</h3>
+    <h3>Серверы VPN</h3>
     {#if subs.length > 0}
       <small class="muted">Подписок: {subs.length}</small>
     {/if}
   </div>
 
   <form class={styles.addForm} onsubmit={addSubscription}>
+    <label class={styles.hwidRow}>
+      <input type="checkbox" bind:checked={manual} disabled={adding} />
+      <span>Добавить свои ссылки VLESS</span>
+    </label>
     <div class={styles.addRow}>
-      <input
+      {#if manual}
+        <textarea bind:value={linkList} rows="3" maxlength="16384" placeholder="По одной ссылке VLESS на строку"
+          autocomplete="off" spellcheck="false" aria-label="Ссылки VLESS" disabled={adding}></textarea>
+      {:else}<input
         type="text"
         bind:value={url}
         placeholder="https://example.com/sub/…"
@@ -217,28 +250,36 @@
         spellcheck="false"
         aria-label="URL подписки VPN"
         disabled={adding}
-      />
+      />{/if}
       <input
         type="text"
         bind:value={name}
         maxlength="80"
         placeholder="Название (необязательно)"
         autocomplete="off"
-        aria-label="Название подписки"
+        aria-label="Название списка или подписки"
         disabled={adding}
       />
       <button type="submit" class="btn sm primary" disabled={adding}>
-        {#if adding}<span class="spin"></span>Добавляю…{:else}{@html icon("plus")}Добавить подписку{/if}
+        {#if adding}<span class="spin"></span>Добавляю…{:else}{@html icon("plus")}{manual ? "Добавить список" : "Добавить подписку"}{/if}
       </button>
     </div>
-    <label class={styles.hwidRow}>
-      <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
-      <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
-    </label>
-    <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
+    {#if !manual}
+      <label class={styles.hwidRow}>
+        <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
+        <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
+      </label>
+    {/if}
   </form>
 
   {#if subs.length > 0}
+    <div>
+      <label class={styles.hwidRow}>
+        <input type="checkbox" checked={Boolean(snapshot.vpn_auto_switch)} disabled={savingAutoSwitch} onchange={setAutoSwitch} />
+        <span>Переключаться на резервный сервер</span>
+      </label>
+      <p class="note">Выберите сервер из списка или подписки. При обрыве Джарвис проверит другие серверы из той же группы.</p>
+    </div>
     {#if !hasActiveVpn}
       <div class={styles.pickAlert} role="alert">
         <b>Сервер VPN ещё не выбран</b>
@@ -261,17 +302,19 @@
                 <span class={styles.pill}>{sub.supported ?? nodes.length} / {sub.count ?? nodes.length} VLESS</span>
               </div>
               <small class={styles.subMeta}>
-                {sub.url_masked}{#if sub.updated_at} · обновлено {formatUpdated(sub.updated_at)}{/if}
+                {#if sub.manual}Свои ссылки{:else}{sub.url_masked}{#if sub.updated_at} · обновлено {formatUpdated(sub.updated_at)}{/if}{/if}
               </small>
             </div>
             <div class={styles.subActions}>
-              <button type="button" class="btn sm" disabled={Boolean(busy)} onclick={() => refreshSub(sub)}>
-                {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
-              </button>
+              {#if !sub.manual}
+                <button type="button" class="btn sm" disabled={Boolean(busy)} onclick={() => refreshSub(sub)}>
+                  {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
+                </button>
+              {/if}
               <button type="button" class="btn sm" disabled={Boolean(busy) || !nodes.length} onclick={() => pingSub(sub)}>
                 {#if busy === "ping"}<span class="spin"></span>Проверяю…{:else}Проверить узлы{/if}
               </button>
-              <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить подписку ${sub.name}`}>
+              <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить ${sub.name}`}>
                 {@html icon("trash")}
               </button>
             </div>
@@ -283,7 +326,7 @@
             <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
               {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
             </button>
-            <label class={styles.hwidToggle}>
+            {#if !sub.manual}<label class={styles.hwidToggle}>
               <input
                 type="checkbox"
                 checked={Boolean(sub.send_hwid)}
@@ -291,7 +334,7 @@
                 onchange={() => refreshSub(sub, !sub.send_hwid)}
               />
               <span>Отправлять HWID</span>
-            </label>
+            </label>{/if}
             <label class={styles.hwidToggle}>
               <span>Профиль TLS</span>
               <select value={sub.fingerprint || "original"} disabled={Boolean(busy)}
@@ -350,7 +393,7 @@
                         {#if ping.ok}
                           <span class={[styles.pill, styles.ok]}>{ping.ms} мс · {(ping.mode || "tcp").toUpperCase()}</span>
                         {:else}
-                          <span class={[styles.pill, styles.bad]}>{ping.error || "нет связи"}</span>
+                          <span class={[styles.pill, styles.bad]} title={ping.error}>{pingError(ping.error)}</span>
                         {/if}
                       {/if}
                     </div>

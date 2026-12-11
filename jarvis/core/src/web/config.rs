@@ -44,9 +44,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_interrupt",
         "voice_barge_in",
         "wake_reply_enabled",
+        "wake_reply_instant",
+        "wake_reply_sound",
         "voice_error_alice",
         "wake_check",
         "vpn",
+        "vpn_auto_switch",
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
@@ -148,6 +151,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     timezone(&next.timezone)?;
     if !["", "ru", "en", "uk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
+    }
+    if !["voice", "alice"].contains(&next.wake_reply_sound.as_str()) {
+        return Err(invalid("Неизвестный звук отклика"));
     }
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
         return Err(invalid("Неизвестный способ управления домом"));
@@ -461,6 +467,36 @@ pub async fn delete_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Панель после сохранения перечитывает /api/state: настройка, которой там нет, «не жмакается».
+    #[test]
+    fn panel_state_returns_every_patchable_setting() {
+        let src = include_str!("config.rs");
+        let block = &src[src.find("const ALLOWED: &[&str] = &[").unwrap()..];
+        let block = &block[..block.find("];").unwrap()];
+        let state = include_str!("state.rs");
+        // эти панель читает из других ответов
+        let elsewhere = ["dev_mode", "train_voice_review", "train_limit_mb"];
+        let keys: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
+        assert!(keys.contains(&"wake_reply_instant"));
+        for key in keys {
+            assert!(
+                elsewhere.contains(&key) || state.contains(&format!("\"{key}\"")),
+                "/api/state не отдаёт настройку {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_accepts_wake_reply_sound_and_instant_switch() {
+        let mut s = Settings::default();
+        assert_eq!(s.wake_reply_sound, "voice");
+        patch_settings(&mut s, &json!({"wake_reply_sound": "alice", "wake_reply_instant": true})).unwrap();
+        assert_eq!(s.wake_reply_sound, "alice");
+        assert!(s.wake_reply_instant);
+        assert!(patch_settings(&mut s, &json!({"wake_reply_sound": "beep"})).is_err());
+        assert_eq!(s.wake_reply_sound, "alice");
+    }
+
     #[test]
     fn patch_preserves_secrets_and_other_switches() {
         let mut s = Settings::default();

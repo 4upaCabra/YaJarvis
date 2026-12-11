@@ -73,6 +73,11 @@ impl Mic {
         last > 0 && now_ms().saturating_sub(last) < 3000
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn received_frames(&self) -> bool {
+        self.seen.load(Ordering::Relaxed) != 0
+    }
+
     /// Короткое объяснение, почему звук с микрофона ещё не поступает.
     pub fn why(&self) -> String {
         if self.online() {

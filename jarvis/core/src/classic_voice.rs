@@ -26,6 +26,7 @@ impl Classic {
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None)});
+        let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
             let mut vad=Capture::new(silence_s,initial_background,boost_db);let mut tasks=tokio::task::JoinSet::new();
@@ -38,6 +39,9 @@ impl Classic {
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
+                    if single_reply && matches!(result, Some(Ok(_))) {
+                        actor.dialog.provider_turn_complete();
+                    }
                     if let Some(Ok(Err(error)))=result {
                         actor.dialog.finish_turn(&error);
                         if actor.last_failure.lock().unwrap().is_some() {
@@ -46,6 +50,9 @@ impl Classic {
                     }
                 },
                 Some(pcm)=input.recv()=>{
+                    if single_reply && actor.dialog.followups_blocked() {
+                        continue;
+                    }
                     let (started,finished)=vad.feed_chunks(&pcm);
                     if vad.speaking {
                         actor.dialog.heard_input(std::time::Instant::now());
@@ -56,8 +63,14 @@ impl Classic {
                         actor.interrupted.store(true,Ordering::SeqCst);
                     }
                     for utt in finished {
+                        if single_reply {
+                            actor.dialog.block_followups();
+                        }
                         let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
                         actor.dialog.working(1);tasks.spawn(async move{me.turn(&context,utt,generation).await});
+                        if single_reply {
+                            break;
+                        }
                     }
                 },
             }}
@@ -186,9 +199,7 @@ impl Classic {
                     })
                 {
                     answer
-                } else if (!context.settings.use_home("alice") || context.settings.standalone_no_alice || !crate::speakervol::is_alice_available())
-                    && let Some(va) = crate::speakervol::parse_volume_command(command)
-                {
+                } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
                     let answer = match va {
                         crate::speakervol::VolumeAction::Mute(m) => {
                             let _ = crate::speakervol::set_mute(m);

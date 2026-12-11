@@ -677,7 +677,7 @@ impl Tools {
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![];
+        let mut defs = vec![def("set_speaker_volume")];
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
         if ha {
@@ -803,6 +803,16 @@ impl Tools {
 
     pub async fn call(&self, name: &str, args: &str) -> String {
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if name == "set_speaker_volume" {
+            let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
+                return "Выберите целый уровень громкости от 0 до 10.".into();
+            };
+            return match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(level)).await {
+                Ok(Ok(())) => format!("Громкость колонки {level} из 10."),
+                Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
+                Err(_) => "Не удалось изменить громкость.".into(),
+            };
+        }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let ch = match name {
             "home_assistant" => Some("homeassistant"),
@@ -1102,6 +1112,17 @@ impl Tools {
                     "Для этой команды нужен установленный и включённый плагин YouTube.".into()
                 };
             }
+            let music = fastcmd::alice_music_request(&fastcmd::strip_lead(&fastcmd::norm_text(&cmd)));
+            if music {
+                let providers = self.host.music_providers();
+                if !crate::music::allow_alice_music(&providers, self.use_ch("yandexmusic"), &cmd) {
+                    return if self.music.is_some() && !providers.is_empty() {
+                        "Для этого запроса используй play_music с нужным источником.".into()
+                    } else {
+                        "Для музыки подключите музыкальный плагин или включите Яндекс Музыку в настройках.".into()
+                    };
+                }
+            }
             let schedule = fastcmd::alice_schedule(&cmd);
             if self.timers.is_some()
                 && self.store.with(|s| s.native_timers)
@@ -1111,11 +1132,12 @@ impl Tools {
             }
             let c2 = cmd.clone();
             let is_schedule = schedule == fastcmd::AliceSchedule::Ready;
-            return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !is_schedule)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            let alice_responds = music || is_schedule;
+            return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !alice_responds)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Err(e) => format!("Алиса недоступна: {e}"),
                 Ok(()) => {
                     log::info!("инструмент: «{cmd}» → Алисе");
-                    if is_schedule {
+                    if alice_responds {
                         "Команда передана. Алиса ответит своим голосом. Не утверждай, что команда выполнена.".into()
                     } else {
                         format!("Передал Алисе: «{cmd}». Она выполняет — скажи коротко, что сделано.")

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const VPN_MISSING: &str = "VPN теперь отдельный плагин: поставьте «VPN» на странице «Плагины»";
@@ -173,8 +173,17 @@ impl Proxy {
     }
 
     pub async fn run(self: Arc<Self>, host: Arc<Host>) {
+        let mut next_failover_check = Instant::now();
+        let mut offset = 0;
         loop {
             self.refresh(&host).await;
+            let should_check = Instant::now() >= next_failover_check
+                && self.st.read().unwrap().tun.as_ref().and_then(|t| t.info.as_ref())
+                    .and_then(|info| info.get("tcp_tunnel_health")).is_some_and(tunnel_setup_failed);
+            if should_check {
+                next_failover_check = Instant::now() + Duration::from_secs(60);
+                self.check_failover(&host, &mut offset).await;
+            }
             let delay = {
                 let st = self.st.read().unwrap();
                 if st.link.is_empty() {
@@ -191,6 +200,86 @@ impl Proxy {
             }
         }
     }
+
+    async fn check_failover(&self, host: &Host, offset: &mut usize) {
+        let (active, candidates) = self.store.with(|s| (s.vless.clone(), failover_candidates(s)));
+        if candidates.is_empty() {
+            return;
+        }
+        let Ok(provider) = vpn_provider(host) else { return };
+        // A service-specific failure is insufficient to switch networks.
+        for _ in 0..2 {
+            if probe_node(&provider, &active).await != Some(false) {
+                return;
+            }
+        }
+
+        let count = candidates.len().min(4);
+        let start = *offset % candidates.len();
+        *offset = start + count;
+        for link in candidates.iter().cycle().skip(start).take(count) {
+            if probe_node(&provider, link).await != Some(true) {
+                continue;
+            }
+            let _lock = self.refresh_lock.lock().await;
+            // A user could have changed the selection, TLS profile or list during the probes.
+            let result = self.store.update(|s| -> std::io::Result<()> {
+                if s.vless != active || !failover_candidates(s).contains(link) {
+                    return Err(std::io::Error::other("VPN settings changed"));
+                }
+                s.vless.clone_from(link);
+                Ok(())
+            });
+            if result.is_err() {
+                return;
+            }
+            self.refresh_inner(host).await;
+            if self.st.read().unwrap().tun.is_some() {
+                log::info!("VPN: выбран доступный резервный сервер");
+            } else {
+                let restored = self.store.update(|s| -> std::io::Result<()> {
+                    if s.vless != *link {
+                        return Err(std::io::Error::other("VPN settings changed"));
+                    }
+                    s.vless.clone_from(&active);
+                    Ok(())
+                });
+                if restored.is_ok() {
+                    self.refresh_inner(host).await;
+                }
+                log::warn!("VPN: не удалось применить резервный сервер");
+            }
+            return;
+        }
+    }
+}
+
+fn tunnel_setup_failed(health: &Value) -> bool {
+    matches!(health["status"].as_str(), Some("setup_failed" | "setup_timeout"))
+        && health["age_ms"].as_u64().is_some_and(|age| age < 90_000)
+}
+
+fn failover_candidates(s: &crate::settings::Settings) -> Vec<String> {
+    if !s.vpn_auto_switch || s.vless.trim().is_empty() {
+        return Vec::new();
+    }
+    let active = s.vless.trim();
+    let Some(sub) = s.vpn_subscriptions.iter().find(|sub| sub.nodes.iter().any(|node| {
+        crate::vpn_sub::effective_link(&node.link, sub.fingerprint) == active
+    })) else { return Vec::new() };
+    sub.nodes.iter().filter(|node| node.supported)
+        .map(|node| crate::vpn_sub::effective_link(&node.link, sub.fingerprint))
+        .filter(|link| link != active)
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+}
+
+async fn probe_node(provider: &crate::plugins::Runtime, link: &str) -> Option<bool> {
+    let value = provider.request("vpn.probe", json!({"link": link, "timeout_ms": 4500}), Duration::from_secs(6)).await.ok()?;
+    if value["mode"] != "vless" {
+        return None;
+    }
+    Some(value["ok"].as_bool()? && value["code"] == 204)
 }
 
 /// Включённый плагин с provides "vpn"; официальный «vpn» побеждает.
@@ -231,6 +320,31 @@ pub(crate) fn vpn_provider(host: &Host) -> Result<crate::plugins::Runtime, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_is_opt_in_and_stays_within_the_selected_group() {
+        use crate::settings::{Settings, VpnSubNode, VpnSubscription};
+        let preferred = "vless://preferred.example.org";
+        let reserve = "vless://reserve.example.org";
+        let node = |link: &str, supported| VpnSubNode { link: link.into(), supported, ..Default::default() };
+        let mut settings = Settings {
+            vless: preferred.into(),
+            vpn_subscriptions: vec![
+                VpnSubscription { nodes: vec![node(preferred, true), node(reserve, true), node("vless://unsupported.example.org", false)], ..Default::default() },
+                VpnSubscription { nodes: vec![node("vless://unrelated.example.org", true)], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(failover_candidates(&settings).is_empty());
+        settings.vpn_auto_switch = true;
+        assert_eq!(failover_candidates(&settings), [reserve]);
+        settings.vless = "vless://custom.example.org".into();
+        assert!(failover_candidates(&settings).is_empty());
+        assert!(tunnel_setup_failed(&json!({"status":"setup_timeout","age_ms":120})));
+        assert!(!tunnel_setup_failed(&json!({"status":"setup_failed","age_ms":90_000})));
+        assert!(!tunnel_setup_failed(&json!({"status":"traffic_ok","age_ms":120})));
+    }
+
     #[cfg(feature = "vpn")]
     #[tokio::test]
     async fn rust_module_route_settings_and_plugin_shutdown() {

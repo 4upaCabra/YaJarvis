@@ -57,6 +57,7 @@ struct DState {
     turn_user: String,
     turn_bot: String,
     turn_bot_t0: Option<Instant>,
+    reply_audio: bool,
     turn_complete: bool,
     user_end: Option<Instant>,
     muted: bool,
@@ -87,6 +88,7 @@ pub struct Dialog {
     st: Mutex<DState>,
     close_requested: AtomicBool,
     close_after_reply: AtomicBool,
+    followups_blocked: AtomicBool,
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
 }
@@ -110,6 +112,7 @@ impl Dialog {
             st: Mutex::new(DState { model: model.into(), last_activity: Some(Instant::now()), ..Default::default() }),
             close_requested: AtomicBool::new(false),
             close_after_reply: AtomicBool::new(false),
+            followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
         }
@@ -132,6 +135,14 @@ impl Dialog {
         self.close_after_reply.load(Ordering::SeqCst)
     }
 
+    pub fn block_followups(&self) {
+        self.followups_blocked.store(true, Ordering::Release);
+    }
+
+    pub fn followups_blocked(&self) -> bool {
+        self.followups_blocked.load(Ordering::Acquire)
+    }
+
     /// Отметить, что разговор завершается голосовой командой «стоп».
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
@@ -152,6 +163,11 @@ impl Dialog {
 
     pub fn is_turn_complete(&self) -> bool {
         self.st.lock().unwrap().turn_complete
+    }
+
+    pub fn responding_to_user(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.user_turns > 0 && (st.turn_bot_t0.is_some() || st.delegations > 0)
     }
 
     pub fn on_bot_note(&self, text: &str) {
@@ -187,6 +203,7 @@ impl Dialog {
         st.turn_user.clear();
         st.turn_bot.clear();
         st.turn_bot_t0 = None;
+        st.reply_audio = false;
         st.turn_complete = false;
         st.user_finalized = false;
         st.finalized_len = 0;
@@ -305,6 +322,7 @@ impl Dialog {
     pub fn heard_voice(&self) {
         let mut st = self.st.lock().unwrap();
         st.last_activity = Some(Instant::now());
+        st.reply_audio = true;
         if st.turn != 0
             && !st.turn_user.is_empty()
             && let Some(end) = st.user_end
@@ -434,8 +452,16 @@ impl Dialog {
                 idle_s = idle_s.max(25.0);
             }
         }
+        // After a reply, unconfirmed mic energy only buys a short transcription grace period.
+        // A decoded follow-up starts its own turn, so music cannot keep the old turn alive forever.
+        let last_input = match (st.last_activity, st.last_input) {
+            (Some(reply), Some(input)) if st.reply_audio || st.turn_bot_t0.is_some() => {
+                Some(input.min(reply + Duration::from_millis(1500)))
+            }
+            (_, input) => input,
+        };
         st.delegations == 0
-            && st.last_activity.max(st.last_input).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
+            && st.last_activity.max(last_input).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
     }
 
     /// Local microphone activity can arrive well before the provider's transcription.
@@ -584,6 +610,22 @@ mod tests {
         assert!(dialog.idle_at(8.0, start + Duration::from_secs(16)));
         assert_eq!(dialog.user_turns(), 0);
         assert_eq!(dialog.utterance().0, 0);
+    }
+
+    #[test]
+    fn background_audio_cannot_keep_a_finished_reply_open() {
+        let dialog = Dialog::new(Arc::new(Journal::default()), "Gemini", "");
+        dialog.on_user("Время");
+        dialog.on_bot("Шесть утра.");
+        dialog.provider_turn_complete();
+        let answered = dialog.st.lock().unwrap().last_activity.unwrap();
+        dialog.heard_input(answered + Duration::from_secs(3));
+        assert!(!dialog.idle_at(4.0, answered + Duration::from_secs(5)));
+        dialog.heard_input(answered + Duration::from_secs(6));
+        assert!(dialog.idle_at(4.0, answered + Duration::from_secs(6)));
+        dialog.on_user("Который день недели?");
+        assert_eq!(dialog.user_turns(), 2);
+        assert!(!dialog.idle(4.0));
     }
 
     #[test]

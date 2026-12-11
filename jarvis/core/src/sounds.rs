@@ -27,6 +27,8 @@ pub enum Sound {
     Timer,
     /// Звук уведомления Алисы: им начинается напоминание.
     Notification,
+    /// Звук активации Алисы («тудун»): им можно откликаться на слово.
+    SpotterStart,
     #[allow(dead_code)]
     BtOn,
     #[allow(dead_code)]
@@ -42,6 +44,7 @@ impl Sound {
             Sound::Volume => &["volume_sound.opus"],
             Sound::Timer => &["timer.opus"],
             Sound::Notification => &["notification_sound.opus"],
+            Sound::SpotterStart => &["spotter_start.opus"],
             Sound::BtOn => &["bluetooth_turning_on_jingle.opus"],
             Sound::BtOff => &["bluetooth_turning_off_jingle.opus"],
         }

@@ -299,6 +299,11 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    let links = input["links"].as_str().unwrap_or("").trim();
+    let manual = !links.is_empty();
+    if manual && !url.is_empty() {
+        return bad("Укажите URL подписки или список ссылок VLESS");
+    }
     let custom_name = input
         .get("name")
         .and_then(Value::as_str)
@@ -307,16 +312,16 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
         .chars()
         .take(80)
         .collect::<String>();
-    let send_hwid = input.get("send_hwid").and_then(Value::as_bool).unwrap_or(false);
+    let send_hwid = !manual && input.get("send_hwid").and_then(Value::as_bool).unwrap_or(false);
 
-    if let Err(e) = crate::vpn_sub::validate_sub_url(url) {
+    if !manual && let Err(e) = crate::vpn_sub::validate_sub_url(url) {
         return bad(e);
     }
 
     let existing = app.store.with(|s| {
         (
             s.vpn_subscriptions.len(),
-            s.vpn_subscriptions.iter().any(|sub| sub.url == url),
+            !manual && s.vpn_subscriptions.iter().any(|sub| sub.url == url),
         )
     });
     if existing.1 {
@@ -324,17 +329,27 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
     }
     if existing.0 >= crate::vpn_sub::MAX_SUBSCRIPTIONS {
         return bad(format!(
-            "Можно сохранить не больше {} подписок",
+            "Можно сохранить не больше {} списков и подписок",
             crate::vpn_sub::MAX_SUBSCRIPTIONS
         ));
     }
 
     let headers = send_hwid.then(|| app.store.with(|s| crate::vpn_sub::device_headers(&s.session_key)));
-    let (default_name, header_title, parsed) =
+    let (default_name, header_title, parsed) = if manual {
+        if links.len() > 16 * 1024 {
+            return bad("Список ссылок слишком большой");
+        }
+        match crate::vpn_sub::parse_body(links.as_bytes()) {
+            Ok(parsed) if parsed.links.len() <= 16 => ("Свои серверы".to_string(), None, parsed),
+            Ok(_) => return bad("В одном списке можно сохранить до 16 ссылок"),
+            Err(error) => return bad(error),
+        }
+    } else {
         match crate::vpn_sub::fetch_subscription(url, &app.proxy, headers.as_ref()).await {
             Ok(res) => res,
             Err(e) => return bad(sanitize_sub_error(e, url)),
-        };
+        }
+    };
     let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, Default::default()).await;
     let name = if !custom_name.is_empty() {
         custom_name
@@ -355,7 +370,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
     };
     let view = app.store.with(|s| crate::vpn_sub::subscription_view(&sub, s.vless.trim()));
     if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-        if s.vpn_subscriptions.iter().any(|x| x.url == sub.url) {
+        if !manual && s.vpn_subscriptions.iter().any(|x| x.url == sub.url) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Эта подписка уже добавлена",
@@ -365,7 +380,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "Можно сохранить не больше {} подписок",
+                    "Можно сохранить не больше {} списков и подписок",
                     crate::vpn_sub::MAX_SUBSCRIPTIONS
                 ),
             ));
@@ -401,6 +416,9 @@ pub async fn refresh_subscription(
     else {
         return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
     };
+    if sub.url.is_empty() {
+        return bad("Этот список не привязан к подписке");
+    }
 
     let req_send_hwid = opt_json
         .as_ref()

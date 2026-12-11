@@ -250,6 +250,12 @@
         </label>
       </div>
     {/if}
+    <label class="sw">
+      <input type="checkbox" id="p-single-reply" checked={!!profile.single_reply}
+        onchange={(e) => onedit({ single_reply: e.currentTarget.checked })}>
+      <span class="tr"></span>Одно обращение на слово активации
+    </label>
+    <p class="note">После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.</p>
     {#if classic}
       <div class="grid g2">
         <div class="f">
@@ -258,13 +264,13 @@
         </div>
         <div class="f">
           <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-          <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange}>
+          <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
         </div>
       </div>
     {:else}
       <div class="f narrow">
         <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange}>
+        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
       </div>
     {/if}
   </div>

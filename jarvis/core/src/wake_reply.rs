@@ -24,7 +24,14 @@ pub(super) const PHRASES: &[&str] = &[
     "Хм?",
     "М?",
 ];
-pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(70);
+/// Сколько тишины после слова ждать перед откликом: микрофон отдаёт кадры по 80 мс,
+/// за это время слитное «Джарвис, выключи свет» успевает показать, что фраза продолжается.
+pub(super) enum WakeCue {
+    Voice(voice_preview::Sample),
+    Alice,
+}
+
+pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(150);
 const MAX_REPLY: Duration = Duration::from_millis(1400);
 const CACHE_BUDGET: u64 = 2 << 20;
 
@@ -457,18 +464,56 @@ impl Engine {
         })
     }
 
+    /// Чем откликнуться на слово: звуком Алисы (всегда есть) или фразой из кеша голоса.
+    pub(super) fn wake_cue(&self, settings: &Settings, profile: &Profile) -> Option<WakeCue> {
+        if settings.wake_reply_sound == "alice" {
+            return Some(WakeCue::Alice);
+        }
+        self.cached_wake_reply(profile).map(WakeCue::Voice)
+    }
+
+    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant) {
+        match cue {
+            WakeCue::Voice(sample) => self.play_wake_reply(sample, engine, opening_at),
+            WakeCue::Alice => {
+                let sound = crate::sounds::load(crate::sounds::Sound::SpotterStart, crate::sounds::NATIVE_RATE);
+                if self.player.start(sound.rate).is_err() {
+                    return;
+                }
+                self.player.set_direct(sound.native);
+                self.leds.set(Mode::Listening);
+                if self.player.write(trim_lead(&sound.pcm, sound.rate)).is_ok() {
+                    log::info!("Отклик на активацию звуком Алисы за {:.2} с", opening_at.elapsed().as_secs_f64());
+                    self.player.finish(MAX_REPLY + Duration::from_millis(200));
+                } else {
+                    self.player.stop(true);
+                }
+            }
+        }
+    }
+
     pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) {
         if self.player.start(sample.rate).is_err() {
             return;
         }
         self.player.set_boost(sample.boost * 0.65);
         self.leds.set(Mode::Listening);
-        if self.player.write(&sample.pcm).is_ok() {
+        if self.player.write(trim_lead(&sample.pcm, sample.rate)).is_ok() {
             log::info!("Отклик на активацию из кеша ({engine}) за {:.2} с", opening_at.elapsed().as_secs_f64());
             self.player.finish(MAX_REPLY + Duration::from_millis(200));
         } else {
             self.player.stop(true);
         }
+    }
+}
+
+/// Голоса моделей начинают запись с тишины (до 0.3 с): отрезаем её, оставляя 10 мс до звука.
+fn trim_lead(pcm: &[i16], rate: usize) -> &[i16] {
+    let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    let threshold = (peak / 20).max(300);
+    match pcm.iter().position(|v| v.unsigned_abs() > threshold) {
+        Some(at) => &pcm[at.saturating_sub(rate / 100)..],
+        None => pcm,
     }
 }
 
@@ -499,6 +544,15 @@ mod tests {
         // Для Gemini отклики переиспользуются при переключении на запасную модель.
         profile.live_model = "gemini-2.5-flash-native-audio-preview-12-2025".into();
         assert_eq!(reply_name(&profile, PHRASES[0]), original);
+    }
+
+    #[test]
+    fn reply_starts_without_leading_silence() {
+        let mut pcm = vec![0i16; 4800]; // 200 мс тишины при 24 кГц
+        pcm.extend([5000, -5000, 4000]);
+        let trimmed = trim_lead(&pcm, 24_000);
+        assert_eq!(trimmed.len(), 240 + 3); // 10 мс до звука
+        assert_eq!(trim_lead(&[0, 0, 0], 24_000).len(), 3);
     }
 
     #[test]

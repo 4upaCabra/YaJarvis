@@ -3,3 +3,18 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
+
+.activation {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+
+.activationLink {
+  flex-direction: column;
+  gap: 2px;
+  padding-block: 6px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

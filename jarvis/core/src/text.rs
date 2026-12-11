@@ -133,9 +133,7 @@ impl Engine {
             {
                 return Ok(answer);
             }
-            if (!s.use_home("alice") || s.standalone_no_alice || !crate::speakervol::is_alice_available())
-                && let Some(va) = crate::speakervol::parse_volume_command(command)
-            {
+            if let Some(va) = crate::speakervol::parse_volume_command(command) {
                 return Ok(match va {
                     crate::speakervol::VolumeAction::Mute(m) => {
                         let _ = crate::speakervol::set_mute(m);

@@ -132,7 +132,7 @@
 
   async function toggleWakeReply(value) {
     await save("wake_reply_enabled", () => ({ wake_reply_enabled: value }), value ? "Быстрый отклик включён" : "Быстрый отклик выключен");
-    if (value && wakeReplies && wakeReplies.can_generate && wakeReplies.ready < wakeReplies.total && !wakeReplies.running) {
+    if (value && settings.wake_reply_sound !== "alice" && wakeReplies && wakeReplies.can_generate && wakeReplies.ready < wakeReplies.total && !wakeReplies.running) {
       showWakeConfirm = true;
     } else if (!value) {
       showWakeConfirm = false;
@@ -538,7 +538,19 @@
   {@render toggle("Быстрый голосовой отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
     (value) => void toggleWakeReply(value),
     "После слова активации Джарвис сразу говорит «слушаю», «угу» или другую короткую фразу из локального кеша. В фоне фразы автоматически не генерируются, чтобы не тратить лимит API.")}
-  {#if wakeReplies && (settings.wake_reply_enabled !== false || wakeReplies.ready > 0 || wakeReplies.running)}
+  {#if settings.wake_reply_enabled !== false}
+    <div class="seg" role="group" aria-label="Чем откликаться">
+      {#each [["voice", "Голосом («угу»)"], ["alice", "Звуком Алисы"]] as [id, label] (id)}
+        {@const on = (settings.wake_reply_sound || "voice") === id}
+        <button type="button" class:on aria-pressed={on} disabled={pending.has("wake_reply_sound")}
+          onclick={() => void save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик звуком Алисы" : "Отклик голосом")}>{label}</button>
+      {/each}
+    </div>
+    {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
+      (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
+      "Включено: звук играет сразу, вместе с кольцом, даже если вы говорите фразу слитно. Выключено: Джарвис ждёт 0,15 с, и если вы продолжаете говорить («Джарвис, выключи свет»), не перебивает вас откликом.")}
+  {/if}
+  {#if wakeReplies && settings.wake_reply_sound !== "alice" && (settings.wake_reply_enabled !== false || wakeReplies.ready > 0 || wakeReplies.running)}
     {@const missingCount = Math.max(0, (wakeReplies.total || 12) - (wakeReplies.ready || 0))}
     <div class="wr-box">
       <div class="wr-head">
