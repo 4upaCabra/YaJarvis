@@ -103,8 +103,8 @@
       "kind": "rust",
       "category": "media",
       "name": "YouTube",
-      "version": "1.1.13",
-      "size": 2158308,
+      "version": "1.1.14",
+      "size": 2168001,
       "icon": "music",
       "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
       "min_core": "0.10.0"
