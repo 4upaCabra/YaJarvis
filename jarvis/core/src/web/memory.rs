@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
 fn mem(app: &App) -> Option<Arc<Memory>> {
-    app.engine.tools.memory.clone()
+    let scope = app.store.with(|s| s.memory.separate.then(|| s.active_profile().id));
+    app.engine.tools.memory.as_ref().map(|m| m.scoped(scope.as_deref()))
 }
 
 fn body<T: for<'de> Deserialize<'de>>(b: &Bytes) -> Option<T> {
@@ -112,6 +113,7 @@ pub async fn new_chat(State(app): State<App>, Query(q): Query<HashMap<String, St
     } else {
         m.reset();
     }
+    crate::gemini_agent::reset_all_sessions();
     reply(StatusCode::OK, json!({"ok": true}))
 }
 

@@ -1,111 +1,80 @@
 <script>
+  // «Голос и ИИ»: ключи и аккаунты, которыми Джарвис говорит и думает.
+  // Сервисы плагинов (умный дом, музыка, VPN) живут на страницах своих плагинов.
   import { onMount } from "svelte";
-  import {
-    bindConnections, closeConnectionDialog, connNetTest, connOpen, CONN_GROUPS, selectConnectionTab,
-  } from "#state/connections.js";
+  import { page } from "$app/state";
+  import { goto } from "$app/navigation";
+  import { bindConnections, closeConnectionDialog, connNetTest, connOpen } from "#state/connections.js";
   import { icon } from "#helpers/core.js";
   import { plIcon } from "#state/plugins.js";
   import PluginSettings from "./ConnectionDialog/PluginSettings.svelte";
   import PluginWarning from "./ConnectionDialog/PluginWarning.svelte";
-  import PluginCatalog from "./PluginCatalog/PluginCatalog.svelte";
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
-  import styles from "./Connections.module.css";
 
-  const tabs = [["svc", "Сервисы"], ["pl", "Плагины"]];
   let { openKey } = $props();
   let modal = $state();
   let dialog = $state.raw(null);
   let phase = $state("hidden");
   let catalog = $state.raw(null);
-  let counts = $derived({
-    svc: catalog?.services.filter((service) => service.on).length,
-    pl: catalog?.plugins.filter((plugin) => plugin.x.inst).length,
+  let services = $derived((catalog?.services || []).filter((service) => service.group === "voice"));
+  let connected = $derived(services.filter((service) => service.on).length);
+
+  onMount(() => {
+    // Старые ссылки на вкладку плагинов ведут в каталог.
+    if ((!openKey && page.url.hash === "#plugins") || openKey === "plugins") {
+      void goto("/plugins", { replaceState: true });
+      return;
+    }
+    return bindConnections(modal,
+      (next) => { catalog = next; },
+      (next) => { dialog = next; },
+      (next) => { phase = next; },
+      openKey,
+    );
   });
-
-  onMount(() => bindConnections(modal,
-    (next) => { catalog = next; },
-    (next) => { dialog = next; },
-    (next) => { phase = next; },
-    openKey,
-  ));
-
-  function navigateTabs(event, current) {
-    const key = event.key;
-    let tab;
-    if (key === "Home") tab = "svc";
-    else if (key === "End") tab = "pl";
-    else if (key === "ArrowLeft" || key === "ArrowRight") tab = current === "svc" ? "pl" : "svc";
-    else return;
-    event.preventDefault();
-    selectConnectionTab(tab);
-    event.currentTarget.parentElement.querySelector(`[data-tab="${tab}"]`).focus();
-  }
 </script>
 
-<header class="ph ph-row">
-  <div>
-    <h1>Подключения</h1>
-    <p class="sub">Сервисы — ключи и входы в аккаунты. Плагины — умения, которые ставятся на колонку отдельно</p>
-  </div>
-  <div class="actions">
-    <button class="btn" type="button" data-net onclick={(event) => connNetTest(event.currentTarget)}
-      data-tip="Колонка достучится до облаков с вашими ключами и покажет время ответа">
-      {@html icon("radio")}Проверить связь
-    </button>
-  </div>
-</header>
+<header class="ph"><h1>Голос и ИИ</h1><p class="sub">Чем Джарвис говорит и думает. Хватит одного сервиса.</p></header>
 
 {#if catalog}
-  <div class="seg cx-tabs {styles.tabs}" id="cx-tabs" role="tablist" aria-label="Подключения">
-    {#each tabs as [id, name] (id)}
-      <button type="button" role="tab" id={"cx-tab-" + id} data-tab={id} class:on={catalog.tab === id}
-        aria-selected={catalog.tab === id} aria-controls="conns" tabindex={catalog.tab === id ? 0 : -1}
-        onclick={() => selectConnectionTab(id)} onkeydown={(event) => navigateTabs(event, id)}>
-        {name}<small>{counts[id] || ""}</small>
-      </button>
-    {/each}
-  </div>
-  <div id="conns" class="cx-list" role="tabpanel" aria-labelledby={"cx-tab-" + catalog.tab}>
-    {#if catalog.tab === "svc"}
-      {#each CONN_GROUPS as [group, title, description] (group)}
-        {@const services = catalog.services.filter((service) => service.group === group)
-          .sort((a, b) => Number(b.on) - Number(a.on))}
-        {@const connected = services.filter((service) => service.on).length}
-        {#if services.length}
-          <section class="cn-group">
-            <div class="cn-gh">
-              <h2>{title}</h2>
-              {#if connected || description}
-                <span class="meta">{connected ? `подключено ${connected} из ${services.length}` : description}</span>
-              {/if}
-            </div>
-            <div class="cn-grid">
-              {#each services as service (service.key)}
-                <article class="card cn" class:on={service.on} data-item={service.key}>
-                  <div class="cn-h">
-                    <span class="char-av cn-av">
-                      {#if service.icon}{@html icon(service.icon)}{:else}{service.mono}{/if}
-                    </span>
-                    <h2>{service.name}</h2>
-                  </div>
-                  <p class="cn-t">{service.about}</p>
-                  <div class="cn-f">
-                    <span class="st {service.status.cls}">{service.status.text}</span>
-                    <span class="spacer"></span>
-                    <span class="char-edit">{@html icon(service.on ? "tune" : "plus")}{service.on ? "Настроить" : "Подключить"}</span>
-                  </div>
-                  <button type="button" class={styles.serviceAction} aria-label={service.name}
-                    onclick={() => connOpen(service.key)}></button>
-                </article>
-              {/each}
-            </div>
-          </section>
-        {/if}
+  <section class="sec" id="conns">
+    <div class="sec-h">
+      <h2>Сервисы</h2>
+      <p>{connected ? `Подключено ${connected} из ${services.length}.` : "Пока ничего не подключено."}</p>
+    </div>
+    <div class="sec-b">
+      {#each services as service (service.key)}
+        <div class="f" data-item={service.key}>
+          <label for={"svc-" + service.key}>{service.name}</label>
+          <span class="ctl svc-ctl">
+            {#if service.on || service.status.cls === "bad"}<span class="st {service.status.cls}" title={service.status.text}>{service.status.cls === "bad" ? service.status.text : "готово"}</span>{/if}
+            <button id={"svc-" + service.key} class="btn" type="button" onclick={() => connOpen(service.key)}>
+              {service.on ? "Настроить" : "Подключить"}
+            </button>
+          </span>
+          <small>{service.about}</small>
+        </div>
       {/each}
-    {:else}
-      <PluginCatalog {catalog} />
-    {/if}
-  </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2>Проверка</h2></div>
+    <div class="sec-b">
+      <div class="f">
+        <label for="conn-net">Связь с облаками</label>
+        <button id="conn-net" class="btn" type="button" data-net onclick={(event) => connNetTest(event.currentTarget)}>Проверить</button>
+        <small>Колонка обратится к сервисам с вашими ключами и покажет время ответа.</small>
+      </div>
+      <div class="f">
+        <label for="conn-plugins">Умный дом, музыка, VPN</label>
+        <a id="conn-plugins" class="btn" href="/plugins">Каталог</a>
+        <small>Эти сервисы ставятся как плагины, их настройки — на странице плагина.</small>
+      </div>
+    </div>
+  </section>
+{:else}
+  <p class="muted">Загружаю…</p>
 {/if}
 
 <div class="modal" class:hidden={phase === "hidden"} class:in={phase === "in"} class:out={phase === "out"}
@@ -134,3 +103,8 @@
     {/if}
   </div>
 </div>
+
+<style>
+  .svc-ctl {flex-wrap:nowrap !important}
+  .svc-ctl .btn {min-width:112px;justify-content:center}
+</style>

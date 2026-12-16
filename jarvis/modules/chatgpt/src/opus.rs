@@ -19,7 +19,7 @@ impl Encoder {
         let result=Self(encoder);if error!=0{return Err(format!("Ошибка Opus {error}"));}
         let settings = [
             (opus::OPUS_SET_BITRATE_REQUEST, bitrate),
-            (opus::OPUS_SET_COMPLEXITY_REQUEST, 10),
+            (opus::OPUS_SET_COMPLEXITY_REQUEST, 5),
             (opus::OPUS_SET_SIGNAL_REQUEST, opus::OPUS_SIGNAL_VOICE as i32),
             (opus::OPUS_SET_MAX_BANDWIDTH_REQUEST, opus::OPUS_BANDWIDTH_WIDEBAND as i32),
             (opus::OPUS_SET_INBAND_FEC_REQUEST, 1),

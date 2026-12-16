@@ -113,12 +113,7 @@ fn permitted(url: &reqwest::Url, allowed: &[String]) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    allowed.iter().any(|a| {
-        a == host
-            || a == &url.origin().ascii_serialization()
-            || a.strip_prefix("*.")
-                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
-    })
+    crate::plugins::permitted_host(host, &url.origin().ascii_serialization(), allowed)
 }
 /// Корневой сертификат Минцифры (Russian Trusted Root CA, SHA-256 D2:6D:2D:02…:8E:CF:31).
 /// Его нет в списке Mozilla, поэтому без него не открываются GigaChat и другие сервисы Сбера.

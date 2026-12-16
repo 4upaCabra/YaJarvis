@@ -1,116 +1,144 @@
 <script>
   import { onMount } from "svelte";
-  import { icon, TELEGRAM_URL } from "#helpers/core.js";
+  import { api, icon, TELEGRAM_URL } from "#helpers/core.js";
+  import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
+  import { household } from "#state/house.js";
   import { S } from "#state/panelState.js";
   import HomeChat from "./HomeChat/HomeChat.svelte";
   import HomeLogs from "./HomeLogs/HomeLogs.svelte";
   import HomeMetrics from "./HomeMetrics/HomeMetrics.svelte";
-  import HomeOverview from "./HomeOverview/HomeOverview.svelte";
   import { readOverview } from "./HomeOverview/overview.js";
   import HomePlayer from "./HomePlayer/HomePlayer.svelte";
-  import HomeVolume from "./HomeVolume/HomeVolume.svelte";
+  import HomeSchedule from "./HomeSchedule.svelte";
+
+  const star = "yajarvis.star.dismissed";
+  const telegram = "yajarvis.telegram.dismissed";
+  let invitation = $state("");
+  function readInvitation() {
+    try {
+      if (!localStorage.getItem(star)) return "github";
+      if (!localStorage.getItem(telegram) && Date.now() - Number(localStorage.getItem(star+"_at")) >= 86400000) return "telegram";
+    } catch {}
+    return "";
+  }
+  function dismiss() {
+    try {
+      if (invitation === "github") localStorage.setItem(star+"_at",String(Date.now()));
+      localStorage.setItem(invitation === "github" ? star : telegram, "1");
+    } catch {}
+    invitation = "";
+  }
+  onMount(() => {
+    invitation = readInvitation();
+    const id = setInterval(() => { if (!invitation && readInvitation() === "telegram") invitation="telegram"; },60000);
+    return () => clearInterval(id);
+  });
+  // Вышли новые версии ядра или плагинов — карточкой на главной (закрыли — до следующих версий).
+  const seenUpdates = "yajarvis.updates.dismissed";
+  let updates = $state.raw(null);
+  let updateKey = $derived(updates ? [updates.core, ...updates.official, ...updates.community].map(u => u?.key || u).filter(Boolean).join(",") : "");
+  let dismissedUpdates = $state("");
+  let showUpdates = $derived(!!updateKey && updateKey !== dismissedUpdates);
+  async function loadUpdates() {
+    try { dismissedUpdates = localStorage.getItem(seenUpdates) || ""; } catch {}
+    try {
+      const core = await api("GET", "/api/update");
+      if (!core?.check) return;
+      PL.data = await api("GET", "/api/plugins");
+      await Promise.all([plCatalog(false, "official"), plCatalog(false, "community")]);
+      const fresh = (PL.data?.installed || []).filter(p => plHasUpdate(p)).map(p => ({
+        name: p.name || p.id, official: !!p.official, key: `${p.id}@${p.version}`,
+      }));
+      updates = {
+        core: core.available && core.latest ? { key: "core@" + core.latest, version: core.latest } : null,
+        official: fresh.filter(p => p.official),
+        community: fresh.filter(p => !p.official),
+      };
+    } catch { /* нет связи — просто без карточки */ }
+  }
+  function dismissUpdates() {
+    try { localStorage.setItem(seenUpdates, updateKey); } catch {}
+    dismissedUpdates = updateKey;
+  }
+  function names(list) {
+    return list.length > 2 ? `${list[0].name}, ${list[1].name} и ещё ${list.length - 2}` : list.map(p => p.name).join(", ");
+  }
+  onMount(() => { void loadUpdates(); });
 
   const { poll, onPoll } = getPanel();
-  const supportPreference = "yajarvis.star.dismissed";
-  const supportDismissedAtKey = "yajarvis.star.dismissed_at";
-  const telegramPreference = "yajarvis.telegram.dismissed";
-  const telegramDelayMs = 24 * 60 * 60 * 1000;
   let overview = $state.raw(readOverview(S));
   let chat = $state();
   let metrics = $state();
   let logs = $state();
-  let supportDismissed = $state(readFlag(supportPreference));
-  let supportDismissedAt = $state(readTimestamp(supportDismissedAtKey));
-  let telegramDismissed = $state(readFlag(telegramPreference));
-  let now = $state(Date.now());
-  let showTelegram = $derived(supportDismissed && !telegramDismissed && now - supportDismissedAt >= telegramDelayMs);
+  let schedule = $state();
 
-  onMount(() => onPoll(refresh));
-
-  function refresh() {
-    now = Date.now();
+  onMount(() => onPoll(() => {
     overview = readOverview(S);
     chat?.refresh();
     metrics?.refresh();
     logs?.refresh();
-  }
-
-  function readFlag(key) {
-    try { return localStorage.getItem(key) === "1"; }
-    catch { return false; }
-  }
-
-  function readTimestamp(key) {
-    try {
-      const value = Number.parseInt(localStorage.getItem(key) ?? "", 10);
-      return Number.isFinite(value) && value > 0 ? value : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  function dismissSupport() {
-    supportDismissed = true;
-    const ts = Date.now();
-    supportDismissedAt = ts;
-    now = ts;
-    try {
-      localStorage.setItem(supportPreference, "1");
-      localStorage.setItem(supportDismissedAtKey, String(ts));
-    } catch { /* Карточка в любом случае скрыта до ухода со страницы. */ }
-  }
-
-  function dismissTelegram() {
-    telegramDismissed = true;
-    try { localStorage.setItem(telegramPreference, "1"); }
-    catch { /* Карточка в любом случае скрыта до ухода со страницы. */ }
-  }
+    schedule?.refresh();
+  }));
 </script>
 
-<header class="ph ph-row">
+<header class="ph ph-row overview-heading">
   <div>
     <h1>Главная</h1>
-    <p class="sub"><span class="dot" class:on={overview.micOnline} class:off={!overview.micOnline} id="home-dot"></span><span id="home-sub">{overview.summary}</span></p>
+    <p class="sub" id="home-sub">{#if $household?.name && $household.name!=="Колонка"}{$household.name} · {/if}{overview.summary}</p>
   </div>
+  <a class="device-status" href="/speaker">
+    <i class:online={overview.micOnline && !overview.micMuted}></i>
+    {overview.micMuted ? "Микрофон выкл." : overview.micOnline ? "На связи" : "Нет микрофона"}
+    {@html icon("tune")}
+  </a>
 </header>
-
-<HomeMetrics bind:this={metrics} />
-<div class="home">
+<div class="dashboard">
+  <HomeMetrics bind:this={metrics} />
   <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
-    <HomeChat {poll} bind:this={chat} />
+    <HomeChat {poll} {overview} bind:this={chat} />
   </section>
-  <aside class="rail">
-    <HomeOverview {overview} />
-    {#if !supportDismissed}
-      <section class="card github-support" id="github-support" aria-label="Поддержать проект">
-        <button class="github-close" id="github-dismiss" type="button"
-          aria-label="Больше не показывать просьбу поддержать проект" title="Больше не показывать"
-          onclick={dismissSupport}>{@html icon("x")}</button>
-        <span class="github-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M9 19c-4.3 1.3-4.3-2.2-6-2.6M15 22v-3.9a3.4 3.4 0 0 0-.9-2.6c3-.3 6.2-1.5 6.2-6.9a5.4 5.4 0 0 0-1.5-3.7 5.3 5.3 0 0 0-.1-3.7S17.5.8 15 2.6a12.8 12.8 0 0 0-6 0C6.5.8 5.3 1.2 5.3 1.2a5 5 0 0 0-.1 3.7 5.4 5.4 0 0 0-1.5 3.7c0 5.4 3.2 6.2 6.2 6.9a3.4 3.4 0 0 0-.9 2.6V22"/></svg>
-        </span>
-        <div class="github-copy">
-          <h2>Поддержать YaJarvis</h2><p>Нравится проект? Оставьте звезду на GitHub.</p>
-          <a class="github-link" href="https://github.com/newfpv/YaJarvis" target="_blank" rel="noopener noreferrer">Поставить звезду {@html icon("ext")}</a>
-        </div>
-      </section>
-    {:else if showTelegram}
-      <section class="card github-support" id="telegram-support" aria-label="Telegram-канал проекта">
-        <button class="github-close" id="telegram-dismiss" type="button"
-          aria-label="Больше не показывать приглашение в Telegram-канал" title="Больше не показывать"
-          onclick={dismissTelegram}>{@html icon("x")}</button>
-        <span class="github-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
-        </span>
-        <div class="github-copy">
-          <h2>Telegram-канал YaJarvis</h2><p>Новости релизов, обсуждения и помощь по колонке в Telegram.</p>
-          <a class="github-link" href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">Подписаться {@html icon("ext")}</a>
-        </div>
-      </section>
-    {/if}
-    <HomePlayer />
-    <HomeVolume />
-    <HomeLogs bind:this={logs} />
-  </aside>
+  <div class="music-panel"><HomePlayer /></div>
+  <HomeSchedule bind:this={schedule} />
+  <HomeLogs bind:this={logs} />
 </div>
+{#if showUpdates}
+  <aside class="notice update-notice" id="update-notice">
+    <b>Вышли обновления</b>
+    <span class="update-links">
+      {#if updates.core}
+        <a href="/security#updates">Ядро {updates.core.version} {@html icon("right")}</a>
+      {/if}
+      {#if updates.official.length}
+        <a href="/plugins" title={names(updates.official)}>{updates.official.length === 1 ? updates.official[0].name : "Плагины: " + names(updates.official)} {@html icon("right")}</a>
+      {/if}
+      {#if updates.community.length}
+        <a href="/plugins" title={names(updates.community)}>Сообщество: {names(updates.community)} {@html icon("right")}</a>
+      {/if}
+    </span>
+    <button type="button" id="update-dismiss" onclick={dismissUpdates} aria-label="Скрыть до следующих версий">{@html icon("x")}</button>
+  </aside>
+{:else if invitation}
+  {@const github = invitation === "github"}
+  <aside class="notice" id={invitation+"-support"}>
+    <b>{github ? "Нравится YaJarvis?" : "Telegram-канал YaJarvis"}</b>
+    <a href={github ? "https://github.com/newfpv/YaJarvis" : TELEGRAM_URL} rel="noopener noreferrer" target="_blank">
+      {github ? "Поставить звезду на GitHub" : "Подписаться на новости"} {@html icon("ext")}
+    </a>
+    <button type="button" id={invitation+"-dismiss"} onclick={dismiss} aria-label="Больше не показывать">{@html icon("x")}</button>
+  </aside>
+{:else}
+<footer class="project-links">
+  <a href="https://github.com/newfpv/YaJarvis" target="_blank" rel="noopener noreferrer">YaJarvis на GitHub {@html icon("ext")}</a>
+  <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">Telegram {@html icon("ext")}</a>
+</footer>
+
+{/if}
+
+<style>
+  .update-links {display:flex;flex-wrap:wrap;column-gap:14px;min-width:0}
+  .update-links a {white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  @media(max-width:860px) {
+    .update-links {grid-column:1;flex-direction:column}
+  }
+</style>

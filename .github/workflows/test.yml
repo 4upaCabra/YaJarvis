@@ -40,9 +40,9 @@ jobs:
           export JARVIS_VERSION=0.99.0
           export JARVIS_PLUGIN_ASSETS=http://127.0.0.1:18079
           cd jarvis
-          cargo build --locked -p jarvis -p jarvis-official-plugin --all-features
-          cp target/debug/jarvis-official-plugin target/debug/plugin-smoke
+          cargo build --locked -p jarvis --all-features
+          cargo build --locked -p jarvis-plugin-sdk --features process --example process_echo
+          cp target/debug/examples/process_echo target/debug/plugin-smoke
           strip target/debug/plugin-smoke
           cd ..
           python3 scripts/test-official-plugins.py jarvis/target/debug/jarvis jarvis/target/debug/plugin-smoke
-      - run: sh scripts/pack-plugins.sh /tmp/jarvis-plugins

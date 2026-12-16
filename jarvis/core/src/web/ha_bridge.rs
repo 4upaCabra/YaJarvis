@@ -249,6 +249,9 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     let respect_night = req
         .respect_night
         .unwrap_or_else(|| saved.as_ref().is_none_or(|p| p.respect_night));
+    if app.store.with(|s| s.dnd()) {
+        return reply(StatusCode::OK,json!({"ok":true,"skipped":"do_not_disturb"}));
+    }
     if respect_night && app.store.is_night() {
         return reply(
             StatusCode::OK,
@@ -517,11 +520,17 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             let Some(muted) = v["muted"].as_bool() else {
                 return bad("Укажите muted: true/false");
             };
+            let hardware = crate::buttons::mic_switch();
+            if !muted && hardware == Some(true) {
+                return bad("Микрофон выключен кнопкой на колонке");
+            }
             let e = app.engine.clone();
+            let data_dir = app.data_dir.clone();
             match tokio::task::spawn_blocking(move || {
+                crate::buttons::persist_mic_muted(&data_dir, hardware, muted);
                 e.mic.set_muted(muted);
+                if muted && e.talking() { e.end_chat("микрофон выключен"); }
                 e.leds.set_muted(muted);
-                let _ = crate::speakervol::set_mute(muted);
             })
             .await
             {
@@ -641,19 +650,22 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                     if id.is_empty() {
                         return bad("Укажите id таймера");
                     }
-                    reply(StatusCode::OK, json!({"ok": true, "removed": app.timers.remove(id)}))
+                    match app.timers.remove(id) {
+                        Ok(removed) => reply(StatusCode::OK, json!({"ok": true, "removed": removed})),
+                        Err(e) => bad(e),
+                    }
                 }
                 "add" => {
                     let now_u = app.store.with(|s| s.now().timestamp().as_second());
-                    let secs = v["seconds"].as_i64().unwrap_or(0)
-                        + v["minutes"].as_i64().unwrap_or(0) * 60
-                        + v["hours"].as_i64().unwrap_or(0) * 3600;
+                    let secs = crate::timers::duration_arg(&v);
                     if !(1..=86400).contains(&secs) {
                         return bad("Укажите длительность таймера от 1 секунды до 24 часов");
                     }
                     let label = v["label"].as_str().unwrap_or("").trim().to_string();
-                    let item = app.timers.add(Kind::Timer, now_u + secs, secs, label, vec![]);
-                    reply(StatusCode::OK, json!({"ok": true, "item": item}))
+                    match app.timers.try_add(Kind::Timer, now_u + secs, secs, label, vec![]) {
+                        Ok(item) => reply(StatusCode::OK, json!({"ok": true, "item": item})),
+                        Err(e) => bad(e),
+                    }
                 }
                 _ => reply(StatusCode::OK, json!({"ok": true, "items": app.timers.list()})),
             }

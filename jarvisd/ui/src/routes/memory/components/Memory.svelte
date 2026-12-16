@@ -1,6 +1,7 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
-  import { api, icon, plural, tip, toast } from "#helpers/core.js";
+  import { api, icon, plural, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import Archive from "./Archive/Archive.svelte";
   import styles from "./Memory.module.css";
@@ -121,7 +122,7 @@
   }
 
   function changeSettings(changes, message = "Сохранено") {
-    const next = { off: !!settings.off, provider, model: settings.model || "", ...changes };
+    const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
     void run(async () => {
       await api("PUT", "/api/settings", { memory: next });
       if (signal.aborted) return;
@@ -129,13 +130,6 @@
       await loadMemory();
       toast(message);
     });
-  }
-
-  function changeEnabled(event) {
-    const input = event.currentTarget;
-    const off = !input.checked;
-    input.checked = !settings.off;
-    changeSettings({ off }, off ? "Память выключена — каждый разговор с чистого листа" : "Джарвис снова запоминает разговоры");
   }
 
   function changeProvider(event) {
@@ -188,28 +182,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph ph-row">
-  <div>
-    <h1>Память</h1>
-    <p class="sub">Что Джарвис помнит о вас — общее для всех ассистентов. Неверное поправьте, лишнее удалите</p>
-  </div>
-  {#if data}
-    <div class="actions">
-      <label class={["sw", styles.toggle]}>
-        <input type="checkbox" checked={!settings.off} disabled={busy} onchange={changeEnabled}>
-        <span class="tr"></span>
-        Запоминать разговоры
-      </label>
-    </div>
-  {/if}
-</header>
-
-{#snippet stat(count, label, since = "")}
-  <div class={styles.stat}>
-    <b>{count}</b><span>{label}</span>
-    {#if since}<small>{since}</small>{/if}
-  </div>
-{/snippet}
+<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента." : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -223,80 +196,91 @@
 {#if loadError}
   <p class="err" role="alert">{loadError}</p>
 {:else if !data}
-  <div class="card plg-empty" role="status"><span class="spin"></span><p class="muted">Загружаю память…</p></div>
+  <p class="muted" role="status"><span class="spin"></span> Загружаю память…</p>
 {:else}
-  <div class={styles.memory}>
-    {#if settings.off}
-      <p class={["note", styles.off]}>
-        {@html icon("moon")}
-        <span>Память выключена: каждый разговор начинается с чистого листа. То, что уже записано, осталось — его можно смотреть и править.</span>
-      </p>
-    {/if}
-
-    <div class={styles.stats}>
-      {@render stat(facts.length, plural(facts.length, "факт о вас", "факта о вас", "фактов о вас"))}
-      {@render stat(archiveCount, plural(archiveCount, "реплика в архиве", "реплики в архиве", "реплик в архиве"),
-        memory.archive_since ? "с " + dateFormat.format(memory.archive_since * 1000) : "")}
-      {@render stat(chronicle.length, plural(chronicle.length, "месяц в летописи", "месяца в летописи", "месяцев в летописи"))}
-      {@render stat(memory.turns || 0, "в текущем чате")}
-    </div>
-
-    <section class={["card", styles.section]}>
-      <div class={styles.heading}>
-        <div>
-          <h2>{@html icon("read")}Что Джарвис знает о вас</h2>
-          <p class="muted">Досье: он видит его в начале каждого разговора. Пополняется само, когда разговор сжимается</p>
-        </div>
+  <section class="sec">
+    <div class="sec-h"><h2>Настройки</h2></div>
+    <div class="sec-b">
+      <div class="f">
+        <label for="mem-mode">Запоминать разговоры</label>
+        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
+          options={[["shared", "Общая память"], ["separate", "Отдельно для каждого"], ["off", "Не запоминать"]]}
+          disabled={busy || !!editor} onchange={(mode) => changeSettings({
+            off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
+          })} />
+        <small>
+          {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.
+          {:else}{facts.length} {plural(facts.length, "факт", "факта", "фактов")} · {archiveCount} {plural(archiveCount, "реплика", "реплики", "реплик")} в архиве{memory.archive_since ? " с " + dateFormat.format(memory.archive_since * 1000) : ""} · {memory.turns || 0} в текущем чате{/if}
+        </small>
       </div>
-      {#if facts.length}
-        <ul class={styles.facts}>
-          {#each facts as fact, index}
-            <li>
-              {#if editor?.kind === "fact" && editor.key === index}
-                <form class={[styles.fact, styles.editFact]} onsubmit={(event) => saveFact(event, index)}>
-                  <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={busy}>
-                  <button class="btn sm primary save" type="submit" disabled={busy || draft.trim() === editor.original.trim()}>Сохранить</button>
-                  <button class="btn sm ghost" type="button" onclick={cancelEdit} disabled={busy}>Отмена</button>
-                </form>
-              {:else}
-                <div class={styles.fact}>
-                  <span>{fact}</span>
-                  <button class="ib" type="button" aria-label="Изменить" onclick={() => edit("fact", fact, index)}
-                    disabled={busy}>{@html icon("edit")}</button>
-                  <button class="ib danger" type="button" aria-label="Удалить"
-                    disabled={busy} onclick={() => saveFacts(facts.filter((_, item) => item !== index), "Факт удалён")}>{@html icon("trash")}</button>
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <p class={styles.empty}>Пока пусто. {archiveCount ? "Заполнится, когда разговор сожмётся, — или добавьте сами." : "Расскажите Джарвису о себе или добавьте сами."}</p>
+      {#if !settings.off}
+        <div class="f">
+          <label for="mem-prov">Кто сжимает разговоры</label>
+          <select id="mem-prov" value={provider} disabled={busy} onchange={changeProvider}>
+            <option value="">Сам выбирает</option>
+            {#each providers as [id, name] (id)}
+              <option value={id} disabled={!available[id]}>{name}{available[id] ? "" : " — не подключено"}</option>
+            {/each}
+            <option value="none">Не сжимать</option>
+          </select>
+          {#if provider === "none"}
+            <small>Джарвис видит только последние реплики, старое ищет в архиве.</small>
+          {:else if settings.active}
+            <small>Сейчас: {providerName(settings.active)} · {versionName(settings.active_model)}.{provider && !available[provider] ? " Выбранное не подключено — работает автовыбор." : ""} Раз в несколько десятков реплик старое уходит в досье и конспект.</small>
+          {:else}
+            <small class="err">Нужна текстовая модель: подписка ChatGPT, ключ Gemini или OpenAI — в разделе <a href="/connections">Голос и ИИ</a>. Пока её нет, архив пишется, но не сжимается.</small>
+          {/if}
+        </div>
+        {#if modelProvider && provider !== "none"}
+          <div class="f">
+            <label for="mem-model">Версия модели</label>
+            <select id="mem-model" value={settings.active_model ?? ""} disabled={busy} onchange={changeVersion}>
+              {#each settings.models?.[modelProvider] || [] as model (model)}
+                <option value={model}>{versionName(model)}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
       {/if}
-      <form class={styles.add} onsubmit={addFact}>
-        <input type="text" aria-label="Новый факт" placeholder="Добавить: например, «не ем мясо» или «дочь зовут Аня»"
-          maxlength="300" bind:value={newFact} disabled={busy}>
-        <button class="btn" type="submit" disabled={busy}>{@html icon("plus")}Добавить</button>
-      </form>
-    </section>
+    </div>
+  </section>
 
-    <section class={["card", styles.section]}>
-      <div class={styles.heading}>
-        <div>
-          <h2>{@html icon("todo")}Конспект недавних разговоров</h2>
-          <p class="muted">{memory.summary_at ? "Обновлён " + summaryFormat.format(memory.summary_at * 1000) : "Кто что сказал и когда — сжато"}</p>
-        </div>
-        <div class="row">
-          {#if !settings.off && settings.active && archiveCount}
-            <button class="btn sm" type="button" disabled={busy} onclick={compact}
-              data-tip="Сжать разговор в досье и конспект сейчас, не дожидаясь длинного разговора">Обновить сейчас</button>
-          {/if}
-          {#if memory.summary && editor?.kind !== "summary"}
-            <button class="btn sm ghost" type="button" disabled={busy}
-              onclick={() => edit("summary", memory.summary)}>{@html icon("edit")}Изменить</button>
-          {/if}
-        </div>
-      </div>
+  <section class="sec">
+    <div class="sec-h"><h2>Что Джарвис знает о вас</h2><p>Он видит это в начале каждого разговора. Пополняется само, когда разговор сжимается.</p></div>
+    <div class="sec-b">
+      {#each facts as fact, index}
+        {#if editor?.kind === "fact" && editor.key === index}
+          <form class={["f", styles.fact]} onsubmit={(event) => saveFact(event, index)}>
+            <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={busy}>
+            <span class="ctl">
+              <button class="btn ghost" type="button" onclick={cancelEdit} disabled={busy}>Отмена</button>
+              <button class="btn primary save" type="submit" disabled={busy || draft.trim() === editor.original.trim()}>Сохранить</button>
+            </span>
+          </form>
+        {:else}
+          <div class={["f", styles.fact]}>
+            <span>{fact}</span>
+            <span class="ctl">
+              <button class="ib" type="button" aria-label="Изменить" onclick={() => edit("fact", fact, index)} disabled={busy}>{@html icon("edit")}</button>
+              <button class="ib danger" type="button" aria-label="Удалить" disabled={busy}
+                onclick={() => saveFacts(facts.filter((_, item) => item !== index), "Факт удалён")}>{@html icon("trash")}</button>
+            </span>
+          </div>
+        {/if}
+      {:else}
+        <p class="muted">Пока пусто. {archiveCount ? "Заполнится, когда разговор сожмётся, — или добавьте сами." : "Расскажите Джарвису о себе или добавьте сами."}</p>
+      {/each}
+      <form class={["f", styles.fact]} onsubmit={addFact}>
+        <input type="text" aria-label="Новый факт" placeholder="Например, «не ем мясо» или «дочь зовут Аня»"
+          maxlength="300" bind:value={newFact} disabled={busy}>
+        <span class="ctl"><button class="btn" type="submit" disabled={busy}>Добавить</button></span>
+      </form>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2>Конспект недавних разговоров</h2><p>{memory.summary_at ? "Обновлён " + summaryFormat.format(memory.summary_at * 1000) + "." : "Кто что сказал и когда — сжато."}</p></div>
+    <div class="sec-b">
       {#if editor?.kind === "summary"}
         <form class={styles.editText} onsubmit={saveSummary}>
           <textarea rows="10" aria-label="Конспект" bind:value={draft} use:focus disabled={busy}></textarea>
@@ -305,101 +289,71 @@
       {:else if memory.summary}
         <div class={styles.text}>{memory.summary}</div>
       {:else}
-        <p class={styles.empty}>Пока пусто: появится после первого длинного разговора.</p>
+        <p class="muted">Пока пусто: появится после первого длинного разговора.</p>
       {/if}
-    </section>
-
-    {#if chronicle.length}
-      <section class={["card", styles.section]}>
-        <div class={styles.heading}>
-          <div>
-            <h2>{@html icon("moon")}Летопись</h2>
-            <p class="muted">Разговоры старше архива, сжатые по месяцам</p>
-          </div>
-        </div>
-        <div class={styles.months}>
-          {#each chronicle as item (item.month)}
-            {#if editor?.kind === "month" && editor.key === item.month}
-              <form class={[styles.month, styles.editMonth]} onsubmit={(event) => saveMonth(event, item.month)}>
-                <div class={styles.monthHeading}><b>{item.label}</b></div>
-                <div class={styles.editText}>
-                  <textarea rows="8" aria-label="Текст летописи" bind:value={draft} use:focus disabled={busy}></textarea>
-                  {@render editorActions(true)}
-                </div>
-              </form>
-            {:else}
-              <details class={styles.month}>
-                <summary>
-                  <b>{item.label}</b><small>{item.turns} {plural(item.turns, "реплика", "реплики", "реплик")}</small>
-                  <button class={["ib", styles.push]} type="button" aria-label="Изменить" disabled={busy}
-                    onclick={(event) => { event.preventDefault(); edit("month", item.text, item.month); }}>{@html icon("edit")}</button>
-                  <button class="ib danger" type="button" aria-label="Удалить" disabled={busy}
-                    onclick={(event) => deleteMonth(event, item.month)}>{@html icon("trash")}</button>
-                </summary>
-                <div class={styles.text}>{item.text}</div>
-              </details>
+      {#if editor?.kind !== "summary" && ((!settings.off && settings.active && archiveCount) || memory.summary)}
+        <div class="f">
+          <label for="mem-compact">Конспект</label>
+          <span class="ctl">
+            {#if memory.summary}
+              <button class="btn" type="button" disabled={busy} onclick={() => edit("summary", memory.summary)}>Изменить</button>
             {/if}
-          {/each}
+            {#if !settings.off && settings.active && archiveCount}
+              <button id="mem-compact" class="btn" type="button" disabled={busy} onclick={compact}>Обновить сейчас</button>
+            {/if}
+          </span>
         </div>
-      </section>
-    {/if}
+      {/if}
+    </div>
+  </section>
 
-    <Archive bind:this={archiveView} {busy} {run} onforget={loadMemory} />
-
-    {#if !settings.off}
-      <section class={["card", styles.section]}>
-        <div class={styles.heading}>
-          <div>
-            <h2>{@html icon("tune")}Кто сжимает разговоры</h2>
-            <p class="muted">Короткий текстовый запрос раз в несколько десятков реплик: старое — в досье и конспект</p>
-          </div>
-        </div>
-        <div class="row">
-          <div class="f half">
-            <label for="mem-prov">Модель {@html tip("«Сам выбирает» берёт сначала бесплатное: подписку ChatGPT, потом Gemini, потом платный ключ OpenAI. Если один не ответил — следующий.")}</label>
-            <select id="mem-prov" value={provider} disabled={busy} onchange={changeProvider}>
-              <option value="">Сам выбирает</option>
-              {#each providers as [id, name] (id)}
-                <option value={id} disabled={!available[id]}>{name}{available[id] ? "" : " — не подключено"}</option>
-              {/each}
-              <option value="none">Не сжимать</option>
-            </select>
-          </div>
-          {#if modelProvider && provider !== "none"}
-            <div class="f half">
-              <label for="mem-model">Версия</label>
-              <select id="mem-model" value={settings.active_model ?? ""} disabled={busy} onchange={changeVersion}>
-                {#each settings.models?.[modelProvider] || [] as model (model)}
-                  <option value={model}>{versionName(model)}</option>
-                {/each}
-              </select>
+  {#if chronicle.length}
+    <section class="sec">
+      <div class="sec-h"><h2>Летопись</h2><p>Разговоры старше архива, сжатые по месяцам.</p></div>
+      <div class="sec-b">
+        {#each chronicle as item (item.month)}
+          {#if editor?.kind === "month" && editor.key === item.month}
+            <form class={styles.month} onsubmit={(event) => saveMonth(event, item.month)}>
+              <div class={styles.monthHeading}><b>{item.label}</b></div>
+              <div class={styles.editText}>
+                <textarea rows="8" aria-label="Текст летописи" bind:value={draft} use:focus disabled={busy}></textarea>
+                {@render editorActions(true)}
+              </div>
+            </form>
+          {:else}
+            <div class={styles.month}>
+              <div class={styles.monthHeading}>
+                <b>{item.label}</b><small>{item.turns} {plural(item.turns, "реплика", "реплики", "реплик")}</small>
+                <button class={["ib", styles.push]} type="button" aria-label="Изменить" disabled={busy}
+                  onclick={(event) => { event.preventDefault(); edit("month", item.text, item.month); }}>{@html icon("edit")}</button>
+                <button class="ib danger" type="button" aria-label="Удалить" disabled={busy}
+                  onclick={(event) => deleteMonth(event, item.month)}>{@html icon("trash")}</button>
+              </div>
+              <div class={styles.text}>{item.text}</div>
             </div>
           {/if}
-        </div>
-        {#if provider === "none"}
-          <p class="note">Не сжимается: Джарвис видит только последние реплики, а старое находит в архиве.</p>
-        {:else if settings.active}
-          <p class="note">Сейчас сжимает: <b>{providerName(settings.active)}</b> · {versionName(settings.active_model)}.{provider && !available[provider] ? " Выбранное не подключено — пока работает автовыбор." : ""}</p>
-        {:else}
-          <p class="err">Нужна текстовая модель: подписка ChatGPT, ключ Gemini или ключ OpenAI. Пока её нет, старое не сжимается, но архив пишется. <a class="lnk" href="/connections">Подключения</a></p>
-        {/if}
-      </section>
-    {/if}
-
-    <section class={["card", styles.section, styles.danger]}>
-      <div class={styles.heading}>
-        <div>
-          <h2>Начать заново</h2>
-          <p class="muted">Новый чат — Джарвис забудет конспект и недавние реплики, досье и архив останутся. Стереть — удалить всё, без возврата</p>
-        </div>
-      </div>
-      <div class="row">
-        <button class="btn" type="button" disabled={busy || !(memory.turns || memory.summary)}
-          onclick={() => resetChat(false)}>Начать новый чат</button>
-        <span class="spacer"></span>
-        <button class="btn ghost danger" type="button" disabled={busy || !(archiveCount || facts.length || memory.summary)}
-          onclick={() => resetChat(true)}>{@html icon("trash")}Стереть всю память</button>
+        {/each}
       </div>
     </section>
-  </div>
+  {/if}
+
+  <Archive bind:this={archiveView} {busy} {run} onforget={loadMemory} />
+
+  <section class="sec">
+    <div class="sec-h"><h2>Начать заново</h2></div>
+    <div class="sec-b">
+      <div class="f">
+        <label for="mem-new">Новый чат</label>
+        <button id="mem-new" class="btn" type="button" disabled={busy || !(memory.turns || memory.summary)}
+          onclick={() => resetChat(false)}>Начать</button>
+        <small>Джарвис забудет конспект и недавние реплики. Досье и архив останутся.</small>
+      </div>
+      <div class="f">
+        <label for="mem-wipe">Стереть всю память</label>
+        <button id="mem-wipe" class="btn ghost danger" type="button" disabled={busy || !(archiveCount || facts.length || memory.summary)}
+          onclick={() => resetChat(true)}>Стереть</button>
+        <small>Удалит досье, конспект, летопись и архив без возврата.</small>
+      </div>
+    </div>
+  </section>
 {/if}

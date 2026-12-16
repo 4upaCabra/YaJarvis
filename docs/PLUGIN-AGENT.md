@@ -37,7 +37,7 @@
 11. **MUST** синхронизировать `permissions`, `provides` и экспорты в Lua:
     - есть `tools` -> нужен `"tools"` в `permissions`;
     - есть `command` -> нужен `"commands"` в `permissions`;
-    - есть `jarvis.fetch` -> нужен `"network"` в `permissions` и домены в `network_allow` (важно: `*.example.com` НЕ включает корневой `example.com`, при необходимости укажи оба);
+    - есть `jarvis.fetch` -> нужен `"network"` в `permissions` и домены/CIDR в `network_allow` (важно: `*.example.com` НЕ включает корневой `example.com`, при необходимости укажи оба);
     - есть `jarvis.store` -> нужен `"storage"`, `jarvis.timers` -> `"timers"`, `jarvis.say` -> `"say"`;
     - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak`, `"music"` <-> `music` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
 12. **NEVER** перехватывай в `command(text)` слишком широкие подстроки (например `text:find("погода")` перехватит фразу `"переведи слово погода"`). Если фраза не ваша, возвращай `nil` (Lua) или `Ok(Value::Null)` (Rust).
@@ -70,7 +70,7 @@
   "icon": "bolt",
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "network", "storage"],
-  "network_allow": ["api.example.com"],
+  "network_allow": ["api.example.com", "192.168.0.0/16"],
   "min_core": "0.10.5",
   "reboot_on_update": false,
   "settings": [
@@ -103,7 +103,12 @@
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`, `music`. (НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
 - `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
-- `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
+- `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
+  - точный хост: `api.example.com` (регистр не важен);
+  - origin: `https://api.example.com:8443` (схема + хост + порт);
+  - поддомены: `*.example.com` (корневой `example.com` НЕ включается — укажите оба правила);
+  - CIDR-подсеть: `192.168.0.0/16`, `10.0.0.0/8`, `fd00::/8`, `::1/128`.
+  Ограничения CIDR: правило сопоставляется только с IP-литералом в URL (`http://192.168.1.50/`, `http://[::1]:8080/`); DNS-имена не резолвятся, поэтому `nas.local`, указывающий в подсеть, CIDR-правилом не покрывается; порт CIDR не ограничивает — для этого используйте origin. Синтаксис правил проверяется при установке/загрузке плагина: `/33`, `1.2.3.4/`, `/24`, `2001:db8::/129` отклоняются.
 - `tls_roots` (для Lua с `network`, необязательно): `["russian_trusted"]`, если API работает на сертификате Минцифры (GigaChat `ngw.devices.sberbank.ru`, `gigachat.devices.sberbank.ru` и другие сервисы Сбера). Без него `jarvis.fetch` ответит ошибкой сертификата. Других значений нет, проверку TLS отключить нельзя.
 - `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`. Для `password`: отправка `""` сохраняет прежний секрет, а передача `null` удаляет его.
 
@@ -142,7 +147,7 @@
   - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (расшифровка голосового сообщения через подключённый на колонке провайдер Gemini / OpenAI / ElevenLabs / STT-плагин).
   - `"storage"`: `jarvis.store.get(key)` / `jarvis.store.set(key, val)` (`nil` удаляет; ключ 1..256 байт; всего <= 256 КБ; файл `plugins-data/<id>.json` переживает обновление).
   - `"timers"`: `jarvis.timers.after(ms, fn)`, `jarvis.timers.every(ms, fn)` (от 100 мс до 7 суток, до 64 таймеров), `jarvis.timers.cancel(id)`.
-  - `"network"` + `network_allow`: `jarvis.fetch(url, opts)`:
+  - `"network"` + `network_allow` (точный хост, origin, `*.suffix` или CIDR `192.168.0.0/16`; CIDR — только для IP-литералов, DNS не резолвится): `jarvis.fetch(url, opts)`:
     - `opts`: `{ method = "GET"|"POST"|..., headers = { ["K"] = "V" }, timeout_ms = 1000..25000, body = "..." (<=1 МБ) | body_base64 = "..." (<=3 МБ) | multipart = { { name="...", value="..." } | { name="...", filename="...", content_type="...", data_base64="..." } } (<=4 МБ), response_encoding = "utf8"|"base64" }`.
     - Возвращает `{ status = number, ok = boolean, body = string }` (или `body_base64` при `response_encoding = "base64"`).
     - **Важно:** HTTP 4xx/5xx НЕ бросают исключение (`res.ok == false`), а ошибки сети/VPN/таймаута/редиректа/allowlist БРОСАЮТ Lua-ошибку -> всегда оборачивай `jarvis.fetch` и `jarvis.json.decode` в `pcall`!
@@ -216,7 +221,8 @@ return {
 - `"llm"` -> `chat(req)`: `req = { messages, model, tools }`; вернуть строку или `{ text = "", tool_calls = { { id = "call_1", name = "...", arguments = "{...}" } } }`.
 - `"stt"` -> `transcribe(req)`: `req = { audio_b64, format = "wav", rate = 16000, model, language }`; вернуть `{ text = "..." }` или строку.
 - `"tts"` -> `speak(req)` (+ опционально `voices()`): `req = { text, voice, model, language }`; вернуть `{ audio = "<base64 PCM16 mono LE>", rate = 16000|24000|48000 }`. `voices()` возвращает `{ { id = "...", name = "...", note = "..." }, ... }`.
-- `"music"` -> `music(req)` (+ опционально `volume(req)`): `req = { op, args }` (подключает `play_music`, `music_control`, голосовое управление и веб-плеер; `min_core: "0.10.28"`, а для встроенного MP3-стриминга `jarvis.audio.*` и `jarvis.md5()` - `min_core: "0.10.35"`). Для `op == "next" | "related"` возвращай `"Включил «<Title>»."` или объект `Track`, чтобы ядро распознало переключение трека и автоматически закрыло диалог после короткого подтверждения. Эталонный официальный Lua-плагин: [`plugins/yandex-music/`](../plugins/yandex-music). См. раздел `5.6b` в [PLUGINS.md](PLUGINS.md).
+- `"music"` -> `music(req)` (+ опционально `volume(req)`): `req = { op, args }` (подключает `play_music`, `music_control`, голосовое управление и веб-плеер; `min_core: "0.10.28"`, а для встроенного MP3-стриминга `jarvis.audio.*` и `jarvis.md5()` - `min_core: "0.10.35"`). Для `op == "next" | "related"` возвращай `"Включил «<Title>»."` или объект `Track`, чтобы ядро распознало переключение трека и автоматически закрыло диалог после короткого подтверждения. Эталонный официальный Lua-плагин: [`newfpv/yajarvis-plugin-yandex-music`](https://github.com/newfpv/yajarvis-plugin-yandex-music). См. раздел `5.6b` в [PLUGINS.md](PLUGINS.md).
+  - При нажатии Play в пустом плеере ядро вызывает `op == "play"` с `args.autoplay == true`. Плагин может сам выбрать трек, запустить персональную подборку или использовать переданный `args.query`. При неудаче верни `{ error = "…", state = … }` с актуальным состоянием. Ядро пробует Яндекс Музыку, затем YouTube, затем остальные включённые музыкальные плагины до первого успешного запуска.
 
 ---
 

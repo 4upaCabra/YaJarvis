@@ -1,7 +1,7 @@
 //! Сброс пароля веб-настроек кнопками колонки — если пароль забыли.
 //! Последовательность: «громче», «тише» поочерёдно 8 раз подряд (+ − + − + − + −), между нажатиями
 //! не дольше 1,5 с. Случайно так не нажать, а громкость в итоге остаётся прежней.
-//! Кнопки читаем из /dev/input без захвата — Алиса их тоже видит, как обычно.
+//! Во время вызова кнопка паузы принадлежит звонку. Переключатель микрофона остаётся общим.
 
 use std::{
     collections::VecDeque,
@@ -23,17 +23,76 @@ const KEY_ACTION: u16 = 582;
 const RESET_PRESSES: usize = 8;
 const WIFI_SETUP_PRESSES: usize = 5;
 const WIFI_SETUP_WINDOW: Duration = Duration::from_secs(3);
+/// Смах пальцем по сенсорным кнопкам сверху (как у Алисы): «−» → (Алиса) → «+» — следующий трек,
+/// обратно — предыдущий. Следующую кнопку палец задевает, пока держит прошлую или сразу после.
+/// Длинное окно оставляем для многократного тапа и окончания смаха.
+const VOLUME_GAP: Duration = Duration::from_millis(105);
+const SWIPE_GAP: Duration = Duration::from_millis(300);
+/// Весь смах укладывается в это время.
+const SWIPE_MAX: Duration = Duration::from_millis(1200);
+/// Кнопку громкости держат дольше — это не смах, а обычное нажатие.
+const HOLD_FIRE: Duration = Duration::from_millis(225);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonAction {
     VolumeUp,
     VolumeDown,
     MuteToggle,
+    /// Absolute state from EV_SW. A key press may be emitted for the same gesture.
+    MicSwitch(bool),
     PlayPause,
     BluetoothPair,
     PasswordReset,
     WifiSetup,
+    NextTrack,
+    PrevTrack,
+    /// Двойное касание «Алисы» — Джарвис слушает без слова активации.
+    Listen,
 }
+
+/// Палец идёт по кнопкам: что задел и что ещё держит.
+struct Slide {
+    keys: Vec<u16>,
+    down: Vec<u16>,
+    start: Instant,
+    last_change: Instant,
+    /// Действие первой кнопки уже отдали (долгое нажатие) — дальше это не смах.
+    fired: bool,
+    /// Смах распознан — дальше только ждём, пока палец отпустит кнопки.
+    done: bool,
+    /// Площадки, задетые одновременно (один опрос датчика): откуда идёт палец — их середина.
+    group: (i32, i32),
+    last_press: Instant,
+    /// Сколько раз подряд коснулись одной площадки «Алиса» (двойное, тройное касание).
+    taps: u8,
+    /// Действие первой площадки отдано сразу при касании; окажется смахом или двойным
+    /// касанием — откатываем его обратным действием.
+    tapped: bool,
+}
+
+/// Отложить касание «Алисы» до ясности (звонит будильник: одно касание — выключить,
+/// двойное — отложить, их нельзя путать). Обычно же действие отдаём сразу при касании.
+static DEFER_ACTION_TAP: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
+
+pub fn set_defer_action_tap(f: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = DEFER_ACTION_TAP.set(Box::new(f));
+}
+
+fn defer_action_tap() -> bool {
+    DEFER_ACTION_TAP.get().is_some_and(|f| f())
+}
+
+/// Обратное действие: им откатываем уже отданное касание, когда это оказался смах.
+fn undo_of(code: u16) -> ButtonAction {
+    match code {
+        KEY_VOLUME_UP => ButtonAction::VolumeDown,
+        KEY_VOLUME_DOWN => ButtonAction::VolumeUp,
+        _ => ButtonAction::PlayPause,
+    }
+}
+
+/// Касания в пределах одного опроса сенсора (~50 мс шаг) считаем одновременными.
+const SAME_SAMPLE: Duration = Duration::from_millis(25);
 
 #[derive(Default)]
 pub struct ButtonResolver {
@@ -41,24 +100,226 @@ pub struct ButtonResolver {
     hold_down: Option<(u16, Instant)>,
     pair_fired: bool,
     mute_taps: VecDeque<Instant>,
+    slide: Option<Slide>,
+}
+
+/// Место сенсорной площадки сверху слева направо: «−», «Алиса», «+».
+fn pad_index(code: u16) -> Option<i32> {
+    match code {
+        KEY_VOLUME_DOWN => Some(0),
+        KEY_ACTION => Some(1),
+        KEY_VOLUME_UP => Some(2),
+        _ => None,
+    }
+}
+
+/// Действие короткого касания одной площадки.
+fn tap_of(code: u16) -> ButtonAction {
+    match code {
+        KEY_VOLUME_UP => ButtonAction::VolumeUp,
+        KEY_VOLUME_DOWN => ButtonAction::VolumeDown,
+        _ => ButtonAction::PlayPause,
+    }
+}
+
+/// Короткое касание с учётом повторов: «Алиса» один раз — пауза, два и больше — слушать
+/// (mute микрофона — своя кнопка на колонке).
+fn taps_of(code: u16, taps: u8) -> ButtonAction {
+    match (code, taps) {
+        (KEY_ACTION, t) if t >= 2 => ButtonAction::Listen,
+        _ => tap_of(code),
+    }
+}
+
+/// Кнопку «Алиса» держат 2 с — Bluetooth-пейринг.
+const PAIR_HOLD: Duration = Duration::from_secs(2);
+
+impl Slide {
+    fn tap_gap(&self) -> Duration {
+        if self.keys[0] == KEY_ACTION || self.keys.len() > 1 { SWIPE_GAP } else { VOLUME_GAP }
+    }
 }
 
 impl ButtonResolver {
+    /// Когда разбору нужно проснуться без новых событий (дождаться, смах это или нажатие).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let slide = self.slide.as_ref()?;
+        if slide.fired && slide.keys[0] != KEY_ACTION && !slide.down.is_empty() {
+            return Some(slide.last_press + Duration::from_millis(350));
+        }
+        if slide.done && slide.down.is_empty() {
+            return Some(slide.last_change + SWIPE_GAP);
+        }
+        if slide.done || slide.fired {
+            return Some(slide.start + Duration::from_secs(3));
+        }
+        if !slide.down.is_empty() {
+            let hold = if slide.keys[0] == KEY_ACTION { PAIR_HOLD } else { HOLD_FIRE };
+            return Some(slide.start + hold);
+        }
+        Some(slide.last_change + slide.tap_gap())
+    }
+
+    /// Время прошло: касание без продолжения — это громкость или пауза, долгое — сразу.
+    pub fn tick(&mut self, now: Instant) -> Vec<ButtonAction> {
+        let mut out = vec![];
+        let Some(slide) = &mut self.slide else { return out };
+        if slide.fired && slide.keys[0] != KEY_ACTION && !slide.down.is_empty() {
+            if now.saturating_duration_since(slide.start) >= Duration::from_secs(8) {
+                self.slide = None;
+            } else if now.saturating_duration_since(slide.last_press) >= Duration::from_millis(350) {
+                slide.last_press = now;
+                out.push(tap_of(slide.keys[0]));
+            }
+            return out;
+        }
+        if slide.done || slide.fired {
+            // после смаха палец ещё задевает площадки — их касания не громкость
+            let settled = slide.down.is_empty()
+                && (!slide.done || now.saturating_duration_since(slide.last_change) >= SWIPE_GAP);
+            if settled || now.saturating_duration_since(slide.start) >= Duration::from_secs(3) {
+                self.slide = None;
+            }
+            return out;
+        }
+        let first = slide.keys[0];
+        if !slide.down.is_empty() {
+            let held = now.saturating_duration_since(slide.start);
+            if first == KEY_ACTION && held >= PAIR_HOLD {
+                slide.fired = true;
+                if std::mem::take(&mut slide.tapped) { out.push(undo_of(first)); }
+                out.push(ButtonAction::BluetoothPair);
+            } else if first != KEY_ACTION && held >= HOLD_FIRE {
+                slide.fired = true;
+                if std::mem::take(&mut slide.tapped) {
+                    // первый шаг уже был при касании — повтор через 350 мс от него
+                    slide.last_press = slide.start;
+                } else {
+                    slide.last_press = now;
+                    out.push(tap_of(first));
+                }
+            }
+            return out;
+        }
+        if now.saturating_duration_since(slide.last_change) >= slide.tap_gap() {
+            if !slide.tapped { out.push(taps_of(first, slide.taps)); }
+            self.slide = None;
+        }
+        out
+    }
+
+    /// Касание сенсорной площадки. Переход на соседнюю площадку — смах:
+    /// вправо («−» → «Алиса» → «+») — следующий трек, влево — предыдущий.
+    /// Палец часто задевает только две соседние площадки — этого достаточно (как у Алисы).
+    fn slide_press(&mut self, code: u16, now: Instant, out: &mut Vec<ButtonAction>) {
+        if let Some(slide) = &mut self.slide {
+            let prev = *slide.keys.last().unwrap();
+            let idx = pad_index(code).unwrap_or(0);
+            if code == KEY_ACTION && slide.keys == [KEY_ACTION] && !slide.done && !slide.fired
+                && slide.down.is_empty() && now.saturating_duration_since(slide.last_change) <= SWIPE_GAP
+            {
+                // ещё одно касание «Алисы» — двойное или тройное
+                slide.taps = slide.taps.saturating_add(1);
+                slide.down.push(code);
+                slide.start = now;
+                slide.last_change = now;
+                slide.last_press = now;
+                if std::mem::take(&mut slide.tapped) {
+                    // пауза от первого касания уже сработала: вернуть и сразу слушать
+                    out.push(ButtonAction::PlayPause);
+                    out.push(ButtonAction::Listen);
+                    slide.done = true;
+                }
+                return;
+            }
+            if !slide.done && !slide.fired && !slide.keys.contains(&code)
+                && now.saturating_duration_since(slide.last_press) < SAME_SAMPLE
+            {
+                // палец лёг сразу на две площадки — направление решит следующая
+                slide.keys.push(code);
+                slide.down.push(code);
+                slide.group = (slide.group.0 + idx, slide.group.1 + 1);
+                slide.last_change = now;
+                return;
+            }
+            let fresh = !slide.done && !slide.fired && prev != code
+                && (!slide.down.is_empty() || now.saturating_duration_since(slide.last_change) <= slide.tap_gap())
+                && now.saturating_duration_since(slide.start) <= SWIPE_MAX;
+            if fresh {
+                slide.keys.push(code);
+                slide.down.push(code);
+                slide.last_change = now;
+                // сравниваем с серединой прошлой группы касаний (×2, чтобы остаться в целых)
+                let (sum, n) = slide.group;
+                let step = 2 * idx * n - 2 * sum;
+                slide.group = (idx, 1);
+                slide.last_press = now;
+                if step == 0 {
+                    return;
+                }
+                if std::mem::take(&mut slide.tapped) { out.push(undo_of(slide.keys[0])); }
+                out.push(if step > 0 { ButtonAction::NextTrack } else { ButtonAction::PrevTrack });
+                slide.done = true;
+                log::info!(
+                    "кнопки: смах {:?} за {} мс",
+                    slide.keys,
+                    now.saturating_duration_since(slide.start).as_millis()
+                );
+                return;
+            }
+            let tail = slide.done && now.saturating_duration_since(slide.last_change) <= SWIPE_GAP;
+            if (slide.done || slide.fired) && (!slide.down.is_empty() || tail) {
+                if !slide.down.contains(&code) {
+                    slide.down.push(code);
+                }
+                slide.last_change = now;
+                return;
+            }
+            // прошлое касание закончилось — отдать его действие и начать заново
+            out.extend(self.tick(now + SWIPE_MAX + SWIPE_GAP));
+            self.slide = None;
+        }
+        let idx = pad_index(code).unwrap_or(0);
+        // Как в прошивке Яндекса: громкость — после отпускания, если палец не ушёл на соседнюю
+        // площадку (смах), иначе громкость прыгает и откатывается. Пауза «Алисы» — сразу при
+        // касании: смах с неё редок, двойное касание её откатит.
+        let tapped = code == KEY_ACTION && !defer_action_tap();
+        if tapped { out.push(tap_of(code)); }
+        self.slide = Some(Slide {
+            keys: vec![code],
+            down: vec![code],
+            start: now,
+            last_change: now,
+            fired: false,
+            done: false,
+            group: (idx, 1),
+            last_press: now,
+            taps: 1,
+            tapped,
+        });
+    }
+
+    /// Отпустили площадку. true — событие съел разбор касаний.
+    fn slide_release(&mut self, code: u16, now: Instant) -> bool {
+        let Some(slide) = &mut self.slide else { return false };
+        let Some(i) = slide.down.iter().position(|&k| k == code) else { return false };
+        slide.down.remove(i);
+        slide.last_change = now;
+        if slide.fired && slide.down.is_empty() {
+            self.slide = None;
+        }
+        true
+    }
+
     pub fn handle(&mut self, code: u16, val: i32, now: Instant) -> Vec<ButtonAction> {
         let mut out = vec![];
         match val {
             1 => {
                 match code {
-                    KEY_VOLUME_UP => {
+                    KEY_VOLUME_UP | KEY_VOLUME_DOWN | KEY_ACTION => {
                         self.mute_taps.clear();
-                        out.push(ButtonAction::VolumeUp);
-                        if self.seq.press(code, now) {
-                            out.push(ButtonAction::PasswordReset);
-                        }
-                    }
-                    KEY_VOLUME_DOWN => {
-                        self.mute_taps.clear();
-                        out.push(ButtonAction::VolumeDown);
+                        // действие сразу; смах его откатит (см. slide_press)
+                        self.slide_press(code, now, &mut out);
                         if self.seq.press(code, now) {
                             out.push(ButtonAction::PasswordReset);
                         }
@@ -66,11 +327,6 @@ impl ButtonResolver {
                     KEY_PLAYPAUSE => {
                         self.mute_taps.clear();
                         out.push(ButtonAction::PlayPause);
-                    }
-                    KEY_ACTION => {
-                        self.mute_taps.clear();
-                        self.hold_down = Some((code, now));
-                        self.pair_fired = false;
                     }
                     KEY_MUTE | KEY_MICMUTE => {
                         self.hold_down = Some((code, now));
@@ -83,7 +339,7 @@ impl ButtonResolver {
                 if !self.pair_fired
                     && let Some((held, t0)) = self.hold_down
                     && held == code
-                    && now.duration_since(t0) >= Duration::from_secs(2)
+                    && now.duration_since(t0) >= PAIR_HOLD
                 {
                     self.pair_fired = true;
                     self.mute_taps.clear();
@@ -91,17 +347,17 @@ impl ButtonResolver {
                 }
             }
             0 => {
-                if matches!(code, KEY_MUTE | KEY_MICMUTE | KEY_ACTION)
+                if self.slide_release(code, now) {
+                    return out;
+                }
+                if matches!(code, KEY_MUTE | KEY_MICMUTE)
                     && let Some((held, t0)) = self.hold_down.take()
                     && held == code
                     && !self.pair_fired
                 {
-                    if now.duration_since(t0) >= Duration::from_secs(2) {
+                    if now.duration_since(t0) >= PAIR_HOLD {
                         self.mute_taps.clear();
                         out.push(ButtonAction::BluetoothPair);
-                    } else if code == KEY_ACTION {
-                        self.mute_taps.clear();
-                        out.push(ButtonAction::PlayPause);
                     } else {
                         while let Some(&front) = self.mute_taps.front() {
                             if now.saturating_duration_since(front) > WIFI_SETUP_WINDOW {
@@ -165,6 +421,58 @@ pub fn watch(on_reset: impl Fn() + Send + 'static) {
     });
 }
 
+// Midi exposes both KEY_MUTE and the latched switch on the gpio-keys device.
+// EVIOCGBIT tells us whether the switch exists, EVIOCGSW returns its current value.
+#[cfg(any(target_os = "linux", test))]
+const SW_MUTE_DEVICE: u16 = 0x0e;
+
+#[cfg(any(target_os = "linux", test))]
+fn switch_bit(bits: &[u8]) -> bool {
+    bits.get((SW_MUTE_DEVICE / 8) as usize).is_some_and(|b| b & (1 << (SW_MUTE_DEVICE % 8)) != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn switch_state(fd: std::os::fd::RawFd) -> Option<bool> {
+    let read = |nr: u32| {
+        let mut bits = [0u8; 8];
+        let req = (2u32 << 30) | ((bits.len() as u32) << 16) | ((b'E' as u32) << 8) | nr;
+        // SAFETY: fd stays open for this call and the ioctl size matches the output buffer.
+        let rc = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
+        (rc >= 0).then(|| switch_bit(&bits))
+    };
+    if read(0x20 + 5)? { read(0x1b) } else { None }
+}
+
+pub fn mic_switch() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        for dev in std::fs::read_dir("/dev/input").ok()?.flatten() {
+            if dev.file_name().to_string_lossy().starts_with("event")
+                && let Ok(f) = std::fs::File::open(dev.path())
+                && let Some(muted) = switch_state(f.as_raw_fd())
+            {
+                return Some(muted);
+            }
+        }
+    }
+    None
+}
+
+pub fn mute_after_press(hardware: Option<bool>, current: bool) -> bool {
+    hardware.unwrap_or(!current)
+}
+
+/// Сохраняет программное состояние отключения микрофона на колонках без фиксируемого тумблера.
+pub fn persist_mic_muted(data_dir: &std::path::Path, hardware: Option<bool>, muted: bool) {
+    if hardware.is_none() {
+        let value = if muted { b"1" } else { b"0" };
+        if let Err(e) = crate::settings::write_atomic(&data_dir.join("mic-muted"), value, 0o600) {
+            log::warn!("Не удалось сохранить состояние микрофона: {e}");
+        }
+    }
+}
+
 /// Следить за аппаратными кнопками (сброс пароля, громкость, mute, play/pause, Bluetooth-пейринг >= 2 с).
 pub fn watch_actions(on_action: impl Fn(ButtonAction) + Send + 'static) {
     let devs: Vec<_> = std::fs::read_dir("/dev/input")
@@ -190,7 +498,28 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
         i < bits.len() && (bits[i] & (1 << (code as usize % 8))) != 0
     }
 
+    // Действия выполняет отдельный поток: разбор касаний не ждёт громкость, музыку и звук
+    // щелчка, иначе следующие касания приходят с опозданием и смах путается с нажатиями
+    // (у Алисы тоже: распознаватель кнопок отдельно от исполнения).
+    let (act_tx, act_rx) = std::sync::mpsc::channel::<ButtonAction>();
+    if std::thread::Builder::new()
+        .name("button-actions".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            for act in act_rx {
+                on_action(act);
+            }
+        })
+        .is_err()
+    {
+        return;
+    }
+    let on_action = move |act: ButtonAction| {
+        let _ = act_tx.send(act);
+    };
+
     let mut fds: Vec<OwnedFd> = Vec::new();
+    let mut media=Vec::new();
     let req = eviocgbit_key(96);
     for d in devs {
         let Ok(cpath) = CString::new(d.as_os_str().as_bytes()) else { continue };
@@ -201,7 +530,12 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut bits = [0u8; 96];
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        if rc < 0
+        let switch = switch_state(fd);
+        if let Some(muted) = switch {
+            // Close the gap between startup and registering the input listener.
+            on_action(ButtonAction::MicSwitch(muted));
+        }
+        if rc < 0 || switch.is_some()
             || has_bit(&bits, KEY_VOLUME_DOWN)
             || has_bit(&bits, KEY_VOLUME_UP)
             || has_bit(&bits, KEY_MUTE)
@@ -209,6 +543,11 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             || has_bit(&bits, KEY_PLAYPAUSE)
             || has_bit(&bits, KEY_ACTION)
         {
+            // Only a dedicated media pad. Never take exclusive access to a mic switch.
+            if rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
+                && (has_bit(&bits,KEY_ACTION)||has_bit(&bits,KEY_PLAYPAUSE)){
+                media.push(fd);
+            }
             fds.push(owned);
         }
     }
@@ -230,11 +569,38 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 })
                 .collect();
             let mut resolver = ButtonResolver::default();
+            let mut exclusive=false;
+            let mut grabbed=Vec::new();
+            let mut last_call_tap=None::<Instant>;
             while !pfds.is_empty() {
+                let active=crate::multiroom::house::in_call();
+                if exclusive!=active {
+                    const EVIOCGRAB: u32=0x40044590;
+                    if active {
+                        for &fd in &media {
+                            if pfds.iter().any(|p|p.fd==fd) && unsafe{libc::ioctl(fd,EVIOCGRAB as _,1)}==0 {
+                                grabbed.push(fd);
+                            }
+                        }
+                        log::info!("Звонок: выделенных панелей управления {}",grabbed.len());
+                    } else {
+                        for fd in grabbed.drain(..){unsafe{libc::ioctl(fd,EVIOCGRAB as _,0);}}
+                    }
+                    exclusive=active;
+                    resolver=ButtonResolver::default();
+                }
                 for p in &mut pfds {
                     p.revents = 0;
                 }
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+                // ждём событие или момент, когда станет ясно: смах это или нажатие
+                let timeout = resolver.next_deadline().map_or(-1, |at| {
+                    at.saturating_duration_since(Instant::now()).as_millis().min(10_000) as i32 + 1
+                });
+                let timeout=if timeout<0 {120}else{timeout.min(120)};
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
+                for act in resolver.tick(Instant::now()) {
+                    on_action(act);
+                }
                 if rc < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         continue;
@@ -269,10 +635,25 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-                            if typ == 1
+                            if typ == 5 && code == SW_MUTE_DEVICE && matches!(val, 0 | 1) {
+                                on_action(ButtonAction::MicSwitch(val == 1));
+                            } else if typ == 0 && code == 3 {
+                                // SYN_DROPPED: restore the latched state after an input overrun.
+                                if let Some(muted) = switch_state(p.fd) {
+                                    on_action(ButtonAction::MicSwitch(muted));
+                                }
+                            } else if typ == 1
                                 && matches!(val, 0 | 1 | 2)
                                 && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
                             {
+                                if matches!(code,KEY_PLAYPAUSE|KEY_ACTION) && (exclusive || crate::multiroom::house::in_call()
+                                    || last_call_tap.is_some_and(|at|at.elapsed()<Duration::from_millis(650))) {
+                                    if val==1 && crate::multiroom::house::in_call() && last_call_tap.is_none_or(|at|at.elapsed()>Duration::from_millis(400)){
+                                        last_call_tap=Some(Instant::now());
+                                        on_action(ButtonAction::PlayPause);
+                                    }
+                                    continue;
+                                }
                                 for act in resolver.handle(code, val, Instant::now()) {
                                     on_action(act);
                                 }
@@ -281,6 +662,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     }
                 }
                 for i in remove.into_iter().rev() {
+                    grabbed.retain(|fd|*fd!=pfds[i].fd);
+                    media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
                     fds.remove(i);
                 }
@@ -305,8 +688,18 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut resolver = ButtonResolver::default();
-            for (code, val) in rx {
-                for act in resolver.handle(code, val, Instant::now()) {
+            loop {
+                let wait = resolver.next_deadline().map_or(Duration::from_secs(3600), |at| at.saturating_duration_since(Instant::now()));
+                match rx.recv_timeout(wait) {
+                    Ok((code, val)) => {
+                        for act in resolver.handle(code, val, Instant::now()) {
+                            on_action(act);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+                for act in resolver.tick(Instant::now()) {
                     on_action(act);
                 }
             }
@@ -366,6 +759,19 @@ pub fn reset_chime() -> Vec<i16> {
 mod tests {
     use super::*;
 
+    /// Действия за вычетом откатов: громкость или пауза, отданные сразу и отменённые смахом.
+    fn net(acts: Vec<ButtonAction>) -> Vec<ButtonAction> {
+        use ButtonAction::*;
+        let mut out: Vec<ButtonAction> = vec![];
+        for a in acts {
+            match (out.last(), a) {
+                (Some(VolumeUp), VolumeDown) | (Some(VolumeDown), VolumeUp) | (Some(PlayPause), PlayPause) => { out.pop(); }
+                _ => out.push(a),
+            }
+        }
+        out
+    }
+
     #[test]
     fn sequence() {
         let t0 = Instant::now();
@@ -420,7 +826,9 @@ mod tests {
         for i in 0..3 {
             assert_eq!(tap(&mut r, KEY_MUTE, i * 300), vec![ButtonAction::MuteToggle]);
         }
-        assert_eq!(r.handle(KEY_VOLUME_UP, 1, at(1000)), vec![ButtonAction::VolumeUp]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 1, at(1000)), vec![]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 0, at(1080)), vec![]);
+        assert_eq!(r.tick(at(1080) + SWIPE_GAP), vec![ButtonAction::VolumeUp]);
         for i in 0..4 {
             assert_eq!(tap(&mut r, KEY_MUTE, 1200 + i * 300), vec![ButtonAction::MuteToggle]);
         }
@@ -430,4 +838,166 @@ mod tests {
         assert_eq!(r.handle(KEY_MUTE, 0, at(5200)), vec![]);
         assert_eq!(tap(&mut r, KEY_MUTE, 5400), vec![ButtonAction::MuteToggle]);
     }
+
+    /// Запись касаний с Миди 13.12 (мс от начала): смахи, касания «Алисы» и одно «+».
+    #[test]
+    fn recorded_midi_touches_resolve_like_alice() {
+        const M: u16 = KEY_VOLUME_DOWN;
+        const A: u16 = KEY_ACTION;
+        const P: u16 = KEY_VOLUME_UP;
+        let events: &[(u64, u16, i32)] = &[
+            (0, M, 1), (102, A, 1), (102, M, 0), (203, A, 0),
+            (1524, A, 1), (1574, A, 0),
+            (3099, M, 1), (3149, A, 1), (3200, M, 0), (3251, A, 0),
+            (6553, M, 1), (6603, A, 1), (6603, M, 0), (6705, A, 0), (6705, P, 1), (6756, P, 0),
+            (9194, M, 1), (9346, M, 0), (9397, A, 1), (9550, P, 1), (9651, A, 0), (9651, P, 0),
+            (12547, P, 1), (12648, A, 1), (12699, P, 0), (12801, M, 1), (12851, A, 0), (12902, M, 0),
+            (14680, P, 1), (14731, A, 1), (14782, P, 0), (14883, A, 0),
+            (17462, P, 1), (17529, P, 0),
+            (19921, A, 1), (19921, P, 1), (20073, P, 0), (20225, M, 1), (20327, A, 0), (20378, M, 0),
+            (24899, A, 1), (25000, A, 0),
+        ];
+        let t0 = Instant::now();
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        for &(ms, code, val) in events {
+            let now = t0 + Duration::from_millis(ms);
+            acts.extend(r.tick(now));
+            acts.extend(r.handle(code, val, now));
+        }
+        acts.extend(r.tick(t0 + Duration::from_secs(30)));
+        use ButtonAction::*;
+        assert_eq!(
+            net(acts),
+            vec![NextTrack, PlayPause, NextTrack, NextTrack, NextTrack, PrevTrack, PrevTrack, VolumeUp, PrevTrack, PlayPause]
+        );
+    }
+
+    #[test]
+    fn finger_swipe_over_pads_switches_tracks_and_taps_still_change_volume() {
+        use ButtonAction::*;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // «−» → «Алиса» → «+»: вперёд; громкость не трогаем вовсе (как у Яндекса)
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 1, at(0)));
+        assert!(acts.is_empty(), "громкость ждёт отпускания");
+        acts.extend(r.handle(KEY_ACTION, 1, at(70)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 0, at(90)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 1, at(150)));
+        acts.extend(r.handle(KEY_ACTION, 0, at(170)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 0, at(240)));
+        acts.extend(r.tick(at(1000)));
+        assert_eq!(acts, vec![NextTrack]);
+        // смах с отрывом: между кнопками 0,1 с без касания — всё равно вперёд, без громкости
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 1, at(0)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 0, at(100)));
+        acts.extend(r.tick(at(200)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 1, at(200)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 0, at(450)));
+        acts.extend(r.tick(at(1500)));
+        assert_eq!(net(acts), vec![NextTrack]);
+        // «+» → «−» без середины: назад
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        acts.extend(r.handle(KEY_VOLUME_UP, 1, at(0)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 0, at(60)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 1, at(150)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 0, at(200)));
+        acts.extend(r.tick(at(900)));
+        assert_eq!(net(acts), vec![PrevTrack]);
+        // обычное нажатие: громкость вскоре после отпускания, ровно один шаг
+        let mut r = ButtonResolver::default();
+        assert!(r.handle(KEY_VOLUME_UP, 1, at(0)).is_empty());
+        assert!(r.handle(KEY_VOLUME_UP, 0, at(90)).is_empty());
+        assert!(r.tick(at(120)).is_empty());
+        assert_eq!(r.next_deadline(), Some(at(195)));
+        assert_eq!(r.tick(at(195)), vec![VolumeUp]);
+        assert!(r.tick(at(400)).is_empty());
+        // долгое нажатие — шаг при удержании, дальше повтор каждые 350 мс
+        let mut r = ButtonResolver::default();
+        assert!(r.handle(KEY_VOLUME_DOWN, 1, at(0)).is_empty());
+        assert_eq!(r.tick(at(0) + HOLD_FIRE), vec![VolumeDown]);
+        assert_eq!(r.tick(at(0) + HOLD_FIRE + Duration::from_millis(350)), vec![VolumeDown]);
+        assert_eq!(r.tick(at(0) + HOLD_FIRE + Duration::from_millis(700)), vec![VolumeDown]);
+        assert!(r.handle(KEY_VOLUME_DOWN, 0, at(1200)).is_empty());
+        assert!(r.tick(at(2000)).is_empty());
+        // два раздельных нажатия «+» и «−» — две громкости, не смах
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        acts.extend(r.handle(KEY_VOLUME_UP, 1, at(0)));
+        acts.extend(r.handle(KEY_VOLUME_UP, 0, at(80)));
+        acts.extend(r.tick(at(400)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 1, at(600)));
+        acts.extend(r.handle(KEY_VOLUME_DOWN, 0, at(680)));
+        acts.extend(r.tick(at(1000)));
+        assert_eq!(acts, vec![VolumeUp, VolumeDown]);
+        // быстрые нажатия одной кнопки — каждое засчитано (новое касание отдаёт прошлое сразу)
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        for i in 0..4 {
+            acts.extend(r.handle(KEY_VOLUME_UP, 1, at(i * 120)));
+            acts.extend(r.handle(KEY_VOLUME_UP, 0, at(i * 120 + 50)));
+        }
+        assert_eq!(acts, vec![VolumeUp; 3]);
+        acts.extend(r.tick(at(600)));
+        assert_eq!(acts, vec![VolumeUp; 4]);
+        // «Алиса» одна — пауза сразу; держат 2 с — пауза откатывается, Bluetooth
+        let mut r = ButtonResolver::default();
+        assert_eq!(r.handle(KEY_ACTION, 1, at(0)), vec![PlayPause]);
+        assert!(r.handle(KEY_ACTION, 0, at(100)).is_empty());
+        assert!(r.tick(at(100) + SWIPE_GAP).is_empty());
+        // двойное касание — пауза откатывается и сразу слушать; тройное — тоже, без лишнего
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        for (t, v) in [(1000, 1), (1080, 0), (1250, 1), (1330, 0)] {
+            acts.extend(r.handle(KEY_ACTION, v, at(t)));
+        }
+        acts.extend(r.tick(at(1330) + SWIPE_GAP));
+        assert_eq!(acts, vec![PlayPause, PlayPause, Listen]);
+        let mut r = ButtonResolver::default();
+        let mut acts = vec![];
+        for (t, v) in [(0, 1), (80, 0), (250, 1), (330, 0), (500, 1), (580, 0)] {
+            acts.extend(r.handle(KEY_ACTION, v, at(t)));
+        }
+        acts.extend(r.tick(at(580) + SWIPE_GAP));
+        assert_eq!(net(acts), vec![Listen]);
+        let mut r = ButtonResolver::default();
+        assert_eq!(r.handle(KEY_ACTION, 1, at(0)), vec![PlayPause]);
+        assert_eq!(r.tick(at(2000)), vec![PlayPause, BluetoothPair]);
+        assert!(r.handle(KEY_ACTION, 0, at(2500)).is_empty());
+        assert!(r.tick(at(4000)).is_empty());
+    }
+}
+
+#[test]
+fn muted_boot_and_first_press_follow_switch_in_either_event_order() {
+    assert!(!switch_bit(&[0xff, 0x20]));
+    assert!(switch_bit(&[0, 0x40]));
+    for boot in [true, false] {
+        let after = !boot;
+        assert_eq!(mute_after_press(Some(after), boot), after);
+        assert_eq!(mute_after_press(Some(after), after), after);
+        assert_eq!(mute_after_press(None, boot), after);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn persist_mic_muted_writes_only_without_hardware_switch() {
+    let dir = std::env::temp_dir().join(format!("jarvis-mic-muted-{}", crate::settings::rand_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag = dir.join("mic-muted");
+    persist_mic_muted(&dir, Some(true), true);
+    assert!(!flag.exists());
+
+    persist_mic_muted(&dir, None, true);
+    assert_eq!(std::fs::read(&flag).unwrap(), b"1");
+
+    persist_mic_muted(&dir, None, false);
+    assert_eq!(std::fs::read(&flag).unwrap(), b"0");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -24,7 +24,18 @@ async function adaptPanel(builder) {
   await writeFile(index, html.replace(tag, `<script src="/${asset}"></script>`));
 }
 
+// Живая панель без сборки: JARVIS_DEV_API=http://<колонка>:8080 npx vite dev — запросы /api идут на колонку.
+const devApi = process.env.JARVIS_DEV_API;
+
 export default defineConfig({
+  server: devApi ? {
+    proxy: {
+      "/api": {
+        target: devApi, changeOrigin: true, ws: true,
+        configure: (proxy) => proxy.on("proxyReq", (request) => request.setHeader("origin", devApi)),
+      },
+    },
+  } : undefined,
   plugins: [sveltekit({
     adapter: { ...staticPanel, adapt: adaptPanel },
     outDir: fileURLToPath(new URL("../../build/ui/panel-kit", import.meta.url)),

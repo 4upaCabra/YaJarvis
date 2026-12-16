@@ -5,7 +5,10 @@
     ["button", "Только кнопка", "Голосовые команды не сработают: придётся физически нажать кнопку паузы на колонке."],
     ["voice", "Только голос", "Кнопка паузы на колонке не отключит сигнал: остановить можно голосом (или из панели)."],
   ];
+  // Третий элемент у SettingSelect — «недоступно», поэтому подсказки в список не передаём.
+  const DISMISS_OPTIONS = DISMISS_MODES.map(([id, title]) => [id, title]);
   const FADE_OPTIONS = [
+    [61, "Как у Алисы"],
     [0, "Выкл"],
     [15, "15 с"],
     [30, "30 с"],
@@ -13,7 +16,7 @@
     [120, "2 мин"],
   ];
   const SHIFT_STEPS = [5, 10, 15, 30];
-  const DEFAULT_ALARM_VOLUME = 10;
+  const DEFAULT_ALARM_VOLUME = 7;
 
   function normalizeVolume(volume) {
     const n = Number(volume);
@@ -44,7 +47,8 @@
   function formatFade(sec, volume = DEFAULT_ALARM_VOLUME) {
     const s = Number(sec) || 0;
     const v = normalizeVolume(volume);
-    if (s <= 0) return `Громкость ${v}/10`;
+    if (s === 61) return v === 1 ? "Громкость 10%" : "Плавно с 1 до " + v;
+    if (s <= 0) return `Громкость ${v * 10}%`;
     return `0 → ${v} за ${fadeDurationText(s)}`;
   }
 
@@ -88,16 +92,17 @@
       return `Стрим: ${providerLabel(sound.stream_provider)}${sound.stream_available === false ? " (плагин выкл.)" : ""}`;
     }
     if (sound?.custom) return sound.name;
-    return "Стандартная";
+    return "Штатный звук таймера";
   }
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
   import { api, toast, upload } from "#helpers/core.js";
   import styles from "./Alarms.module.css";
 
-  let { settings, pending, saveToggle, defaultSound = { custom: false }, onRefresh } = $props();
+  let { page = $bindable("alarm"), settings, pending, saveToggle, defaultSound = { custom: false }, onRefresh } = $props();
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -107,6 +112,51 @@
   let ringing = $state.raw(null);
   let loaded = $state(false);
   let busy = $state(false);
+  let reminders = $derived(items.filter(i => i.kind === "reminder"));
+  let today = $state("");
+  let upcoming = $state("");
+  let reminderLabel = $state("");
+  let reminderDate = $state("");
+  let reminderTime = $state("");
+  let editingReminder = $state("");
+  let reminderInput = $state();
+
+  function editReminder(item) {
+    editingReminder = item?.id || "";
+    reminderLabel = item?.label || "";
+    reminderDate = item?.date || upcoming.slice(0,10);
+    reminderTime = item?.time || upcoming.slice(11);
+    if (item) reminderInput?.focus();
+  }
+  async function saveReminder(event) {
+    event.preventDefault();
+    const id = editingReminder;
+    const ok = await changeTimer(id ? "PUT" : "POST", id ? "/" + encodeURIComponent(id) : "",
+      { kind:"reminder", date:reminderDate, time:reminderTime, label:reminderLabel.trim() });
+    if (ok) { editReminder(); toast(id ? "Напоминание изменено" : "Напоминание добавлено"); }
+  }
+
+  let timers = $derived(items.filter(i => i.kind === "timer"));
+  let label = $state("");
+  let hours = $state(0), minutes = $state(5), seconds = $state(0);
+  let total = $derived((hours || 0)*3600 + (minutes || 0)*60 + (seconds || 0));
+  let synced = $state(Date.now()), tick = $state(Date.now());
+  let elapsed = $derived(Math.max(0, Math.floor((tick - synced)/1000)));
+  let pollSeq = 0;
+  function clock(n) {
+    return [Math.floor(n/3600), Math.floor(n/60)%60,n%60].map(v=>String(v).padStart(2,"0")).join(":");
+  }
+  async function changeTimer(method, suffix, data) {
+    if (busy) return;
+    busy = true;
+    try {
+      await api(method, "/api/timers" + suffix, data, { signal });
+      if (!suffix && data?.kind === "timer") label = "";
+      await fetchTimers(true);
+      return true;
+    } catch (e) { if (!signal.aborted) toast(e.message, true); }
+    finally { busy = false; }
+  }
   let testingId = $state("");
   let testTimer = null;
   let pollTimer = null;
@@ -117,7 +167,7 @@
     label: "",
     repeat_days: [],
     dismiss_mode: "both",
-    fade_in_s: 30,
+    fade_in_s: 61,
     volume: DEFAULT_ALARM_VOLUME,
     sound_mode: "default",
     stream_url: "",
@@ -131,7 +181,7 @@
     label: "",
     repeat_days: [],
     dismiss_mode: "both",
-    fade_in_s: 30,
+    fade_in_s: 61,
     volume: DEFAULT_ALARM_VOLUME,
     sound_mode: "default",
     stream_url: "",
@@ -182,14 +232,19 @@
     if (signal.aborted) return;
     pollTimer = setTimeout(() => {
       void fetchTimers(false).finally(schedulePoll);
-    }, 5000);
+    }, page === "timer" ? 2000 : 5000);
   }
 
   async function fetchTimers(notifyOnError = false) {
     try {
+      const seq = ++pollSeq;
       const data = await api("GET", "/api/timers", undefined, { signal });
-      if (signal.aborted) return;
+      if (signal.aborted || seq !== pollSeq) return;
+      synced = tick = Date.now();
       items = Array.isArray(data?.items) ? data.items : [];
+      today = data.today || "";
+      upcoming = data.next_hour || "";
+      if (!reminderDate && !reminderTime && !editingReminder) editReminder();
       streamProviders = Array.isArray(data?.stream_providers) ? data.stream_providers : [];
       if (data?.default_sound) defaultSoundData = data.default_sound;
       ringing = data?.ringing || null;
@@ -200,8 +255,10 @@
   }
 
   onMount(() => {
-    void fetchTimers(false).finally(schedulePoll);
+    const ticker = setInterval(() => tick = Date.now(), 500);
+    void fetchTimers(true).finally(schedulePoll);
     return () => {
+      clearInterval(ticker);
       if (pollTimer) clearTimeout(pollTimer);
       clearTestTimer();
       controller.abort();
@@ -224,7 +281,7 @@
       label: "",
       repeat_days: [],
       dismiss_mode: settings.alarm_button_only ? "button" : "both",
-      fade_in_s: 30,
+      fade_in_s: 61,
       volume: DEFAULT_ALARM_VOLUME,
       sound_mode: "default",
       stream_url: "",
@@ -244,11 +301,12 @@
     };
   }
 
+  function showEditor(dialog) {
+    dialog.showModal();
+    return { destroy: () => dialog.close() };
+  }
+
   function openEdit(alarm) {
-    if (editingId === alarm.id) {
-      editingId = "";
-      return;
-    }
     creating = false;
     editingId = alarm.id;
     editForm = alarmForm(alarm);
@@ -627,38 +685,99 @@
   }
 </script>
 
-<section class="sec" id="alarms">
+<section class="sec schedule-section">
   <div class="sec-h">
-    <h2>Будильники</h2>
-    <p>Список всех будильников на колонке: включение, перенос, режим выключения, своя музыка и плавное нарастание громкости.</p>
+    <div class="seg schedule-tabs" role="group" aria-label="Сигналы">
+      <button type="button" class:on={page==="alarm"} aria-pressed={page==="alarm"} onclick={()=>page="alarm"}>Будильники{#if alarms.length}<small>{alarms.length}</small>{/if}</button>
+      <button type="button" class:on={page==="timer"} aria-pressed={page==="timer"} onclick={()=>page="timer"}>Таймеры{#if timers.length}<small>{timers.length}</small>{/if}</button>
+      <button type="button" class:on={page==="reminder"} aria-pressed={page==="reminder"} onclick={()=>page="reminder"}>Напоминания{#if reminders.length}<small>{reminders.length}</small>{/if}</button>
+    </div>
   </div>
   <div class="sec-b">
-    {#if ringing && ringing.kind === "alarm"}
+    {#if ringing}
       <div class={styles.ringingBanner} role="alert">
-        <div class={styles.ringingInfo}>
-          <b>Сейчас звонит будильник {ringing.time || ""}{ringing.label ? ` (${ringing.label})` : ""}</b>
-          <span>Режим отключения: {dismissLabel(ringing.dismiss_mode)}</span>
-        </div>
+        <b>{ringing.kind === "alarm" ? "Будильник " + ringing.time : ringing.kind === "reminder" ? "Напоминание" : "Время вышло"} {ringing.label}</b>
+        {#if ringing.kind === "alarm"}
+          <button type="button" class="btn sm" disabled={busy} onclick={()=>changeTimer("POST","/snooze",{})}>Ещё 10 минут</button>
+        {/if}
         <button type="button" class="btn sm primary" disabled={busy} onclick={dismissRinging}>Остановить</button>
       </div>
     {/if}
+    {#if page==="reminder"}
+      <form class="reminder-editor" onsubmit={saveReminder}>
+        <label class="reminder-text">О чём напомнить?
+          <input id="reminder-text" type="text" required maxlength="80" placeholder="Например, забрать заказ" bind:this={reminderInput} bind:value={reminderLabel}/>
+        </label>
+        <label>Дата<input id="reminder-date" type="date" min={today} required bind:value={reminderDate}/></label>
+        <label>Время<input id="reminder-time" type="time" required bind:value={reminderTime}/></label>
+        <div class="actions">
+          <button id="reminder-submit" class="btn primary" disabled={busy || !reminderLabel.trim() || !reminderDate || !reminderTime}>{editingReminder ? "Сохранить" : "Напомнить"}</button>
+          {#if editingReminder}<button type="button" class="btn ghost" onclick={()=>editReminder()}>Отмена</button>{/if}
+        </div>
+      </form>
+      <p class="muted">Время на колонке{settings.timezone ? " · " + settings.timezone : ""}. Режим «Не беспокоить» отключает звук напоминаний.</p>
+      {#each reminders as item (item.id)}
+        {@const path = "/" + encodeURIComponent(item.id)}
+        <article class="reminder-item">
+          <div><time>{item.date===today?"Сегодня":item.date?.split("-").reverse().join(".")} · {item.time}</time>
+            <b>{item.label || "Напоминание"}</b></div>
+          <div class="actions">
+            <button type="button" class="btn sm" disabled={busy} onclick={()=>editReminder(item)}>Изменить</button>
+            <button type="button" class="btn sm ghost danger" disabled={busy} onclick={async()=>{
+              if (await changeTimer("DELETE",path) && editingReminder===item.id) editReminder();
+            }}>Удалить</button>
+          </div>
+        </article>
+      {:else}
+        <p class="muted">{loaded ? "Можно сказать «Джарвис, напомни завтра в девять позвонить маме»." : "Обновляю список…"}</p>
+      {/each}
+    {:else if page==="timer"}
+      <form class="timer-card" onsubmit={e=>{ e.preventDefault(); void changeTimer("POST","",{kind:"timer",seconds:total,label}); }}>
+        <div class="digits">
+          <label>Часы<input type="number" min="0" max="24" required bind:value={hours}></label>
+          <label>Минуты<input type="number" min="0" max="59" required bind:value={minutes}></label>
+          <label>Секунды<input type="number" min="0" max="59" required bind:value={seconds}></label>
+        </div>
+        <div class="actions">
+          <input type="text" aria-label="Название таймера" placeholder="Например, чай" maxlength="80" bind:value={label}>
+          <button class="btn primary" disabled={busy || total<1 || total>86400}>Запустить</button>
+        </div>
+      </form>
+      {#each timers as t (t.id)}
+        {@const remaining = Math.max(0,t.remaining_s-(t.paused ? 0 : elapsed))}
+        {@const path = "/" + encodeURIComponent(t.id)}
+        <article class="timer-card">
+          <div class="actions"><strong>{clock(remaining)}</strong><span>{t.label || "Таймер"}{t.paused ? " · на паузе" : ""}</span></div>
+          <progress aria-label="Осталось времени" max={t.duration_s} value={remaining}></progress>
+          <div class="actions">
+            <button class="btn sm" disabled={busy || !remaining} onclick={()=>changeTimer("PUT",path,{action:t.paused ? "resume" : "pause"})}>{t.paused ? "Продолжить" : "Пауза"}</button>
+            <button class="btn sm ghost" disabled={busy} onclick={()=>changeTimer("PUT",path,{action:"restart"})}>Заново</button>
+            <button class="btn sm ghost" disabled={busy} onclick={()=>changeTimer("DELETE",path)}>Отменить</button>
+          </div>
+        </article>
+      {:else}
+        <p class="muted">{loaded ? "Здесь появятся запущенные таймеры. Можно сказать «Поставь таймер на пять минут»." : "Обновляю список…"}</p>
+      {/each}
+    {:else}
 
-    <div class={styles.headActions}>
-      <span class="muted">
-        {#if !loaded}
-          Загружаю список будильников…
-        {:else if alarms.length === 0}
-          Активных и сохранённых будильников пока нет
-        {:else}
-          Всего будильников: {alarms.length}
-        {/if}
-      </span>
-      {#if !creating}
-        <button type="button" class="btn sm primary" disabled={busy} onclick={openCreate}>+ Добавить будильник</button>
-      {/if}
+    {#each alarms.filter(a=>a.snooze_at) as a (a.id)}
+      <div class="actions">Повтор через {clock(Math.max(0,a.remaining_s-elapsed))}
+        <button class="btn sm" disabled={busy} onclick={()=>changeTimer("PUT","/"+encodeURIComponent(a.id),{enabled:a.enabled})}>Отменить повтор</button>
+      </div>
+    {/each}
+    <div class="f">
+      <label for="alarm-add">Новый будильник</label>
+      <button id="alarm-add" type="button" class="btn" disabled={busy || creating} onclick={openCreate}>Добавить будильник</button>
+      <small>
+        {#if !loaded}Загружаю список…
+        {:else if alarms.length === 0}Пока ничего нет. Можно и голосом: «поставь будильник на 7:30».
+        {:else}Или голосом: «поставь будильник на 7:30».{/if}
+      </small>
     </div>
 
     {#if creating}
+      <dialog class="alarm-dialog" aria-label="Новый будильник" use:showEditor oncancel={() => { creating = false; newFile = null; }}>
+      <h2>Новый будильник</h2>
       <form class={styles.createCard} onsubmit={submitCreate}>
         <div class={styles.rowGrid}>
           <div class="f">
@@ -688,39 +807,32 @@
 
         <div class="f">
           <span class="lbl">Как выключать («Стоп» и кнопка)</span>
-          <div class="seg" role="group" aria-label="Режим выключения нового будильника">
-            {#each DISMISS_MODES as [id, label] (id)}
-              <button type="button" class:on={newForm.dismiss_mode === id} aria-pressed={newForm.dismiss_mode === id}
-                onclick={() => { newForm.dismiss_mode = id; }}>{label}</button>
-            {/each}
-          </div>
+          <SettingSelect label="Как выключать будильник" value={newForm.dismiss_mode} options={DISMISS_OPTIONS}
+            onchange={(next) => newForm.dismiss_mode = next} />
           <p class="note">{dismissHint(newForm.dismiss_mode)}</p>
         </div>
 
         <div class="f">
-          <span class="lbl">Плавное увеличение громкости</span>
-          <div class="seg" role="group" aria-label="Плавный старт нового будильника">
-            {#each FADE_OPTIONS as [sec, label] (sec)}
-              <button type="button" class:on={newForm.fade_in_s === sec} aria-pressed={newForm.fade_in_s === sec}
-                onclick={() => { newForm.fade_in_s = sec; }}>{label}</button>
-            {/each}
-          </div>
+          <span class="lbl">Нарастание громкости</span>
+          <SettingSelect label="Нарастание громкости" value={newForm.fade_in_s} options={FADE_OPTIONS}
+            onchange={(next) => newForm.fade_in_s = next} />
         </div>
 
         <div class="f">
           <label for="alarm-new-volume">
             <span>Громкость будильника</span>
-            <b class="val">{normalizeVolume(newForm.volume)} из 10</b>
+            <b class="val">{normalizeVolume(newForm.volume) * 10}%</b>
           </label>
           <input id="alarm-new-volume" type="range" min="1" max="10" step="1"
             value={normalizeVolume(newForm.volume)}
             oninput={(event) => { newForm.volume = normalizeVolume(event.currentTarget.value); }}>
           <div class={styles.volScale}><span>1 (тихо)</span><span>10 (максимум)</span></div>
           <p class="note">
-            {#if newForm.fade_in_s > 0}
-              Колонка плавно поднимет громкость с 0 до {normalizeVolume(newForm.volume)} из 10 за {fadeDurationText(newForm.fade_in_s)}, а после отключения вернёт прежнюю.
+            {#if newForm.fade_in_s === 61}Начнёт с 10% и за минуту плавно дойдёт до выбранной громкости. После сигнала вернётся прежняя громкость.
+              {:else if newForm.fade_in_s > 0}
+              Колонка плавно поднимет громкость с 0 до {normalizeVolume(newForm.volume) * 10}% за {fadeDurationText(newForm.fade_in_s)}, а после отключения вернёт прежнюю.
             {:else}
-              Будильник сразу включится на {normalizeVolume(newForm.volume)} из 10, а после отключения вернёт прежнюю громкость.
+              Будильник сразу включится на {normalizeVolume(newForm.volume) * 10}%, а после отключения вернёт прежнюю громкость.
             {/if}
           </p>
         </div>
@@ -729,16 +841,11 @@
           <div class={styles.soundHead}>
             <span>Музыка этого будильника</span>
           </div>
-          <div class="seg" role="group" aria-label="Источник музыки нового будильника">
-            <button type="button" class:on={newForm.sound_mode === "default"}
-              onclick={() => { newForm.sound_mode = "default"; }}>По умолчанию</button>
-            <button type="button" class:on={newForm.sound_mode === "file"}
-              onclick={() => { newForm.sound_mode = "file"; }}>Свой файл</button>
-            {#if streamProviders.length > 0}
-              <button type="button" class:on={newForm.sound_mode === "link"}
-                onclick={() => { newForm.sound_mode = "link"; }}>Ссылка</button>
-            {/if}
-          </div>
+          <select aria-label="Источник мелодии будильника" bind:value={newForm.sound_mode}>
+            <option value="default">По умолчанию</option>
+            <option value="file">Свой файл</option>
+            {#if streamProviders.length > 0}<option value="link">Ссылка</option>{/if}
+          </select>
           {#if newForm.sound_mode === "file"}
             <div class={styles.soundHead}>
               <span>Файл: <b>{newFile ? newFile.name : "не выбран"}</b></span>
@@ -781,17 +888,14 @@
           <button type="button" class="btn ghost" disabled={busy} onclick={() => { creating = false; newFile = null; }}>Отмена</button>
         </div>
       </form>
+      </dialog>
     {/if}
 
-    {#if loaded && alarms.length === 0 && !creating}
-      <div class={styles.empty}>
-        Нажмите «+ Добавить будильник» выше или скажите Джарвису: «поставь будильник на 7:30».
-      </div>
-    {:else if alarms.length > 0}
+    {#if alarms.length > 0}
       <div class={styles.list}>
         {#each alarms as alarm (alarm.id)}
           {@const isOpen = editingId === alarm.id}
-          <article class={[styles.card, !alarm.enabled && styles.cardOff, isOpen && styles.cardOpen]}>
+          <article class={[styles.card, !alarm.enabled && styles.cardOff]}>
             <div class={styles.cardTop}>
               <div class={styles.cardMain}>
                 <span class={styles.timeBig}>{alarm.time || "--:--"}</span>
@@ -825,14 +929,15 @@
             </div>
 
             <div class={styles.cardActions}>
-              <button type="button" class="btn sm" disabled={busy} onclick={() => void shiftAlarm(alarm, 10)}>+10 мин</button>
               <button type="button" class="btn sm ghost" disabled={busy} onclick={() => openEdit(alarm)}>
-                {isOpen ? "Свернуть" : "Настроить"}
+                Изменить
               </button>
               <button type="button" class="btn sm ghost danger" disabled={busy} onclick={() => void deleteAlarm(alarm)}>Удалить</button>
             </div>
 
             {#if isOpen}
+              <dialog class="alarm-dialog" aria-label="Изменить будильник" use:showEditor oncancel={() => { editingId = ""; }}>
+              <h2>Изменить будильник</h2>
               <div class={styles.editor}>
                 <div class={styles.rowGrid}>
                   <div class="f">
@@ -872,39 +977,32 @@
 
                 <div class="f">
                   <span class="lbl">Режим выключения («Стоп» и кнопка)</span>
-                  <div class="seg" role="group" aria-label="Режим выключения будильника">
-                    {#each DISMISS_MODES as [id, label] (id)}
-                      <button type="button" class:on={editForm.dismiss_mode === id} aria-pressed={editForm.dismiss_mode === id}
-                        onclick={() => { editForm.dismiss_mode = id; }}>{label}</button>
-                    {/each}
-                  </div>
+                  <SettingSelect label="Как выключать будильник" value={editForm.dismiss_mode} options={DISMISS_OPTIONS}
+                    onchange={(next) => editForm.dismiss_mode = next} />
                   <p class="note">{dismissHint(editForm.dismiss_mode)}</p>
                 </div>
 
                 <div class="f">
-                  <span class="lbl">Плавное увеличение громкости</span>
-                  <div class="seg" role="group" aria-label="Плавный старт будильника">
-                    {#each FADE_OPTIONS as [sec, label] (sec)}
-                      <button type="button" class:on={editForm.fade_in_s === sec} aria-pressed={editForm.fade_in_s === sec}
-                        onclick={() => { editForm.fade_in_s = sec; }}>{label}</button>
-                    {/each}
-                  </div>
+                  <span class="lbl">Нарастание громкости</span>
+                  <SettingSelect label="Нарастание громкости" value={editForm.fade_in_s} options={FADE_OPTIONS}
+                    onchange={(next) => editForm.fade_in_s = next} />
                 </div>
 
                 <div class="f">
                   <label for={"alarm-volume-" + alarm.id}>
                     <span>Громкость будильника</span>
-                    <b class="val">{normalizeVolume(editForm.volume)} из 10</b>
+                    <b class="val">{normalizeVolume(editForm.volume) * 10}%</b>
                   </label>
                   <input id={"alarm-volume-" + alarm.id} type="range" min="1" max="10" step="1"
                     value={normalizeVolume(editForm.volume)}
                     oninput={(event) => { editForm.volume = normalizeVolume(event.currentTarget.value); }}>
                   <div class={styles.volScale}><span>1 (тихо)</span><span>10 (максимум)</span></div>
                   <p class="note">
-                    {#if editForm.fade_in_s > 0}
-                      Колонка плавно поднимет громкость с 0 до {normalizeVolume(editForm.volume)} из 10 за {fadeDurationText(editForm.fade_in_s)}, а после отключения вернёт прежнюю.
+                    {#if editForm.fade_in_s === 61}Начнёт с 10% и за минуту плавно дойдёт до выбранной громкости. После сигнала вернётся прежняя громкость.
+              {:else if editForm.fade_in_s > 0}
+                      Колонка плавно поднимет громкость с 0 до {normalizeVolume(editForm.volume) * 10}% за {fadeDurationText(editForm.fade_in_s)}, а после отключения вернёт прежнюю.
                     {:else}
-                      Будильник сразу включится на {normalizeVolume(editForm.volume)} из 10, а после отключения вернёт прежнюю громкость.
+                      Будильник сразу включится на {normalizeVolume(editForm.volume) * 10}%, а после отключения вернёт прежнюю громкость.
                     {/if}
                   </p>
                 </div>
@@ -913,16 +1011,11 @@
                   <div class={styles.soundHead}>
                     <span>Музыка этого будильника</span>
                   </div>
-                  <div class="seg" role="group" aria-label="Источник музыки будильника">
-                    <button type="button" class:on={editForm.sound_mode === "default"}
-                      onclick={() => { editForm.sound_mode = "default"; }}>По умолчанию</button>
-                    <button type="button" class:on={editForm.sound_mode === "file"}
-                      onclick={() => { editForm.sound_mode = "file"; }}>Свой файл</button>
-                    {#if streamProviders.length > 0 || alarm.stream_url || editForm.sound_mode === "link"}
-                      <button type="button" class:on={editForm.sound_mode === "link"}
-                        onclick={() => { editForm.sound_mode = "link"; }}>Ссылка</button>
-                    {/if}
-                  </div>
+                  <select aria-label="Источник мелодии будильника" bind:value={editForm.sound_mode}>
+                    <option value="default">По умолчанию</option>
+                    <option value="file">Свой файл</option>
+                    {#if streamProviders.length > 0 || alarm.stream_url || editForm.sound_mode === "link"}<option value="link">Ссылка</option>{/if}
+                  </select>
                   {#if editForm.sound_mode === "file"}
                     <div class={styles.soundHead}>
                       <span>
@@ -996,116 +1089,124 @@
                   <button type="button" class="btn ghost" disabled={busy} onclick={() => { editingId = ""; }}>Закрыть</button>
                 </div>
               </div>
+              </dialog>
             {/if}
           </article>
         {/each}
       </div>
     {/if}
 
-    <div class={styles.defaultsBox}>
-      <div class="wr-head">
-        <span>
-          Общая мелодия по умолчанию: <b>{defaultSoundSummary(effectiveDefaultSound)}</b>
-          {#if effectiveDefaultSound.custom && effectiveDefaultSound.size_bytes}
-            ({effectiveDefaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(effectiveDefaultSound.size_bytes)})
+    {/if}
+  </div>
+</section>
+{#if page==="alarm"}
+    <section class="sec">
+    <div class="sec-h"><h2>Мелодия и отключение</h2></div>
+    <div class="sec-b">
+      <div class="f">
+        <label for="alarm-default-mode">Мелодия по умолчанию</label>
+        <span class="ctl">
+          {#if defaultMode === "default" && !effectiveDefaultSound.custom && !effectiveDefaultSound.stream_url}
+            <button type="button" class="btn" disabled={busy} onclick={testDefaultSound}>
+              {testingId === "default" ? "Остановить" : "Проверить"}
+            </button>
+          {:else if defaultMode === "default"}
+            <button type="button" class="btn" disabled={busy} onclick={deleteDefaultSound}>Вернуть стандартную</button>
           {/if}
+          <select id="alarm-default-mode" aria-label="Источник мелодии будильника" bind:value={defaultMode}>
+            <option value="default">Стандартная</option>
+            <option value="file">Свой файл</option>
+            {#if streamProviders.length > 0 || effectiveDefaultSound.stream_url || defaultMode === "link"}<option value="link">Ссылка</option>{/if}
+          </select>
         </span>
-      </div>
-
-      <div class="seg" role="group" aria-label="Источник общей мелодии будильника">
-        <button type="button" class:on={defaultMode === "default"}
-          onclick={() => { defaultMode = "default"; }}>Стандартная</button>
-        <button type="button" class:on={defaultMode === "file"}
-          onclick={() => { defaultMode = "file"; }}>Свой файл</button>
-        {#if streamProviders.length > 0 || effectiveDefaultSound.stream_url || defaultMode === "link"}
-          <button type="button" class:on={defaultMode === "link"}
-            onclick={() => { defaultMode = "link"; }}>Ссылка</button>
-        {/if}
+        <small>Сейчас: {defaultSoundSummary(effectiveDefaultSound)}{#if effectiveDefaultSound.custom && effectiveDefaultSound.size_bytes} ({effectiveDefaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(effectiveDefaultSound.size_bytes)}){/if}. Звучит, если у будильника нет своей мелодии.</small>
       </div>
 
       {#if defaultMode === "file"}
-        <div class={styles.soundHead}>
-          <span>
-            Файл:
-            <b>{effectiveDefaultSound.custom ? effectiveDefaultSound.name : "Не загружен"}</b>
-            {#if effectiveDefaultSound.custom && effectiveDefaultSound.size_bytes}
-              ({effectiveDefaultSound.format?.toUpperCase() || "AUDIO"} · {formatBytes(effectiveDefaultSound.size_bytes)})
-            {/if}
-          </span>
-        </div>
         <input type="file" bind:this={defaultFileInput}
           accept=".mp3,.wav,.ogg,.opus,audio/mpeg,audio/wav,audio/x-wav,audio/ogg,audio/opus"
           hidden onchange={onPickDefaultFile}>
-        <div class="row">
-          <button type="button" class="btn sm" disabled={busy} onclick={() => defaultFileInput?.click()}>
-            {effectiveDefaultSound.custom ? "Заменить общую" : "Загрузить общую мелодию"}
-          </button>
-          {#if effectiveDefaultSound.custom}
-            <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
-              {testingId === "default" ? "Остановить" : "Проверить"}
+        <div class="f">
+          <label for="alarm-default-file">Файл</label>
+          <span class="ctl">
+            {#if effectiveDefaultSound.custom}
+              <button type="button" class="btn ghost" disabled={busy} onclick={testDefaultSound}>
+                {testingId === "default" ? "Остановить" : "Проверить"}
+              </button>
+              <button type="button" class="btn ghost" disabled={busy} onclick={deleteDefaultSound}>Сбросить</button>
+            {/if}
+            <button id="alarm-default-file" type="button" class="btn" disabled={busy} onclick={() => defaultFileInput?.click()}>
+              {effectiveDefaultSound.custom ? "Заменить" : "Загрузить"}
             </button>
-            <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>Сбросить</button>
-          {/if}
+          </span>
+          <small>{effectiveDefaultSound.custom ? effectiveDefaultSound.name : "Не загружен"} · MP3, WAV, OGG или OPUS.</small>
         </div>
       {:else if defaultMode === "link"}
         <div class="f">
-          <label for="alarm-default-stream-url">Ссылка на трек или плейлист</label>
-          <input id="alarm-default-stream-url" class={styles.urlInput} type="url"
+          <label for="alarm-default-stream-url">Ссылка</label>
+          <input id="alarm-default-stream-url" type="url"
             placeholder={streamPlaceholder(streamProviders)} bind:value={defaultStreamUrl}
             oninput={() => { defaultDirty = true; }}>
+          <small>
+            {#if effectiveDefaultSound.stream_url && effectiveDefaultSound.stream_available === false}
+              <span class="err">Плагин «{providerLabel(effectiveDefaultSound.stream_provider)}» выключен — прозвучит стандартный сигнал.</span>
+            {:else if streamProviders.length > 0}
+              Трек или плейлист: {streamProvidersSummary(streamProviders)}. Если поток не запустится, прозвучит стандартный сигнал.
+            {:else}
+              Плагины YouTube и Яндекс Музыки не найдены — прозвучит стандартный сигнал.
+            {/if}
+          </small>
         </div>
-        {#if effectiveDefaultSound.stream_url && effectiveDefaultSound.stream_available === false}
-          <p class="note" style="color: var(--warn);">
-            Плагин «{providerLabel(effectiveDefaultSound.stream_provider)}» сейчас выключен. При срабатывании включится стандартный сигнал будильника.
-          </p>
-        {/if}
-        <div class="row">
-          <button type="button" class="btn sm primary save"
-            disabled={busy || !defaultStreamUrl.trim() || defaultStreamUrl.trim() === effectiveDefaultSound.stream_url}
-            onclick={() => void saveDefaultStream()}>
-            Сохранить ссылку
-          </button>
-          <button type="button" class="btn sm ghost" disabled={busy}
-            onclick={() => void testStreamLink("/api/timers/alarm-sound/test", defaultStreamUrl, "default")}>
-            {testingId === "default" ? "Остановить" : "Проверить"}
-          </button>
-          {#if effectiveDefaultSound.stream_url}
-            <button type="button" class="btn sm ghost" disabled={busy} onclick={() => void clearDefaultStream()}>
-              Убрать ссылку
-            </button>
-          {/if}
-        </div>
-        <p class="note">
-          {#if streamProviders.length > 0}
-            Доступно через плагины: {streamProvidersSummary(streamProviders)}. Если поток не запустится, будильник всё равно сработает со стандартным сигналом.
-          {:else}
-            Активные плагины YouTube и Яндекс Музыки сейчас не найдены. Если стримить не получится, будильник сработает со стандартным сигналом.
-          {/if}
-        </p>
-      {:else}
-        <p class="note">Встроенный сигнал колонки. Будет играть во всех будильниках без своей мелодии или ссылки.</p>
-        <div class="row">
-          {#if !effectiveDefaultSound.custom && !effectiveDefaultSound.stream_url}
-            <button type="button" class="btn sm ghost" disabled={busy} onclick={testDefaultSound}>
+        <div class="f">
+          <label for="alarm-default-stream-save">Проверка ссылки</label>
+          <span class="ctl">
+            {#if effectiveDefaultSound.stream_url}
+              <button type="button" class="btn ghost" disabled={busy} onclick={() => void clearDefaultStream()}>Убрать</button>
+            {/if}
+            <button type="button" class="btn ghost" disabled={busy}
+              onclick={() => void testStreamLink("/api/timers/alarm-sound/test", defaultStreamUrl, "default")}>
               {testingId === "default" ? "Остановить" : "Проверить"}
             </button>
-          {/if}
-          {#if effectiveDefaultSound.custom || effectiveDefaultSound.stream_url}
-            <button type="button" class="btn sm ghost" disabled={busy} onclick={deleteDefaultSound}>
-              Вернуть стандартную
+            <button id="alarm-default-stream-save" type="button" class="btn primary"
+              disabled={busy || !defaultStreamUrl.trim() || defaultStreamUrl.trim() === effectiveDefaultSound.stream_url}
+              onclick={() => void saveDefaultStream()}>
+              Сохранить
             </button>
-          {/if}
+          </span>
         </div>
       {/if}
 
-      <label class="sw">
-        <input type="checkbox" checked={!!settings.alarm_button_only} disabled={pending.has("alarm_button_only")}
-          onchange={(event) => saveToggle("alarm_button_only", event.currentTarget.checked,
+      <div class="f">
+        <label for="alarm-button-only">Выключать только кнопкой</label>
+        <SettingSelect id="alarm-button-only" label="Новые будильники выключать только кнопкой" value={!!settings.alarm_button_only} disabled={pending.has("alarm_button_only")}
+          onchange={(next) => saveToggle("alarm_button_only", next,
             "Новые будильники по голосу будут выключаться только кнопкой",
-            "Новые будильники по голосу можно отключать и кнопкой, и голосом")}>
-        <span class="tr"></span>
-        <span>Для новых будильников по голосу включать режим «Только кнопка»</span>
-      </label>
+            "Новые будильники по голосу можно отключать и кнопкой, и голосом")} />
+        <small>Для новых будильников, поставленных голосом.</small>
+      </div>
     </div>
-  </div>
-</section>
+    </section>
+{/if}
+<style>
+  .timer-card {display:grid;gap:14px;padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--card);margin:0 0 14px}
+  .digits {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;max-width:440px}
+  .digits label {font-size:13px;color:var(--fg2)}
+  .digits input {display:block;width:100%;margin-top:5px;font:600 24px var(--sans);text-align:center;padding:8px 2px}
+  .actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+  .actions input {flex:1;min-width:140px}
+  strong {font:600 28px var(--sans);font-variant-numeric:tabular-nums;margin-right:auto}
+  progress {width:100%;height:6px;accent-color:var(--acc)}
+  .schedule-section {display:flex;flex-direction:column;gap:14px}
+  .schedule-section .sec-h {position:static;width:100%}
+  .schedule-tabs {margin:0;width:fit-content;max-width:100%}
+  .schedule-tabs button {min-width:0;font-size:clamp(11px,3vw,14px)}
+  .schedule-tabs small {margin-left:6px;color:var(--fg3)}
+  .reminder-editor {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:end}
+  .reminder-text,.reminder-editor .actions {grid-column:1/-1}
+  .reminder-editor label {display:grid;gap:8px;min-width:0;font-size:13px;font-weight:600;color:var(--ink2)}
+  .reminder-editor input {width:100%;min-width:0;height:44px;padding-inline:10px}
+  .reminder-item {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding-block:14px;border-top:1px solid var(--soft-line)}
+  .reminder-item div:first-child {display:grid;gap:5px;overflow-wrap:anywhere}
+  .reminder-item time {font-size:13px;color:var(--acc-ink)}
+  @media(max-width:390px){.reminder-editor{gap:9px;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}.reminder-editor input{padding-inline:5px}.schedule-section .schedule-tabs button{font-size:11px}}
+</style>

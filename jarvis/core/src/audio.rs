@@ -31,6 +31,7 @@ pub struct Mic {
     next: AtomicU64,
     seen: AtomicU64,
     muted: AtomicBool,
+    external_override: AtomicBool,
     /// Общее усиление (дБ) для всех подписчиков: слово, ИИ, записи для обучения.
     pub gain_db: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -43,6 +44,7 @@ impl Mic {
             next: AtomicU64::new(0),
             seen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
+            external_override: AtomicBool::new(false),
             gain_db,
         })
     }
@@ -53,6 +55,14 @@ impl Mic {
 
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Acquire)
+    }
+
+    pub fn set_external_override(&self, on: bool) {
+        self.external_override.store(on, Ordering::Release);
+    }
+
+    pub fn is_external_override(&self) -> bool {
+        self.external_override.load(Ordering::Acquire)
     }
 
     /// Подписаться: кадры по ~10 мс; медленный подписчик теряет кадры, а не тормозит остальных.
@@ -130,7 +140,19 @@ impl Mic {
     }
 
     /// Раздать кадр (из сокета или для тестов).
-    pub fn publish(&self, mut pcm: Vec<i16>) {
+    pub fn publish(&self, pcm: Vec<i16>) {
+        if self.external_override.load(Ordering::Acquire) {
+            return;
+        }
+        self.publish_inner(pcm);
+    }
+
+    /// Раздать кадр с внешнего источника (микрофон Bluetooth-гарнитуры).
+    pub fn publish_external(&self, pcm: Vec<i16>) {
+        self.publish_inner(pcm);
+    }
+
+    fn publish_inner(&self, mut pcm: Vec<i16>) {
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
         } else {
@@ -185,14 +207,114 @@ impl Mic {
     }
 }
 
+/// Три канала для детекторов слова, как у штатной Алисы (их шлёт jarvis-vqe в режиме без Алисы):
+/// основной vqe_0, шумоподавитель фона BNR и синхронный сырой главный микрофон — кадрами `[i16; 3]`.
+pub struct MultiMic {
+    fifo: Mutex<VecDeque<[i16; 3]>>,
+    seen: AtomicU64,
+}
+
+/// Отставание от основного микрофона держим в пределах пары датаграмм (по 10 мс).
+const MULTI_LAG_MAX: usize = 4 * 160;
+const MULTI_LAG_KEEP: usize = 2 * 160;
+
+pub fn multi() -> &'static MultiMic {
+    static MULTI: OnceLock<MultiMic> = OnceLock::new();
+    MULTI.get_or_init(|| MultiMic { fifo: Mutex::default(), seen: AtomicU64::new(0) })
+}
+
+impl MultiMic {
+    /// Поток идёт: датаграмма была за последнюю секунду.
+    pub fn online(&self) -> bool {
+        let last = self.seen.load(Ordering::Relaxed);
+        last > 0 && now_ms().saturating_sub(last) < 1000
+    }
+
+    pub fn push(&self, frames: &[[i16; 3]]) {
+        let mut q = self.fifo.lock().unwrap();
+        q.extend(frames.iter().copied());
+        if q.len() > MULTI_LAG_MAX {
+            let extra = q.len() - MULTI_LAG_KEEP;
+            q.drain(..extra);
+        }
+        self.seen.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Столько же кадров, сколько в кадре основного микрофона. None — потока нет или он не успел:
+    /// тогда детекторы получают основной канал, как раньше.
+    pub fn take(&self, n: usize) -> Option<Vec<[i16; 3]>> {
+        if n == 0 || !self.online() {
+            return None;
+        }
+        let mut q = self.fifo.lock().unwrap();
+        if q.len() < n {
+            return None;
+        }
+        Some(q.drain(..n).collect())
+    }
+
+    /// Слушать сокет в своём потоке; сокета нет или он упал — повтор через 3 с.
+    pub fn run(path: PathBuf) {
+        thread::Builder::new()
+            .name("mic-multi".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                loop {
+                    if let Err(e) = multi().serve(&path) {
+                        log::info!("микрофон (три канала): {e} — повтор через 3 с");
+                    }
+                    thread::sleep(Duration::from_secs(3));
+                }
+            })
+            .expect("поток микрофона (три канала)");
+    }
+
+    #[cfg(unix)]
+    fn serve(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::remove_file(path);
+        let sock = UnixDatagram::bind(path)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+        let mut buf = [0u8; 6 * 1024];
+        let mut frames = Vec::with_capacity(1024);
+        loop {
+            let n = sock.recv(&mut buf)?;
+            frames.clear();
+            frames.extend(parse_multi(&buf[..n]));
+            if !frames.is_empty() {
+                self.push(&frames);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn serve(&self, _path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("микрофон есть только на колонке"))
+    }
+}
+
+/// Датаграмма jarvis-vqe: кадры по 3 отсчёта s16le подряд; неполный хвост отбрасываем.
+fn parse_multi(bytes: &[u8]) -> impl Iterator<Item = [i16; 3]> + '_ {
+    bytes.chunks_exact(6).map(|c| {
+        [
+            i16::from_le_bytes([c[0], c[1]]),
+            i16::from_le_bytes([c[2], c[3]]),
+            i16::from_le_bytes([c[4], c[5]]),
+        ]
+    })
+}
+
 /// Усиление голоса Джарвиса при громкости 100% (голос моделей приходит тихим, около −22 дБ):
 /// ×6,5 с ограничителем даёт речь около −8 дБ — чуть громче Алисы.
-const PLAY_GAIN: f64 = 6.5;
+const PLAY_GAIN: f64 = 4.5;
 
 struct Playing {
     child: Child,
     queue: Option<SyncSender<Vec<u8>>>,
-    pump: thread::JoinHandle<std::io::Result<()>>,
+    pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     lim: Limiter,
     up: Option<Upsampler>,
     boost: f64,
@@ -211,6 +333,16 @@ struct Playing {
     lag_noted: bool,
     /// Сколько секунд пауз выкинули, догоняя.
     skipped: f64,
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.queue.take();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            interrupt(&self.child);
+            let _ = wait_child_after_interrupt(&mut self.child);
+        }
+    }
 }
 
 /// Живой голос (разговор) отстаёт больше этого: тихие куски выкидываем, пока не догоним.
@@ -242,16 +374,26 @@ impl Player {
 
     /// Открыть плеер; rate — частота PCM (моно s16le).
     pub fn start(&self, rate: usize) -> std::io::Result<()> {
+        self.start_with_role(rate, crate::bluetooth::AudioRole::Voice)
+    }
+
+    /// Открыть плеер для конкретной роли (голос или системный сигнал) с учётом Bluetooth-гарнитуры.
+    pub fn start_with_role(&self, rate: usize, role: crate::bluetooth::AudioRole) -> std::io::Result<()> {
         self.stop(true);
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        let bypass = if self.mini1_pcm.is_none() {
+        let bt_pcm = crate::bluetooth::output_pcm_for(role);
+        let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             crate::speakervol::duck_before_voice();
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None
         };
-        let mut cmd = if let Some(helper) = &self.mini1_pcm {
+        let mut cmd = if let Some(bt_dev) = bt_pcm {
+            let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
+            cmd.args(["-q", "-D", &bt_dev, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
+            cmd
+        } else if let Some(helper) = &self.mini1_pcm {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
@@ -292,7 +434,7 @@ impl Player {
             thread::spawn(move || reap_interrupted(&mut child));
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, bypass_gain: bypass.map(|(g, _)| g as f32), shaped: Vec::new(), up_buf: Vec::new(), queued, out_bps: out.max(1) * 2, in_rate: rate.max(1), lag_noted: false, skipped: 0.0 });
+        *current = Some(Playing { child, queue: Some(tx), pump: Some(pump), lim: Limiter::new(rate), up, boost: 1.0, direct: false, bypass_gain: bypass.map(|(g, _)| g as f32), shaped: Vec::new(), up_buf: Vec::new(), queued, out_bps: out.max(1) * 2, in_rate: rate.max(1), lag_noted: false, skipped: 0.0 });
         Ok(())
     }
 
@@ -327,7 +469,7 @@ impl Player {
         } else {
             let mut g = base_g;
             if p.boost > 0.0 {
-                g *= p.boost;
+                g *= p.boost.min(1.25);
             }
             let g = g as f32;
             for &s in pcm {
@@ -401,7 +543,7 @@ impl Player {
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
         p.queue.take();
         let start = Instant::now();
-        let pump = p.pump;
+        let pump = p.pump.take().ok_or_else(|| std::io::Error::other("поток вывода уже завершён"))?;
         while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
             thread::sleep(Duration::from_millis(10));
         }
@@ -611,7 +753,28 @@ pub(crate) fn classify_platformd_maps(maps: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_platformd_maps, quiet_chunk, why_from_state};
+    use super::{MultiMic, classify_platformd_maps, parse_multi, quiet_chunk, why_from_state};
+
+    #[test]
+    fn multi_channel_frames_parse_and_stay_aligned() {
+        let bytes: Vec<u8> = [1i16, -2, 3, 4, 5, -6, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(parse_multi(&bytes).collect::<Vec<_>>(), vec![[1, -2, 3], [4, 5, -6]]);
+
+        let m = MultiMic { fifo: Default::default(), seen: Default::default() };
+        assert!(m.take(160).is_none(), "нет потока — детекторы берут основной канал");
+        let packet = |k: i16| vec![[k, k, k]; 160];
+        m.push(&packet(1));
+        assert!(m.take(320).is_none(), "не успел — не ждём и не смешиваем");
+        assert_eq!(m.take(160).unwrap()[0], [1, 1, 1]);
+        for k in 2..=7 {
+            m.push(&packet(k));
+        }
+        // отстали больше чем на 4 датаграммы — старое выброшено, отставание снова 2–3 датаграммы
+        assert_eq!(m.take(160).unwrap()[0], [5, 5, 5]);
+        assert_eq!(m.take(160).unwrap()[0], [6, 6, 6]);
+        assert_eq!(m.take(160).unwrap()[0], [7, 7, 7]);
+        assert!(m.take(160).is_none());
+    }
 
     #[test]
     fn only_pauses_are_dropped_when_catching_up() {
@@ -704,6 +867,7 @@ mod tests {
 
 /// Кольцевой буфер сырого микрофона (ch0 из raw_mic.sock) для контрактивации.
 pub struct RawMicBuf {
+    count: AtomicU64,
     samples: Mutex<VecDeque<i16>>,
     cap: usize,
 }
@@ -711,6 +875,7 @@ pub struct RawMicBuf {
 impl RawMicBuf {
     pub fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
+            count: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::with_capacity(cap)),
             cap,
         })
@@ -724,7 +889,10 @@ impl RawMicBuf {
             }
             g.push_back(s);
         }
+        self.count.fetch_add(pcm.len() as u64,Ordering::Release);
     }
+
+    pub fn count(&self)->u64 { self.count.load(Ordering::Acquire) }
 
     pub fn recent(&self, n: usize) -> Vec<i16> {
         let g = self.samples.lock().unwrap();

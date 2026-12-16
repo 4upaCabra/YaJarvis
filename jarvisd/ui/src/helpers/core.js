@@ -45,6 +45,8 @@ export const ICONS = {
   wifi: `<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01M1.5 9a15 15 0 0 1 21 0"/>`,
   search: `<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>`,
   cloud: `<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>`,
+  clock: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`,
+  sun: `<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>`,
   moon: `<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>`,
   puzzle: `<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>`,
   upload: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>`,
@@ -58,6 +60,7 @@ export const ICONS = {
   list: `<path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="M21 12v6"/><path d="m18 15 3-3 3 3"/>`,
   mute: `<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="m22 9-6 6M16 9l6 6"/>`,
   telegram: `<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>`,
+  terminal: `<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>`,
 };
 export const icon = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 export const ring = (state, cls = "") => `<svg class="ring ${state}${cls ? " " + cls : ""}" viewBox="0 0 48 48" aria-hidden="true"><circle class="track" cx="24" cy="24" r="20"/><circle class="arc" cx="24" cy="24" r="20"/></svg>`;
@@ -82,7 +85,106 @@ export async function api(method, url, body, { signal } = {}) {
   return d;
 }
 
+// Render hints outside scroll containers and clipped cover backgrounds.
+if (typeof document !== "undefined") {
+  let hint, anchor;
+  function hideHint() {
+    hint?.remove();
+    anchor = null;
+  }
+  function showHint(event) {
+    const target = event.target.closest?.("[data-tip]");
+    if (!target || !target.dataset.tip || target.disabled || event.pointerType === "touch"
+        || event.buttons || (event.type === "focusin" && !target.matches(":focus-visible"))) return;
+    if (anchor === target) return;
+    hideHint();
+    anchor = target;
+    hint ??= document.createElement("div");
+    hint.className = "panel-tip";
+    hint.role = "tooltip";
+    hint.setAttribute("popover", "manual");
+    hint.textContent = target.dataset.tip;
+    document.body.append(hint);
+    hint.showPopover?.();
+    const r = target.getBoundingClientRect();
+    const w = hint.offsetWidth, h = hint.offsetHeight;
+    hint.style.left = Math.max(8, Math.min(innerWidth - w - 8, (r.left + r.right - w) / 2)) + "px";
+    hint.style.top = Math.max(8, r.top >= h + 16 ? r.top - h - 8 : Math.min(innerHeight - h - 8, r.bottom + 8)) + "px";
+  }
+  for (const type of ["pointerover", "focusin"]) document.addEventListener(type, showHint);
+  for (const type of ["pointerout", "focusout"]) document.addEventListener(type, event => {
+    if (anchor?.contains(event.target) && !anchor.contains(event.relatedTarget)) hideHint();
+  });
+  document.addEventListener("pointerdown", hideHint, true);
+  document.addEventListener("keydown", event => { if (event.key === "Escape") hideHint(); });
+  document.addEventListener("scroll", hideHint, true);
+  window.addEventListener("resize", hideHint);
+  window.addEventListener("blur", hideHint);
+}
+
 let toastSequence = 0;
+let releaseToast;
+
+// Keep the notification inside the visible viewport, including when a phone
+// keyboard is open. Prefer an empty edge and avoid the current control.
+function positionToast(element) {
+  const view = window.visualViewport;
+  const left = (view?.offsetLeft || 0) + 12;
+  const top = (view?.offsetTop || 0) + 12;
+  const width = (view?.width || innerWidth) - 24;
+  const height = (view?.height || innerHeight) - 24;
+  element.style.maxWidth = Math.min(440, width) + "px";
+  const {width: w, height: h} = element.getBoundingClientRect();
+  const controls = [...document.querySelectorAll(
+    "button, input, textarea, select, a, [role=switch], [contenteditable], .phone-dock, .savebar, .chat-input, dialog[open]"
+  )].filter(el => el.checkVisibility?.({visibilityProperty:true}) ?? true)
+    .map(el => ({rect:el.getBoundingClientRect(), weight:el === document.activeElement ? 100 : el.matches(".phone-dock,.savebar") ? 10 : 1}))
+    .filter(({rect:r}) => r.width && r.height && r.bottom > top && r.top < top+height);
+  const xRoom = Math.max(0, width - w);
+  const yRoom = Math.max(0, height - h);
+  let best;
+  for (const dy of [yRoom, 0, yRoom-72, 72, yRoom/2]) {
+    if (dy < 0 || dy > yRoom) continue;
+    for (const dx of [xRoom, 0, xRoom/2]) {
+      const x = left + dx, y = top + dy;
+      let cost = 0;
+      for (const {rect:r, weight} of controls) {
+        const overlapX = Math.max(0, Math.min(x+w, r.right+6) - Math.max(x, r.left-6));
+        const overlapY = Math.max(0, Math.min(y+h, r.bottom+6) - Math.max(y, r.top-6));
+        cost += overlapX * overlapY * weight;
+      }
+      if (!best || cost < best.cost) best = { x, y, cost };
+    }
+  }
+  element.style.left = best.x + "px";
+  element.style.top = best.y + "px";
+}
+
+function trackToast(element) {
+  releaseToast?.();
+  element.showPopover?.();
+  positionToast(element);
+  const controller = new AbortController();
+  const {signal} = controller;
+  let frame;
+  const move = () => {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; positionToast(element); });
+  };
+  const observer = new ResizeObserver(move);
+  observer.observe(element);
+  window.addEventListener("scroll", move, {capture:true, passive:true, signal});
+  window.addEventListener("resize", move, {signal});
+  window.visualViewport?.addEventListener("resize", move, {signal});
+  window.visualViewport?.addEventListener("scroll", move, {signal});
+  document.addEventListener("focusin", move, {signal});
+  releaseToast = () => {
+    controller.abort();
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+    element.hidePopover?.();
+    releaseToast = null;
+  };
+}
 
 function displayToast(message, bad, duration) {
   const element = $("#toast");
@@ -90,10 +192,14 @@ function displayToast(message, bad, duration) {
   const sequence = ++toastSequence;
   element.textContent = message;
   element.className = "toast show" + (bad ? " bad" : "");
+  trackToast(element);
   clearTimeout(toast.t);
   if (duration > 0) {
     toast.t = setTimeout(() => {
-      if (sequence === toastSequence) element.className = "toast";
+      if (sequence === toastSequence) {
+        releaseToast?.();
+        element.className = "toast";
+      }
     }, duration);
   }
   return { element, sequence };
@@ -120,6 +226,7 @@ export function toastProgress(message) {
       if (!ownsToast()) return;
       ++toastSequence;
       clearTimeout(toast.t);
+      releaseToast?.();
       current.element.className = "toast";
     },
   };

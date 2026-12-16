@@ -124,6 +124,77 @@ pub fn parse_list_networks(raw: &str) -> Vec<SavedNetwork> {
 }
 
 pub const WPA_CONF_PATH: &str = "/bkupgrade/data/wpa_supplicant.conf";
+pub const ALT_WPA_CONF_PATH: &str = "/data/wpa_supplicant.conf";
+
+pub fn parse_wpa_conf_from_cmdline(cmdline: &[u8]) -> Option<std::path::PathBuf> {
+    let mut expect_arg = false;
+    for raw in cmdline.split(|&b| b == 0) {
+        let Ok(arg) = std::str::from_utf8(raw) else { continue };
+        let arg = arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if expect_arg {
+            return Some(std::path::PathBuf::from(arg));
+        }
+        if arg == "-c" {
+            expect_arg = true;
+        } else if let Some(rest) = arg.strip_prefix("-c")
+            && !rest.is_empty()
+        {
+            return Some(std::path::PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+pub fn resolve_wpa_conf_path(
+    proc_cmdline: Option<&[u8]>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    if let Some(bytes) = proc_cmdline
+        && let Some(p) = parse_wpa_conf_from_cmdline(bytes)
+    {
+        return p;
+    }
+    for candidate in [WPA_CONF_PATH, ALT_WPA_CONF_PATH] {
+        let p = std::path::Path::new(candidate);
+        if exists(p) {
+            return p.to_path_buf();
+        }
+    }
+    if exists(std::path::Path::new("/bkupgrade/data")) || exists(std::path::Path::new("/bkupgrade")) {
+        return std::path::PathBuf::from(WPA_CONF_PATH);
+    }
+    if exists(std::path::Path::new("/data")) {
+        return std::path::PathBuf::from(ALT_WPA_CONF_PATH);
+    }
+    std::path::PathBuf::from(WPA_CONF_PATH)
+}
+
+pub fn detect_wpa_conf_path() -> std::path::PathBuf {
+    let mut running_cmdline: Option<Vec<u8>> = None;
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let first = bytes.split(|&b| b == 0).next().unwrap_or_default();
+            let bin = std::str::from_utf8(first).unwrap_or("");
+            if bin.rsplit('/').next() == Some("wpa_supplicant")
+                && parse_wpa_conf_from_cmdline(&bytes).is_some()
+            {
+                running_cmdline = Some(bytes);
+                break;
+            }
+        }
+    }
+    resolve_wpa_conf_path(running_cmdline.as_deref(), |p| p.exists())
+}
 
 pub(crate) fn validate_ssid(ssid: &str) -> Result<String, String> {
     let s = ssid.trim();
@@ -250,7 +321,14 @@ pub fn write_wpa_supplicant_conf(path: &std::path::Path, content: &str) -> Resul
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     crate::settings::write_atomic(path, content.as_bytes(), 0o600)
-        .map_err(|e| format!("запись {}: {e}", path.display()))
+        .map_err(|e| format!("запись {}: {e}", path.display()))?;
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/sbin/restorecon").exists() {
+        if let Err(e) = std::process::Command::new("/sbin/restorecon").arg(path).status() {
+            log::warn!("restorecon {}: {e}", path.display());
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_usable_sta_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
@@ -646,6 +724,38 @@ network={
         assert_eq!(
             evaluate_sta_connectivity(Some(&unsupported), Some(ip_out), Some("up\n"), Some("1\n")),
             Some(std::net::Ipv4Addr::new(192, 168, 2, 72))
+        );
+    }
+
+    #[test]
+    fn resolves_wpa_conf_path_from_cmdline_or_filesystem() {
+        use std::path::PathBuf;
+        assert_eq!(
+            parse_wpa_conf_from_cmdline(b"/usr/sbin/wpa_supplicant\0-B\0-iwlan0\0-c/data/wpa_supplicant.conf\0"),
+            Some(PathBuf::from("/data/wpa_supplicant.conf"))
+        );
+        assert_eq!(
+            parse_wpa_conf_from_cmdline(b"wpa_supplicant\0-c\0/custom/wpa.conf\0"),
+            Some(PathBuf::from("/custom/wpa.conf"))
+        );
+        assert_eq!(
+            resolve_wpa_conf_path(
+                Some(b"/usr/sbin/wpa_supplicant\0-c/data/wpa_supplicant.conf\0"),
+                |_| false
+            ),
+            PathBuf::from("/data/wpa_supplicant.conf")
+        );
+        assert_eq!(
+            resolve_wpa_conf_path(None, |p| p == std::path::Path::new("/data")),
+            PathBuf::from(ALT_WPA_CONF_PATH)
+        );
+        assert_eq!(
+            resolve_wpa_conf_path(None, |p| p == std::path::Path::new(WPA_CONF_PATH) || p == std::path::Path::new("/data")),
+            PathBuf::from(WPA_CONF_PATH)
+        );
+        assert_eq!(
+            resolve_wpa_conf_path(None, |p| p == std::path::Path::new("/bkupgrade/data")),
+            PathBuf::from(WPA_CONF_PATH)
         );
     }
 }

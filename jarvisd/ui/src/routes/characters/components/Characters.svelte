@@ -13,6 +13,8 @@
   ];
 
   let prompts = $state.raw(S.prompts);
+  let query = $state("");
+  let filtered = $derived(prompts.filter(item => (item.name+" "+item.text).toLowerCase().includes(query.trim().toLowerCase())));
   let profiles = $state.raw(S.profiles);
   let editing = $state.raw(null);
   let name = $state("");
@@ -107,42 +109,33 @@
   }
 </script>
 
-<header class="ph ph-row">
-  <div>
-    <h1>Характеры</h1>
-    <p class="sub">Кто такой Джарвис и как он с вами общается. Характер выбирается в настройках ассистента</p>
-  </div>
-  <div class="actions">
-    <button class="btn primary" type="button" onclick={() => openEditor()}>{@html icon("plus")}Новый характер</button>
-  </div>
-</header>
+<header class="ph"><h1>Характеры</h1><p class="sub">Стиль общения. Выбирается в профиле ассистента.</p></header>
 
-<div class={[styles.characters, "stagger"]}>
-  {#each prompts as character (character.id)}
-    {@const assigned = profiles.filter((profile) => profile.prompt === character.id)}
-    <button class={["card", styles.character]} type="button" aria-label={`Изменить «${character.name}»`}
-      onclick={() => openEditor(character)}>
-      <span class={styles.heading}>
-        <span class={styles.avatar} aria-hidden="true">{character.name.trim()[0] || "?"}</span>
-        <span class={styles.name}>
-          <strong>{character.name}</strong>
-          <span class="meta">{assigned.length ? "у " + assigned.map((profile) => profile.name).join(", ") : "пока ни у кого"}</span>
-        </span>
-      </span>
-      <span class={styles.text}>{character.text}</span>
-      <span class={styles.footer}>
-        <span class="meta">{character.text.length} симв.</span>
-        <span class="spacer"></span>
-        <span class={styles.edit}>{@html icon("tune")}Изменить</span>
-      </span>
-    </button>
-  {/each}
-  <button class={[styles.character, styles.add]} type="button" onclick={() => openEditor()}>
-    {@html icon("plus")}
-    <b>Новый характер</b>
-    <small>Опишите манеру — и Джарвис заговорит по-другому</small>
-  </button>
-</div>
+{#if prompts.length > 4 || query}
+  <label class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query}/></label>
+{/if}
+
+<section class="sec">
+  <div class="sec-h"><h2>Список</h2></div>
+  <div class="sec-b">
+    {#each filtered as character (character.id)}
+      {@const assigned = profiles.filter((profile) => profile.prompt === character.id)}
+      <div class="f">
+        <label for={"character-" + character.id}>{character.name}</label>
+        <button id={"character-" + character.id} class="btn" type="button" aria-label={`Изменить «${character.name}»`}
+          onclick={() => openEditor(character)}>Изменить</button>
+        <small class={styles.preview}>{assigned.length ? "У " + assigned.map((profile) => profile.name).join(", ") + " · " : ""}{character.text}</small>
+      </div>
+    {:else}
+      {#if query}<p class="muted">Характер не найден.</p>{/if}
+    {/each}
+    <div class="f">
+      <label for="character-new">Новый характер</label>
+      <button id="character-new" class="btn" type="button" onclick={() => openEditor()}>Создать</button>
+      {#if !prompts.length}<small>Можно начать с образца: дворецкий, кореш, учёный, лаконичный.</small>{/if}
+    </div>
+  </div>
+</section>
 
 <dialog class={styles.dialog} bind:this={dialog} oncancel={cancelEditor} aria-labelledby="character-editor-title">
   <form class={styles.editor} onsubmit={save}>

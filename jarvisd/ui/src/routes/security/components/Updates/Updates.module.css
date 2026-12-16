@@ -374,6 +374,15 @@
   width: 100%;
 }
 
+.autoRow {
+  padding-left: 14px;
+  border-left: 2px solid var(--soft-line);
+}
+
+.autoRow .prefCopy b {
+  font-weight: 600;
+}
+
 @media (max-width: 640px) {
   .releaseHead > :global(.btn) {
     width: 100%;

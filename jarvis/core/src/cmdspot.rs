@@ -24,9 +24,21 @@ struct St {
     last_on: Option<Instant>,
     broken: Option<Instant>, // последний неудачный запуск: не перезапускать с нарастающей задержкой
     fail_streak: u32,
+    /// Запущенный распознаватель ждёт три канала (основной, BNR, сырой), а не один.
+    ch3: bool,
 }
 
 const QUASAR_LIBS: &str = "/system/vendor/quasar/libs";
+#[cfg(any(target_os = "linux", test))]
+const LIB_DIRS: &[&str] = &[
+    "/system/vendor/quasar/libs",
+    "/system/vendor/quasar/lib",
+    "/system/vendor/lib64",
+    "/system/vendor/lib",
+    "/system/lib64",
+    "/system/lib",
+    "/usr/lib",
+];
 
 pub(crate) fn quasar_ld_library_path(existing: Option<&str>) -> String {
     let Some(existing) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -37,6 +49,17 @@ pub(crate) fn quasar_ld_library_path(existing: Option<&str>) -> String {
     } else {
         format!("{QUASAR_LIBS}:{existing}")
     }
+}
+
+fn runtime_ld_library_path(existing: Option<&str>) -> String {
+    let base = quasar_ld_library_path(existing);
+    let mut parts: Vec<String> = base.split(':').map(str::to_string).collect();
+    for dir in ["/system/vendor/quasar/lib", "/system/vendor/lib64", "/system/vendor/lib"] {
+        if Path::new(dir).is_dir() && !parts.iter().any(|p| p == dir) {
+            parts.push(dir.to_string());
+        }
+    }
+    parts.join(":")
 }
 
 fn retry_delay(fail_streak: u32) -> Duration {
@@ -64,6 +87,23 @@ fn format_spotcmd_stderr(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotter_frames_follow_alice_channel_layout() {
+        let pcm = [10i16, 20];
+        let multi = [[1i16, 2, 3], [4, 5, 6]];
+        assert_eq!(spot_frame(&pcm, Some(&multi), false), vec![10, 20]);
+        assert_eq!(spot_frame(&pcm, Some(&multi), true), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(spot_frame(&pcm, None, true), vec![10, 10, 10, 20, 20, 20]);
+        let dir = std::env::temp_dir().join(format!("jarvis-spotcmd-ch3-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old"), b"ELF spotcmd mono").unwrap();
+        std::fs::write(dir.join("new"), b"ELF getenv JARVIS_SPOT_CH3 x").unwrap();
+        assert!(!spotcmd_knows_ch3(&dir.join("old")));
+        assert!(spotcmd_knows_ch3(&dir.join("new")));
+        assert!(!spotcmd_knows_ch3(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn reads_elf_abi_instead_of_kernel_architecture() {
@@ -122,6 +162,73 @@ mod tests {
             Some(Path::new("/data/quasar/spotter_model/cmd"))
         );
         assert_eq!(model_by_type(&sample, "unknown"), None);
+        let dir = std::env::temp_dir().join(format!("jarvis-spotcmd-act-{}", crate::settings::rand_hex(6)));
+        let qdata = dir.join("quasar_data");
+        let root_a = dir.join("spotter_a");
+        let root_b = dir.join("spotter_b");
+        std::fs::create_dir_all(root_a.join("activation/alisa")).unwrap();
+        std::fs::write(root_a.join("activation/alisa/flags.txt"), "ok").unwrap();
+        std::fs::create_dir_all(root_b.join("ru/yandex")).unwrap();
+        std::fs::write(root_b.join("ru/yandex/flags.txt"), "ok").unwrap();
+        std::fs::create_dir_all(&qdata).unwrap();
+        std::fs::write(
+            qdata.join("spotter.json"),
+            serde_json::json!({"models":[{"type":"alice","path":root_b.join("ru/yandex")}]}).to_string(),
+        )
+        .unwrap();
+
+        let cfg_path = qdata.join("spotter.json");
+        let found_alice = activation_model_dir_in("alisa", &[&cfg_path], &[&root_b]);
+        assert_eq!(found_alice.as_deref(), Some(root_b.join("ru/yandex").as_path()));
+        let found_yandex = activation_model_dir_in("yandex", &[], &[&root_b]);
+        assert_eq!(found_yandex.as_deref(), Some(root_b.join("ru/yandex").as_path()));
+        let found_std = activation_model_dir_in("alisa", &[], &[&root_a]);
+        assert_eq!(found_std.as_deref(), Some(root_a.join("activation/alisa").as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_userland_arch_across_quasar_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("jarvis-spot-arch-{}", crate::settings::rand_hex(6)));
+        let libs = dir.join("libs");
+        let alt = dir.join("lib");
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::create_dir_all(&alt).unwrap();
+
+        let make_elf = |class: u8, machine: u16| -> Vec<u8> {
+            let mut header = [0u8; 20];
+            header[..6].copy_from_slice(b"\x7fELF\x01\x01");
+            header[4] = class;
+            header[18..20].copy_from_slice(&machine.to_le_bytes());
+            header.to_vec()
+        };
+
+        let maind = dir.join("maind");
+        let tap = dir.join("vqe_tap.so");
+
+        // 1) Loader fallback when no ELFs exist
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], true, false), Some((1, 40)));
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], false, true), Some((2, 183)));
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], false, false), None);
+
+        // 2) vqe_tap.so fallback
+        std::fs::write(&tap, make_elf(2, 183)).unwrap();
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], true, false), Some((2, 183)));
+
+        // 3) maind overrides vqe_tap.so
+        std::fs::write(&maind, make_elf(1, 40)).unwrap();
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], false, true), Some((1, 40)));
+
+        // 4) Candidate .so in alt dir overrides maind
+        std::fs::write(alt.join("libquasar_spotter.so"), make_elf(2, 183)).unwrap();
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], true, false), Some((2, 183)));
+
+        // 5) libyandex_evil.so in primary dir wins first
+        std::fs::write(libs.join("libyandex_evil.so"), make_elf(1, 40)).unwrap();
+        assert_eq!(detect_userland_arch_in(&[&maind, &tap], &[&libs, &alt], false, true), Some((1, 40)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -134,6 +241,22 @@ pub struct CmdSpotter {
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
     active: Arc<AtomicBool>,
+    /// spotcmd умеет три канала (JARVIS_SPOT_CH3): модели слова Яндекса получают их как у Алисы.
+    ch3: bool,
+}
+
+/// Новый spotcmd понимает JARVIS_SPOT_CH3; старый (с прежней установки) — только моно.
+fn spotcmd_knows_ch3(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bin| bin.windows(15).any(|w| w == b"JARVIS_SPOT_CH3"))
+}
+
+/// Кадр для распознавателя: моно или три чередующихся канала. Нет трёх каналов — основной во все.
+fn spot_frame(pcm: &[i16], multi: Option<&[[i16; 3]]>, ch3: bool) -> Vec<i16> {
+    match (ch3, multi) {
+        (false, _) => pcm.to_vec(),
+        (true, Some(m)) => m.iter().flatten().copied().collect(),
+        (true, None) => pcm.iter().flat_map(|&v| [v, v, v]).collect(),
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -145,10 +268,65 @@ fn elf_arch(path: &Path) -> Option<(u8, u16)> {
         .then(|| (header[4], u16::from_le_bytes([header[18], header[19]])))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn detect_userland_arch_in(
+    paths: &[&Path],
+    dirs: &[&Path],
+    has_armhf_ld: bool,
+    has_arm64_ld: bool,
+) -> Option<(u8, u16)> {
+    for dir in dirs {
+        if let Some(arch) = elf_arch(&dir.join("libyandex_evil.so")) {
+            return Some(arch);
+        }
+    }
+    for dir in dirs.iter().take(2) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name.ends_with(".so")
+                            && ["spot", "evil", "kws", "vqe", "voice"]
+                                .iter()
+                                .any(|kw| name.contains(kw))
+                    })
+                })
+                .collect();
+            files.sort();
+            for file in files {
+                if let Some(arch) = elf_arch(&file) {
+                    return Some(arch);
+                }
+            }
+        }
+    }
+    for p in paths {
+        if let Some(arch) = elf_arch(p) {
+            return Some(arch);
+        }
+    }
+    match (has_arm64_ld, has_armhf_ld) {
+        (true, false) => Some((2, 183)),
+        (false, true) => Some((1, 40)),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
-    let library = Path::new("/system/vendor/quasar/libs/libyandex_evil.so");
-    let arch = elf_arch(library).ok_or("штатная библиотека команд недоступна")?;
+    let tap = path.with_file_name("vqe_tap.so");
+    let dirs: Vec<&Path> = LIB_DIRS.iter().map(Path::new).collect();
+    let has_armhf_ld = Path::new("/lib/ld-linux-armhf.so.3").is_file();
+    let has_arm64_ld = Path::new("/lib/ld-linux-aarch64.so.1").is_file();
+    let arch = detect_userland_arch_in(
+        &[Path::new("/system/vendor/quasar/maind"), tap.as_path()],
+        &dirs,
+        has_armhf_ld,
+        has_arm64_ld,
+    )
+    .ok_or("штатная библиотека команд недоступна")?;
     let loader = match arch {
         (1, 40) => "/lib/ld-linux-armhf.so.3",
         (2, 183) => "/lib/ld-linux-aarch64.so.1",
@@ -157,11 +335,20 @@ fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
     if !Path::new(loader).is_file() {
         return Err("на прошивке нет загрузчика для распознавателя");
     }
-    // ARM64 ships with the core so that updating from an older release can fix
-    // the existing ARMHF helper without a full reinstall.
+    // Both builds ship with the core: an update fixes the helper without a full reinstall
+    // (and brings the three-channel input the Station's own wake word models expect).
     #[cfg(bundled_spotcmd_arm64)]
     if arch == (2, 183) {
         let bundled = include_bytes!(env!("JARVIS_SPOTCMD_ARM64_PATH"));
+        if std::fs::read(path).as_deref().is_ok_and(|bytes| bytes == bundled) {
+            return Ok(());
+        }
+        crate::settings::write_atomic(path, bundled, 0o755)
+            .map_err(|_| "не удалось обновить распознаватель")?;
+    }
+    #[cfg(bundled_spotcmd_armhf)]
+    if arch == (1, 40) {
+        let bundled = include_bytes!(env!("JARVIS_SPOTCMD_ARMHF_PATH"));
         if std::fs::read(path).as_deref().is_ok_and(|bytes| bytes == bundled) {
             return Ok(());
         }
@@ -200,6 +387,7 @@ impl CmdSpotter {
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
+            ch3: false,
         })
     }
 
@@ -211,6 +399,7 @@ impl CmdSpotter {
             return None;
         }
         (path.exists() && model.join("flags.txt").is_file()).then(|| CmdSpotter {
+            ch3: spotcmd_knows_ch3(&path),
             path,
             model: Some(model),
             words: None,
@@ -236,6 +425,11 @@ impl CmdSpotter {
 
     /// Кадр микрофона, пока Джарвис занят. Запускает распознаватель, если он ещё не работает.
     pub fn feed(&self, pcm: &[i16]) {
+        self.feed_multi(pcm, None);
+    }
+
+    /// То же с тремя каналами Яндекса (основной, BNR, сырой), если они есть.
+    pub fn feed_multi(&self, pcm: &[i16], multi: Option<&[[i16; 3]]>) {
         let mut st = self.st.lock().unwrap();
         st.last_on = Some(Instant::now());
         if st.child.is_none()
@@ -244,7 +438,7 @@ impl CmdSpotter {
             self.start(&mut st);
         }
         if let Some(f) = &st.feed
-            && let Err(TrySendError::Disconnected(_)) = f.try_send(pcm.to_vec())
+            && let Err(TrySendError::Disconnected(_)) = f.try_send(spot_frame(pcm, multi, st.ch3))
         {
             st.feed = None; // не успевает — кадр пропускаем, Джарвис не ждёт
         }
@@ -268,9 +462,12 @@ impl CmdSpotter {
         if let Some(model) = &self.model {
             cmd.arg(model);
         }
+        if self.ch3 {
+            cmd.env("JARVIS_SPOT_CH3", "1");
+        }
         cmd.env(
             "LD_LIBRARY_PATH",
-            quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+            runtime_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
         );
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
@@ -334,6 +531,7 @@ impl CmdSpotter {
         let pid = child.id();
         st.child = Some(pid);
         st.feed = Some(tx);
+        st.ch3 = self.ch3;
         self.active.store(true, Ordering::Release);
         let started = Instant::now();
         let _ = std::thread::Builder::new().name("spotcmd-in".into()).stack_size(128 * 1024).spawn(move || {
@@ -411,16 +609,87 @@ fn valid_model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a P
     }
 }
 
-pub fn activation_model_dir_for(kind: &str) -> Option<PathBuf> {
-    let model_type = format!("activation/{kind}");
-    let config = std::fs::read("/data/quasar/data/spotter.json")
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(dir) = config.as_ref().and_then(|v| valid_model_by_type(v, &model_type)) {
-        return Some(dir.to_path_buf());
+fn kind_aliases(kind: &str) -> &[&str] {
+    match kind {
+        "alisa" => &["alisa", "alice"],
+        "alice" => &["alice", "alisa"],
+        "yandex" => &["yandex"],
+        _ => &[],
     }
-    let fallback = Path::new("/system/vendor/quasar/spotter_models/activation").join(kind);
-    fallback.join("flags.txt").is_file().then_some(fallback)
+}
+
+fn find_activation_dir_bfs(root: &Path, aliases: &[&str], depth: u8) -> Option<PathBuf> {
+    if depth > 2 || !root.is_dir() {
+        return None;
+    }
+    let mut subdirs = Vec::new();
+    let rd = std::fs::read_dir(root).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.contains("verifier") || name.contains("command") || name == "vad" || name.starts_with("intonation") || name.starts_with("counter") {
+            continue;
+        }
+        if aliases.iter().any(|a| name == *a) && path.join("flags.txt").is_file() {
+            return Some(path);
+        }
+        subdirs.push(path);
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        if let Some(found) = find_activation_dir_bfs(&sub, aliases, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Option<PathBuf> {
+    let aliases = kind_aliases(kind);
+    for cfg in configs {
+        let Some(v) = std::fs::read(cfg).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            continue;
+        };
+        for alias in aliases {
+            for model_type in [format!("activation/{alias}"), (*alias).to_string()] {
+                if let Some(dir) = valid_model_by_type(&v, &model_type) {
+                    return Some(dir.to_path_buf());
+                }
+            }
+        }
+    }
+    for root in roots {
+        for alias in aliases {
+            for cand in [root.join("activation").join(alias), root.join(alias)] {
+                if cand.join("flags.txt").is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for root in roots {
+        if let Some(found) = find_activation_dir_bfs(root, aliases, 0) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn activation_model_dir_for(kind: &str) -> Option<PathBuf> {
+    activation_model_dir_in(
+        kind,
+        &[
+            Path::new("/data/quasar/data/spotter.json"),
+            Path::new("/data/quasar/spotter.json"),
+        ],
+        &[
+            Path::new("/system/vendor/quasar/spotter_models"),
+            Path::new("/data/quasar/data/spotter_model"),
+        ],
+    )
 }
 
 pub fn activation_model_dir() -> Option<PathBuf> {

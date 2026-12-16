@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 function Invoke-BuildTool($File) {
     & $File @args
@@ -46,12 +46,12 @@ $coreOnly = $env:STATION_CORE_ONLY -eq '1'
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $ref = $env:JARVIS_PLUGIN_REF
-    if (-not $ref) { $ref = Invoke-BuildTool git rev-parse HEAD }
     Set-BuildEnv ZIG $zig
     Set-BuildEnv JARVIS_VERSION $version
     Set-BuildEnv JARVIS_REPO $repo
-    Set-BuildEnv JARVIS_PLUGIN_REF $ref
+    if (-not $env:JARVIS_CATALOG_REF -and (Test-Path -LiteralPath '.git') -and (git branch --show-current) -eq 'prebeta') {
+        Set-BuildEnv JARVIS_CATALOG_REF 'prebeta'
+    }
     if (-not $env:JARVIS_UI) {
         Invoke-BuildTool npm.cmd run build:panel
     }
@@ -91,10 +91,30 @@ sys.exit(subprocess.call(command + args))
     Invoke-BuildTool $zig cc @armhf -O2 -s -o (Join-Path $tools 'spotcmd') station/spotcmd.c -ldl
     $spotcmdArm64 = Join-Path $tools 'spotcmd-arm64'
     Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s -o $spotcmdArm64 station/spotcmd.c -ldl
+    if ($arches -contains 'arm64' -and (rustc --print target-libdir --target armv7-unknown-linux-gnueabihf | Test-Path)) {
+        $rnnt = Join-Path $tools 'rnnt-midi'
+        $linker = Join-Path $tools 'rnnt-link.cmd'
+        Write-LfFile $linker '@python station/rnnt_link.py %*'
+        Invoke-BuildTool rustc --edition 2021 --target armv7-unknown-linux-gnueabihf -C "linker=$linker" -C opt-level=3 -C panic=abort -C strip=symbols station/rnnt.rs -o $rnnt
+        Set-BuildEnv JARVIS_RNNT_PATH $rnnt
+    }
     Set-BuildEnv JARVIS_SPOTCMD_ARM64_PATH $spotcmdArm64
+    Set-BuildEnv JARVIS_SPOTCMD_ARMHF_PATH (Join-Path $tools 'spotcmd')
+    # jarvis-vqe (микрофон без Алисы) встраивается в jarvisd и обновляется на колонке при запуске
+    $vqeArm64 = Join-Path $tools 'jarvis-vqe-arm64'
+    $vqeArmhf = Join-Path $tools 'jarvis-vqe-armhf'
+    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s '-Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib' -o $vqeArm64 station/jarvis_vqe.c -ldl -lm
+    Invoke-BuildTool $zig cc @armhf -O2 -s '-Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib' -o $vqeArmhf station/jarvis_vqe.c -ldl -lm
+    $bioArm64 = Join-Path $tools 'jarvis-bio-arm64'
+    $bioArmhf = Join-Path $tools 'jarvis-bio-armhf'
+    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s '-Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib' -o $bioArm64 station/jarvis_bio.c -ldl -lm
+    Invoke-BuildTool $zig cc @armhf -O2 -s '-Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib' -o $bioArmhf station/jarvis_bio.c -ldl -lm
+    Set-BuildEnv JARVIS_BIO_ARM64_PATH $bioArm64
+    Set-BuildEnv JARVIS_BIO_ARMHF_PATH $bioArmhf
+    Set-BuildEnv JARVIS_VQE_ARM64_PATH $vqeArm64
+    Set-BuildEnv JARVIS_VQE_ARMHF_PATH $vqeArmhf
     Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
 
-    $catalog = Get-Content -LiteralPath 'plugins/index.json' -Encoding UTF8 -Raw | ConvertFrom-Json
     $builds = @()
     $coreAssets = @()
     foreach ($arch in $arches) {
@@ -142,7 +162,9 @@ sys.exit(subprocess.call(command + args))
         $core = Join-Path $release 'jarvis'
         Copy-Item -LiteralPath $core -Destination (Join-Path $stage 'jarvisd') -Force
         Copy-Item -LiteralPath (Join-Path $release 'jarvis-supervisor') -Destination $stage -Force
-        foreach ($name in 'vqe_tap-armhf.so', 'vqe_tap-arm64.so', 'spotcmd', 'mini1-pcm') {
+        $helpers = 'vqe_tap-armhf.so', 'vqe_tap-arm64.so', 'spotcmd', 'mini1-pcm',
+            'jarvis-vqe-armhf', 'jarvis-vqe-arm64', 'jarvis-bio-armhf', 'jarvis-bio-arm64'
+        foreach ($name in $helpers) {
             Copy-Item -LiteralPath (Join-Path $tools $name) -Destination $stage -Force
         }
         foreach ($name in 'wake.bin', 'oww.bin', 'wake_oww.bin') {
@@ -151,26 +173,13 @@ sys.exit(subprocess.call(command + args))
         foreach ($name in 'jarvisd.sh', 'S98jarvisd') {
             Write-LfFile (Join-Path $stage $name) ([IO.File]::ReadAllText((Join-Path $PSScriptRoot "station/$name")))
         }
-        $packageFiles = foreach ($name in 'jarvisd', 'jarvis-supervisor', 'vqe_tap-armhf.so', 'vqe_tap-arm64.so',
-            'spotcmd', 'mini1-pcm', 'wake.bin', 'oww.bin', 'wake_oww.bin', 'jarvisd.sh', 'S98jarvisd') {
+        $packageFiles = foreach ($name in $helpers + @('jarvisd', 'jarvis-supervisor', 'wake.bin', 'oww.bin', 'wake_oww.bin', 'jarvisd.sh', 'S98jarvisd')) {
             Join-Path $stage $name
         }
         Compress-Archive -LiteralPath $packageFiles -DestinationPath (Join-Path $out "station-$arch.zip") -Force
         Copy-Item -LiteralPath $core -Destination (Join-Path $out "jarvisd-$arch") -Force
         $coreAssets += "jarvisd-$arch"
         $builds += @{ arch = $arch; asset = "jarvisd-$arch"; modules = @(); bytes = (Get-Item -LiteralPath $core).Length }
-
-        if (-not $coreOnly) {
-            foreach ($plugin in ($catalog.plugins | Where-Object kind -eq 'rust')) {
-                Push-Location -LiteralPath $workspace
-                try {
-                    Invoke-BuildTool cargo @cargoArgs -p jarvis-official-plugin --features $plugin.id
-                } finally {
-                    Pop-Location
-                }
-                Invoke-BuildTool python scripts/pack-official.py $out $arch $plugin.id (Join-Path $release 'jarvis-official-plugin')
-            }
-        }
     }
 
     $manifest = @{ version = $version; builds = $builds } | ConvertTo-Json -Depth 4 -Compress
@@ -180,16 +189,11 @@ sys.exit(subprocess.call(command + args))
         Write-LfFile (Join-Path $out $name) ($content.Replace('__REPO__', $repo))
     }
     Invoke-BuildTool tar.exe -czf (Join-Path $out 'THIRD_PARTY_NOTICES.tar.gz') LICENSE LICENSES THIRD_PARTY.md CREDITS.md
-    foreach ($id in 'weather', 'currency', 'dice', 'telegram') {
-        $pluginDir = Join-Path $PSScriptRoot "plugins/$id"
-        $files = (Join-Path $pluginDir 'plugin.json'), (Join-Path $pluginDir 'main.lua')
-        Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $out "plugin-$id.zip") -Force
-    }
+    # Официальные плагины выпускаются в своих репозиториях (newfpv/yajarvis-plugin-<id>).
     $assets = @(
         Get-ChildItem -LiteralPath $out -Filter 'station-*.zip' -File | Sort-Object Name | Select-Object -ExpandProperty Name
         $coreAssets
         Get-ChildItem -LiteralPath $out -Filter 'install.*' -File | Sort-Object Name | Select-Object -ExpandProperty Name
-        Get-ChildItem -LiteralPath $out -Filter 'plugin-*.zip' -File | Sort-Object Name | Select-Object -ExpandProperty Name
         'rust-builds.json', 'THIRD_PARTY_NOTICES.tar.gz'
     )
     $sums = foreach ($name in $assets) {

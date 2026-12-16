@@ -99,5 +99,5 @@
   small a { color: var(--acc-ink); display: inline-flex; align-items: center; gap: 4px; }
   small :global(.ti) { width: 12px; height: 12px; }
   .err { color: var(--bad); margin: 0; font-size: 13px; }
-  @media (max-width: 600px) { .connect { padding: 20px 16px; } .hero { flex-direction: column; } }
+  @media (max-width: 600px) { .connect { padding: 20px 16px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; } .connect .btn { white-space: normal; height: auto; line-height: 1.4; max-width: 100%; } .hero { flex-direction: column; } }
 </style>

@@ -27,7 +27,13 @@
       <ChatGptAccount {item} {index} {action} />
     {/each}
   </div>
-  <label class="sw"><input type="checkbox" id="cg-auto" checked={Boolean(account.auto_switch)} onchange={action}><span class="tr"></span>Автоматически переключать аккаунт</label>
+  <label class="f">
+    <span class="lbl">Автоматически переключать аккаунт</span>
+    <select id="cg-auto" value={String(Boolean(account.auto_switch))} onchange={action}>
+      <option value="true">Включено</option>
+      <option value="false">Выключено</option>
+    </select>
+  </label>
   <p class="note">При подтверждённом лимите или недействительном входе пробовать следующий доступный аккаунт. Сетевая ошибка не переключает аккаунты. Порядок — как в списке.</p>
   {#if login.code}
     <ol class="how cn-steps">
@@ -73,12 +79,14 @@
     {/if}
     {#if youtube.error}<p class="err">{youtube.error}</p>{/if}
     <div class="row"><button type="button" class="btn primary" id="ya-in" onclick={action}>Войти в YouTube</button><small class="muted">кодом, как на телевизоре — пароль колонка не видит</small></div>
-    <details class="mini">
-      <summary>Не получается кодом? Куки браузера</summary>
+    <section class="pref-group">
+      <h3 class="pref-title">Не получается кодом? Куки браузера</h3>
       <ol class="how"><li>Расширение «Get cookies.txt LOCALLY» → окно инкогнито → войдите на youtube.com.</li><li>Export (Netscape) → скопируйте весь текст сюда → закройте окно, не выходя из аккаунта.</li></ol>
       <textarea id="yt-cookies" class="code" placeholder="# Netscape HTTP Cookie File…" spellcheck="false" aria-label="Куки YouTube" bind:value={youtubeCookies}></textarea>
       <div class="row"><button type="button" class="btn sm primary save" id="yt-save" disabled={!youtubeCookies.trim()} onclick={action}>{account.set ? "Заменить" : "Сохранить и проверить"}</button></div>
-    </details>
+    </section>
+  {/if}
+  {#if !youtube.code}
     <VpnSwitch {id} state={snapshot} {action} />
   {/if}
 {:else if id === "yandex-music"}
@@ -94,12 +102,12 @@
       <button type="button" class="btn primary" id="ym-wave" onclick={action}>Включить Мою волну</button>
       <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
-    <details class="mini">
-      <summary>Войти в другой аккаунт</summary>
+    <section class="pref-group">
+      <h3 class="pref-title">Войти в другой аккаунт</h3>
       {@render yandexSignIn()}
-    </details>
-    <details class="mini">
-      <summary>Качество звука</summary>
+    </section>
+    <section class="pref-group">
+      <h3 class="pref-title">Качество звука</h3>
       <div class="f">
         <label for="ym-quality">Качество звука</label>
         <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
@@ -107,7 +115,7 @@
           <option value="normal">Обычное (192 кбит/с)</option>
         </select>
       </div>
-    </details>
+    </section>
   {:else}
     {@render yandexSignIn()}
   {/if}

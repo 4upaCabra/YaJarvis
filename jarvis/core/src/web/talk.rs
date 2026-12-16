@@ -1,6 +1,7 @@
 //! Разговор из панели: «Поговорить», «Стоп», переписка последних реплик.
 
 use super::{App, ok, reply};
+use crate::engine::ReplySet;
 use axum::{extract::State, http::StatusCode, response::Response};
 use serde_json::json;
 
@@ -31,25 +32,36 @@ fn profile_arg(query: &ProfileQuery) -> &str {
     query.get("profile").map(String::as_str).unwrap_or("")
 }
 
+fn reply_set(_query: &ProfileQuery) -> ReplySet {
+    ReplySet::Wake
+}
+
+fn voice_key(query: &ProfileQuery) -> &str {
+    query.get("voice_key").map(String::as_str).unwrap_or("")
+}
+
 pub async fn wake_replies(State(app): State<App>, query: ProfileQuery) -> Response {
-    reply(StatusCode::OK, app.engine.wake_reply_status_for(profile_arg(&query)))
+    reply(StatusCode::OK, app.engine.reply_status_for(profile_arg(&query), reply_set(&query)))
 }
 
 pub async fn wake_replies_generate(State(app): State<App>, query: ProfileQuery) -> Response {
-    match app.engine.clone().start_wake_reply_generation(profile_arg(&query)) {
+    match app.engine.clone().start_reply_generation(profile_arg(&query), reply_set(&query), voice_key(&query)) {
         Ok(status) => reply(StatusCode::OK, status),
         Err(error) => super::bad(error),
     }
 }
 
 pub async fn wake_replies_cancel(State(app): State<App>, query: ProfileQuery) -> Response {
-    app.engine.cancel_wake_reply_generation();
-    reply(StatusCode::OK, app.engine.wake_reply_status_for(profile_arg(&query)))
+    app.engine.cancel_reply_set(profile_arg(&query), reply_set(&query));
+    reply(StatusCode::OK, app.engine.reply_status_for(profile_arg(&query), reply_set(&query)))
 }
 
 pub async fn wake_replies_clear(State(app): State<App>, query: ProfileQuery) -> Response {
-    let removed = app.engine.clear_wake_reply_cache(profile_arg(&query));
-    let mut status = app.engine.wake_reply_status_for(profile_arg(&query));
+    let removed = match app.engine.clear_reply_cache(profile_arg(&query), reply_set(&query), voice_key(&query)) {
+        Ok(n) => n,
+        Err(error) => return super::bad(error),
+    };
+    let mut status = app.engine.reply_status_for(profile_arg(&query), reply_set(&query));
     if let Some(obj) = status.as_object_mut() {
         obj.insert("removed".into(), json!(removed));
     }
@@ -58,6 +70,7 @@ pub async fn wake_replies_clear(State(app): State<App>, query: ProfileQuery) -> 
 pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::Value>)->Response {
     let Some(text)=value["text"].as_str().map(str::trim).filter(|t|!t.is_empty() && t.len()<=16000)else{return super::bad("Текст: от 1 до 16000 байт");};
     let text=text.to_string();let speak=value["speak"].as_bool().unwrap_or(true);let engine=app.engine.clone();
+    engine.reset_last_profile();
     tokio::spawn(async move{engine.text_turn(text,speak).await;});ok()
 }
 
@@ -72,25 +85,33 @@ pub async fn stop(State(app): State<App>) -> Response {
     ok()
 }
 
-/// Громкость колонки 0..10 из панели.
+/// Громкость колонки из панели: `percent` 0..100 (шаг 5) или старое `level` 0..10.
 pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response {
     let input: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let Some(lvl) = input.get("level").or(input.get("Level")).and_then(|v| v.as_i64()) else {
-        return super::bad("пустой запрос");
+    let percent = match input.get("percent").and_then(|v| v.as_f64()) {
+        Some(p) => p.round() as i64,
+        None => match input.get("level").or(input.get("Level")).and_then(|v| v.as_i64()) {
+            Some(lvl) => lvl.clamp(0, 10) * 10,
+            None => return super::bad("пустой запрос"),
+        },
     };
-    let lvl = lvl.clamp(0, 10);
-    match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(lvl)).await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => {
-            if input["button"] == true { app.engine.volume_button_feedback(lvl); }
-            reply(StatusCode::OK, json!({"volume": lvl}))
+    match tokio::task::spawn_blocking(move || crate::speakervol::set_volume_percent(percent))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(pct) => {
+            if input["button"] == true {
+                app.engine.volume_step_feedback(pct as f64 / 10.0, 0);
+            }
+            reply(StatusCode::OK, json!({"volume": (pct + 5) / 10, "percent": pct}))
         }
         Err(e) => super::bad(e),
     }
 }
 
 pub async fn journal(State(app): State<App>) -> Response {
-    let (vol, sys) = tokio::join!(
-        async { tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1) },
+    let ((vol, pct), sys) = tokio::join!(
+        async { tokio::task::spawn_blocking(super::vol_pair).await.unwrap_or((-1, -1)) },
         app.telemetry.live_system(),
     );
     let e = &app.engine;
@@ -98,7 +119,21 @@ pub async fn journal(State(app): State<App>) -> Response {
     let phase = if talking { e.leds.phase().name() } else { "" };
     reply(
         StatusCode::OK,
-        json!({"items": e.journal.items(50), "mic": e.mic.online(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
-               "active": app.store.with(|s| s.active.clone()), "sys": sys, "volume": vol, "version": crate::version()}),
+        json!({"items": e.journal.items(50), "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
+               "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
+               "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version()}),
     )
+}
+
+/// «Послушать»: что ушло в облако на этой реплике (WAV), пока запись не вытеснена новыми разговорами.
+pub async fn heard(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
+    let clip = app.engine.journal.get(id).and_then(|turn| turn.heard_clip);
+    match clip.and_then(|clip| crate::heard::store().wav(clip)) {
+        Some(wav) => Response::builder()
+            .header(axum::http::header::CONTENT_TYPE, "audio/wav")
+            .header(axum::http::header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(wav))
+            .unwrap(),
+        None => reply(StatusCode::NOT_FOUND, json!({"error": "Записи уже нет: колонка хранит звук только последних разговоров"})),
+    }
 }

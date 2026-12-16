@@ -5,7 +5,10 @@ cd "$(dirname "$0")"
 : "${VERSION:=dev}" "${REPO:=newfpv/YaJarvis}" "${ZIG:=zig}"
 VERSION=${VERSION#v}
 export JARVIS_VERSION="$VERSION" JARVIS_REPO="$REPO"
-if [ -z "${STATION_PLUGIN_IDS:-}" ] && [ -z "${JARVIS_UI:-}" ]; then
+if [ -z "${JARVIS_CATALOG_REF:-}" ] && [ "$(git branch --show-current 2>/dev/null || true)" = prebeta ]; then
+    export JARVIS_CATALOG_REF=prebeta
+fi
+if [ -z "${JARVIS_UI:-}" ]; then
     npm run build:panel
 fi
 out="$PWD/build/release"
@@ -33,12 +36,19 @@ chmod +x "$tools/cc" "$tools/ar"
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-arm64.so" station/vqe_tap.c -ldl
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -o "$tools/spotcmd" station/spotcmd.c -ldl
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -o "$tools/spotcmd-arm64" station/spotcmd.c -ldl
+if [ -d "$(rustc --print target-libdir --target armv7-unknown-linux-gnueabihf)" ]; then
+    printf '%s\n' '#!/bin/sh' 'exec python3 station/rnnt_link.py "$@"' > "$tools/rnnt-link"
+    chmod +x "$tools/rnnt-link"
+    rustc --edition 2021 --target armv7-unknown-linux-gnueabihf -C "linker=$tools/rnnt-link" -C opt-level=3 -C panic=abort -C strip=symbols station/rnnt.rs -o "$tools/rnnt-midi"
+    export JARVIS_RNNT_PATH="$tools/rnnt-midi"
+fi
 export JARVIS_SPOTCMD_ARM64_PATH="$tools/spotcmd-arm64"
+export JARVIS_SPOTCMD_ARMHF_PATH="$tools/spotcmd"
 "$ZIG" cc -target arm-linux-gnueabihf.2.17 -Os -s -o "$tools/mini1-pcm" station/mini1-pcm.c -ldl
-"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-vqe-armhf" station/jarvis_vqe.c -ldl -lm
-"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-vqe-arm64" station/jarvis_vqe.c -ldl -lm
-"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-bio-armhf" station/jarvis_bio.c -ldl -lm
-"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs -o "$tools/jarvis-bio-arm64" station/jarvis_bio.c -ldl -lm
+"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-armhf" station/jarvis_vqe.c -ldl -lm
+"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-arm64" station/jarvis_vqe.c -ldl -lm
+"$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-bio-armhf" station/jarvis_bio.c -ldl -lm
+"$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-bio-arm64" station/jarvis_bio.c -ldl -lm
 export JARVIS_VQE_ARMHF_PATH="$tools/jarvis-vqe-armhf"
 export JARVIS_VQE_ARM64_PATH="$tools/jarvis-vqe-arm64"
 export JARVIS_BIO_ARMHF_PATH="$tools/jarvis-bio-armhf"
@@ -68,10 +78,6 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     export "CMAKE_TOOLCHAIN_FILE_$env_target=$PWD/scripts/aarch64-musl.cmake" "CMAKE_GENERATOR_$env_target=Ninja"
     export JARVIS_CMAKE_CC="$tools/cc" JARVIS_CMAKE_AR="$tools/ar"
     release="${CARGO_TARGET_DIR:-$PWD/jarvis/target}/$target/release"
-    if [ -n "${STATION_PLUGIN_IDS:-}" ]; then
-        sh scripts/pack-official.sh "$out" "$arch" "$target" "$release" $STATION_PLUGIN_IDS
-        continue
-    fi
     (cd jarvis && cargo build --locked --release --target "$target" -p jarvis &&
         cargo build --locked --release --target "$target" -p jarvis-station)
     stage="$tools/$arch"
@@ -86,22 +92,15 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')
     printf '%s{"arch":"%s","asset":"jarvisd-%s","modules":[],"bytes":%s}' "$comma" "$arch" "$arch" "$bytes" >> "$manifest"
-    if [ "${STATION_CORE_ONLY:-0}" != 1 ]; then
-        sh scripts/pack-official.sh "$out" "$arch" "$target" "$release"
-    fi
     comma=,
 done
 printf ']}\n' >> "$manifest"
-if [ -n "${STATION_PLUGIN_IDS:-}" ]; then
-    (cd "$out" && sha256sum plugin-*.zip > SHA256SUMS)
-    exit
-fi
 cp "$tools/vqe_tap-arm64.so" "$tools/vqe_tap-armhf.so" "$tools/jarvis-vqe-arm64" "$tools/jarvis-vqe-armhf" "$tools/jarvis-bio-arm64" "$tools/jarvis-bio-armhf" "$out/"
 tr -d '\r' < station/jarvisd.sh > "$out/jarvisd.sh"
 for file in install.sh install.ps1; do
     sed "s#__REPO__#$REPO#g" "installer/$file" | tr -d '\r' > "$out/$file"
 done
 tar -czf "$out/THIRD_PARTY_NOTICES.tar.gz" LICENSE LICENSES THIRD_PARTY.md CREDITS.md
-sh scripts/pack-plugins.sh "$out"
+# Официальные плагины выпускаются в своих репозиториях (newfpv/yajarvis-plugin-<id>).
 # core_assets contains only names formed from the two known architectures.
-(cd "$out" && sha256sum station-*.zip $core_assets vqe_tap-*.so jarvis-vqe-* jarvis-bio-* jarvisd.sh install.* plugin-*.zip rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)
+(cd "$out" && sha256sum station-*.zip $core_assets vqe_tap-*.so jarvis-vqe-* jarvis-bio-* jarvisd.sh install.* rust-builds.json THIRD_PARTY_NOTICES.tar.gz > SHA256SUMS)

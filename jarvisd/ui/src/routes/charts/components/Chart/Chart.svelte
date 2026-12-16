@@ -10,7 +10,7 @@
   const timeFormat = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
 
   function formatTime(seconds) {
-    return timeFormat.format(seconds * 1000);
+    return Number.isFinite(seconds * 1000) ? timeFormat.format(seconds * 1000) : '—';
   }
 
   function chartGeometry(samples, metric, width) {
@@ -54,7 +54,7 @@
   let hovered = $state.raw(null);
   let width = $derived(Math.max(containerWidth || 0, 240));
   let samples = $derived(points.filter((point, index) =>
-    point[metric.key] != null && (!metric.zeroIsMissing || point[metric.key] !== 0) && (!metric.skipFirst || index > 0)));
+    Number.isFinite(point?.t) && Number.isFinite(point[metric.key]) && (!metric.zeroIsMissing || point[metric.key] !== 0) && (!metric.skipFirst || index > 0)));
   let latest = $derived(samples.at(-1)?.[metric.key]);
   let plot = $derived(samples.length < 2 ? null : chartGeometry(samples, metric, width));
   let active = $derived(plot && hovered && samples.includes(hovered) ? hovered : null);
@@ -80,7 +80,7 @@
   }
 </script>
 
-<section class="card">
+<section class={["card", styles.chartCard]} data-surface="1">
   <div class={styles.heading}>
     <div>
       <h2>{metric.title}</h2>

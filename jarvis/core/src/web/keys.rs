@@ -90,6 +90,23 @@ pub async fn gemini_voices(State(app): State<App>) -> Response {
     bad(format!("Не удалось получить список голосов Gemini: {last}"))
 }
 
+/// Список доступных агентов Gemini (включая встроенные пресеты Deep Research).
+pub async fn gemini_agents(State(app): State<App>) -> Response {
+    let keys = app.store.with(|s| crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key));
+    let client = match super::vpn::route_client(&app.proxy.route("gemini"), Duration::from_secs(20)) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("gemini/agents: маршрут недоступен ({e}), отдаю встроенные пресеты");
+            return super::reply(
+                axum::http::StatusCode::OK,
+                json!({"agents": crate::gemini_agent::merge_agents(vec![])}),
+            );
+        }
+    };
+    let agents = crate::gemini_agent::list_agents(&client, &keys).await;
+    super::reply(axum::http::StatusCode::OK, json!({"agents": agents}))
+}
+
 async fn fetch_gemini_voices(client: &reqwest::Client, key: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut token = String::new();

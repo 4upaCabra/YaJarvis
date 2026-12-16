@@ -20,7 +20,7 @@ re!(COLOR, format!(
 re!(LEAD_RE, LEAD);
 // Короткая команда завершения разговора. Просьба остановить музыку распознаётся отдельно.
 re!(STOP, concat!(
-    r"^(?:(?:джарвис|алиса|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:стоп|stop|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|пока|",
+    r"^(?:(?:джарвис|jarvis|сервис|service|алиса|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:(?:стоп|stop)(?:\s+(?:стоп|stop))*(?:\s+(?:говорить|разговор|уже|блин|бля))?|выключи меня|завали ебало|перестань говорить|хватит говорить|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|пока|",
     r"(?:закрой|закончи|заверши|выключи)\s+(?:чат|разговор|диалог)|на этом все|можешь идти|свободен)(?:\s+(?:джарвис|алиса|уже|все|пожалуйста|спасибо))*$"
 ));
 re!(STOP_ALL, r"(?:^|\s)(?:стоп|stop|остановись|прекрати)(?:\s|$)");
@@ -36,7 +36,7 @@ re!(MUSIC_WORDS, r"(музык|песн|трек|плейлист|радио|п�
 re!(NOT_MUSIC, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|громкост|громче|потише|тише|пауз|блютуз|bluetooth)");
 re!(YOUTUBE, r"(?:^|\s)(?:ютуб(?:е|а)?|ютьюб(?:е|а)?|youtube|youtu be)(?:\s|$)");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
-re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
+re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток|мин|сек|ч)$");
 
 pub const ALICE_TIME_QUESTION: &str = "Повтори команду целиком и укажи, когда или через сколько.";
 pub const YOUTUBE_QUESTION: &str = "Что включить на YouTube? Назови трек или исполнителя.";
@@ -136,6 +136,9 @@ fn classify_schedule(bare: &str) -> AliceSchedule {
         return AliceSchedule::Pending;
     }
     let timer = bare.split_whitespace().take(2).any(|word| word == "таймер");
+    if timer && bare.split_whitespace().any(|w| matches!(w, "паузу" | "паузе" | "паузы")) {
+        return AliceSchedule::Ready;
+    }
     let mut words = bare.split_whitespace();
     let relative = words.any(|word| matches!(word, "через" | "спустя") || (timer && word == "на"));
     if relative && !words.any(|word| DURATION_WORD.is_match(word)) {
@@ -433,11 +436,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timer_pause_needs_no_duration() {
+        assert_eq!(clarification("поставь таймер на паузу"), None);
+        assert_eq!(alice_schedule("таймер на паузу"), AliceSchedule::Ready);
+    }
+
+    #[test]
     fn stops_and_alice() {
         assert!(is_stop("Джарвис, стоп!"));
+        assert!(is_stop("Сервис, стоп, стоп!"));
         assert!(is_stop_all("стоп"));
         assert!(is_stop("хватит") && !is_stop_all("хватит"));
         assert!(is_stop("закрой чат"));
+        assert!(is_stop("Выключи меня."));
+        assert!(!is_stop("Выключи меня из списка."));
         assert!(is_stop(&command_for_phrase("Jarvis, stop!", "Джарвис")));
         assert!(is_stop(&command_for_phrase("ГЛаДОС, заткнись уже", "ГЛаДОС")));
         assert!(is_stop("Джарвис, пожалуйста, замолчи"));

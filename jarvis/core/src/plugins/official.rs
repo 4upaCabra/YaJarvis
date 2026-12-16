@@ -50,16 +50,22 @@ impl Official {
         let id = manifest.id.clone();
         let exit_host = host.clone();
         let exit_manifest = manifest.clone();
+        let output_stream = Arc::new(tokio::sync::Mutex::new(None));
         let peer = Peer::open(
             output,
             input,
             Box::new(move |_, method, params| {
                 let host = host.clone();
                 let manifest = manifest.clone();
+                let output_stream = output_stream.clone();
                 Box::pin(async move {
                     let host = host.upgrade().ok_or("Ядро завершилось")?;
                     if !host.official(&manifest.id) {
                         return Err("Требуется официальный плагин".into());
+                    }
+                    if (manifest.id == "youtube" || manifest.provides("music")) && method == "music.pcm" {
+                        let mut stream = output_stream.lock().await;
+                        return crate::multiroom::PluginOutput::route(&mut stream, params).await;
                     }
                     if (manifest.id == "chatgpt" && method == "voice.event")
                         || ((manifest.provides("youtube") || manifest.provides("music"))

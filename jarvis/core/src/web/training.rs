@@ -6,7 +6,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Query, State},
     http::{StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::stream::try_unfold;
 use serde::Deserialize;
@@ -25,6 +25,10 @@ pub fn routes() -> axum::Router<App> {
         .route("/api/train/records/compact", post(compact))
         .route("/api/train/records/download", get(download))
         .route(
+            "/api/train/wake/diagnostics",
+            get(wake_diagnostics).put(wake_sensitivity),
+        )
+        .route(
             "/api/train/background",
             get(background)
                 .post(start_background)
@@ -34,6 +38,46 @@ pub fn routes() -> axum::Router<App> {
             "/api/train/background/cloud",
             put(connect).delete(disconnect),
         )
+}
+
+async fn wake_diagnostics(State(app): State<App>) -> Response {
+    let (base, music, reply_sensitivity) = app.store.with(|s| {
+        (
+            s.wake_sensitivity,
+            s.wake_sensitivity_music,
+            s.wake_sensitivity_reply,
+        )
+    });
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "base": base,
+            "music": music,
+            "reply": reply_sensitivity,
+            "peaks": app.engine.listener.peaks(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct WakeSensitivity {
+    music: i64,
+    reply: i64,
+}
+
+async fn wake_sensitivity(State(app): State<App>, Json(input): Json<WakeSensitivity>) -> Response {
+    if !(0..=10).contains(&input.music) || !(0..=10).contains(&input.reply) {
+        return bad("Укажите чувствительность от 1 до 10 или выберите общую");
+    }
+    match app.store.update(|s| -> std::io::Result<()> {
+        s.wake_sensitivity_music = input.music;
+        s.wake_sensitivity_reply = input.reply;
+        Ok(())
+    }) {
+        Ok(()) => wake_diagnostics(State(app)).await,
+        Err(error) => bad(error.to_string()),
+    }
 }
 
 async fn request(app: &App, method: &str, params: Value) -> Result<Value, String> {

@@ -1,12 +1,17 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
-  import { tip } from "#helpers/core.js";
+  import { api, tip } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
   import { usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
+  const defaultAgentPresets = [
+    { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
+    { id: "deep-research-preview-04-2026", name: "Deep Research (нужен Billing)", description: "Глубокое исследование (недоступно на бесплатном API — нужен биллинг Google Cloud)" },
+  ];
   let { initial, profile, engines, ttsProvider, engineReady, onedit, onchange, onrefreshvoices } = $props();
   const original = untrack(() => initial);
   const { providers, models, initial: defaults } = brainOptions(S, original);
@@ -14,7 +19,12 @@
   let idle = $state(original.idle_s);
   let sttSilence = $state(original.stt_silence_s || 0.7);
   let effort = $state(availableEffort(defaults.backend, original.effort));
+  let geminiAgents = $state.raw(defaultAgentPresets);
+  let geminiAgentsLoaded = false;
   let classic = $derived(profile.engine === "classic");
+  let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
+  let usesGemini = $derived(profile.engine === "gemini" || (classic && profile.llm_engine === "gemini"));
+  let agentEnabled = $derived(usesGemini && Boolean(profile.gemini_agent));
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
@@ -22,6 +32,18 @@
   let geminiPoolById = $derived(
     Object.fromEntries((S.gemini_pool?.models || []).map((m) => [m.id, m]))
   );
+
+  $effect(() => {
+    if (!usesGemini || geminiAgentsLoaded) return;
+    geminiAgentsLoaded = true;
+    void api("GET", "/api/gemini/agents")
+      .then((res) => {
+        if (Array.isArray(res?.agents) && res.agents.length) {
+          geminiAgents = res.agents;
+        }
+      })
+      .catch(() => {});
+  });
 
   function effortsFor(model) {
     return S.model_efforts?.[model] || S.efforts || [];
@@ -100,63 +122,73 @@
 
 <section class="sec">
   <div class="sec-h">
-    <h2>Мозг</h2>
+    <h2>Модель</h2>
     <p>Выберите живой разговор или свой пайплайн: распознавание речи → текстовая модель → озвучка</p>
   </div>
   <div class="sec-b">
     {#if engines.length}
-      <div class="choice" id="p-engine" role="group" aria-label="Голосовой режим">
-        {#each engines as { id, name, description } (id)}
-          <button class="opt" class:on={profile.engine === id} data-engine={id} type="button"
-            aria-pressed={profile.engine === id} onclick={() => profile.engine !== id && onedit({ engine: id })}>
-            <b>{name}</b><small>{description}</small>
-          </button>
-        {/each}
+      <div class="f">
+        <label for="p-engine">Голосовой режим</label>
+        <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
+          options={engines.map(item => [item.id, item.name])} onchange={(engine) => onedit({ engine })} />
+        <small class="meta">{engines.find(item => item.id === profile.engine)?.description || ""}</small>
       </div>
     {:else}
       <p class="note" id="p-no-engine">Установите и включите голосовой плагин в <a href="/connections/plugins">«Подключениях»</a>.</p>
     {/if}
 
-    {#if engineReady && classic}
-      <div class="eng stack">
-        <div class="grid g2">
-          <div class="f">
-            <label for="p-stt-engine">1. Распознавание речи (STT)</label>
-            <select id="p-stt-engine" value={profile.stt_engine} onchange={(e) => onedit({ stt_engine: e.currentTarget.value })}>
-              {@render options(providers.stt)}
-            </select>
-          </div>
-          {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
-        </div>
-        <div class="grid g2">
-          <div class="f">
-            <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
-            <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
-              {@render options(providers.llm)}
-            </select>
-          </div>
-          {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
-            <div class="f" id="p-llm-custom-box">
-              <label for="p-llm-model-custom">Модель (необязательно)</label>
-              <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
-                placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
-            </div>
-          {/if}
-        </div>
-        {#if profile.llm_engine === "local"}
-          <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
-        {/if}
+    {#if engineReady && profile.engine === "chatgpt"}
+      <div class="f">
+        <label for="p-chatgpt-call">Голосовой звонок</label>
+        <SettingSelect id="p-chatgpt-call" label="Голосовой звонок" value={dotEnabled ? "dot" : "live"}
+          options={[["live", "GPT-Live"], ["dot", "ChatGPT Dot"]]}
+          onchange={(choice) => onedit({ chatgpt_dot: choice === "dot" })} />
       </div>
+      {#if dotEnabled}
+        <div class="f">
+          <label for="p-dot-id">ID Dot</label>
+          <input id="p-dot-id" autocomplete="off" spellcheck="false" maxlength="257" required
+            value={profile.chatgpt_dot_id?.trim() || ""} placeholder="Идентификатор вашего Dot"
+            oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
+          <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
+        </div>
+      {/if}
+    {/if}
+
+    {#if engineReady && classic}
+      <div class="f">
+        <label for="p-stt-engine">1. Распознавание речи (STT)</label>
+        <select id="p-stt-engine" value={profile.stt_engine} onchange={(e) => onedit({ stt_engine: e.currentTarget.value })}>
+          {@render options(providers.stt)}
+        </select>
+      </div>
+      {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+      <div class="f">
+        <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
+        <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
+          {@render options(providers.llm)}
+        </select>
+      </div>
+      {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
+        <div class="f" id="p-llm-custom-box">
+          <label for="p-llm-model-custom">Модель (необязательно)</label>
+          <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
+            placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
+        </div>
+      {/if}
+      {#if profile.llm_engine === "local"}
+        <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
+      {/if}
     {:else if engineReady && profile.engine === "eleven_realtime"}
-      <div class="eng"><div class="f half">
+      <div class="f">
         <label for="p-eleven-rtmodel">Разговорная модель</label>
         <select id="p-eleven-rtmodel" bind:value={draft.realtime} onchange={onchange}>
           {@render options(models.realtime)}
         </select>
-      </div></div>
+      </div>
     {:else if engineReady && profile.engine === "gemini"}
-      <div class="eng"><div class="f">
-        <span class="lbl">Модели Gemini {@html tip("Отметьте одну или несколько моделей. Джарвис начнёт с первой отмеченной; если на ней кончится лимит на всех ключах, сам перейдёт на следующую отмеченную. Неотмеченные модели не используются.")}</span>
+      <div class="f wide">
+        <label for="p-gmodels">Модели Gemini {@html tip("Отметьте одну или несколько моделей. Джарвис начнёт с первой отмеченной; если на ней кончится лимит на всех ключах, сам перейдёт на следующую отмеченную. Неотмеченные модели не используются.")}</label>
         <div class="gm-list" id="p-gmodels" role="group" aria-label="Модели Gemini">
           {#each models.geminiInfo as item (item.id)}
             {@const idx = (draft.geminiModels || []).indexOf(item.id)}
@@ -187,30 +219,46 @@
             </label>
           {/each}
         </div>
-      </div></div>
+      </div>
     {/if}
 
-    {#if engineReady && openAiModel}
-      <div id="p-openai-model-box">
-        <div class="f half">
-          <label for="p-model">Текстовая модель {@html tip("Чем умнее модель, тем дольше она думает. Для голосового помощника обычно хватает самой быстрой.")}</label>
-          <select id="p-model" value={draft.backend} onchange={(e) => changeBackend(e.currentTarget.value)}>
-            {@render options(models.backend)}
-          </select>
-        </div>
+    {#if engineReady && usesGemini}
+      <div class="f">
+        <label for="p-gemini-agent">Gemini Agent {@html tip("Подключить готового или своего агента Gemini (Interactions API, включая Deep Research). В живом разговоре становится инструментом ask_gemini_agent, а в переписке и классическом режиме отвечает напрямую.")}</label>
+        <SettingSelect label="Gemini Agent" id="p-gemini-agent" value={!!profile.gemini_agent}
+          onchange={(next) => onedit({ gemini_agent: next, gemini_agent_id: next ? (profile.gemini_agent_id || geminiAgents[0]?.id || "gemini-3.8-flash") : "" })} />
+      </div>
+      {#if agentEnabled}
         <div class="f">
-          <span class="lbl">Сколько думать {@html tip("Доступные уровни зависят от выбранной текстовой модели: не все модели поддерживают «не думать». Немного — быстрее, средне и долго — для сложных вопросов.")}</span>
-          <div class="seg" id="p-effort" role="group" aria-label="Сколько думать">
-            {#each efforts as option (option)}
-              <button type="button" data-v={option} class:on={option === effort} aria-pressed={option === effort}
-                onclick={() => { if (effort !== option) { effort = option; onchange(); } }}>{effortLabels[option] || option}</button>
+          <label for="p-gemini-agent-id">ID агента Gemini</label>
+          <input id="p-gemini-agent-id" type="text" maxlength="128" list="gemini-agent-list" autocomplete="off" spellcheck="false"
+            value={profile.gemini_agent_id || ""} placeholder="gemini-3.8-flash"
+            oninput={(e) => onedit({ gemini_agent_id: e.currentTarget.value.trim() })} />
+          <datalist id="gemini-agent-list">
+            {#each geminiAgents as item (item.id)}
+              <option value={item.id}>{item.name}{item.description ? ` — ${item.description}` : ""}</option>
             {/each}
-          </div>
+          </datalist>
+          <small class="meta">Выберите пресет или вставьте ID своего агента Gemini без пробелов и ссылок.</small>
         </div>
-        <label class="sw">
-          <input type="checkbox" id="p-priority" checked={profile.priority} onchange={(e) => onedit({ priority: e.currentTarget.checked })}>
-          <span class="tr"></span>Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}
-        </label>
+      {/if}
+    {/if}
+
+    {#if engineReady && openAiModel && !dotEnabled}
+      <div class="f">
+        <label for="p-model">Текстовая модель {@html tip("Чем умнее модель, тем дольше она думает. Для голосового помощника обычно хватает самой быстрой.")}</label>
+        <select id="p-model" value={draft.backend} onchange={(e) => changeBackend(e.currentTarget.value)}>
+          {@render options(models.backend)}
+        </select>
+      </div>
+      <div class="f">
+        <label for="p-effort">Сколько думать {@html tip("Доступные уровни зависят от выбранной текстовой модели: не все модели поддерживают «не думать». Немного — быстрее, средне и долго — для сложных вопросов.")}</label>
+        <SettingSelect id="p-effort" label="Сколько думать" value={effort} options={efforts.map(key => [key, effortLabels[key] || key])}
+          onchange={(next) => { effort = next; onchange(); }} />
+      </div>
+      <div class="f">
+        <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
+        <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
       </div>
     {/if}
     {#if engineReady && !classic && providers.text.length}
@@ -224,51 +272,46 @@
       </div>
     {/if}
     {#if engineReady && classic}
-      <div class="eng stack"><div class="grid g2">
-        <div class="f">
-          <label for="p-tts-engine">3. Озвучка (TTS)</label>
-          <select id="p-tts-engine" value={profile.tts_engine} onchange={(e) => onedit({ tts_engine: e.currentTarget.value })}>
-            {@render options(providers.tts)}
-          </select>
-        </div>
-        {#if profile.tts_engine !== "none"}
-          {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
-        {/if}
-      </div></div>
+      <div class="f">
+        <label for="p-tts-engine">3. Озвучка (TTS)</label>
+        <select id="p-tts-engine" value={profile.tts_engine} onchange={(e) => onedit({ tts_engine: e.currentTarget.value })}>
+          {@render options(providers.tts)}
+        </select>
+      </div>
+      {#if profile.tts_engine !== "none"}
+        {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+      {/if}
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
-      <div id="p-el-voices-bar">
-        <p class="note">Голос выбирается ниже из вашего аккаунта ElevenLabs.</p>
-        <button class="btn" id="p-el-refresh" type="button" onclick={onrefreshvoices}>Обновить голоса ElevenLabs</button>
+      <div class="f" id="p-el-voices-bar">
+        <label for="p-el-refresh">Голоса ElevenLabs</label>
+        <button class="btn" id="p-el-refresh" type="button" onclick={onrefreshvoices}>Обновить голоса</button>
+        <small>Голос выбирается на вкладке «Голос» из вашего аккаунта ElevenLabs.</small>
       </div>
     {/if}
     {#if !(classic && profile.llm_engine === "local")}
-      <div class="stack">
-        <label class="sw">
-          <input type="checkbox" id="p-web" checked={profile.web_search} onchange={(e) => onedit({ web_search: e.currentTarget.checked })}>
-          <span class="tr"></span>Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить.")}
-        </label>
+      <div class="f">
+        <label for="p-web">Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить.")}</label>
+        <SettingSelect label="Поиск в интернете" id="p-web" value={profile.web_search} onchange={(next) => onedit({ web_search: next })} />
       </div>
     {/if}
-    <label class="sw">
-      <input type="checkbox" id="p-single-reply" checked={!!profile.single_reply}
-        onchange={(e) => onedit({ single_reply: e.currentTarget.checked })}>
-      <span class="tr"></span>Одно обращение на слово активации
-    </label>
-    <p class="note">После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.</p>
+    <div class="f">
+      <label for="p-single-reply">Одно обращение на слово активации</label>
+      <SettingSelect label="Одно обращение на слово активации" id="p-single-reply" value={!!profile.single_reply}
+        onchange={(next) => onedit({ single_reply: next })} />
+      <small>После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.</small>
+    </div>
     {#if classic}
-      <div class="grid g2">
-        <div class="f">
-          <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
-          <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
-        </div>
-        <div class="f">
-          <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-          <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
-        </div>
+      <div class="f">
+        <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
+        <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
+      </div>
+      <div class="f">
+        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
       </div>
     {:else}
-      <div class="f narrow">
+      <div class="f">
         <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
       </div>

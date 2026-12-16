@@ -8,6 +8,7 @@
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, tick } from "svelte";
   import { api, copyText, icon, TELEGRAM_URL, toast } from "#helpers/core.js";
   import { parseLogLine } from "#helpers/logs.js";
@@ -154,17 +155,11 @@
     <p class="sub">Что делали Джарвис и Алиса — последние 400 строк. Тексты разговоров пишутся только в журнал Джарвиса</p>
   </div>
   <div class="actions">
-    <div class="seg" role="group" aria-label="Источник логов">
-      {#each sources as [id, label] (id)}
-        <button type="button" class:on={source === id} aria-pressed={source === id} onclick={() => selectSource(id)}>
-          {label}
-        </button>
-      {/each}
-    </div>
+    <SettingSelect label="Источник логов" value={source} options={sources} onchange={selectSource} />
   </div>
 </header>
 
-<section class={["card", styles.card]}>
+<section class={["card", styles.card]} data-surface="1">
   <div class={styles.toolbar}>
     <label class={styles.search}>
       {@html icon("search")}
@@ -176,7 +171,7 @@
       Обновлять сами
     </label>
     <button class="btn sm" type="button" onclick={copyLogs}>{@html icon("link")}Скопировать</button>
-    <button class="btn sm" type="button" disabled={downloading} onclick={downloadReport}>{@html icon("download")}{downloading ? "Собираю…" : "Отчёт для баг-репорта"}</button>
+    <button class="btn sm" type="button" title="Отчёт для баг-репорта" disabled={downloading} onclick={downloadReport}>{@html icon("download")}{downloading ? "Собираю…" : "Отчёт"}</button>
     <a class="btn sm" href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">{@html icon("telegram")}Поддержка</a>
   </div>
   <div class={styles.logbox} bind:this={logbox}>

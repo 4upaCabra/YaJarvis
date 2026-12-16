@@ -1,6 +1,6 @@
 <script>
-  import { api, icon, toast } from "#helpers/core.js";
-  import styles from "./SalePrep.module.css";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { api, toast } from "#helpers/core.js";
 
   let mode = $state("rebind");
   let resetAlice = $state(true);
@@ -73,226 +73,76 @@
   }
 </script>
 
-<div class={styles.salePrep}>
-  {#if result}
-    <div class={styles.doneCard} role="status">
-      <div class={styles.doneTitle}>
-        <span class="spin" aria-hidden="true"></span>
-        <span>
-          {result.mode === "rebind"
-            ? "Сбрасываю привязку Алисы и перезагружаю колонку…"
-            : "Стираю данные и перезагружаю колонку…"}
-        </span>
-      </div>
+<!-- Строки внутри группы «Сброс»: слева что происходит, справа управление. -->
+{#if result}
+  <div class="f" role="status">
+    <label for="sale-wait">{result.mode === "rebind" ? "Сбрасываю привязку Алисы…" : "Стираю данные…"}</label>
+    <span id="sale-wait" class="ctl"><span class="spin" aria-hidden="true"></span></span>
+    <small>
       {#if result.mode === "rebind"}
-        <p>
-          Настройки Джарвиса, ключи ИИ, память, будильники, root и ADB сохранены. Колонка перезагрузится с включённой
-          штатной Алисой в режим первичной привязки.
-        </p>
-        <ol>
-          <li>Удалите Станцию из прежнего приложения <b>«Дом с Алисой»</b>, если ещё не сделали этого.</li>
-          <li>Привяжите колонку заново в новом приложении <b>«Дом с Алисой»</b> — там зададутся Wi-Fi и новый аккаунт Яндекса.</li>
-          <li>После привязки все ваши настройки Джарвиса и плагины останутся на месте.</li>
-        </ol>
+        Колонка перезагрузится со штатной Алисой в режиме привязки. Удалите её из прежнего «Дома с Алисой» и привяжите в новом — настройки Джарвиса и плагины останутся.
       {:else}
-        <p>
-          Очистка занимает несколько секунд, после чего Станция перезагрузится в чистый режим для нового владельца.
-          Root, ADB, защита от обновлений Яндекса и сам Джарвис сохранены.
-        </p>
-        <ol>
-          <li>Удалите колонку из своего приложения <b>«Дом с Алисой»</b>, если ещё не сделали этого.</li>
-          {#if result.reset_alice}
-            <li>Новый владелец настраивает Wi-Fi и привязывает свой аккаунт Яндекса через <b>«Дом с Алисой»</b> (или задаёт Wi-Fi через 5× Mute → сеть <code>YaJarvis-Setup</code>).</li>
-          {:else if result.reset_wifi}
-            <li>Подключите колонку к новой сети Wi-Fi через 5× Mute → точку доступа <code>YaJarvis-Setup</code>.</li>
-          {/if}
-          <li>После входа в панель Джарвиса мастер предложит задать новый пароль.</li>
-        </ol>
+        Через несколько секунд колонка перезагрузится чистой. Root, ADB и Джарвис сохранены.
+        {#if result.reset_alice}Новый владелец привяжет свой аккаунт через «Дом с Алисой».{:else if result.reset_wifi}Wi‑Fi задаётся через 5× Mute → сеть YaJarvis-Setup.{/if}
+        При первом входе в панель мастер попросит новый пароль.
       {/if}
+    </small>
+  </div>
+{:else}
+  <div class="f">
+    <label for="sale-mode">Что сделать</label>
+    <SettingSelect id="sale-mode" label="Что сделать" value={mode} disabled={busy}
+      options={[["rebind", "Перепривязать Алису"], ["sale", "Подготовить к продаже"]]} onchange={switchMode} />
+    <small>
+      {#if mode === "rebind"}
+        Сбросится привязка к аккаунту Яндекса, Bluetooth и Wi‑Fi. Пароль панели, ключи, ассистенты, память, плагины, root и ADB сохранятся.
+      {:else}
+        Удалятся пароль панели, ключи, история, память, таймеры, записи обучения, бэкапы и данные плагинов. Root, ADB и Джарвис сохранятся.
+      {/if}
+      Сначала удалите колонку в приложении «Дом с Алисой».
+    </small>
+  </div>
+  {#if mode === "sale"}
+    <div class="f">
+      <label for="sale-alice">Сбросить Алису и Bluetooth</label>
+      <SettingSelect id="sale-alice" label="Сбросить Алису и Bluetooth" value={resetAlice} disabled={busy} onchange={(v) => resetAlice = v} />
+      <small>Аккаунт Яндекса и сопряжения удалятся, Алиса запустится в режиме первичной настройки.</small>
+    </div>
+    <div class="f">
+      <label for="sale-wifi">Стереть домашний Wi‑Fi</label>
+      <SettingSelect id="sale-wifi" label="Стереть домашний Wi‑Fi" value={effectiveWifi} disabled={resetAlice || busy} onchange={(v) => resetWifi = v} />
+      <small>{resetAlice ? "Вместе со сбросом Алисы стирается всегда." : "Удалит пароль от роутера с колонки."}</small>
+    </div>
+    <div class="f">
+      <label for="sale-plugins">Удалить плагины</label>
+      <SettingSelect id="sale-plugins" label="Удалить плагины" value={removePlugins} disabled={busy} onchange={(v) => removePlugins = v} />
+      <small>Если не удалять, плагины останутся, но их токены и данные сотрутся.</small>
+    </div>
+  {/if}
+  {#if !expanded}
+    <div class="f">
+      <label for="sale-start">{mode === "rebind" ? "Перепривязка" : "Стереть данные"}</label>
+      <button id="sale-start" class="btn ghost danger" type="button" onclick={openConfirm}>{mode === "rebind" ? "Перепривязать…" : "Подготовить…"}</button>
     </div>
   {:else}
-    <div class={styles.modeSwitch} role="tablist" aria-label="Режим сброса">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={mode === "rebind"}
-        class={[styles.modeBtn, mode === "rebind" && styles.modeBtnActive]}
-        disabled={busy}
-        onclick={() => switchMode("rebind")}
-      >
-        Перепривязка аккаунта Алисы
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={mode === "sale"}
-        class={[styles.modeBtn, mode === "sale" && styles.modeBtnActive]}
-        disabled={busy}
-        onclick={() => switchMode("sale")}
-      >
-        Подготовка к продаже
-      </button>
+    <form class="f" onsubmit={submit}>
+      <label for="sale-prep-pw">Пароль панели</label>
+      <span class="ctl">
+        <input id="sale-prep-pw" type="password" autocomplete="current-password" placeholder="Текущий пароль" bind:value={password} disabled={busy} required>
+      </span>
+      <small>Колонка сразу перезагрузится. {mode === "rebind" ? "Джарвис останется настроенным." : "Без резервной копии вернуть ключи и чаты не получится."}</small>
+    </form>
+    <div class="f">
+      <label for="sale-confirm">Понимаю последствия</label>
+      <SettingSelect id="sale-confirm" label="Понимаю последствия" value={confirm} disabled={busy} onchange={(v) => confirm = v} />
+      {#if error}<small class="err" role="alert">{error}</small>{/if}
     </div>
-
-    <div class={styles.notice} role="note">
-      <strong>Не забудьте отвязать колонку в приложении «Дом с Алисой»</strong>
-      <span>
-        Перед передачей или перепривязкой удалите Станцию в прежнем «Доме с Алисой» — иначе облако Яндекса не даст
-        привязать её к другому аккаунту.
+    <div class="f">
+      <label for="sale-go">{mode === "rebind" ? "Сбросить привязку" : "Стереть и перезагрузить"}</label>
+      <span class="ctl">
+        <button class="btn ghost" type="button" onclick={closeConfirm} disabled={busy}>Отмена</button>
+        <button id="sale-go" class="btn danger" type="button" disabled={!canSubmit} onclick={submit}>{busy ? "Подождите…" : "Подтвердить"}</button>
       </span>
     </div>
-
-    {#if mode === "rebind"}
-      <div class={styles.summary}>
-        <span>
-          <b>Сбросится:</b> привязка Алисы к текущему аккаунту Яндекса, сопряжения Bluetooth, сохранённый Wi-Fi и флаг
-          «без Алисы» (штатная Алиса включится для настройки).
-        </span>
-        <span>
-          <b>Сохранится:</b> пароль панели, все API-ключи, ассистенты, память, будильники, плагины, root-доступ и ADB.
-        </span>
-      </div>
-
-      {#if !expanded}
-        <div class={styles.actions}>
-          <button class={["btn", styles.dangerFill]} type="button" onclick={openConfirm}>
-            {@html icon("refresh")}
-            Перепривязать к «Дому с Алисой»…
-          </button>
-        </div>
-      {:else}
-        <form class={styles.confirmBox} onsubmit={submit}>
-          <p class={styles.confirmLead}>
-            Колонка сотрёт привязку Яндекса, Bluetooth и Wi-Fi (Джарвис останется настроенным) и сразу перезагрузится в
-            режим настройки «Дома с Алисой».
-          </p>
-
-          <div class="f half">
-            <label for="sale-prep-pw">Текущий пароль панели</label>
-            <input
-              id="sale-prep-pw"
-              type="password"
-              autocomplete="current-password"
-              placeholder="Введите пароль"
-              bind:value={password}
-              disabled={busy}
-              required
-            >
-          </div>
-
-          <label class={styles.check}>
-            <input type="checkbox" bind:checked={confirm} disabled={busy}>
-            <span>Понимаю, что привязка аккаунта Яндекса, Bluetooth и Wi-Fi будут сброшены</span>
-          </label>
-
-          <p class="err" role="alert">{error}</p>
-
-          <div class={styles.actions}>
-            <button class="btn ghost" type="button" onclick={closeConfirm} disabled={busy}>Отмена</button>
-            <button class={["btn", styles.dangerFill]} type="submit" disabled={!canSubmit}>
-              {busy ? "Сбрасываю…" : "Сбросить привязку и перезагрузить"}
-            </button>
-          </div>
-        </form>
-      {/if}
-    {:else}
-      <div class={styles.summary}>
-        <span>
-          <b>Удалится:</b> пароль панели, API-ключи (OpenAI, Gemini, ElevenLabs и др.), история диалогов, память,
-          отпечатки голоса, таймеры, мелодии будильников, обучающие записи, бэкапы, настройки и секреты плагинов.
-        </span>
-        <span>
-          <b>Сохранится:</b> root-доступ, активный ADB, блокировка обновлений Яндекса, сам Джарвис и голосовые модели.
-        </span>
-      </div>
-
-      <div class={styles.options}>
-        <div class={styles.optionItem}>
-          <label class="sw">
-            <input type="checkbox" bind:checked={resetAlice} disabled={busy}>
-            <span class="tr"></span>
-            <span>Сбросить привязку Алисы и Bluetooth</span>
-          </label>
-          <p class={styles.optionHint}>
-            Удалит аккаунт Яндекса и сопряжения с колонки, перезапустит Алису в режим первичной настройки.
-          </p>
-        </div>
-
-        <div class={styles.optionItem}>
-          <label class={["sw", resetAlice && styles.swDisabled]}>
-            <input
-              type="checkbox"
-              checked={effectiveWifi}
-              disabled={resetAlice || busy}
-              onchange={(e) => {
-                resetWifi = e.currentTarget.checked;
-              }}
-            >
-            <span class="tr"></span>
-            <span>Стереть домашний Wi-Fi</span>
-          </label>
-          <p class={styles.optionHint}>
-            {#if resetAlice}
-              При сбросе Алисы Wi-Fi стирается автоматически, чтобы новый владелец подключил колонку к своей сети.
-            {:else}
-              Удалит сохранённый пароль от Wi-Fi роутера с колонки.
-            {/if}
-          </p>
-        </div>
-
-        <div class={styles.optionItem}>
-          <label class="sw">
-            <input type="checkbox" bind:checked={removePlugins} disabled={busy}>
-            <span class="tr"></span>
-            <span>Удалить установленные плагины</span>
-          </label>
-          <p class={styles.optionHint}>
-            Если выключено — плагины останутся, но все их токены, пароли и данные будут стёрты.
-          </p>
-        </div>
-      </div>
-
-      {#if !expanded}
-        <div class={styles.actions}>
-          <button class={["btn", styles.dangerFill]} type="button" onclick={openConfirm}>
-            {@html icon("trash")}
-            Подготовить колонку к продаже…
-          </button>
-        </div>
-      {:else}
-        <form class={styles.confirmBox} onsubmit={submit}>
-          <p class={styles.confirmLead}>
-            Колонка сотрёт выбранные данные и сразу перезагрузится. Вернуть ключи, чаты и Wi-Fi без резервной копии не получится.
-          </p>
-
-          <div class="f half">
-            <label for="sale-prep-pw">Текущий пароль панели</label>
-            <input
-              id="sale-prep-pw"
-              type="password"
-              autocomplete="current-password"
-              placeholder="Введите пароль"
-              bind:value={password}
-              disabled={busy}
-              required
-            >
-          </div>
-
-          <label class={styles.check}>
-            <input type="checkbox" bind:checked={confirm} disabled={busy}>
-            <span>Понимаю, что все мои данные, ключи, Wi-Fi и привязка аккаунта будут безвозвратно удалены</span>
-          </label>
-
-          <p class="err" role="alert">{error}</p>
-
-          <div class={styles.actions}>
-            <button class="btn ghost" type="button" onclick={closeConfirm} disabled={busy}>Отмена</button>
-            <button class={["btn", styles.dangerFill]} type="submit" disabled={!canSubmit}>
-              {busy ? "Стираю…" : "Стереть данные и перезагрузить"}
-            </button>
-          </div>
-        </form>
-      {/if}
-    {/if}
   {/if}
-</div>
+{/if}

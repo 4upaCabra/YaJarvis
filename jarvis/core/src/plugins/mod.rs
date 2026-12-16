@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     future::Future,
+    net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -166,6 +167,92 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// Разбирает CIDR-правило `addr/prefix` (IPv4 или IPv6). None — не CIDR или синтаксис неверен.
+fn parse_cidr(rule: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = rule.split_once('/')?;
+    if addr.is_empty() || prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let addr: IpAddr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    let bits = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= bits).then_some((addr, prefix))
+}
+
+/// ip попадает в network/prefix; ручная маска, без зависимостей. Семейства не смешиваются.
+fn ip_in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+enum NetworkRule {
+    Host(String),
+    Origin(String),
+    Suffix(String),
+    Cidr(IpAddr, u8),
+}
+
+// Parse rules in exactly the same way when loading a manifest and checking a request.
+fn network_rule(raw: &str) -> Option<NetworkRule> {
+    let rule = raw.trim().to_ascii_lowercase();
+    if rule.is_empty() || rule.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some((addr, prefix)) = parse_cidr(&rule) {
+        return Some(NetworkRule::Cidr(addr, prefix));
+    }
+    if let Some((scheme, authority)) = rule.split_once("://") {
+        if !matches!(scheme, "http" | "https") || authority.is_empty()
+            || authority.contains(['/', '\\', '@', '#', '?', '*', '%']) || authority.ends_with(':')
+        {
+            return None;
+        }
+        let url = reqwest::Url::parse(&rule).ok()?;
+        return Some(NetworkRule::Origin(url.origin().ascii_serialization()));
+    }
+    let suffix = rule.strip_prefix("*.");
+    let host = suffix.unwrap_or(&rule);
+    if host.is_empty() || host.contains(['/', '\\', '@', '#', '?', '*', '%']) {
+        return None;
+    }
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("https://{host}")).ok()?;
+    let canonical = url.host_str()?;
+    if canonical.split('.').any(|label| label.is_empty()) {
+        return None;
+    }
+    if suffix.is_some() {
+        canonical.parse::<IpAddr>().is_err().then(|| NetworkRule::Suffix(format!(".{canonical}")))
+    } else {
+        Some(NetworkRule::Host(canonical.into()))
+    }
+}
+
+pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bool {
+    let host = host.to_ascii_lowercase();
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    allowed.iter().filter_map(|raw| network_rule(raw)).any(|rule| match rule {
+        NetworkRule::Host(name) => name == host,
+        NetworkRule::Origin(name) => name.eq_ignore_ascii_case(origin),
+        NetworkRule::Suffix(suffix) => ip.is_none() && host.ends_with(&suffix),
+        NetworkRule::Cidr(network, prefix) => ip.is_some_and(|x| ip_in_cidr(x, network, prefix)),
+    })
+}
+
 impl Manifest {
     pub fn provides(&self, cap: &str) -> bool {
         self.provides.iter().any(|c| c == cap)
@@ -231,6 +318,9 @@ impl Manifest {
         }
         if let Some(root) = self.tls_roots.iter().find(|r| !TLS_ROOTS.contains(&r.as_str())) {
             return Err(format!("tls_roots: неизвестный корень «{root}», доступен только russian_trusted"));
+        }
+        if let Some(rule) = self.network_allow.iter().find(|r| network_rule(r.as_str()).is_none()) {
+            return Err(format!("network_allow: некорректное правило «{rule}» — нужен хост, origin, *.домен или CIDR"));
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -562,6 +652,8 @@ pub struct MusicProvider {
     pub name: String,
     pub runtime: Runtime,
     pub pushes_state: bool,
+    /// Обязательные настройки (вход, токен) заполнены.
+    pub ready: bool,
 }
 
 pub struct Plugin {
@@ -947,11 +1039,20 @@ impl Host {
                 if !runtime.supports_music(&plugin.manifest) {
                     return None;
                 }
+                let saved = installed.state.get(&plugin.manifest.id).map(|s| &s.settings);
+                let ready = plugin.manifest.settings.iter().filter(|s| s.required).all(|s| {
+                    saved.and_then(|v| v.get(&s.key)).or(s.default.as_ref()).is_some_and(|v| match v {
+                        Value::Null => false,
+                        Value::String(text) => !text.trim().is_empty(),
+                        _ => true,
+                    })
+                });
                 Some(MusicProvider {
                     id: plugin.manifest.id.clone(),
                     name: plugin.manifest.name.clone(),
                     runtime: runtime.clone(),
                     pushes_state: runtime.pushes_music_state(),
+                    ready,
                 })
             })
             .collect();
@@ -1118,7 +1219,12 @@ impl Host {
         let mut passthrough = false;
         for (id, rt) in running {
             match rt.command_outcome_state(text).await {
-                (CommandOutcome::Handled(a), state) => return (CommandOutcome::Handled(a), Some((id, state))),
+                (CommandOutcome::Handled(a), state) => {
+                    if id == "weather" {
+                        crate::led::show_weather_text(&a);
+                    }
+                    return (CommandOutcome::Handled(a), Some((id, state)));
+                }
                 (CommandOutcome::Passthrough, _) => passthrough = true,
                 (CommandOutcome::None, _) => {}
             }
@@ -1470,6 +1576,56 @@ mod tests {
         assert!(m.validate().unwrap_err().contains("tls_roots"));
         let parsed: Manifest = serde_json::from_value(json!({"id":"x1","tls_roots":["russian_trusted"]})).unwrap();
         assert_eq!(parsed.tls_roots, ["russian_trusted"]);
+    }
+
+    #[test]
+    fn network_allow_normalizes_ports_and_checks_extreme_prefixes() {
+        let permit = |host, rule: &str| permitted_host(host, "https://example.org", &[rule.into()]);
+        assert!(permit("example.org", "https://example.org:443"));
+        assert!(!permit("example.org", "http://example.org:80"));
+        assert!(permit("192.0.2.4", "0.0.0.0/0"));
+        assert!(!permit("example.org", "0.0.0.0/0"));
+        assert!(!permit("192.0.2.5", "192.0.2.4/32"));
+        assert!(permit("[2001:db8::4]", "::/0"));
+        assert!(permit("[2001:db8::4]", "2001:db8::4/128"));
+        assert!(!permit("[2001:db8::5]", "2001:db8::4/128"));
+        for bad in ["not*a.host", "example.org:443", "https://me@example.org",
+                    "https://example.org/../", "*.example..org", "https://*.example.org"] {
+            assert!(network_rule(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn network_allow_accepts_hosts_origins_wildcards_and_cidr() {
+        let manifest = |rules: Vec<&str>| Manifest {
+            id: "demo".into(),
+            name: "Demo".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "fun".into(),
+            network_allow: rules.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let ok = manifest(vec![
+            "api.example.com",
+            "*.example.com",
+            "https://api.example.com:8443",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "fd00::/8",
+            "::1/128",
+        ]);
+        assert_eq!(ok.validate(), Ok(()));
+        for rule in ["192.168.0.0/33", "1.2.3.4/", "/24", "2001:db8::/129", "10.0.0.0/x",
+                     "*", "*.", "https://", "https://api.example.com/v1"] {
+            assert!(
+                manifest(vec![rule]).validate().unwrap_err().contains("network_allow"),
+                "{rule}"
+            );
+        }
+        assert_eq!(manifest(Vec::new()).validate(), Ok(()));
+        let parsed: Manifest = serde_json::from_value(json!({"id":"x1","network_allow":["192.168.0.0/16"]})).unwrap();
+        assert_eq!(parsed.network_allow, ["192.168.0.0/16"]);
     }
 
     #[test]

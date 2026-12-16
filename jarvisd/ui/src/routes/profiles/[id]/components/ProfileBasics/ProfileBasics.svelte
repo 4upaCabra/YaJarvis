@@ -1,11 +1,15 @@
 <script>
-  import { untrack } from "svelte";
-  import { tip } from "#helpers/core.js";
+  import { untrack, getContext } from "svelte";
+  const choose = getContext("openAssistantPicker");
+  import { api, tip } from "#helpers/core.js";
   import { avatar, profileWakeWords } from "#state/panelState.js";
   import styles from "./ProfileBasics.module.css";
 
-  const colors = [1, 2, 3, 4, 5, 6];
+  // Цвет ассистента: значок в списке и кольцо колонки, когда он слушает и отвечает.
+  const colors = [[1, "#4fd1c5"], [2, "#3ddc84"], [3, "#ffb020"], [4, "#ff4d8d"], [5, "#00b4ff"], [6, "#b04dff"]];
   let {
+    tabs,
+    visible,
     initial,
     prompts,
     wakeProfiles = [],
@@ -16,7 +20,26 @@
     isNew,
     active,
     onedit,
+    ring = "",
+    previewAvailable = false,
+    onlight = () => {},
   } = $props();
+  let ringColor = $state(untrack(() => ring || ""));
+
+  function chooseRing(next, show) {
+    if (next !== ringColor) {
+      ringColor = next;
+      onlight({ listening: next, thinking: next, speaking: next });
+    }
+    if (show && previewAvailable) {
+      void api("POST", "/api/leds/preview", { mode: "listening", color: next }).catch(() => {});
+    }
+  }
+
+  function chooseColor(index, hex) {
+    edit("color", index);
+    chooseRing(hex, true);
+  }
   let draft = $state({
     ...untrack(() => initial),
     wake_words: [...untrack(() => initial.wake_words || [])],
@@ -100,34 +123,40 @@
   }
 </script>
 
-<header class="ph who">
+<header class="ph who" class:selectable={!isNew}>
+  {#if !isNew}<button class="profile-picker" type="button" aria-label="Выбрать ассистента" aria-haspopup="dialog" onclick={choose}></button>{/if}
   <span id="pav" class="ringbox">{@html avatar(draft, true)}</span>
   <div>
     <h1>{isNew ? "Новый ассистент" : savedName}</h1>
-    <p class="sub">{isNew ? "Свой голос, модель и характер" : active ? "Активный профиль" : "Не активен"}</p>
+    <p class="sub">{isNew ? "Свой голос, модель и характер" : "Отзывается на свои слова активации"}</p>
   </div>
 </header>
 
-<section class="sec" id="profile-basics">
+{@render tabs()}
+<section class="sec" id="profile-basics" class:hidden={!visible}>
   <div class="sec-h">
     <h2>Основное</h2>
-    <p>Как ассистент выглядит в списке и кем он себя считает</p>
+    <p>Имя, характер и слова активации</p>
   </div>
   <div class="sec-b">
-    <div class="grid g2">
-      <div class="f">
-        <label for="p-name">Имя {@html tip("Как ассистент называется в списке слева. На слово активации не влияет.")}</label>
-        <input id="p-name" type="text" maxlength="40" value={draft.name} placeholder="Например, Джарвис"
-          oninput={(event) => edit("name", event.currentTarget.value)}>
-      </div>
-      <div class="f">
-        <span class="lbl">Цвет</span>
-        <div class="colors" id="p-color" role="group" aria-label="Цвет ассистента">
-          {#each colors as color (color)}
-            <button class={"av c" + color} class:on={draft.color === color} data-c={color} type="button"
-              aria-label={"Цвет " + color} aria-pressed={draft.color === color} onclick={() => edit("color", color)}></button>
-          {/each}
-        </div>
+    <div class="f">
+      <label for="p-name">Имя {@html tip("Как ассистент называется в списке слева. На слово активации не влияет.")}</label>
+      <input id="p-name" type="text" maxlength="40" value={draft.name} placeholder="Например, Джарвис"
+        oninput={(event) => edit("name", event.currentTarget.value)}>
+    </div>
+    <div class="f">
+      <label for="p-color">Цвет {@html tip("Цвет значка в списке и кольца колонки, когда этот ассистент слушает и отвечает. Нажмите цвет — колонка покажет его на 3 секунды.")}</label>
+      <div class="ctl colors" id="p-color" role="group" aria-label="Цвет ассистента">
+        {#each colors as [color, hex] (color)}
+          <button class={"av c" + color} class:on={draft.color === color && (!ringColor || ringColor === hex)} data-c={color} type="button"
+            aria-label={"Цвет " + color} aria-pressed={draft.color === color} onclick={() => chooseColor(color, hex)}></button>
+        {/each}
+        <label class="swatch custom" class:on={!!ringColor && !colors.some(([, hex]) => hex === ringColor)} style:--c={ringColor || "#ffffff"}
+          title="Свой цвет кольца">
+          <input type="color" aria-label="Свой цвет кольца" value={ringColor || "#ffffff"}
+            oninput={(event) => chooseRing(event.currentTarget.value, false)}
+            onchange={(event) => chooseRing(event.currentTarget.value, true)}>
+        </label>
       </div>
     </div>
     <div class="f">
@@ -153,7 +182,7 @@
               {:else if !opt.available}
                 <span class={styles.wakeNote}>Модель не найдена на этой прошивке</span>
               {:else if opt.needStandalone}
-                <span class={styles.wakeNote}>Нужен «Режим без Алисы» в разделе «Колонка»</span>
+                <span class={styles.wakeNote}>Нужен «Режим без Алисы» в разделе «Алиса и Джарвис»</span>
               {:else if opt.value.startsWith("profile:") && !wakeTraining}
                 <span class={styles.wakeNote}>Включите плагин «Обучение слова», чтобы фраза работала</span>
               {/if}
@@ -167,9 +196,9 @@
         {/each}
       </div>
       {#if wakeOptions.some((opt) => opt.checked && opt.needStandalone)}
-        <small class="muted">Включите «Режим без Алисы» в разделе «Колонка» и перезагрузите станцию, чтобы слово запускало выбранного ассистента.</small>
+        <small class="muted">Включите «Режим без Алисы» в разделе «Алиса и Джарвис» и перезагрузите станцию, чтобы слово запускало выбранного ассистента.</small>
       {:else if wakeTraining}
-        <small class="muted">Свои слова можно записать и обучить в разделе <a href="/training">Обучение</a>.</small>
+        <small class="muted">Свои слова можно записать и обучить в разделе <a href="/plugins/training">Обучение слова</a>.</small>
       {:else}
         <small class="muted">Чтобы добавить своё слово активации, включите плагин «Обучение слова» в разделе «Подключения».</small>
       {/if}

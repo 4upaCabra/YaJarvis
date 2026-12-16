@@ -1,4 +1,5 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
   import { api, icon, toast, upload, waitRestart } from "#helpers/core.js";
   import { renderMarkdown } from "#helpers/markdown.js";
@@ -10,7 +11,11 @@
   let loadError = $state("");
   let pending = $state("");
 
-  let automatic = $derived(!!(update?.check || update?.auto));
+  const AUTO = [
+    ["auto", "Ядро Джарвиса", "Новая версия ставится сама, Джарвис перезапускается за 20 секунд"],
+    ["auto_official", "Официальные плагины", "Погода, музыка, умный дом и другие плагины YaJarvis"],
+    ["auto_community", "Плагины сообщества", "Плагины других авторов — из их репозиториев на GitHub"],
+  ];
   let releasesUrl = $derived(
     update?.repo ? `https://github.com/${update.repo}/releases` : "https://github.com/newfpv/YaJarvis/releases"
   );
@@ -65,14 +70,16 @@
     });
   }
 
-  function setAutomatic(on) {
-    savePreferences({ check: on, auto: on }, on ? "Автообновление включено" : "Обновления — вручную");
+  function setAuto(key, title, on) {
+    // Без проверки нечего ставить: включая автообновление, включаем и проверку.
+    savePreferences(on ? { [key]: on, check: true } : { [key]: on }, `${title}: ${on ? "обновляются сами" : "вручную"}`);
   }
 
-  function setStats(event) {
-    const input = event.currentTarget;
-    const stats = input.checked;
-    input.checked = update.stats;
+  function setCheck(on) {
+    savePreferences({ check: on }, on ? "Буду сообщать о новых версиях" : "Проверка обновлений выключена");
+  }
+
+  function setStats(stats) {
     savePreferences({ stats }, stats ? "Счётчик включён" : "Счётчик выключен");
   }
 
@@ -103,148 +110,100 @@
   }
 </script>
 
-<div class={styles.updates}>
+<div class="updates">
   {#if loadError}
     <p class="err" role="alert">{loadError}</p>
   {:else if update}
-    <div class={styles.statusCard}>
-      <div class={styles.versionInfo}>
-        <span class={styles.eyebrow}>Текущая версия</span>
-        <div class={styles.versionRow}>
-          <strong class={styles.version}>{update.version}</strong>
-          {#if update.busy}
-            <span class={[styles.pill, styles.pillBusy]}>
-              <span class="spin"></span>
-              {update.busy}…
-            </span>
-          {:else if update.available}
-            <span class={[styles.pill, styles.pillAccent]}>Доступна {update.latest}</span>
-          {:else if update.latest}
-            <span class={[styles.pill, styles.pillOk]}>Актуальная</span>
-          {/if}
+    <section class="sec">
+      <div class="sec-h"><h2>Версия Джарвиса</h2><p>Прошивка колонки, ручное обновление и проверка релизов</p></div>
+      <div class="sec-b">
+        <div class="f">
+          <label for="upd-check">Текущая версия</label>
+          <span class="ctl upd-ctl">
+            <button id="upd-check" class="btn" type="button" disabled={!!pending} onclick={checkNow}>
+              {@html icon("refresh")}
+              {pending === "check" ? "Проверяю…" : "Проверить"}
+            </button>
+            <label class={["btn ghost upd-file", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
+              {@html icon("upload")}
+              Файлом…
+              <input type="file" disabled={!!pending} onchange={installFile}>
+            </label>
+            <a class="btn ghost" href={releasesUrl} target="_blank" rel="noopener noreferrer" data-tip="Все релизы на GitHub">
+              GitHub {@html icon("ext")}
+            </a>
+          </span>
+          <small class="upd-ver">
+            <strong class="mono">{update.version}</strong>
+            {#if update.busy}
+              <span class={[styles.pill, styles.pillBusy]}><span class="spin"></span>{update.busy}…</span>
+            {:else if update.available}
+              <span class={[styles.pill, styles.pillAccent]}>Доступна {update.latest}</span>
+            {:else if update.latest}
+              <span class={[styles.pill, styles.pillOk]}>Актуальная</span>
+            {/if}
+            {#if update.checked}<span>· проверено {update.checked}</span>{/if}
+          </small>
         </div>
-        {#if update.checked}
-          <small class={styles.checked}>Проверено {update.checked}</small>
+
+        {#if update.error}
+          <p class="err" role="alert">{update.error}</p>
         {/if}
-      </div>
 
-      <div class={styles.toolbar}>
-        {#if update.repo}
-          <button class="btn sm" type="button" disabled={!!pending} onclick={checkNow}>
-            {@html icon("refresh")}
-            {pending === "check" ? "Проверяю…" : "Проверить"}
-          </button>
-        {/if}
-        <label class={["btn sm ghost", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
-          {@html icon("upload")}
-          Файлом…
-          <input type="file" disabled={!!pending} onchange={installFile}>
-        </label>
-        <a
-          class="btn sm ghost"
-          href={releasesUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-tip="Все релизы на GitHub"
-        >
-          GitHub
-          {@html icon("ext")}
-        </a>
-      </div>
-    </div>
-
-    {#if update.error}
-      <p class={styles.errorBanner} role="alert">{update.error}</p>
-    {/if}
-
-    {#if update.available}
-      <div class={styles.releaseCard}>
-        <div class={styles.releaseHead}>
-          <div class={styles.releaseTitle}>
-            <span class={styles.releaseIcon} aria-hidden="true">{@html icon("bolt")}</span>
-            <div class={styles.releaseCopy}>
-              <b>Доступна версия {update.latest}</b>
-              <small>
-                Обновление по воздуху ·
-                <a class={styles.releaseLink} href={releaseUrl} target="_blank" rel="noopener noreferrer">
-                  Страница релиза
-                  {@html icon("ext")}
-                </a>
-              </small>
-            </div>
+        {#if update.available}
+          <div class="f">
+            <label for="upd-install">Доступна версия {update.latest}</label>
+            <button id="upd-install" class="btn primary" type="button" disabled={!!pending} onclick={install}>
+              {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
+            </button>
+            <small>Обновление по воздуху · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
           </div>
-          <button class="btn sm primary" type="button" disabled={!!pending} onclick={install}>
-            {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
-          </button>
-        </div>
+        {/if}
 
         {#if cleanNotes}
-          <div class={styles.changelog}>
-            <span class={styles.changelogLabel}>Что нового</span>
+          <div class="f upd-notes-row">
+            <span class="lbl">Что нового{update.latest ? ` в ${update.latest}` : ""}</span>
             <div class={styles.notes}>{@html renderMarkdown(cleanNotes)}</div>
           </div>
         {/if}
       </div>
-    {:else if cleanNotes && update.latest}
-      <details class={["mini", styles.currentNotes]}>
-        <summary>Что нового в {update.latest}</summary>
-        <div class={styles.notes}>{@html renderMarkdown(cleanNotes)}</div>
-      </details>
-    {/if}
+    </section>
 
-    <div class={styles.prefs}>
-      <div class={styles.prefRow}>
-        <div class={styles.prefCopy}>
-          <b>Режим обновлений</b>
-          <small>
-            {#if automatic}
-              Прошивка и плагины обновляются сами с 3 до 6 утра, когда колонка молчит
-            {:else if !update.repo}
-              Укажите репозиторий обновлений или выберите файл с компьютера
-            {:else}
-              Прошивка и плагины обновляются вручную
-            {/if}
-          </small>
+    <section class="sec">
+      <div class="sec-h"><h2>Автообновление</h2><p>Проверка расписания и ночная установка с 3 до 6 утра</p></div>
+      <div class="sec-b">
+        <div class="f">
+          <label for="upd-notify">Сообщать о новых версиях</label>
+          <SettingSelect id="upd-notify" label="Сообщать о новых версиях" value={!!update.check} disabled={!!pending}
+            onchange={setCheck} />
+          <small>{update.repo ? "Раз в 6 часов колонка смотрит GitHub и показывает на главной, что вышло." : "Укажите репозиторий обновлений или выберите файл с компьютера."}</small>
         </div>
-        <div class="seg" role="group" aria-label="Режим обновлений">
-          <button
-            type="button"
-            class:on={!automatic}
-            aria-pressed={!automatic}
-            disabled={!!pending}
-            onclick={() => setAutomatic(false)}
-          >Вручную</button>
-          <button
-            type="button"
-            class:on={automatic}
-            aria-pressed={automatic}
-            disabled={!!pending}
-            onclick={() => setAutomatic(true)}
-          >Автообновление</button>
+        {#each AUTO as [key, title, hint] (key)}
+          <div class="f">
+            <label for={"upd-" + key}>{title}</label>
+            <SettingSelect id={"upd-" + key} label={title} value={!!update.check && !!update[key]} disabled={!!pending}
+              onchange={(on) => setAuto(key, title, on)} />
+            <small>{hint}</small>
+          </div>
+        {/each}
+        <div class="f">
+          <label for="upd-stats">Счётчик установок</label>
+          <SettingSelect id="upd-stats" label="Счётчик установок" value={update.stats} disabled={!!pending}
+            onchange={setStats} />
+          <small>Раз на версию колонка скачивает пустой файл с GitHub — так в README видно, сколько колонок с Джарвисом. Передаются только модель и версия.</small>
         </div>
       </div>
-
-      <div class={styles.prefDivider}></div>
-
-      <label class={["sw hu", styles.prefSwitch]}>
-        <input
-          type="checkbox"
-          checked={update.stats}
-          disabled={!!pending}
-          onchange={setStats}
-          aria-label="Счётчик установок"
-          aria-describedby="update-stats-description"
-        >
-        <span class="tr"></span>
-        <span class="hu-t">
-          <b>Счётчик установок</b>
-          <small id="update-stats-description">
-            Раз на версию колонка скачивает пустой файл с GitHub — так в README видно, сколько колонок с Джарвисом. Передаются только модель и версия.
-          </small>
-        </span>
-      </label>
-    </div>
+    </section>
   {:else}
-    <p class="note">…</p>
+    <p class="note">Загружаю сведения об обновлениях…</p>
   {/if}
 </div>
+
+<style>
+  .updates {display:grid;gap:0}
+  .upd-ctl {width:auto !important;flex-wrap:wrap !important}
+  .upd-ver {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .upd-ver strong {color:var(--fg);font-size:13px}
+  .upd-file {position:relative;cursor:pointer}
+  .upd-notes-row {display:grid !important;gap:8px}
+</style>

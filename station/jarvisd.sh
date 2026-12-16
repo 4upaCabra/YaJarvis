@@ -29,11 +29,67 @@ no_alice_on() {
         mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
     fi
     if ! running "$VQE_PID" && [ -x "$D/jarvis-vqe" ]; then
-        LD_LIBRARY_PATH="/system/vendor/quasar/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        rm -f "$VQE_PID"
+        LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
-            --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" \
+            --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" \
             >>"$LOG" 2>&1
     fi
+}
+
+# Остановить quasar. quasar_launcher / quasar_launcher2 держат профиль запуска открытым:
+# пока они живы, подменённый профиль не снять (umount: Device or resource busy).
+stop_quasar() {
+    killall quasar_launcher2 quasar_launcher 2>/dev/null
+    killall mediad maind 2>/dev/null
+    i=0
+    while pidof maind >/dev/null 2>&1 && [ "$i" -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+    killall -9 maind mediad 2>/dev/null
+    i=0
+    while (pidof quasar_launcher2 >/dev/null 2>&1 || pidof quasar_launcher >/dev/null 2>&1) && [ "$i" -lt 10 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    killall -9 quasar_launcher2 quasar_launcher 2>/dev/null
+    sleep 1
+}
+
+start_quasar() {
+    start-stop-daemon -S -b -x /system/vendor/quasar/run.sh
+}
+
+# Снять все подмены профиля запуска; quasar к этому моменту должен быть остановлен.
+unmount_launch() {
+    i=0
+    while mounted "$LAUNCH" && [ "$i" -lt 5 ]; do
+        umount "$LAUNCH" 2>>"$LOG" || { sleep 1; i=$((i + 1)); }
+    done
+    ! mounted "$LAUNCH"
+}
+
+empty_launch() {
+    unmount_launch
+    printf '{}\n' > "$EMPTY_LAUNCH"
+    mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
+}
+
+# Применить флаг no-alice сразу, без перезагрузки колонки: перезапускаем Алису и Джарвиса.
+apply_mode() {
+    sleep 1 # ответ панели успевает уйти до остановки ядра
+    stop
+    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ]; then
+        echo "$(date) no-alice: выключаю Алису без перезагрузки" >>"$LOG"
+        stop_quasar
+        empty_launch
+        [ -x /system/vendor/quasar/run.sh ] && start_quasar
+    else
+        echo "$(date) no-alice: возвращаю Алису без перезагрузки" >>"$LOG"
+        stop_quasar
+        unmount_launch || echo "$(date) no-alice: не снялся пустой профиль Алисы" >>"$LOG"
+        mic_on
+        [ -x /system/vendor/quasar/run.sh ] && start_quasar
+    fi
+    start
 }
 
 mic_on() {
@@ -182,6 +238,13 @@ case "$1" in
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
+    # Автозапуск Джарвиса оказался позже Алисы: выключаем её сейчас, иначе флаг не действует.
+    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
+        echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
+        stop_quasar
+        empty_launch
+        start_quasar
+    fi
     mic_on
     start
     ;;
@@ -193,6 +256,15 @@ stop)
     [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
     ;;
 restart) stop; start ;;
+reboot)
+    # Штатная перезагрузка иногда зависает на остановке служб: колонка остаётся включённой
+    # без Джарвиса. Через 30 с перезагружаем принудительно.
+    sync
+    reboot &
+    sleep 30
+    sync
+    reboot -f
+    ;;
 no-alice)
     case "$2" in
     on)
@@ -206,8 +278,12 @@ no-alice)
     status|"")
         [ -f "$NO_ALICE" ] && echo "on" || echo "off"
         ;;
+    apply)
+        mkdir -p "$RUN"
+        apply_mode
+        ;;
     *)
-        echo "usage: $0 no-alice on|off|status"
+        echo "usage: $0 no-alice on|off|status|apply"
         exit 2
         ;;
     esac
@@ -218,6 +294,12 @@ status)
     echo "no-alice: $([ -f "$NO_ALICE" ] && echo вкл || echo выкл) (jarvis-vqe: $(running "$VQE_PID" && echo работает || echo остановлен))"
     echo "микрофон: $(mic_state)"
     echo "автозапуск: $([ -f "$D/disabled" ] && echo выключен || echo включён)"
+    ;;
+ensure-vqe)
+    mkdir -p "$RUN"
+    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1; then
+        no_alice_on
+    fi
     ;;
 uninstall)
     stop
@@ -230,5 +312,5 @@ uninstall)
     sync
     reboot
     ;;
-*) echo "usage: $0 boot|start|stop|restart|no-alice|status|uninstall"; exit 2 ;;
+*) echo "usage: $0 boot|start|stop|restart|reboot|no-alice|status|uninstall"; exit 2 ;;
 esac

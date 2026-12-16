@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "official-plugin", "modules/homeassistant", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common", "modules/smartlife", "modules/xiaomi", "modules/youtube", "modules/wake-train", "modules/vosk"]
+# Официальные плагины — каждый в своём репозитории newfpv/yajarvis-plugin-<id>. Здесь ядро и то, что
+# плагины берут у него: plugin-sdk, home-common, dsp, vpn (его использует и ядро).
+members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common"]
 default-members = ["core", "dsp"]
 exclude = ["vendor/reality-tls"]
 

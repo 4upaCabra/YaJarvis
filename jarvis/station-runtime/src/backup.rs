@@ -81,6 +81,10 @@ pub fn allowed_backup_path(rel: &str) -> bool {
     ) {
         return true;
     }
+    if let Some(rest) = rel.strip_prefix("profile-memory/") {
+        return rest.strip_suffix(".json").or_else(|| rest.strip_suffix("-archive.jsonl"))
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
     if let Some(rest) = rel.strip_prefix("plugins-data/") {
         if rest.contains('/') {
             return false;
@@ -112,6 +116,7 @@ pub fn allowed_backup_path(rel: &str) -> bool {
 
 pub fn is_secret_path(rel: &str) -> bool {
     matches!(rel, "settings.json" | "plugins.json" | RESTORE_PLUGINS_FILE)
+        || rel.starts_with("profile-memory/")
         || rel.starts_with("plugins-data/")
         || rel.ends_with("/data.json")
 }

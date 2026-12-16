@@ -1,8 +1,54 @@
-//! Управление Bluetooth на колонке поверх BlueZ (D-Bus) и `bluealsa-aplay`.
+//! Управление Bluetooth на колонке поверх BlueZ (D-Bus), `bluealsad`/`bluealsa` и `bluealsa-aplay`.
+//! Поддерживает два режима:
+//! - `sink` (Колонка): телефон или компьютер подключается к колонке;
+//! - `source` (Гарнитура / модем): колонка подключается к наушникам/гарнитуре с выбором маршрутизации
+//!   микрофона, голоса, музыки и системных звуков и без принудительного HFP, если микрофон выключен.
 
+use crate::settings::{BtSavedDevice, Settings};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRole {
+    Voice,
+    SystemSound,
+    Music,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlueAlsaKind {
+    BlueAlsaD,
+    #[default]
+    BlueAlsaLegacy,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BtRoutes {
+    pub mic: bool,
+    pub voice: bool,
+    pub music: bool,
+    pub sounds: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub mac: String,
+    pub name: String,
+    pub paired: bool,
+    pub trusted: bool,
+    pub connected: bool,
+    pub rssi: Option<i64>,
+    pub icon: String,
+    pub auto_connect: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BtStatus {
@@ -12,6 +58,624 @@ pub struct BtStatus {
     pub pairable: bool,
     pub alias: String,
     pub connected: Vec<String>,
+    pub mode: String,
+    pub codec_quality: String,
+    pub auto_connect: bool,
+    pub active_mac: String,
+    pub active_codec: String,
+    pub active_profile: String,
+    pub mic_active: bool,
+    pub supports_xq: bool,
+    pub scanning: bool,
+    pub routes: BtRoutes,
+    pub devices: Vec<DeviceInfo>,
+    pub saved: Vec<BtSavedDevice>,
+}
+
+#[derive(Clone, Debug)]
+struct BtRuntime {
+    mode: String,
+    codec_quality: String,
+    auto_connect: bool,
+    active_mac: String,
+    saved: Vec<BtSavedDevice>,
+    route_mic: bool,
+    route_voice: bool,
+    route_music: bool,
+    route_sounds: bool,
+    connected_mac: Option<String>,
+    active_codec: String,
+    active_profile: String,
+    has_a2dp_pcm: bool,
+    has_sco_pcm: bool,
+    mic_active: bool,
+    bluealsa_kind: BlueAlsaKind,
+    last_scan: Vec<DeviceInfo>,
+    last_scan_at: Option<Instant>,
+}
+
+impl Default for BtRuntime {
+    fn default() -> Self {
+        Self {
+            mode: "sink".into(),
+            codec_quality: "auto".into(),
+            auto_connect: true,
+            active_mac: String::new(),
+            saved: Vec::new(),
+            route_mic: false,
+            route_voice: true,
+            route_music: true,
+            route_sounds: true,
+            connected_mac: None,
+            active_codec: String::new(),
+            active_profile: String::new(),
+            has_a2dp_pcm: false,
+            has_sco_pcm: false,
+            mic_active: false,
+            bluealsa_kind: BlueAlsaKind::BlueAlsaLegacy,
+            last_scan: Vec::new(),
+            last_scan_at: None,
+        }
+    }
+}
+
+static RUNTIME: LazyLock<RwLock<BtRuntime>> = LazyLock::new(|| RwLock::new(BtRuntime::default()));
+static SCAN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static MODE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static SCANNING: AtomicBool = AtomicBool::new(false);
+
+fn is_mac_like(raw: &str, mac: &str) -> bool {
+    normalize_mac(raw).is_some_and(|norm| norm == mac)
+}
+
+fn is_audio_uuid(uuid: &str) -> bool {
+    let lower = uuid.trim().to_ascii_lowercase();
+    ["0000110a", "0000110b", "00001108", "0000111e", "0000110d", "0000110e"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_audio_class(class: u32) -> bool {
+    (class & 0x1f00) == 0x0400
+}
+
+fn strip_ansi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(c, '\x01' | '\x02' | '\r') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn parse_bluetoothctl_scan(raw: &str) -> Vec<DeviceInfo> {
+    struct Entry {
+        info: DeviceInfo,
+        real_name: bool,
+        audio: bool,
+    }
+    let clean = strip_ansi(raw);
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        let Some(dev_pos) = trimmed.find("Device ") else { continue };
+        let after = trimmed[dev_pos + 7..].trim_start();
+        let (mac_tok, tail_raw) = after.split_once(' ').unwrap_or((after, ""));
+        let Some(mac) = normalize_mac(mac_tok) else { continue };
+        let tail = tail_raw.trim();
+        if !map.contains_key(&mac) {
+            order.push(mac.clone());
+            map.insert(
+                mac.clone(),
+                Entry {
+                    info: DeviceInfo {
+                        mac: mac.clone(),
+                        name: mac.clone(),
+                        ..Default::default()
+                    },
+                    real_name: false,
+                    audio: false,
+                },
+            );
+        }
+        let entry = map.get_mut(&mac).unwrap();
+        if tail.is_empty() {
+            continue;
+        }
+        if let Some(v) = tail.strip_prefix("Name:").map(str::trim) {
+            if !v.is_empty() && !is_mac_like(v, &mac) {
+                entry.info.name = v.to_string();
+                entry.real_name = true;
+            }
+        } else if let Some(v) = tail.strip_prefix("Alias:").map(str::trim) {
+            if !entry.real_name && !v.is_empty() && !is_mac_like(v, &mac) {
+                entry.info.name = v.to_string();
+            }
+        } else if let Some(v) = tail.strip_prefix("Icon:").map(str::trim) {
+            if !v.is_empty() {
+                entry.info.icon = v.to_string();
+                if v.contains("audio") || v.contains("headset") || v.contains("headphone") {
+                    entry.audio = true;
+                }
+            }
+        } else if let Some(v) = tail.strip_prefix("Paired:").map(str::trim) {
+            entry.info.paired = v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true");
+        } else if let Some(v) = tail.strip_prefix("Trusted:").map(str::trim) {
+            entry.info.trusted = v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true");
+        } else if let Some(v) = tail.strip_prefix("Connected:").map(str::trim) {
+            entry.info.connected = v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true");
+        } else if let Some(v) = tail.strip_prefix("RSSI:").map(str::trim) {
+            let parsed = v
+                .rfind('(')
+                .and_then(|s| v[s + 1..].strip_suffix(')'))
+                .or(Some(v))
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            if let Some(rssi) = parsed.filter(|r| (-127..=20).contains(r)) {
+                entry.info.rssi = Some(rssi);
+            }
+        } else if let Some(v) = tail.strip_prefix("Class:").map(str::trim) {
+            let hex_tok = v.split_whitespace().next().unwrap_or("");
+            if let Ok(cls) = u32::from_str_radix(hex_tok.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                && is_audio_class(cls)
+            {
+                entry.audio = true;
+                if entry.info.icon.is_empty() {
+                    entry.info.icon = "audio-headset".into();
+                }
+            }
+        } else if let Some(v) = tail.strip_prefix("UUIDs:").map(str::trim) {
+            if is_audio_uuid(v) {
+                entry.audio = true;
+                if entry.info.icon.is_empty() {
+                    entry.info.icon = "audio-headset".into();
+                }
+            }
+        } else if !trimmed.starts_with("[CHG]")
+            && !trimmed.starts_with("[DEL]")
+            && !is_mac_like(tail, &mac)
+            && (!entry.real_name || is_mac_like(&entry.info.name, &mac))
+        {
+            entry.info.name = tail.to_string();
+            entry.real_name = true;
+        }
+    }
+
+    let mut out = Vec::new();
+    for mac in order {
+        let Some(entry) = map.remove(&mac) else { continue };
+        let keep = entry.info.paired
+            || entry.info.connected
+            || entry.info.trusted
+            || entry.audio
+            || !entry.info.icon.is_empty()
+            || !is_mac_like(&entry.info.name, &entry.info.mac);
+        if keep {
+            out.push(entry.info);
+        }
+    }
+    out
+}
+
+pub fn parse_hcitool_scan(raw: &str) -> Vec<DeviceInfo> {
+    let mut out: Vec<DeviceInfo> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Scanning ...") || trimmed.starts_with("Scanning") {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(mac_raw) = parts.next() else { continue };
+        let Some(mac) = normalize_mac(mac_raw) else { continue };
+        let tail = parts.next().unwrap_or("").trim();
+        let name = if tail.is_empty() || tail.eq_ignore_ascii_case("n/a") || is_mac_like(tail, &mac) {
+            mac.clone()
+        } else {
+            tail.to_string()
+        };
+        if let Some(existing) = out.iter_mut().find(|d| d.mac == mac) {
+            if is_mac_like(&existing.name, &mac) && !is_mac_like(&name, &mac) {
+                existing.name = name;
+            }
+        } else {
+            out.push(DeviceInfo {
+                mac,
+                name,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+fn merge_device_lists(base: &mut Vec<DeviceInfo>, extra: Vec<DeviceInfo>, from_cache: bool) {
+    for mut item in extra {
+        let Some(mac) = normalize_mac(&item.mac) else { continue };
+        item.mac = mac.clone();
+        if let Some(existing) = base.iter_mut().find(|d| d.mac == mac) {
+            if is_mac_like(&existing.name, &mac) && !is_mac_like(&item.name, &mac) && !item.name.trim().is_empty() {
+                existing.name = item.name;
+            }
+            if existing.icon.is_empty() && !item.icon.is_empty() {
+                existing.icon = item.icon;
+            }
+            if existing.rssi.is_none() && item.rssi.is_some() {
+                existing.rssi = item.rssi;
+            }
+            if !from_cache {
+                existing.paired |= item.paired;
+                existing.trusted |= item.trusted;
+                existing.connected |= item.connected;
+            }
+        } else {
+            if from_cache {
+                item.connected = false;
+                item.paired = false;
+                item.trusted = false;
+            }
+            if item.name.trim().is_empty() {
+                item.name = mac;
+            }
+            base.push(item);
+        }
+    }
+}
+
+pub fn detect_bluealsa_kind() -> BlueAlsaKind {
+    #[cfg(unix)]
+    if std::path::Path::new("/usr/bin/bluealsad").exists() {
+        return BlueAlsaKind::BlueAlsaD;
+    }
+    BlueAlsaKind::BlueAlsaLegacy
+}
+
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let up = raw.trim().to_ascii_uppercase().replace(['_', '-'], ":");
+    let parts: Vec<&str> = up.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    Some(parts.join(":"))
+}
+
+pub fn quality_fallback_chain(kind: BlueAlsaKind, quality: &str) -> Vec<&'static str> {
+    match kind {
+        BlueAlsaKind::BlueAlsaD => match quality.trim().to_ascii_lowercase().as_str() {
+            "auto" | "xq+" | "" => vec!["xq+", "xq", "high"],
+            "xq" => vec!["xq", "high"],
+            "medium" => vec!["medium", "high"],
+            _ => vec!["high"],
+        },
+        BlueAlsaKind::BlueAlsaLegacy => match quality.trim().to_ascii_lowercase().as_str() {
+            "medium" => vec!["medium", "high"],
+            _ => vec!["high"],
+        },
+    }
+}
+
+pub fn bluealsa_args(kind: BlueAlsaKind, mode: &str, quality: &str, with_mic: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if mode != "source" {
+        args.extend(["-p".into(), "a2dp-sink".into()]);
+        if kind == BlueAlsaKind::BlueAlsaLegacy {
+            // Retain existing Lite multi-profile sink default cleanly
+            args.extend(["-p".into(), "a2dp-source".into(), "-p".into(), "hfp-ag".into()]);
+        }
+        args.push("--sbc-quality=high".into());
+        if kind == BlueAlsaKind::BlueAlsaD {
+            args.push("-S".into());
+        }
+        return args;
+    }
+
+    args.extend(["-p".into(), "a2dp-source".into()]);
+    // CRITICAL: Keep headset out of HFP/HSP call mode unless headset mic routing is explicitly ON.
+    if with_mic {
+        args.extend(["-p".into(), "hfp-ag".into()]);
+        if kind == BlueAlsaKind::BlueAlsaD {
+            args.extend(["-p".into(), "hsp-ag".into()]);
+        }
+    }
+    let q = quality_fallback_chain(kind, quality)
+        .into_iter()
+        .next()
+        .unwrap_or("high");
+    args.push(format!("--sbc-quality={q}"));
+    if kind == BlueAlsaKind::BlueAlsaD {
+        args.push("-S".into());
+    }
+    args
+}
+
+pub fn sync_settings(s: &Settings) {
+    let kind = detect_bluealsa_kind();
+    let mut rt = RUNTIME.write().unwrap();
+    rt.mode = if s.bt_mode == "source" { "source".into() } else { "sink".into() };
+    rt.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
+    rt.auto_connect = s.bt_auto_connect;
+    rt.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
+    rt.saved = s.bt_devices.clone();
+    rt.route_mic = s.bt_route_mic;
+    rt.route_voice = s.bt_route_voice;
+    rt.route_music = s.bt_route_music;
+    rt.route_sounds = s.bt_route_sounds;
+    rt.bluealsa_kind = kind;
+}
+
+fn output_pcm_from(rt: &BtRuntime, role: AudioRole) -> Option<String> {
+    if rt.mode != "source" {
+        return None;
+    }
+    let mac = rt.connected_mac.as_deref().and_then(normalize_mac)?;
+    let enabled = match role {
+        AudioRole::Voice => rt.route_voice,
+        AudioRole::SystemSound => rt.route_sounds,
+        AudioRole::Music => rt.route_music,
+    };
+    if !enabled {
+        return None;
+    }
+    let profile = if role != AudioRole::Music
+        && rt.has_sco_pcm
+        && (rt.mic_active || !rt.has_a2dp_pcm)
+    {
+        "sco"
+    } else {
+        "a2dp"
+    };
+    Some(format!("bluealsa:DEV={mac},PROFILE={profile}"))
+}
+
+/// Имя ALSA-устройства Bluetooth для заданной роли звука (если режим гарнитуры активен и переключатель включён).
+pub fn output_pcm_for(role: AudioRole) -> Option<String> {
+    let rt = RUNTIME.read().unwrap();
+    output_pcm_from(&rt, role)
+}
+
+pub fn is_source_mode() -> bool {
+    RUNTIME.read().unwrap().mode == "source"
+}
+
+pub fn current_routes() -> BtRoutes {
+    let rt = RUNTIME.read().unwrap();
+    BtRoutes {
+        mic: rt.route_mic,
+        voice: rt.route_voice,
+        music: rt.route_music,
+        sounds: rt.route_sounds,
+    }
+}
+
+pub fn parse_bluealsa_pcms(raw: &str) -> (bool, bool, String, String) {
+    let mut has_a2dp = false;
+    let mut has_sco = false;
+    let mut codec = String::new();
+    let mut profile = String::new();
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("a2dpsrc") || lower.contains("a2dp/source") {
+            has_a2dp = true;
+            if profile.is_empty() {
+                profile = "A2DP".into();
+            }
+        }
+        if lower.contains("hfpag") || lower.contains("hspag") || lower.contains("/sco") {
+            has_sco = true;
+            if profile.is_empty() {
+                profile = "HFP".into();
+            }
+        }
+        if let Some(c) = parse_codec_token(line) {
+            if codec.is_empty() || lower.contains("a2dp") {
+                codec = c;
+            }
+        }
+    }
+    if has_a2dp && has_sco {
+        profile = "A2DP + HFP".into();
+    }
+    (has_a2dp, has_sco, codec, profile)
+}
+
+fn parse_codec_token(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    for (needle, label) in [
+        ("SBC-XQ+", "SBC-XQ+"),
+        ("SBC_XQ+", "SBC-XQ+"),
+        ("SBC XQ+", "SBC-XQ+"),
+        ("XQ+", "SBC-XQ+"),
+        ("SBC-XQ", "SBC-XQ"),
+        ("SBC_XQ", "SBC-XQ"),
+        ("SBC XQ", "SBC-XQ"),
+        ("MSBC", "mSBC"),
+        ("LC3PLUS", "LC3plus"),
+        ("APTX-HD", "aptX HD"),
+        ("APTX", "aptX"),
+        ("LDAC", "LDAC"),
+        ("CVSD", "CVSD"),
+        ("AAC", "AAC"),
+        ("SBC", "SBC"),
+    ] {
+        if upper.contains(needle) {
+            return Some(label.into());
+        }
+    }
+    None
+}
+
+pub fn parse_managed_devices(raw: &str) -> Vec<DeviceInfo> {
+    let mut devices = Vec::new();
+    let mut current: Option<(DeviceInfo, bool, bool)> = None;
+    let mut in_device_iface = false;
+    let mut pending_key: Option<String> = None;
+    let mut in_uuids = false;
+
+    let flush = |cur: &mut Option<(DeviceInfo, bool, bool)>, out: &mut Vec<DeviceInfo>| {
+        if let Some((mut d, has_real_name, is_audio)) = cur.take() {
+            if let Some(mac) = normalize_mac(&d.mac) {
+                d.mac = mac;
+                let has_audio = is_audio || !d.icon.is_empty();
+                if d.icon.is_empty() && is_audio {
+                    d.icon = "audio-headset".into();
+                }
+                if d.name.trim().is_empty() || is_mac_like(&d.name, &d.mac) {
+                    d.name = d.mac.clone();
+                }
+                let keep = d.paired
+                    || d.connected
+                    || d.trusted
+                    || has_audio
+                    || (has_real_name && !is_mac_like(&d.name, &d.mac));
+                if keep && !out.iter().any(|existing: &DeviceInfo| existing.mac == d.mac) {
+                    out.push(d);
+                }
+            }
+        }
+    };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("object path \"")
+            && let Some(path) = rest.strip_suffix('"')
+        {
+            in_uuids = false;
+            if let Some(tail) = path.strip_prefix("/org/bluez/hci0/dev_") {
+                if !tail.contains('/') {
+                    flush(&mut current, &mut devices);
+                    let mac = normalize_mac(&tail.replace('_', ":")).unwrap_or_default();
+                    current = Some((
+                        DeviceInfo {
+                            mac,
+                            ..Default::default()
+                        },
+                        false,
+                        false,
+                    ));
+                    in_device_iface = false;
+                    pending_key = None;
+                    continue;
+                }
+            } else if path.starts_with("/org/bluez") {
+                flush(&mut current, &mut devices);
+                in_device_iface = false;
+                pending_key = None;
+                continue;
+            }
+        }
+        let Some((dev, has_real_name, is_audio)) = current.as_mut() else { continue };
+        if let Some(iface) = line.strip_prefix("string \"").and_then(|s| s.strip_suffix('"'))
+            && iface.starts_with("org.bluez.")
+        {
+            in_device_iface = iface == "org.bluez.Device1";
+            pending_key = None;
+            in_uuids = false;
+            continue;
+        }
+        if !in_device_iface {
+            continue;
+        }
+        if in_uuids {
+            if line.starts_with(']') {
+                in_uuids = false;
+                continue;
+            }
+            if let Some(uuid) = line.strip_prefix("string \"").and_then(|s| s.strip_suffix('"'))
+                && is_audio_uuid(uuid)
+            {
+                *is_audio = true;
+            }
+            continue;
+        }
+        if let Some(k) = line.strip_prefix("string \"").and_then(|s| s.strip_suffix('"')) {
+            if matches!(k, "Address" | "Name" | "Alias" | "Icon" | "Paired" | "Trusted" | "Connected" | "RSSI" | "Class" | "UUIDs") {
+                pending_key = Some(k.to_string());
+                continue;
+            }
+        }
+        if let Some(key) = pending_key.take() {
+            if key == "UUIDs" {
+                if line.contains('[') && !line.contains(']') {
+                    in_uuids = true;
+                }
+                continue;
+            }
+            if let Some(val_pos) = line.find("string \"") {
+                let tail = &line[val_pos + 8..];
+                if let Some(end) = tail.rfind('"') {
+                    let v = tail[..end].trim();
+                    match key.as_str() {
+                        "Address" => {
+                            if let Some(mac) = normalize_mac(v) {
+                                dev.mac = mac;
+                            }
+                        }
+                        "Name" => {
+                            if !v.is_empty() && !is_mac_like(v, &dev.mac) {
+                                dev.name = v.to_string();
+                                *has_real_name = true;
+                            }
+                        }
+                        "Alias" => {
+                            if !*has_real_name && !v.is_empty() && !is_mac_like(v, &dev.mac) {
+                                dev.name = v.to_string();
+                                *has_real_name = true;
+                            }
+                        }
+                        "Icon" => {
+                            dev.icon = v.to_string();
+                            if v.contains("audio") || v.contains("headset") || v.contains("headphone") {
+                                *is_audio = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            if let Some(b_pos) = line.find("boolean ") {
+                let v = line[b_pos + 8..].trim_start().starts_with("true");
+                match key.as_str() {
+                    "Paired" => dev.paired = v,
+                    "Trusted" => dev.trusted = v,
+                    "Connected" => dev.connected = v,
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(i_pos) = line.find("int16 ")
+                && key == "RSSI"
+                && let Ok(rssi) = line[i_pos + 6..].trim().parse::<i64>()
+            {
+                dev.rssi = Some(rssi);
+                continue;
+            }
+            if let Some(u_pos) = line.find("uint32 ")
+                && key == "Class"
+                && let Ok(cls) = line[u_pos + 7..].trim().parse::<u32>()
+                && is_audio_class(cls)
+            {
+                *is_audio = true;
+            }
+        }
+    }
+    flush(&mut current, &mut devices);
+    devices
 }
 
 fn norm(s: &str) -> String {
@@ -231,6 +895,36 @@ fn player_status(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Отслеживаем только AVRCP. Ошибка D-Bus не означает отключение телефона.
+#[cfg(unix)]
+pub fn watch_media(engine: std::sync::Weak<crate::engine::Engine>) {
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let Some(e) = engine.upgrade() else { break };
+            if !e.store.with(|s| s.standalone_no_alice) || is_source_mode() {
+                last = None;
+                continue;
+            }
+            let Some(raw) = dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]) else { continue };
+            let players = parse_media_players(&raw);
+            let connected = !players.is_empty();
+            let playing = players.iter().any(|p| player_status(p) == "playing");
+            let Some((was_connected, was_playing)) = last.replace((connected, playing)) else { continue };
+            if e.talking() || e.player.playing() || e.timers.is_ringing() { continue; }
+            if connected != was_connected {
+                crate::led::station_event(if connected { "bluetooth_connected" } else { "bluetooth_disconnected" });
+                if !playing && !e.music.playing() {
+                    e.system_cue(if connected { crate::sounds::Sound::BtOn } else { crate::sounds::Sound::BtOff });
+                }
+            } else if playing && !was_playing {
+                crate::led::station_event("bluetooth_playing");
+            }
+        }
+    });
+}
+
 /// Кнопка паузы колонки для телефона, подключённого по Bluetooth, как на наушниках.
 /// Играет телефон — ставим его на паузу. Иначе, если Джарвис сам ничего не играет и не ставил
 /// музыку на паузу только что, продолжаем телефон. `None` — Bluetooth тут ни при чём.
@@ -262,6 +956,885 @@ pub fn media_button(jarvis_busy: bool) -> Option<&'static str> {
         let _ = jarvis_busy;
         None
     }
+}
+
+#[cfg(unix)]
+fn has_running_comm(names: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+    for entry in entries.flatten() {
+        let pid_name = entry.file_name();
+        if !pid_name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
+            && names.contains(&comm.trim())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn running_bluealsa_args() -> Option<(String, Vec<String>)> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let pid_name = entry.file_name();
+        if !pid_name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(entry.path().join("comm")).ok();
+        let Some(comm) = comm.as_deref().map(str::trim) else { continue };
+        if !matches!(comm, "bluealsad" | "bluealsa") {
+            continue;
+        }
+        let raw = std::fs::read(entry.path().join("cmdline")).ok()?;
+        let parts: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if let Some((bin, args)) = parts.split_first() {
+            return Some((bin.clone(), args.to_vec()));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn stop_bluealsa_daemons() {
+    let _ = Command::new("killall").args(["-q", "bluealsa-aplay"]).status();
+    let _ = Command::new("killall").args(["-q", "bluealsad", "bluealsa"]).status();
+    for _ in 0..15 {
+        if running_bluealsa_args().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let _ = Command::new("killall").args(["-q", "-KILL", "bluealsad", "bluealsa"]).status();
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+#[cfg(unix)]
+fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("bt-reap".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+#[cfg(unix)]
+fn spawn_detached(bin: &str, args: &[String]) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+#[cfg(unix)]
+fn active_codec_info() -> (bool, bool, String, String) {
+    let mut combined = String::new();
+    for sub in ["list-pcms", "status"] {
+        if let Ok(out) = Command::new("bluealsactl").arg(sub).output()
+            && out.status.success()
+        {
+            combined.push_str(&String::from_utf8_lossy(&out.stdout));
+            combined.push('\n');
+        }
+    }
+    let (has_a2dp, has_sco, mut codec, mut profile) = parse_bluealsa_pcms(&combined);
+    if codec.is_empty()
+        && let Some((_, args)) = running_bluealsa_args()
+        && let Some(q) = args.iter().find_map(|a| a.strip_prefix("--sbc-quality="))
+    {
+        codec = match q {
+            "xq+" => "SBC-XQ+".into(),
+            "xq" => "SBC-XQ".into(),
+            "high" => "SBC High".into(),
+            other => other.into(),
+        };
+    }
+    if profile.is_empty() && has_a2dp {
+        profile = "A2DP".into();
+    }
+    (has_a2dp, has_sco, codec, profile)
+}
+
+#[cfg(not(unix))]
+fn active_codec_info() -> (bool, bool, String, String) {
+    (false, false, String::new(), String::new())
+}
+
+/// Переключить демоны BlueALSA в режим колонки (`sink`) или гарнитуры/модема (`source`).
+pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result<String, String> {
+    let _guard = MODE_LOCK.lock().unwrap();
+    #[cfg(unix)]
+    {
+        let kind = detect_bluealsa_kind();
+        let bin = match kind {
+            BlueAlsaKind::BlueAlsaD => "/usr/bin/bluealsad",
+            BlueAlsaKind::BlueAlsaLegacy => "/usr/bin/bluealsa",
+        };
+        if !std::path::Path::new(bin).exists() {
+            return Err("BlueALSA не установлена на этой прошивке".into());
+        }
+        if mode != "source" {
+            let need_restart = match running_bluealsa_args() {
+                Some((_, args)) => {
+                    let is_sink = args.windows(2).any(|w| w == ["-p", "a2dp-sink"]);
+                    let source_only = args.windows(2).any(|w| w == ["-p", "a2dp-source"]) && !is_sink;
+                    !is_sink || source_only
+                }
+                None => true,
+            };
+            if need_restart {
+                stop_bluealsa_daemons();
+                if std::path::Path::new("/etc/init.d/S52bluealsa").exists() {
+                    let _ = Command::new("sh").args(["/etc/init.d/S52bluealsa", "start"]).output();
+                } else {
+                    let args = bluealsa_args(kind, "sink", "high", false);
+                    if let Ok(child) = spawn_detached(bin, &args) {
+                        reap_child(child);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            if !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
+                let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "start"]).output();
+            }
+            return Ok("sink".into());
+        }
+
+        let chain = quality_fallback_chain(kind, quality);
+        let aplay_running = has_running_comm(&["bluealsa-aplay"]);
+        if !aplay_running
+            && let Some((cur_bin, cur_args)) = running_bluealsa_args()
+            && cur_bin.ends_with(match kind {
+                BlueAlsaKind::BlueAlsaD => "bluealsad",
+                BlueAlsaKind::BlueAlsaLegacy => "bluealsa",
+            })
+        {
+            for &q in &chain {
+                if cur_args == bluealsa_args(kind, "source", q, with_mic) {
+                    return Ok(q.to_string());
+                }
+            }
+        }
+
+        if aplay_running {
+            if std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
+                let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "stop"]).output();
+            }
+            let _ = Command::new("killall").args(["-q", "bluealsa-aplay"]).output();
+        }
+
+        for q in chain {
+            let want_args = bluealsa_args(kind, "source", q, with_mic);
+            if let Some((cur_bin, cur_args)) = running_bluealsa_args()
+                && cur_bin.ends_with(match kind {
+                    BlueAlsaKind::BlueAlsaD => "bluealsad",
+                    BlueAlsaKind::BlueAlsaLegacy => "bluealsa",
+                })
+                && cur_args == want_args
+            {
+                return Ok(q.to_string());
+            }
+            stop_bluealsa_daemons();
+            let mut child = spawn_detached(bin, &want_args)
+                .map_err(|e| format!("Не удалось запустить BlueALSA ({bin}): {e}"))?;
+            let mut alive = true;
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Ok(Some(_)) = child.try_wait() {
+                    alive = false;
+                    break;
+                }
+            }
+            if alive {
+                reap_child(child);
+                let _ = dbus_prop_set("Powered", "boolean", "true");
+                std::thread::sleep(Duration::from_millis(200));
+                return Ok(q.to_string());
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            log::warn!("bluetooth: режим качества {q} не поддерживается {bin}, пробую следующий");
+        }
+        Err("Не удалось переключить Bluetooth в режим гарнитуры".into())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, quality, with_mic);
+        Ok(quality.to_string())
+    }
+}
+
+#[cfg(unix)]
+fn live_managed_devices() -> Vec<DeviceInfo> {
+    dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"])
+        .map(|raw| parse_managed_devices(&raw))
+        .unwrap_or_default()
+}
+
+pub fn list_devices(saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
+    #[cfg(unix)]
+    let mut devices = live_managed_devices();
+    #[cfg(not(unix))]
+    let mut devices: Vec<DeviceInfo> = Vec::new();
+
+    if let Ok(rt) = RUNTIME.read()
+        && rt.last_scan_at.is_some_and(|at| at.elapsed() < Duration::from_secs(300))
+    {
+        merge_device_lists(&mut devices, rt.last_scan.clone(), true);
+    }
+
+    for entry in saved {
+        let Some(mac) = normalize_mac(&entry.mac) else { continue };
+        if let Some(existing) = devices.iter_mut().find(|d| d.mac == mac) {
+            existing.auto_connect = entry.auto_connect;
+            if existing.name == existing.mac && !entry.name.trim().is_empty() {
+                existing.name = entry.name.trim().to_string();
+            }
+        } else {
+            devices.push(DeviceInfo {
+                mac: mac.clone(),
+                name: if entry.name.trim().is_empty() { mac } else { entry.name.trim().to_string() },
+                paired: true,
+                trusted: true,
+                connected: false,
+                rssi: None,
+                icon: String::new(),
+                auto_connect: entry.auto_connect,
+            });
+        }
+    }
+
+    devices.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| b.icon.starts_with("audio").cmp(&a.icon.starts_with("audio")))
+            .then_with(|| b.rssi.unwrap_or(i64::MIN).cmp(&a.rssi.unwrap_or(i64::MIN)))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+#[cfg(unix)]
+fn hcitool_resolve_name(mac: &str) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = Command::new("hcitool")
+        .args(["name", mac])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    for _ in 0..16 {
+        if let Ok(Some(_)) = child.try_wait() {
+            let out = child.wait_with_output().ok()?;
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!name.is_empty() && !is_mac_like(&name, mac)).then_some(name);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[cfg(unix)]
+fn run_btctl_scan(mode_arg: &str, timeout_secs: u64, sample_ms: u64) -> (Vec<DeviceInfo>, String) {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let timeout_str = timeout_secs.to_string();
+    let Ok(mut child) = Command::new("bluetoothctl")
+        .args(["--timeout", &timeout_str, "scan", mode_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (Vec::new(), String::new());
+    };
+
+    std::thread::sleep(Duration::from_millis(sample_ms));
+    // Снимаем список до выхода bluetoothctl, пока BlueZ не удалил временные устройства.
+    let found = live_managed_devices();
+
+    for _ in 0..30 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if let Ok(None) = child.try_wait() {
+        let _ = child.kill();
+    }
+    let mut raw_scan = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut raw_scan);
+    }
+    let _ = child.wait();
+    (found, raw_scan)
+}
+
+#[cfg(unix)]
+fn hcitool_scan_classic() -> Vec<DeviceInfo> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let Ok(mut child) = Command::new("hcitool")
+        .arg("scan")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    for _ in 0..75 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if let Ok(None) = child.try_wait() {
+        let _ = child.kill();
+    }
+    let mut raw = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut raw);
+    }
+    let _ = child.wait();
+    parse_hcitool_scan(&raw)
+}
+
+pub fn scan_devices(saved: &[BtSavedDevice]) -> Result<Vec<DeviceInfo>, String> {
+    let _guard = SCAN_LOCK.lock().unwrap();
+    struct ScanReset;
+    impl Drop for ScanReset {
+        fn drop(&mut self) {
+            SCANNING.store(false, Ordering::Release);
+        }
+    }
+    SCANNING.store(true, Ordering::Release);
+    let _reset = ScanReset;
+
+    #[cfg(unix)]
+    {
+        let _ = dbus_prop_set("Powered", "boolean", "true");
+        // На BlueZ 5.83 (Миди) общий `scan on` (`type 7`) нередко пропускает Classic BR/EDR:
+        // делаем раздельно BR/EDR + `hcitool scan` и короткий проход LE.
+        let (mut found, raw_bredr) = run_btctl_scan("bredr", 7, 5200);
+        merge_device_lists(&mut found, parse_bluetoothctl_scan(&raw_bredr), false);
+        merge_device_lists(&mut found, hcitool_scan_classic(), false);
+
+        let (le_managed, raw_le) = run_btctl_scan("le", 4, 2800);
+        merge_device_lists(&mut found, le_managed, false);
+        merge_device_lists(&mut found, parse_bluetoothctl_scan(&raw_le), false);
+
+        if let Ok(out) = Command::new("bluetoothctl").arg("devices").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            merge_device_lists(&mut found, parse_bluetoothctl_scan(&text), false);
+        }
+
+        let mut name_lookups = 0;
+        for dev in &mut found {
+            if name_lookups >= 4 {
+                break;
+            }
+            if (!dev.icon.is_empty() || dev.rssi.is_some()) && is_mac_like(&dev.name, &dev.mac) {
+                name_lookups += 1;
+                if let Some(resolved) = hcitool_resolve_name(&dev.mac) {
+                    dev.name = resolved;
+                }
+            }
+        }
+
+        if let Ok(mut rt) = RUNTIME.write() {
+            rt.last_scan = found.clone();
+            rt.last_scan_at = Some(Instant::now());
+        }
+        Ok(list_devices(saved))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = saved;
+        Err("Поиск Bluetooth-устройств работает только на колонке.".into())
+    }
+}
+
+#[cfg(unix)]
+fn dbus_timeout(args: &[&str], timeout_secs: u64) -> Option<String> {
+    let mut cmd = Command::new("dbus-send");
+    cmd.args([
+        "--system",
+        &format!("--reply-timeout={}", timeout_secs * 1000),
+        "--print-reply",
+        "--dest=org.bluez",
+    ])
+    .args(args);
+    let out = cmd.output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(unix)]
+fn pair_with_agent(mac: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let Ok(mut child) = Command::new("bluetoothctl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let script = format!("agent NoInputNoOutput\ndefault-agent\npair {mac}\n");
+    if stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    let _ = stdin.flush();
+    let mut paired = false;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(450));
+        if live_managed_devices().into_iter().any(|d| d.mac == mac && d.paired) {
+            paired = true;
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+    }
+    let _ = stdin.write_all(b"quit\n");
+    let _ = stdin.flush();
+    drop(stdin);
+    std::thread::sleep(Duration::from_millis(100));
+    if let Ok(None) = child.try_wait() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    paired
+}
+
+pub fn connect_device(mac: &str) -> Result<String, String> {
+    let Some(mac) = normalize_mac(mac) else {
+        return Err("Неверный MAC-адрес Bluetooth".into());
+    };
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        let _ = dbus_prop_set("Powered", "boolean", "true");
+        let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+        let mut dev = live_managed_devices().into_iter().find(|d| d.mac == mac);
+        if dev.is_none() {
+            for (mode_arg, t_sec, polls) in [("bredr", "8", 14usize), ("on", "6", 10usize)] {
+                if let Ok(mut scan_proc) = Command::new("bluetoothctl")
+                    .args(["--timeout", t_sec, "scan", mode_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    for _ in 0..polls {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if let Some(found) = live_managed_devices().into_iter().find(|d| d.mac == mac) {
+                            dev = Some(found);
+                            break;
+                        }
+                    }
+                    let _ = scan_proc.kill();
+                    let _ = scan_proc.wait();
+                }
+                if dev.is_some() {
+                    break;
+                }
+            }
+        }
+        let cached_name = RUNTIME
+            .read()
+            .ok()
+            .and_then(|rt| rt.last_scan.iter().find(|d| d.mac == mac).map(|d| d.name.clone()));
+        let mut dev = dev.ok_or_else(|| format!("Устройство {mac} не найдено рядом. Переведите Bluetooth-устройство в режим сопряжения и повторите поиск."))?;
+        if is_mac_like(&dev.name, &mac)
+            && let Some(cname) = cached_name.filter(|n| !is_mac_like(n, &mac))
+        {
+            dev.name = cname;
+        }
+        if !dev.paired {
+            let paired = dbus_timeout(&[&path, "org.bluez.Device1.Pair"], 12).is_some() || pair_with_agent(&mac);
+            if !paired {
+                return Err(format!("Не удалось выполнить сопряжение с {}", dev.name));
+            }
+        }
+        let _ = Command::new("dbus-send")
+            .args([
+                "--system", "--print-reply", "--dest=org.bluez", &path,
+                "org.freedesktop.DBus.Properties.Set", "string:org.bluez.Device1", "string:Trusted", "variant:boolean:true",
+            ])
+            .output();
+        if !dev.connected {
+            let connected = dbus_timeout(&[&path, "org.bluez.Device1.Connect"], 12).is_some()
+                || Command::new("bluetoothctl").args(["--timeout", "12", "connect", &mac]).output().is_ok_and(|o| o.status.success());
+            if !connected {
+                return Err(format!("Не удалось подключиться к {}", dev.name));
+            }
+        }
+        let (mut has_a2dp, mut has_sco, mut codec, mut profile) = (false, false, String::new(), String::new());
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(200));
+            let info = active_codec_info();
+            has_a2dp = info.0;
+            has_sco = info.1;
+            codec = info.2;
+            profile = info.3;
+            if has_a2dp || has_sco {
+                break;
+            }
+        }
+        {
+            let mut rt = RUNTIME.write().unwrap();
+            rt.connected_mac = Some(mac.clone());
+            rt.has_a2dp_pcm = has_a2dp;
+            rt.has_sco_pcm = has_sco;
+            if !codec.is_empty() { rt.active_codec = codec; }
+            if !profile.is_empty() { rt.active_profile = profile; }
+        }
+        Ok(format!("Подключено: {}", dev.name))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mac;
+        Err("Bluetooth управляется только на колонке.".into())
+    }
+}
+
+pub fn disconnect_device(mac: &str) -> Result<String, String> {
+    let Some(mac) = normalize_mac(mac) else {
+        return Err("Неверный MAC-адрес Bluetooth".into());
+    };
+    #[cfg(unix)]
+    {
+        let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+        let ok = dbus_timeout(&[&path, "org.bluez.Device1.Disconnect"], 6).is_some()
+            || Command::new("bluetoothctl").args(["--timeout", "6", "disconnect", &mac]).output().is_ok_and(|o| o.status.success());
+        if let Ok(mut rt) = RUNTIME.write() {
+            rt.last_scan.retain(|d| d.mac != mac);
+            if rt.connected_mac.as_deref() == Some(mac.as_str()) {
+                rt.connected_mac = None;
+                rt.active_codec.clear();
+                rt.active_profile.clear();
+                rt.has_a2dp_pcm = false;
+                rt.has_sco_pcm = false;
+                rt.mic_active = false;
+            }
+        }
+        if ok {
+            Ok("Устройство отключено.".into())
+        } else {
+            Err("Не удалось отключить устройство.".into())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mac;
+        Err("Bluetooth управляется только на колонке.".into())
+    }
+}
+
+pub fn forget_device(mac: &str) -> Result<String, String> {
+    let Some(mac) = normalize_mac(mac) else {
+        return Err("Неверный MAC-адрес Bluetooth".into());
+    };
+    #[cfg(unix)]
+    {
+        let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+        let _ = dbus_timeout(&[&path, "org.bluez.Device1.Disconnect"], 4);
+        let obj_arg = format!("objectpath:{path}");
+        let ok = dbus_timeout(&["/org/bluez/hci0", "org.bluez.Adapter1.RemoveDevice", &obj_arg], 6).is_some()
+            || Command::new("bluetoothctl").args(["--timeout", "6", "remove", &mac]).output().is_ok_and(|o| o.status.success());
+        if let Ok(mut rt) = RUNTIME.write() {
+            rt.last_scan.retain(|d| d.mac != mac);
+            if rt.connected_mac.as_deref() == Some(mac.as_str()) {
+                rt.connected_mac = None;
+                rt.active_codec.clear();
+                rt.active_profile.clear();
+                rt.has_a2dp_pcm = false;
+                rt.has_sco_pcm = false;
+                rt.mic_active = false;
+            }
+        }
+        if ok {
+            Ok("Устройство удалено.".into())
+        } else {
+            Ok("Устройство удалено из списка.".into())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mac;
+        Ok("Устройство удалено из списка.".into())
+    }
+}
+
+#[cfg(unix)]
+struct ScoMicBridge {
+    mac: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    child_pid: Arc<std::sync::atomic::AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ScoMicBridge {
+    fn stop_and_join(&mut self, mic: &crate::audio::Mic) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let pid = self.child_pid.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if pid > 0 {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+        }
+        if let Some(th) = self.thread.take() {
+            let _ = th.join();
+        }
+        mic.set_external_override(false);
+        if let Ok(mut rt) = RUNTIME.write() {
+            rt.mic_active = false;
+        }
+    }
+
+    fn start(mac: String, mic: Arc<crate::audio::Mic>) -> Self {
+        use std::io::Read;
+        use std::process::Stdio;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stop_th = stop.clone();
+        let pid_th = child_pid.clone();
+        let mac_th = mac.clone();
+        let th = std::thread::Builder::new()
+            .name("bt-sco-mic".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let dev = format!("bluealsa:DEV={mac_th},PROFILE=sco");
+                while !stop_th.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut child = match Command::new(if std::path::Path::new("/usr/bin/arecord").exists() { "/usr/bin/arecord" } else { "arecord" })
+                        .args(["-q", "-D", &dev, "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", "16000"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                    };
+                    pid_th.store(child.id(), std::sync::atomic::Ordering::Release);
+                    let mut out = child.stdout.take();
+                    let mut buf = [0u8; 320]; // 10 мс @ 16 кГц моно
+                    let mut activated = false;
+                    if let Some(ref mut stdout) = out {
+                        while !stop_th.load(std::sync::atomic::Ordering::Acquire) {
+                            match stdout.read_exact(&mut buf) {
+                                Ok(()) => {
+                                    if !activated {
+                                        activated = true;
+                                        mic.set_external_override(true);
+                                        if let Ok(mut rt) = RUNTIME.write() {
+                                            rt.mic_active = true;
+                                        }
+                                        log::info!("bluetooth: микрофон гарнитуры {mac_th} активен (SCO)");
+                                    }
+                                    let pcm: Vec<i16> = buf
+                                        .chunks_exact(2)
+                                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                        .collect();
+                                    mic.publish_external(pcm);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    pid_th.store(0, std::sync::atomic::Ordering::Release);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if activated {
+                        mic.set_external_override(false);
+                        if let Ok(mut rt) = RUNTIME.write() {
+                            rt.mic_active = false;
+                        }
+                        log::info!("bluetooth: микрофон гарнитуры {mac_th} отключён, возврат микрофонов колонки");
+                    }
+                    if stop_th.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            })
+            .ok();
+        Self { mac, stop, child_pid, thread: th }
+    }
+}
+
+/// Фоновый менеджер Bluetooth-гарнитуры:
+/// - переключает `bluealsad` при старте, если сохранён режим `source`,
+/// - автоматически подключает наушники, когда их достают из кейса,
+/// - захватывает микрофон по SCO только при включённом `bt_route_mic`.
+#[cfg(unix)]
+pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mic>) {
+    std::thread::Builder::new()
+        .name("bt-supervisor".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            let s0 = store.get();
+            sync_settings(&s0);
+            if s0.bt_mode == "source" {
+                let _ = ensure_bluealsa_mode("source", &s0.bt_codec_quality, s0.bt_route_mic);
+            }
+            let mut sco: Option<ScoMicBridge> = None;
+            let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let s = store.get();
+                sync_settings(&s);
+                if s.bt_mode != "source" {
+                    if let Some(mut br) = sco.take() {
+                        br.stop_and_join(&mic);
+                    }
+                    if let Ok(mut rt) = RUNTIME.write() {
+                        rt.connected_mac = None;
+                        rt.active_codec.clear();
+                        rt.active_profile.clear();
+                        rt.has_a2dp_pcm = false;
+                        rt.has_sco_pcm = false;
+                        rt.mic_active = false;
+                    }
+                    continue;
+                }
+
+                let devices = list_devices(&s.bt_devices);
+                let mut connected_mac = devices.iter().find(|d| d.connected).map(|d| d.mac.clone());
+
+                if connected_mac.is_none() && s.bt_auto_connect {
+                    let mut targets: Vec<String> = Vec::new();
+                    if let Some(active) = normalize_mac(&s.bt_active_mac)
+                        && s.bt_devices.iter().any(|d| normalize_mac(&d.mac).as_deref() == Some(active.as_str()) && d.auto_connect)
+                    {
+                        targets.push(active);
+                    }
+                    for d in &s.bt_devices {
+                        if d.auto_connect
+                            && let Some(mac) = normalize_mac(&d.mac)
+                            && !targets.contains(&mac)
+                        {
+                            targets.push(mac);
+                        }
+                    }
+                    for mac in targets {
+                        if last_attempt.get(&mac).is_some_and(|at| at.elapsed() < Duration::from_secs(20)) {
+                            continue;
+                        }
+                        last_attempt.insert(mac.clone(), Instant::now());
+                        let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+                        if dbus_timeout(&[&path, "org.bluez.Device1.Connect"], 6).is_some() {
+                            log::info!("bluetooth: автоподключение к {mac} успешно");
+                            connected_mac = Some(mac);
+                            break;
+                        }
+                    }
+                }
+
+                let (has_a2dp, has_sco, codec, profile) = if connected_mac.is_some() {
+                    active_codec_info()
+                } else {
+                    (false, false, String::new(), String::new())
+                };
+                {
+                    let mut rt = RUNTIME.write().unwrap();
+                    rt.connected_mac = connected_mac.clone();
+                    rt.has_a2dp_pcm = has_a2dp;
+                    rt.has_sco_pcm = has_sco;
+                    rt.active_codec = codec;
+                    rt.active_profile = profile;
+                }
+
+                let want_mic = s.bt_route_mic && connected_mac.is_some() && !mic.is_muted();
+                match (want_mic, connected_mac) {
+                    (true, Some(mac)) => {
+                        let same = sco.as_ref().is_some_and(|br| br.mac == mac);
+                        if !same {
+                            if let Some(mut old) = sco.take() {
+                                old.stop_and_join(&mic);
+                            }
+                            sco = Some(ScoMicBridge::start(mac, mic.clone()));
+                        }
+                    }
+                    _ => {
+                        if let Some(mut old) = sco.take() {
+                            old.stop_and_join(&mic);
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+pub fn status_for(s: &Settings) -> BtStatus {
+    let mut st = status();
+    st.mode = if s.bt_mode == "source" { "source".into() } else { "sink".into() };
+    st.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
+    st.auto_connect = s.bt_auto_connect;
+    st.saved = s.bt_devices.clone();
+    st.supports_xq = detect_bluealsa_kind() == BlueAlsaKind::BlueAlsaD;
+    st.routes = BtRoutes {
+        mic: s.bt_route_mic,
+        voice: s.bt_route_voice,
+        music: s.bt_route_music,
+        sounds: s.bt_route_sounds,
+    };
+    st.devices = list_devices(&s.bt_devices);
+    let connected_dev = st.devices.iter().find(|d| d.connected);
+    if let Some(dev) = connected_dev {
+        st.active_mac = dev.mac.clone();
+        if st.connected.is_empty() {
+            st.connected = st.devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
+        }
+    } else if !s.bt_active_mac.is_empty() {
+        st.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
+    }
+    let (_, _, codec, profile) = active_codec_info();
+    let rt = RUNTIME.read().unwrap();
+    st.active_codec = if !rt.active_codec.is_empty() { rt.active_codec.clone() } else { codec };
+    st.active_profile = if !rt.active_profile.is_empty() { rt.active_profile.clone() } else { profile };
+    st.mic_active = rt.mic_active;
+    st.scanning = SCANNING.load(Ordering::Acquire);
+    st
 }
 
 pub fn status() -> BtStatus {
@@ -418,5 +1991,223 @@ mod tests {
         assert!(st.discoverable);
         assert!(!st.pairable);
         assert_eq!(st.alias, "Jarvis Speaker");
+    }
+
+    #[test]
+    fn bluealsa_args_never_enable_hfp_unless_mic_routed() {
+        let a2dp_only = bluealsa_args(BlueAlsaKind::BlueAlsaD, "source", "auto", false);
+        assert!(a2dp_only.windows(2).any(|w| w == ["-p", "a2dp-source"]));
+        assert!(!a2dp_only.iter().any(|a| a.contains("hfp") || a.contains("hsp")));
+        assert!(a2dp_only.contains(&"--sbc-quality=xq+".to_string()));
+
+        let with_mic = bluealsa_args(BlueAlsaKind::BlueAlsaD, "source", "xq", true);
+        assert!(with_mic.windows(2).any(|w| w == ["-p", "hfp-ag"]));
+        assert!(with_mic.windows(2).any(|w| w == ["-p", "hsp-ag"]));
+        assert!(with_mic.contains(&"--sbc-quality=xq".to_string()));
+
+        let legacy_source = bluealsa_args(BlueAlsaKind::BlueAlsaLegacy, "source", "auto", false);
+        assert!(!legacy_source.iter().any(|a| a.contains("hfp")));
+        assert!(legacy_source.contains(&"--sbc-quality=high".to_string()));
+    }
+
+    #[test]
+    fn parses_managed_devices_and_filters_subpaths() {
+        let raw = r#"
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Address"
+                     variant                         string "AA:BB:CC:DD:EE:FF"
+                  )
+                  dict entry(
+                     string "Name"
+                     variant                         string "AirPods Pro"
+                  )
+                  dict entry(
+                     string "Paired"
+                     variant                         boolean true
+                  )
+                  dict entry(
+                     string "Connected"
+                     variant                         boolean true
+                  )
+                  dict entry(
+                     string "RSSI"
+                     variant                         int16 -48
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0"
+         array [
+            dict entry(
+               string "org.bluez.MediaPlayer1"
+               array [
+                  dict entry(
+                     string "Name"
+                     variant                         string "Should Ignore"
+                  )
+               ]
+            )
+         ]
+      )
+"#;
+        let list = parse_managed_devices(raw);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(list[0].name, "AirPods Pro");
+        assert!(list[0].paired && list[0].connected);
+        assert_eq!(list[0].rssi, Some(-48));
+    }
+
+    #[test]
+    fn routing_matrix_respects_mode_and_switches() {
+        let mut rt = BtRuntime::default();
+        rt.connected_mac = Some("AA:BB:CC:DD:EE:FF".into());
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
+
+        rt.mode = "source".into();
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Voice).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+        rt.route_music = false;
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
+
+        rt.route_music = true;
+        rt.mic_active = true;
+        rt.has_a2dp_pcm = false;
+        rt.has_sco_pcm = true;
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Voice).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco")
+        );
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Music).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+
+        rt.has_a2dp_pcm = true;
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Voice).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco")
+        );
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::SystemSound).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco")
+        );
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Music).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+
+        rt.mic_active = false;
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Voice).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::SystemSound).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+        assert_eq!(
+            output_pcm_from(&rt, AudioRole::Music).as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        );
+    }
+
+    #[test]
+    fn parses_bluetoothctl_scan_strips_ansi_and_filters_unnamed_non_audio() {
+        let raw = concat!(
+            "\x1b[0;93m[NEW]\x1b[0m Device 11:22:33:44:55:66 11-22-33-44-55-66\r\n",
+            "\x1b[0;93m[NEW]\x1b[0m Device F4:4E:FC:3F:34:72 F4-4E-FC-3F-34-72\r\n",
+            "[  CHG  ] Device F4:4E:FC:3F:34:72 RSSI: 0xffffffc3 (-61)\n",
+            "[  CHG  ] Device F4:4E:FC:3F:34:72 Class: 0x00240404 (2360324)\n",
+            "[  CHG  ] Device F4:4E:FC:3F:34:72 Icon: audio-headset\n",
+            "[  CHG  ] Device F4:4E:FC:3F:34:72 Name: actions BT\n",
+            "[NEW] Device FF:FF:1A:B3:02:43 LEDCAR-01-0243\n",
+        );
+        let parsed = parse_bluetoothctl_scan(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].mac, "F4:4E:FC:3F:34:72");
+        assert_eq!(parsed[0].name, "actions BT");
+        assert_eq!(parsed[0].rssi, Some(-61));
+        assert_eq!(parsed[0].icon, "audio-headset");
+        assert_eq!(parsed[1].mac, "FF:FF:1A:B3:02:43");
+        assert_eq!(parsed[1].name, "LEDCAR-01-0243");
+    }
+
+    #[test]
+    fn managed_devices_keep_audio_class_without_name_and_drop_ble_spam() {
+        let raw = r#"
+      dict entry(
+         object path "/org/bluez/hci0/dev_11_22_33_44_55_66"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Address"
+                     variant                         string "11:22:33:44:55:66"
+                  )
+                  dict entry(
+                     string "Alias"
+                     variant                         string "11-22-33-44-55-66"
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_F4_4E_FC_3F_34_72"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Address"
+                     variant                         string "F4:4E:FC:3F:34:72"
+                  )
+                  dict entry(
+                     string "Alias"
+                     variant                         string "F4-4E-FC-3F-34-72"
+                  )
+                  dict entry(
+                     string "Class"
+                     variant                         uint32 2360324
+                  )
+                  dict entry(
+                     string "UUIDs"
+                     variant                         array [
+                           string "0000110b-0000-1000-8000-00805f9b34fb"
+                        ]
+                  )
+               ]
+            )
+         ]
+      )
+"#;
+        let list = parse_managed_devices(raw);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].mac, "F4:4E:FC:3F:34:72");
+        assert_eq!(list[0].name, "F4:4E:FC:3F:34:72");
+        assert_eq!(list[0].icon, "audio-headset");
+    }
+
+    #[test]
+    fn parse_hcitool_scan_parses_named_and_na_devices() {
+        let raw = "Scanning ...\n\tF4:4E:FC:3F:34:72\tactions BT\n\t34:6F:24:F7:97:50\tn/a\n";
+        let list = parse_hcitool_scan(raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].mac, "F4:4E:FC:3F:34:72");
+        assert_eq!(list[0].name, "actions BT");
+        assert_eq!(list[1].mac, "34:6F:24:F7:97:50");
+        assert_eq!(list[1].name, "34:6F:24:F7:97:50");
     }
 }

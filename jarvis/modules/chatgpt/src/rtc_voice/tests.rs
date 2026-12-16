@@ -70,6 +70,370 @@ async fn xhttp_stream_one_call_carries_signaling_ice_dtls_opus_and_delegations()
 }
 
 async fn call(network:Value, fallback: bool){
+    call_mode(network, fallback, false).await;
+}
+
+#[tokio::test]
+async fn dot_connects_attaches_carries_audio_and_stops_without_a_live_call() {
+    call_mode(json!({}), false, true).await;
+}
+
+#[tokio::test]
+async fn dot_starts_audio_before_attach_finishes_and_waits_for_attach_before_stop() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (events, _event_rx) = tokio::sync::mpsc::channel(32);
+        let services: Callback = Arc::new(move |method, params| {
+            let events = events.clone();
+            Box::pin(async move {
+                match method.as_str() {
+                    "voice.stats" | "accounts.ok" => Ok(Value::Null),
+                    "network" => Ok(json!({})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({
+                        "_local_id": "test-account-id",
+                        "access": "test-access",
+                        "account": "test-account",
+                        "refresh": "test-refresh",
+                        "expires": super::super::now() + 3600
+                    })),
+                    "voice.event" => {
+                        let _ = events.send(params).await;
+                        Ok(json!(true))
+                    }
+                    _ => Err("unexpected service".into()),
+                }
+            })
+        });
+        let mut provider = ChatGpt::new(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.call_url = format!("http://{}/call", listener.local_addr().unwrap());
+        let provider = Arc::new(provider);
+
+        let (channels, _channel_rx) = tokio::sync::mpsc::channel(1);
+        let (audio, mut audio_rx) = tokio::sync::mpsc::channel(32);
+        let gathered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(PeerHandler { gathered: gathered.clone(), channel: channels, audio });
+        let mut media = MediaEngine::default();
+        media.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "audio/opus".into(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RtpCodecKind::Audio,
+        ).unwrap();
+        let remote: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(handler)
+                .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _guard = Guard(Some(remote.clone()));
+        let pc = remote.clone();
+
+        let actions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let actions_srv = actions.clone();
+        let attach_seen = Arc::new(tokio::sync::Notify::new());
+        let attach_seen_srv = attach_seen.clone();
+        let release_attach = Arc::new(tokio::sync::Notify::new());
+        let release_attach_srv = release_attach.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+                if let Some(at) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:").map(str::trim))
+                .unwrap()
+                .parse()
+                .unwrap();
+            while request.len() < header_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                request.extend(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap())
+                .await
+                .unwrap();
+            let answer = pc.create_answer(None).await.unwrap();
+            pc.set_local_description(answer).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), gathered.notified()).await;
+            let answer = pc.local_description().await.unwrap().sdp;
+            socket.write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\nLocation: /v1/realtime/calls/rtc_early\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                ).as_bytes(),
+            ).await.unwrap();
+
+            for expected in ["attach", "stop"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n\r\n") {
+                    line.push(socket.read_u8().await.unwrap());
+                }
+                let req = String::from_utf8(line).unwrap();
+                assert!(req.contains(&format!("~testdot/voice/calls/rtc_early/{expected} ")), "unexpected req: {req}");
+                actions_srv.lock().unwrap().push(expected);
+                if expected == "attach" {
+                    attach_seen_srv.notify_one();
+                    release_attach_srv.notified().await;
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+
+        let opened = provider
+            .request("voice.dot.open", json!({"id": "local-call", "profile": {"dot_id": "testdot"}}))
+            .await
+            .unwrap();
+        assert_eq!(opened["requested_model"], "chatgpt-dot");
+        attach_seen.notified().await;
+
+        provider
+            .request("voice.feed", json!({"id": "local-call", "pcm": B64.encode(vec![0; 6400])}))
+            .await
+            .unwrap();
+        let packet = audio_rx.recv().await.unwrap();
+        assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet), false, 5760).unwrap().len(), 960);
+
+        let p_close = provider.clone();
+        let closing = tokio::spawn(async move {
+            p_close.request("voice.close", json!({"id": "local-call"})).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(*actions.lock().unwrap(), vec!["attach"], "stop must wait for in-flight attach");
+
+        release_attach.notify_one();
+        closing.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(*actions.lock().unwrap(), vec!["attach", "stop"]);
+        remote.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dot_ordered_drop_and_failed_attach_emit_error_without_early_stop() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // 1. Ordered Drop on dot::Call waits for in-flight attach before firing stop.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let actions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let actions_srv = actions.clone();
+        let attach_seen = Arc::new(tokio::sync::Notify::new());
+        let attach_seen_srv = attach_seen.clone();
+        let release_attach = Arc::new(tokio::sync::Notify::new());
+        let release_attach_srv = release_attach.clone();
+
+        let drop_srv = tokio::spawn(async move {
+            for expected in ["attach", "stop"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n\r\n") {
+                    line.push(socket.read_u8().await.unwrap());
+                }
+                let req = String::from_utf8(line).unwrap();
+                assert!(req.contains(&format!("/calls/rtc_drop/{expected} ")), "unexpected req: {req}");
+                actions_srv.lock().unwrap().push(expected);
+                if expected == "attach" {
+                    attach_seen_srv.notify_one();
+                    release_attach_srv.notified().await;
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let root = format!("http://{addr}/calls");
+        let resp = http_response_with_location("/v1/realtime/calls/rtc_drop").await;
+        let mut call = dot::Call::bind(&root, &resp, |u| client.post(u)).unwrap();
+        call.spawn_attach(|_| async {});
+        attach_seen.notified().await;
+        drop(call);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(*actions.lock().unwrap(), vec!["attach"], "Drop must wait for attach before stop");
+        release_attach.notify_one();
+        drop_srv.await.unwrap();
+        assert_eq!(*actions.lock().unwrap(), vec!["attach", "stop"]);
+
+        // 2. HTTP 500 on /attach after voice.dot.open emits an error event and closes cleanly.
+        let (events, mut event_rx) = tokio::sync::mpsc::channel(32);
+        let services: Callback = Arc::new(move |method, params| {
+            let events = events.clone();
+            Box::pin(async move {
+                match method.as_str() {
+                    "voice.stats" | "accounts.ok" => Ok(Value::Null),
+                    "network" => Ok(json!({})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({
+                        "_local_id": "test-account-id",
+                        "access": "test-access",
+                        "account": "test-account",
+                        "refresh": "test-refresh",
+                        "expires": super::super::now() + 3600
+                    })),
+                    "voice.event" => {
+                        let _ = events.send(params).await;
+                        Ok(json!(true))
+                    }
+                    _ => Err("unexpected service".into()),
+                }
+            })
+        });
+        let mut provider = ChatGpt::new(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.call_url = format!("http://{}/call", listener.local_addr().unwrap());
+
+        let (channels, _channel_rx) = tokio::sync::mpsc::channel(1);
+        let (audio, _audio_rx) = tokio::sync::mpsc::channel(32);
+        let gathered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(PeerHandler { gathered: gathered.clone(), channel: channels, audio });
+        let mut media = MediaEngine::default();
+        media.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "audio/opus".into(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RtpCodecKind::Audio,
+        ).unwrap();
+        let remote: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(handler)
+                .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _guard = Guard(Some(remote.clone()));
+        let pc = remote.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                request.extend(&chunk[..n]);
+                if let Some(at) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:").map(str::trim))
+                .unwrap()
+                .parse()
+                .unwrap();
+            while request.len() < header_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                request.extend(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap())
+                .await
+                .unwrap();
+            let answer = pc.create_answer(None).await.unwrap();
+            pc.set_local_description(answer).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), gathered.notified()).await;
+            let answer = pc.local_description().await.unwrap().sdp;
+            socket.write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\nLocation: /v1/realtime/calls/rtc_fail\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                ).as_bytes(),
+            ).await.unwrap();
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = Vec::new();
+            while !line.ends_with(b"\r\n\r\n") {
+                line.push(socket.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(line).unwrap().contains("/rtc_fail/attach "));
+            socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = Vec::new();
+            while !line.ends_with(b"\r\n\r\n") {
+                line.push(socket.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(line).unwrap().contains("/rtc_fail/stop "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+
+        provider
+            .request("voice.dot.open", json!({"id": "local-call", "profile": {"dot_id": "testdot"}}))
+            .await
+            .unwrap();
+        let mut saw_err = false;
+        let mut saw_closed = false;
+        while let Some(ev) = event_rx.recv().await {
+            if ev["kind"] == "error" {
+                assert!(ev["value"].as_str().unwrap_or("").contains("500"));
+                saw_err = true;
+            }
+            if ev["kind"] == "closed" {
+                saw_closed = true;
+                break;
+            }
+        }
+        assert!(saw_err && saw_closed);
+        provider.request("voice.close", json!({"id": "local-call"})).await.unwrap();
+        srv.await.unwrap();
+        remote.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn http_response_with_location(loc: &str) -> reqwest::Response {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let loc = loc.to_string();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            buf.push(s.read_u8().await.unwrap());
+        }
+        let resp = format!("HTTP/1.1 201 Created\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = s.write_all(resp.as_bytes()).await;
+    });
+    reqwest::get(format!("http://{addr}/call")).await.unwrap()
+}
+
+async fn call_mode(network:Value, fallback: bool, dot: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
         let tcp_only = network["socks"].is_string() && network["udp"] == false;
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
@@ -95,20 +459,61 @@ async fn call(network:Value, fallback: bool){
             for &model in models {
             let (mut socket,_)=listener.accept().await.unwrap();let mut request=Vec::new();let mut chunk=[0;4096];
             let header_end=loop{let n=socket.read(&mut chunk).await.unwrap();assert!(n>0);request.extend(&chunk[..n]);if let Some(at)=request.windows(4).position(|v|v==b"\r\n\r\n"){break at+4;}assert!(request.len()<65536);};
-            let headers=String::from_utf8_lossy(&request[..header_end]).to_lowercase();assert!(headers.contains("thread-id: test-account-id-thread-stable"));assert!(headers.contains("session-id: test-account-id-thread-stable"));
+            let headers=String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            if dot {
+                assert!(headers.starts_with("post /backend-api/tbo/"));
+                assert!(headers.contains("~testdot/voice/calls "));
+                assert!(!headers.contains("thread-id:"));
+            } else {
+                assert!(headers.contains("thread-id: test-account-id-thread-stable"));
+                assert!(headers.contains("session-id: test-account-id-thread-stable"));
+            }
             let length:usize=headers.lines().find_map(|line|line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();while request.len()<header_end+length{let n=socket.read(&mut chunk).await.unwrap();assert!(n>0);request.extend(&chunk[..n]);}
-            let body:Value=serde_json::from_slice(&request[header_end..header_end+length]).unwrap();assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
-            assert_eq!(body["session"]["model"], model);
-            assert_eq!(body["session"]["audio"]["output"]["voice"], "aube");
+            let body:Value=serde_json::from_slice(&request[header_end..header_end+length]).unwrap();
+            if dot {
+                assert_eq!(body["instant_connect"], true);
+                assert!(body.get("session").is_none());
+            } else {
+                assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
+                assert_eq!(body["session"]["model"], model);
+                assert_eq!(body["session"]["audio"]["output"]["voice"], "aube");
+            }
             if fallback && model == LIVE_11 {
                 let rejection = r#"{"error":{"code":"model_not_found","param":"model"}}"#;
                 socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rejection}", rejection.len()).as_bytes()).await.unwrap();
                 continue;
             }
             pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
-            socket.write_all(format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",answer.len(),answer).as_bytes()).await.unwrap();
+            let location = if dot { "Location: /v1/realtime/calls/rtc_1\r\n" } else { "" };
+            socket.write_all(format!("HTTP/1.1 201 Created\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",answer.len(),answer).as_bytes()).await.unwrap();
+            }
+            if dot {
+                for action in ["attach", "stop"] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut line = Vec::new();
+                    while !line.ends_with(b"\r\n\r\n") {
+                        line.push(socket.read_u8().await.unwrap());
+                        assert!(line.len() < 16384);
+                    }
+                    let line = String::from_utf8(line).unwrap();
+                    assert!(line.starts_with("POST /backend-api/tbo/"));
+                    assert!(line.contains(&format!("~testdot/voice/calls/rtc_1/{action} ")));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
             }
         });
+        if dot {
+            let opened = provider.request("voice.dot.open", json!({"id":"local-call","profile":{"dot_id":"testdot"}})).await.unwrap();
+            assert_eq!(opened["requested_model"], "chatgpt-dot");
+            assert!(provider.request("voice.say", json!({"id":"local-call","text":"test"})).await.is_err());
+            provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();
+            let packet = audio_rx.recv().await.unwrap();
+            assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet), false, 5760).unwrap().len(), 960);
+            provider.request("voice.close",json!({"id":"local-call"})).await.unwrap();
+            server.await.unwrap();
+            remote.close().await.unwrap();
+            return;
+        }
         let opened = provider.request("voice.open",json!({"id":"local-call","profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
         assert_eq!(opened["requested_model"], if fallback { LIVE_1 } else { LIVE_11 });
         server.await.unwrap();
@@ -385,7 +790,7 @@ async fn rtp_playout_recovers_from_150ms_stall_without_dropping_packets() {
                 .with_media_engine(media)
                 .with_handler(handler)
                 .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
-                .with_udp_addrs(vec!["0.0.0.0:0".into()])
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
                 .with_tcp_addrs(Vec::<String>::new())
                 .build()
                 .await
@@ -506,7 +911,7 @@ async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
                 .with_media_engine(media)
                 .with_handler(handler)
                 .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
-                .with_udp_addrs(vec!["0.0.0.0:0".into()])
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
                 .with_tcp_addrs(Vec::<String>::new())
                 .build()
                 .await
@@ -558,6 +963,145 @@ async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
         assert_eq!(res["text"], "включи свет в спальне");
         server.await.unwrap();
         let _ch = peer_responder.await.unwrap();
+        provider.shutdown().await;
+        remote.close().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn dot_call_uses_tbo_owner_account_and_codex_headers() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tbo_owner = "f32ca0b6f320554905a1d07513172daf999ce70a9f116dd7c7a8ff3c82d7dfca";
+        let tbo_dot = "6b10f0a15ec0819fa0245ec15fbc0898";
+        let full_dot_id = format!("{tbo_owner}~{tbo_dot}");
+
+        let (events, _event_rx) = tokio::sync::mpsc::channel(32);
+        let services: Callback = Arc::new(move |method, params| {
+            let events = events.clone();
+            Box::pin(async move {
+                match method.as_str() {
+                    "voice.stats" | "accounts.ok" => Ok(Value::Null),
+                    "network" => Ok(json!({})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({
+                        "_local_id": "test-account-id",
+                        "access": "test-access",
+                        "account": "jwt-account-uuid-1",
+                        "refresh": "test-refresh",
+                        "expires": super::super::now() + 3600
+                    })),
+                    "voice.event" => {
+                        let _ = events.send(params).await;
+                        Ok(json!(true))
+                    }
+                    _ => Err("unexpected service".into()),
+                }
+            })
+        });
+        let mut provider = ChatGpt::new(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.call_url = format!("http://{}/call", listener.local_addr().unwrap());
+        let provider = Arc::new(provider);
+
+        let (channels, _channel_rx) = tokio::sync::mpsc::channel(1);
+        let (audio, _audio_rx) = tokio::sync::mpsc::channel(32);
+        let gathered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(PeerHandler { gathered: gathered.clone(), channel: channels, audio });
+        let mut media = MediaEngine::default();
+        media.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "audio/opus".into(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RtpCodecKind::Audio,
+        ).unwrap();
+        let remote: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(handler)
+                .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _guard = Guard(Some(remote.clone()));
+        let pc = remote.clone();
+
+        let captured_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = captured_headers.clone();
+        let expected_owner = tbo_owner.to_string();
+        let expected_dot = full_dot_id.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+                if let Some(at) = request.windows(4).position(|v| v == b"\r\n\r\n") { break at + 4; }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            assert!(headers.contains(&format!("post /backend-api/tbo/{expected_dot}/voice/calls ")), "{headers}");
+            cap_srv.lock().unwrap().push(headers.clone());
+            let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();
+            while request.len() < header_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                request.extend(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();
+            let answer = pc.create_answer(None).await.unwrap();
+            pc.set_local_description(answer).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), gathered.notified()).await;
+            let answer = pc.local_description().await.unwrap().sdp;
+            socket.write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\nLocation: /backend-api/tbo/{expected_dot}/voice/calls/rtc_tbo\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                ).as_bytes(),
+            ).await.unwrap();
+
+            for expected in ["attach", "stop"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n\r\n") {
+                    line.push(socket.read_u8().await.unwrap());
+                }
+                let req = String::from_utf8(line).unwrap().to_lowercase();
+                assert!(req.contains(&format!("/backend-api/tbo/{expected_dot}/voice/calls/rtc_tbo/{expected} ")), "{req}");
+                cap_srv.lock().unwrap().push(req);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            let _ = expected_owner;
+        });
+
+        let opened = provider
+            .request("voice.dot.open", json!({"id": "local-call", "profile": {"dot_id": full_dot_id}}))
+            .await
+            .unwrap();
+        assert_eq!(opened["requested_model"], "chatgpt-dot");
+        provider.request("voice.close", json!({"id": "local-call"})).await.unwrap();
+        server.await.unwrap();
+
+        let headers_list = captured_headers.lock().unwrap();
+        assert_eq!(headers_list.len(), 3);
+        for hdr in headers_list.iter() {
+            assert!(hdr.contains(&format!("chatgpt-account-id: {tbo_owner}")), "missing owner account header: {hdr}");
+            assert!(!hdr.contains("jwt-account-uuid-1"), "must not leak JWT account header: {hdr}");
+            assert!(hdr.contains("originator: codex browser"), "missing Originator header: {hdr}");
+            assert!(hdr.contains("x-openai-web-frontend: codex_webview"), "missing X-Openai-Web-Frontend header: {hdr}");
+        }
+
         provider.shutdown().await;
         remote.close().await.unwrap();
     }).await.unwrap();

@@ -70,6 +70,8 @@ pub struct Tools {
     pub timers: Option<Arc<crate::timers::Timers>>,
     /// Поставить текущую играющую песню стандартной мелодией будильника.
     pub set_default_alarm_music: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<String> + Send + Sync>>,
+    /// Общий пул ключей/лимитов Gemini (устанавливается при создании Engine).
+    pub gemini_pool: Arc<std::sync::OnceLock<Arc<crate::gemini_pool::GeminiPool>>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
     last_stop_denied: Arc<Mutex<Option<(i64, String)>>>,
 }
@@ -223,6 +225,38 @@ pub(crate) fn parse_fast_reply(route: &'static str, v: &Value) -> Option<FastHom
     })
 }
 
+/// Анимация дисплея Миди на включение и выключение света/устройств по быстрой команде.
+fn home_light_event(text: &str, reply: Option<&FastHomeReply>) {
+    if let Some(event) = reply.filter(|r| r.ok).and_then(|_| home_event_from_text(text)) {
+        crate::led::fire_event(event);
+    }
+}
+
+pub(crate) fn home_event_from_text(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |stems: &[&str]| words.iter().any(|w| stems.iter().any(|s| w.starts_with(s)));
+    if has(&["выключ", "погас", "отключ", "потуш"]) {
+        Some("home_off")
+    } else if has(&["включ", "зажг", "зажеч"]) {
+        Some("home_on")
+    } else {
+        None
+    }
+}
+
+/// Включение/выключение в аргументах инструмента умного дома от модели.
+pub(crate) fn home_event_from_args(args: &Value) -> Option<&'static str> {
+    let raw = args.to_string().to_lowercase();
+    if raw.contains("turn_off") || raw.contains("\"on\":false") || raw.contains("\"state\":\"off\"") || raw.contains(":false") && raw.contains("switch") {
+        Some("home_off")
+    } else if raw.contains("turn_on") || raw.contains("\"on\":true") || raw.contains("\"state\":\"on\"") || raw.contains(":true") && raw.contains("switch") {
+        Some("home_on")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn split_compound_home(text: &str) -> Option<(&str, &str)> {
     const VERBS: &[&str] = &[
         "включи",
@@ -309,6 +343,7 @@ impl Tools {
             memory: None,
             timers: None,
             set_default_alarm_music: None,
+            gemini_pool: Arc::default(),
             session_ctx: Arc::default(),
             last_stop_denied: Arc::default(),
         }
@@ -496,7 +531,18 @@ impl Tools {
         parse_fast_reply("Xiaomi Home", &v)
     }
 
+    /// Свой умный дом Джарвиса (Zigbee и сценарии) — первым: он локальный и мгновенный.
+    pub async fn native_fast(&self, text: &str) -> Option<FastHomeReply> {
+        let home = crate::home::get()?;
+        let (text, room) = (text.to_string(), self.room());
+        let r = tokio::task::spawn_blocking(move || crate::home::voice::fast(&home, &text, &room)).await.ok()??;
+        Some(FastHomeReply { route: "Умный дом Джарвиса", answer: r.answer, ok: r.ok, silent: r.silent })
+    }
+
     async fn fast_local_single(&self, text: &str) -> Option<FastHomeReply> {
+        if let Some(r) = self.native_fast(text).await {
+            return Some(r);
+        }
         if let Some(r) = self.ha_fast(text).await {
             return Some(r);
         }
@@ -511,6 +557,12 @@ impl Tools {
 
     /// Локальный быстрый путь умного дома без Яндекса/Алисы: HA -> Smart Life -> Xiaomi (+ безопасный split по «и»).
     pub async fn fast_local_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        let reply = self.fast_local_smart_home_inner(text).await;
+        home_light_event(text, reply.as_ref());
+        reply
+    }
+
+    async fn fast_local_smart_home_inner(&self, text: &str) -> Option<FastHomeReply> {
         if let Some(r) = self.fast_local_single(text).await {
             return Some(r);
         }
@@ -535,6 +587,12 @@ impl Tools {
 
     /// Последовательный локальный быстрый путь умного дома без LLM: HA -> Smart Life -> Xiaomi -> Яндекс.
     pub async fn fast_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        let reply = self.fast_smart_home_inner(text).await;
+        home_light_event(text, reply.as_ref());
+        reply
+    }
+
+    async fn fast_smart_home_inner(&self, text: &str) -> Option<FastHomeReply> {
         if let Some(r) = self.fast_smart_home_single(text).await {
             return Some(r);
         }
@@ -640,6 +698,9 @@ impl Tools {
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
         b+=&ha;b+=&xiaomi;b+=&smartlife;
+        if let Some(home) = crate::home::get() {
+            b += &home.context();
+        }
         let profile_line = self.store.with(|s| {
             if s.profiles.len() > 1 {
                 let list = s
@@ -678,6 +739,21 @@ impl Tools {
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
+        if crate::home::get().is_some_and(|h| h.has_anything()) {
+            defs.push(crate::home::voice::tool_def());
+        }
+        let dialog_id = self.store.dialog_profile_id();
+        let use_gemini_agent = self.store.with(|s| {
+            let p = dialog_id
+                .as_deref()
+                .and_then(|id| s.profiles.iter().find(|p| p.id == id))
+                .cloned()
+                .unwrap_or_else(|| s.active_profile());
+            p.engine == "gemini" && !p.is_classic() && !p.gemini_agent_id.trim().is_empty()
+        });
+        if use_gemini_agent {
+            defs.push(def("ask_gemini_agent"));
+        }
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
         if ha {
@@ -794,6 +870,12 @@ impl Tools {
         if self.has_voice_session() {
             defs.push(def("end_conversation"));
         }
+        if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
+            defs.push(def("show_mood"));
+        }
+        if crate::led::lamp_available() {
+            defs.push(def("set_lamp"));
+        }
         defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
@@ -801,7 +883,26 @@ impl Tools {
         defs
     }
 
+    /// Realtime models can call a tool before the destination at the end of
+    /// the transcript arrives. Only the local command loop owns these actions.
+    pub(crate) fn speaker_handles(&self, text: &str) -> bool {
+        crate::multiroom::house::matches(text)
+            || crate::led_scene::lamp_command(text).is_some()
+            || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
+                (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
+    }
+
     pub async fn call(&self, name: &str, args: &str) -> String {
+        if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
+            return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
+        }
+        if name.ends_with("telegram_send") && crate::multiroom::house::linked()
+            && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c|{
+                let turn=(c.user_turn)();
+                !turn.user_finalized || !crate::multiroom::house::explicit_messenger(&turn.text)
+            }) {
+            return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
+        }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         if name == "set_speaker_volume" {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
@@ -814,6 +915,70 @@ impl Tools {
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name == "set_lamp" {
+            let wanted = match field("lamp").as_str() {
+                "off" | "" => None,
+                other => match crate::led_scene::Lamp::parse(other) {
+                    Some(lamp) => Some(lamp),
+                    None => return "Неизвестная лампа. Доступны: night, lava, candle, off.".into(),
+                },
+            };
+            return match crate::led::set_lamp(wanted) {
+                Ok(()) => match wanted {
+                    Some(lamp) => format!("Включено: {}. Скажи коротко.", lamp.title()),
+                    None => "Выключено. Скажи коротко.".into(),
+                },
+                Err(why) => format!("Не получилось: {why}."),
+            };
+        }
+        if name == "show_mood" {
+            let Some(mood) = crate::led_face::Mood::parse(&field("mood")) else {
+                return "Неизвестное настроение. Доступны: angry, kind, meh, happy, sad, surprised, love, laugh, sleepy.".into();
+            };
+            let seconds = a.get("seconds").and_then(Value::as_f64).unwrap_or(5.0).clamp(2.0, 12.0);
+            return match crate::led::show_mood(mood, Duration::from_secs_f64(seconds)) {
+                Ok(()) => "Показано. Продолжай отвечать, о подсветке не говори.".into(),
+                Err(why) => format!("Не показано: {why}. Продолжай отвечать."),
+            };
+        }
+        if name == "home_control" {
+            let Some(home) = crate::home::get() else { return "Умный дом Джарвиса не запущен.".into() };
+            return tokio::task::spawn_blocking(move || crate::home::voice::tool(&home, &a)).await.unwrap_or_else(|_| "Не получилось.".into());
+        }
+        if name == "ask_gemini_agent" {
+            let query = field("query");
+            if query.trim().is_empty() {
+                return "Не понял, что спросить у агента Gemini.".into();
+            }
+            let dialog_id = self.store.dialog_profile_id();
+            let (s, p) = self.store.with(|s| {
+                let p = dialog_id
+                    .as_deref()
+                    .and_then(|id| s.profiles.iter().find(|p| p.id == id))
+                    .cloned()
+                    .unwrap_or_else(|| s.active_profile());
+                (s.clone(), p)
+            });
+            if p.gemini_agent_id.trim().is_empty() {
+                return "Агент Gemini не настроен в этом профиле.".into();
+            }
+            let instr = if p.prompt.trim().is_empty() {
+                "Отвечай кратко и по-русски."
+            } else {
+                p.prompt.trim()
+            };
+            let pool = self.gemini_pool.get().cloned();
+            return match tokio::time::timeout(
+                Duration::from_secs(95),
+                crate::gemini_agent::ask(&self.host, &s, &p, instr, &query, pool.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(e)) => format!("Агент Gemini не ответил: {e}"),
+                Err(_) => "Агент Gemini не успел ответить за 95 секунд.".into(),
+            };
+        }
         let ch = match name {
             "home_assistant" => Some("homeassistant"),
             "xiaomi_home" => Some("xiaomi"),
@@ -826,7 +991,12 @@ impl Tools {
         {
             let timeout = Duration::from_secs(if ch == "homeassistant" { 25 } else { 15 });
             return match self.vendor(ch, "control", args.into(), timeout).await {
-                Ok(v) => as_str(&v),
+                Ok(v) => {
+                    if let Some(event) = home_event_from_args(&a) {
+                        crate::led::fire_event(event);
+                    }
+                    as_str(&v)
+                }
                 Err(e) => e,
             };
         }
@@ -885,7 +1055,11 @@ impl Tools {
             }
             return m(normalized).await;
         }
-        if let Some(m) = &self.memory {
+        if matches!(name, "recall_conversation" | "edit_memory")
+            && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
+            let dialog = self.store.dialog_profile_id();
+            let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
+            let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
                 if q.is_empty() && d.is_empty() {
@@ -924,9 +1098,12 @@ impl Tools {
                     snap = (ctx.user_turn)();
                 }
             }
+            // Явное «заткнись / завали ебало» в последней реплике — останавливаемся, даже если
+            // Gemini уже отметил ход завершённым (он делает это раньше вызова инструмента).
+            let explicit_stop = fastcmd::has_user_stop_intent(&snap.text);
             if snap.user_turns == 0
                 || snap.text.is_empty()
-                || snap.turn_complete
+                || (snap.turn_complete && !explicit_stop)
                 || snap.since_last_user_chunk > Duration::from_secs(15)
                 || fastcmd::has_stop_negation(&snap.text)
             {
@@ -1053,12 +1230,36 @@ impl Tools {
             }
             if let Some(tm) = &self.timers {
                 let mut sched_args = a.clone();
-                let user_text = self
-                    .session_ctx
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|ctx| (ctx.user_turn)().text);
+                let context = self.session_ctx.lock().unwrap().clone();
+                let mut user_text = context.as_ref().map(|ctx| (ctx.user_turn)().text);
+                if matches!(field("action").as_str(), "resume" | "restart" | "snooze" | "extend")
+                    && let Some(ctx) = context
+                {
+                    // Текст Gemini иногда приходит вскоре после вызова инструмента.
+                    for _ in 0..6 {
+                        let turn = (ctx.user_turn)();
+                        user_text = Some(turn.text);
+                        if turn.user_finalized || turn.turn_complete || turn.since_last_user_chunk > Duration::from_secs(10)
+                            || user_text.as_ref().is_some_and(|t| t.contains("минут") || t.contains("секунд") || t.contains("час")) { break; }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                }
+                if matches!(field("action").as_str(),"cancel"|"dismiss")
+                    && let Some(text)=user_text.as_deref() {
+                    let n=fastcmd::norm_text(text);
+                    if n.split_whitespace().any(|w|matches!(w,"проверь"|"покажи"|"сколько"|"когда"|"какие"|"есть"|"осталось"))
+                        && !n.split_whitespace().any(|w|matches!(w,"отмени"|"удали"|"выключи"|"останови"|"отключи"|"убери")) {
+                        sched_args=json!({"action":if n.contains("остал") {"remaining"} else {"list"},"kind":sched_args["kind"]});
+                    } else if n.contains("не отменяй") || n.contains("не выключай") || n.contains("не удаляй") {
+                        return "Оставляю без изменений.".into();
+                    } else if n.contains("напомин") && !n.contains("таймер") && !n.contains("будильник") {
+                        sched_args["kind"]=json!("reminder");
+                    } else if n.contains("таймер") && !n.contains("будильник") && !n.contains("напомин") {
+                        sched_args["kind"]=json!("timer");
+                    } else if n.contains("будильник") && !n.contains("таймер") && !n.contains("напомин") {
+                        sched_args["kind"]=json!("alarm");
+                    }
+                }
                 if normalize_schedule_args(&mut sched_args, user_text.as_deref()) {
                     log::info!(
                         "schedule: перенаправляю ошибочный set_timer → set_alarm (фраза: «{}»)",
@@ -1071,14 +1272,20 @@ impl Tools {
                 } else {
                     crate::timers::DismissMode::Both
                 };
+                normalize_timer_shift(&mut sched_args, user_text.as_deref(), &now);
                 let reply = tm.handle_tool_with(&sched_args, &now, default_dismiss);
                 // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
-                if field("action") == "set_reminder" && reply == "Напоминание сохранено." {
+                if field("action") == "set_reminder" && reply.starts_with("Напомню ") {
                     self.request_close_after_reply();
-                    return "Напоминание сохранено. Коротко подтверди (например «Хорошо, напомню»), разговор закроется после ответа.".into();
+                    return reply;
                 }
                 return reply;
             }
+        }
+        if name == "bluetooth" && field("action") == "off"
+            && let Some(tm) = &self.timers && tm.ringing_is_alarm()
+        {
+            return tm.handle_tool_with(&json!({"action":"dismiss"}), &self.store.now(), crate::timers::DismissMode::Both);
         }
         if name == "bluetooth" {
             return match field("action").as_str() {
@@ -1148,6 +1355,9 @@ impl Tools {
         if name != "smart_home" {
             if let Some(res) = self.host.call_tool(name, args).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
+                if name == "get_weather" {
+                    crate::led::show_weather_text(&res);
+                }
                 return res;
             }
             return "Нет такого инструмента.".into();
@@ -1368,6 +1578,17 @@ pub(crate) fn normalize_play_music_query(query: &str, user_text: Option<&str>) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn home_light_events_from_commands_and_tool_args() {
+        assert_eq!(home_event_from_text("Включи свет на кухне"), Some("home_on"));
+        assert_eq!(home_event_from_text("выключи свет"), Some("home_off"));
+        assert_eq!(home_event_from_text("погаси лампу"), Some("home_off"));
+        assert_eq!(home_event_from_text("какая температура"), None);
+        assert_eq!(home_event_from_args(&json!({"action": "turn_on", "entity": "light.kitchen"})), Some("home_on"));
+        assert_eq!(home_event_from_args(&json!({"commands": {"switch_led": false}})), Some("home_off"));
+        assert_eq!(home_event_from_args(&json!({"op": "status"})), None);
+    }
+
     fn test_voice_ctx(
         close_after_reply: Arc<dyn Fn() + Send + Sync>,
         wake: Option<ActiveWake>,
@@ -1392,7 +1613,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
@@ -1675,9 +1896,10 @@ mod tests {
         assert!(!stop_fired.load(Ordering::SeqCst));
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 3);
 
-        // 7. Reject turn_complete == true, empty transcript, user_turns == 0, or stale chunk (>15s).
+        // 7. Reject turn_complete == true (without an explicit stop), empty transcript,
+        // user_turns == 0, or stale chunk (>15s).
         for mut bad in [
-            mk_snap(7, "замолчи"),
+            mk_snap(7, "ну ладно давай"),
             mk_snap(8, ""),
             mk_snap(9, "замолчи"),
             mk_snap(10, "замолчи"),
@@ -1701,6 +1923,14 @@ mod tests {
         assert!(r8.starts_with("Отказ:"), "{r8}");
         assert!(!stop_fired.load(Ordering::SeqCst));
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 4);
+
+        // 9. Gemini marks the turn complete before calling the tool: an explicit rude stop still ends it.
+        let mut rude = mk_snap(12, "service завали ебало");
+        rude.turn_complete = true;
+        *snap_state.lock().unwrap() = rude;
+        let r9 = tools.call("end_conversation", "{}").await;
+        assert!(!r9.starts_with("Отказ:"), "{r9}");
+        assert!(stop_fired.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1794,6 +2024,17 @@ mod tests {
     }
 
     #[test]
+    fn timer_move_overrides_resume_but_normal_resume_is_unchanged() {
+        let now = jiff::Zoned::now();
+        let mut a = json!({"kind":"timer","action":"resume"});
+        normalize_timer_shift(&mut a, Some("Продолжи таймер"), &now);
+        assert_eq!(a["action"], "resume");
+        normalize_timer_shift(&mut a, Some("Перенеси таймер на две минуты"), &now);
+        assert_eq!(a["action"], "extend");
+        assert_eq!(a["seconds"], 120);
+    }
+
+    #[test]
     fn normalize_schedule_args_coerces_wakeup_timer_into_alarm() {
         let mut wake = json!({"action": "set_timer", "hours": 10});
         assert!(normalize_schedule_args(&mut wake, Some("Jarvis, разбуди меня через 10 часов.")));
@@ -1806,6 +2047,15 @@ mod tests {
         let mut labeled = json!({"action": "set_timer", "hours": 1, "label": "разбуди меня"});
         assert!(normalize_schedule_args(&mut labeled, None));
         assert_eq!(labeled["action"], "set_alarm");
+    }
+}
+
+fn normalize_timer_shift(args: &mut Value, text: Option<&str>, now: &jiff::Zoned) {
+    if matches!(args["action"].as_str(), Some("resume" | "set_timer" | "snooze" | "restart" | "extend" | "pause"))
+        && let Some(crate::timers::TimerCmd::ShiftTimer { seconds, label }) =
+            text.and_then(|t| crate::timers::parse_voice_command(t, now))
+    {
+        *args = json!({"action":"extend", "seconds":seconds, "label":label, "id":args.get("id")});
     }
 }
 

@@ -14,7 +14,17 @@
   import qStyles from "../PlayerQueue/PlayerQueue.module.css";
   import styles from "./YouTubeLibrary.module.css";
 
-  let tab = $state("liked");
+  let {
+    footer = null,
+    embed = false,
+    externalTab = undefined,
+    externalPlaylist = undefined,
+    onlibrary = undefined,
+    onselectplaylist = undefined,
+  } = $props();
+  let pickedTab = $state("liked");
+  let tab = $derived(externalTab || pickedTab);
+  let lastExtPlaylistKey = "";
   let library = $state.raw(null);
   let loading = $state(false);
   let loadError = $state("");
@@ -73,6 +83,20 @@
       ),
   );
 
+  $effect(() => {
+    const extKey = externalPlaylist?.key || "";
+    if (extKey !== lastExtPlaylistKey) {
+      lastExtPlaylistKey = extKey;
+      filterText = "";
+      if (externalPlaylist?.playlist) {
+        void openPlaylist(externalPlaylist.playlist);
+      } else {
+        selectedPlaylist = null;
+        playlistTracks = [];
+        playlistError = "";
+      }
+    }
+  });
   onMount(() => {
     return subscribeLikes((ids, change) => {
       likedSet = new Set(ids);
@@ -120,6 +144,7 @@
       if (seq !== librarySeq) return;
       library = data;
       loadError = data?.error || "";
+      onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: (data?.liked || []).length });
       if (Array.isArray(data?.liked)) {
         syncLikedIds(data.liked.map((t) => t.ID));
       }
@@ -204,24 +229,25 @@
 </script>
 
 {#if signedIn}
-  <section class={["card", styles.section]} aria-labelledby="yt-library-title">
-    <div class="card-head">
+  <section class={["card", styles.section, { [styles.embed]: embed }]} aria-labelledby="yt-library-title">
+    {#if !embed}
+    <div class="card-head library-head">
       <div>
-        <h2 id="yt-library-title">Медиатека YouTube</h2>
+        <h2 id="yt-library-title">YouTube</h2>
         <span class="meta">{accountLabel ? `${accountLabel} · ` : ""}лайки и сохранённые плейлисты</span>
       </div>
       <div class={styles.headRight}>
-        <div class="seg sm" role="tablist" aria-label="Разделы медиатеки YouTube">
+        <div class="section-pills" role="tablist" aria-label="Разделы медиатеки YouTube">
           <button
             type="button"
             role="tab"
             class={{ on: tab === "liked" }}
             aria-selected={tab === "liked"}
             onclick={() => {
-              tab = "liked";
+              pickedTab = "liked";
             }}
           >
-            Лайки{#if liked.length}<small>{liked.length}</small>{/if}
+            Мне нравится{#if liked.length}<small>{liked.length}</small>{/if}
           </button>
           <button
             type="button"
@@ -229,7 +255,7 @@
             class={{ on: tab === "playlists" }}
             aria-selected={tab === "playlists"}
             onclick={() => {
-              tab = "playlists";
+              pickedTab = "playlists";
             }}
           >
             Плейлисты{#if playlists.length}<small>{playlists.length}</small>{/if}
@@ -247,6 +273,24 @@
         </button>
       </div>
     </div>
+    {:else}
+      <div class={styles.embedHead}>
+        <div>
+          <h2 id="yt-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "playlists" ? "Плейлисты YouTube" : "Мне нравится · YouTube"}</h2>
+          {#if accountLabel}<span class="meta">{accountLabel}</span>{/if}
+        </div>
+        <button
+          class={["cbtn", styles.refreshBtn]}
+          type="button"
+          disabled={loading || playlistLoading}
+          data-tip="Обновить медиатеку"
+          aria-label="Обновить медиатеку"
+          onclick={() => fetchLibrary(true)}
+        >
+          {@html icon("refresh")}
+        </button>
+      </div>
+    {/if}
 
     {#if loadError}
       <p class={styles.errorNote}>{loadError}</p>
@@ -452,7 +496,7 @@
               class={qStyles.track}
               type="button"
               aria-label={`Открыть плейлист «${pl.Title}»`}
-              onclick={() => openPlaylist(pl)}
+              onclick={() => { void openPlaylist(pl); onselectplaylist?.(pl); }}
             >
               {#if pl.Thumb}
                 <img class={qStyles.image} src={pl.Thumb} alt="" loading="lazy" />
@@ -484,5 +528,6 @@
     {:else}
       <p class="empty">Сохранённых плейлистов в аккаунте YouTube пока нет</p>
     {/if}
+    {@render footer?.()}
   </section>
 {/if}

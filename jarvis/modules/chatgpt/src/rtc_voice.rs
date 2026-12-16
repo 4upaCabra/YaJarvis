@@ -1,3 +1,4 @@
+mod dot;
 use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
 use serde_json::{Value,json};
@@ -6,10 +7,10 @@ use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnecti
 use rtc::{peer_connection::{configuration::{RTCConfigurationBuilder,media_engine::MediaEngine,interceptor_registry::register_default_interceptors,setting_engine::SettingEngineBuilder},sdp::RTCSessionDescription},rtp_transceiver::rtp_sender::{RTCRtpCodec,RTCRtpCodecParameters,RTCRtpEncodingParameters,RTCRtpCodingParameters,RtpCodecKind},media_stream::MediaStreamTrack};
 pub const LIVE_11: &str = "gpt-live-1.1-codex";
 const LIVE_1: &str = "gpt-live-1-codex";
-const MIN_PLAYOUT_BUFFER: Duration = Duration::from_millis(120);
-const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(240);
+const MIN_PLAYOUT_BUFFER: Duration = Duration::from_millis(60);
+const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(180);
 const LATE_PACKET_GRACE: Duration = Duration::from_millis(40);
-const REBUFFER_STEP: Duration = Duration::from_millis(40);
+const REBUFFER_STEP: Duration = Duration::from_millis(30);
 const STREAM_RESET_GAP: Duration = Duration::from_millis(500);
 const MAX_SEQ_JUMP: u16 = 8;
 const AUDIO_PAYLOAD: u8 = 111;
@@ -19,7 +20,7 @@ const CHATGPT_VOICES: &[&str] = &[
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
 ];
-pub struct RtcVoice {pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
+pub struct RtcVoice {dot:Mutex<Option<dot::Call>>,is_dot:bool,pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
 struct Guard(Option<Arc<dyn PeerConnection>>);
 impl Drop for Guard{fn drop(&mut self){if let Some(pc)=self.0.take() && let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 struct StandbyInner{
@@ -338,6 +339,7 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 struct ConnectedRtc {
+    dot: Option<dot::Call>,
     requested_model: &'static str,
     pc: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
@@ -345,6 +347,7 @@ struct ConnectedRtc {
     bitrate: i32,
     guard: Guard,
     t_dtls: Duration,
+    attach_rx: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     stop: tokio::sync::watch::Sender<bool>,
     receiver: tokio::sync::watch::Receiver<bool>,
 }
@@ -412,6 +415,7 @@ async fn connect_rtc_call(
     thread: &str,
     instructions: &str,
     claim_call_id: Option<&str>,
+    dot_id: Option<&str>,
     auth: &Value,
     meter: Option<&Arc<Meter>>,
     t0: Instant,
@@ -452,6 +456,22 @@ async fn connect_rtc_call(
     let access = auth["access"].as_str().ok_or("Нет токена")?;
     let account = auth["account"].as_str().ok_or("Нет аккаунта")?;
     let client = provider.client_for(&network)?;
+    let dot_target = dot_id.map(|id| dot::root(account, id)).transpose()?;
+    let make_post = |url: &str, account_id: &str| {
+        #[cfg(test)]
+        let url = if provider.call_url.starts_with("http://127.0.0.1:") {
+            url.replacen("https://chatgpt.com", provider.call_url.trim_end_matches("/call"), 1)
+        } else { url.to_string() };
+        client.post(url).bearer_auth(access).header("ChatGPT-Account-ID", account_id)
+    };
+    let post = |url: &str| make_post(url, account);
+    let dot_post = |url: &str| {
+        let acct = dot_target.as_ref().map_or(account, |(owner, _)| owner.as_str());
+        make_post(url, acct)
+            .header("Originator", "Codex Browser")
+            .header("X-Openai-Web-Frontend", "codex_webview")
+            .header("OAI-Language", "ru-RU")
+    };
     let send = |model| {
         let session = json!({
             "model": model,
@@ -460,10 +480,7 @@ async fn connect_rtc_call(
             "delegation": {"type": "client"},
             "initial_items": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}]
         });
-        client
-            .post(&provider.call_url)
-            .bearer_auth(access)
-            .header("ChatGPT-Account-ID", account)
+        post(&provider.call_url)
             .header("OpenAI-Alpha", "quicksilver=v2")
             .header("session-id", thread)
             .header("thread-id", thread)
@@ -473,12 +490,25 @@ async fn connect_rtc_call(
             .send()
     };
     let mut requested_model = LIVE_11;
-    let mut response = send(requested_model).await.map_err(|e| {
+    let mut response = if let Some((_, root)) = &dot_target {
+        requested_model = "chatgpt-dot";
+        dot_post(root).timeout(Duration::from_secs(12))
+            .json(&json!({"instant_connect": true, "sdp": offer})).send().await
+    } else {
+        send(requested_model).await
+    }.map_err(|e| {
         let detail = super::net_error("Не создать звонок ChatGPT", &e);
         eprintln!("chatgpt_voice_connect stage=signaling outcome=network_error proxy={} tcp_only={tcp_only}", runtime.proxied());
         detail
     })?;
-    if matches!(response.status().as_u16(), 400 | 404 | 422) {
+    if dot_target.is_some() && !response.status().is_success() {
+        let code = response.status().as_u16();
+        if matches!(code, 401 | 403 | 404) {
+            return Err(format!("Dot недоступен (HTTP {code}) — проверьте аккаунт ChatGPT и ID Dot"));
+        }
+        return Err(format!("Dot недоступен (HTTP {code})"));
+    }
+    if dot_target.is_none() && matches!(response.status().as_u16(), 400 | 404 | 422) {
         let status = response.status();
         if !rejected_model(response).await {
             return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
@@ -500,7 +530,17 @@ async fn connect_rtc_call(
         }
         return Err(error);
     }
+    let mut dot = dot_target.as_ref().map(|(_, root)| dot::Call::bind(root, &response, dot_post)).transpose()?;
+    let mut attach_rx = None;
+    if let Some(call) = dot.as_mut() {
+        let (attach_tx, rx) = tokio::sync::watch::channel(None);
+        call.spawn_attach(move |res| async move {
+            let _ = attach_tx.send_replace(Some(res));
+        });
+        attach_rx = Some(rx);
+    }
     let answer = response.text().await.map_err(|_| "Нет ответа SDP")?;
+    if dot.is_some() && !answer.starts_with("v=0") { return Err("Dot не вернул описание звонка".into()); }
     if answer.len() > 1024 * 1024 {
         return Err("Слишком большой SDP".into());
     }
@@ -554,6 +594,7 @@ async fn connect_rtc_call(
         t_dtls.as_millis()
     );
     Ok(ConnectedRtc {
+        dot,
         requested_model,
         pc,
         track,
@@ -561,6 +602,7 @@ async fn connect_rtc_call(
         bitrate,
         guard,
         t_dtls,
+        attach_rx,
         stop,
         receiver,
     })
@@ -619,6 +661,7 @@ impl RtcVoice {
             voice,
             &scoped_thread,
             &instructions,
+            None,
             None,
             &auth,
             None,
@@ -886,6 +929,7 @@ impl RtcVoice {
             &scoped_thread,
             instructions,
             Some(&id),
+            params["profile"]["dot_id"].as_str(),
             &auth,
             Some(&meter),
             t0,
@@ -901,7 +945,8 @@ impl RtcVoice {
         let dc = conn.dc;
         let receiver = conn.receiver;
         let ssrc = AUDIO_SSRC;
-        let (dc_tx,dc_state)=tokio::sync::watch::channel(0u8);
+        let is_dot = conn.dot.is_some();
+        let (dc_tx,dc_state)=tokio::sync::watch::channel(u8::from(is_dot));
         let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
         let feed_meter=meter.clone();
@@ -923,7 +968,7 @@ impl RtcVoice {
         let event_meter=meter.clone();
         let reader=tokio::spawn(async move{
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
-            let mut dc_opened=false;
+            let mut dc_opened=is_dot;
             let mut logged_ready=false;
             let mut user_deltas=false;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
@@ -970,6 +1015,7 @@ impl RtcVoice {
                             },
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
+                                if is_dot { continue; }
                                 let item=event.get("item").unwrap_or(&event);let task=item["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<String>();let delegation=item["id"].as_str().unwrap_or("").to_string();
                                 if task.is_empty() || delegation.is_empty() || !seen.insert(delegation.clone()){continue;}if seen.len()>1024 || work.len()>=8{break;}
                                 let services=services.clone();let id=event_id.clone();let dc=channel.clone();emit(&services,&id,"working",json!(1)).await;
@@ -991,7 +1037,36 @@ impl RtcVoice {
                 }
             }}event_meter.finish_background();let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
         });
-        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
+        let dot = conn.dot;
+        if let Some(mut rx) = conn.attach_rx {
+            eprintln!(
+                "ChatGPT: dot media_ready через {}ms после DTLS ({}ms всего)",
+                t0.elapsed().saturating_sub(t_dtls).as_millis(),
+                t0.elapsed().as_millis()
+            );
+            let attach_services = provider.services.clone();
+            let attach_id = id.clone();
+            let attach_stop = conn.stop.clone();
+            tokio::spawn(async move {
+                let res = {
+                    rx.wait_for(|v| v.is_some()).await.ok().and_then(|g| g.clone())
+                };
+                if let Some(res) = res {
+                    match res {
+                        Ok(()) => {
+                            eprintln!("ChatGPT: dot attach_ok через {}ms", t0.elapsed().as_millis());
+                        }
+                        Err(err) => {
+                            eprintln!("ChatGPT: dot attach ошибка ({err}) через {}ms", t0.elapsed().as_millis());
+                            emit(&attach_services, &attach_id, "error", err.into()).await;
+                            let _ = attach_stop.send_replace(true);
+                        }
+                    }
+                }
+            });
+        }
+        conn.guard.0.take();
+        Ok(Arc::new(Self{dot:Mutex::new(dot),is_dot,id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
     }
     pub fn feed(&self,data:&str)->Result<(),String>{
         if data.len()>256*1024{return Err("Слишком большой кадр микрофона".into());}let bytes=B64.decode(data).map_err(|_|"Неверный PCM")?;if bytes.len()%2!=0{return Err("Неверный PCM".into());}
@@ -1003,6 +1078,7 @@ impl RtcVoice {
         Ok(())
     }
     pub async fn say(&self,text:&str)->Result<(),String>{
+        if self.is_dot { return Err("Dot поддерживает только голосовой разговор".into()); }
         let mut dc_state=self.dc_state.clone();
         let ready={
             let state=tokio::time::timeout(Duration::from_secs(10),dc_state.wait_for(|&s|s!=0)).await
@@ -1022,7 +1098,11 @@ impl RtcVoice {
     pub async fn close(&self){
         let dropped = self.overflow_samples.swap(0, Ordering::Relaxed);
         if dropped > 0 { eprintln!("ChatGPT: переполнение очереди RTP, пропущено {dropped} отсчётов микрофона"); }
-        self.meter.finish();self.meter.flush().await;self.stop.send_replace(true);let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}}
+        self.meter.finish();self.meter.flush().await;self.stop.send_replace(true);
+        let dot = self.dot.lock().unwrap().take();
+        if let Some(mut call) = dot { call.close().await; }
+        let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}
+    }
 }
 impl Drop for RtcVoice{fn drop(&mut self){self.meter.finish_background();self.stop.send_replace(true);for task in self.tasks.lock().unwrap().drain(..){task.abort();}let pc=self.pc.clone();if let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 fn chunks(text:&str,max:usize)->Vec<&str>{let mut result=vec![];let mut rest=text;while !rest.is_empty(){let mut end=rest.len().min(max);while !rest.is_char_boundary(end){end-=1;}if end==0{end=rest.chars().next().unwrap().len_utf8();}result.push(&rest[..end]);rest=&rest[end..];}result}

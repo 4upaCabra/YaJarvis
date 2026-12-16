@@ -2,6 +2,34 @@
   margin-top: 14px;
 }
 
+.embed {
+  margin-top: 0 !important;
+  padding: 0 !important;
+  background: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.embed::after {
+  display: none !important;
+}
+
+.embedHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.embedHead h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: -.015em;
+}
+
 .headRight {
   display: flex;
   align-items: center;
@@ -126,8 +154,7 @@
 }
 
 .scrollList {
-  max-height: 420px;
-  overflow-y: auto;
+  overflow-y: visible;
   padding-right: 2px;
 }
 
@@ -157,4 +184,13 @@
   margin: 0 0 10px;
   color: var(--bad, #f87171);
   font-size: 13px;
+}
+
+.headRight {max-width:100%;min-width:0}
+.headRight :global(.section-pills) {margin:0}
+@media(max-width:640px) {
+  .scrollList {max-height:none;overflow:visible}
+  .toolbar {flex-wrap:wrap}
+  .toolbar .playlistTitle {min-width:0;max-width:100%;text-overflow:ellipsis;overflow:hidden}
+  .toolbar .actionBtn,.playlistPlay {min-height:42px}
 }

@@ -29,6 +29,7 @@ pub enum Sound {
     Notification,
     /// Звук активации Алисы («тудун»): им можно откликаться на слово.
     SpotterStart,
+    SpotterCancel,
     #[allow(dead_code)]
     BtOn,
     #[allow(dead_code)]
@@ -41,10 +42,11 @@ impl Sound {
             Sound::TurnOn => &["alice-iot-sounds-turn-on.opus", "alice_iot_sounds_turn_on.opus"],
             Sound::TurnOff => &["alice-iot-sounds-turn-off.opus", "alice_iot_sounds_turn_off.opus"],
             Sound::Error => &[],
-            Sound::Volume => &["volume_sound.opus"],
-            Sound::Timer => &["timer.opus"],
-            Sound::Notification => &["notification_sound.opus"],
-            Sound::SpotterStart => &["spotter_start.opus"],
+            Sound::Volume => &["volume_sound.opus", "volume_sound.mp3"],
+            Sound::Timer => &["timer.opus", "timer.wav"],
+            Sound::Notification => &["notification_sound.opus", "notification_sound.mp3"],
+            Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3"],
+            Sound::SpotterStart => &["spotter_start.opus", "spotter_start.mp3"],
             Sound::BtOn => &["bluetooth_turning_on_jingle.opus"],
             Sound::BtOff => &["bluetooth_turning_off_jingle.opus"],
         }
@@ -340,6 +342,38 @@ pub struct DecodedSound {
     pub rate: usize,
     /// `true`, если звук загружен из нативного Opus-файла колонки (мастер-уровень уже 0 dBFS).
     pub native: bool,
+}
+
+// Only use built-in Russian recordings on devices that ship them.
+// They contain spoken confirmations, not arbitrary text-to-speech.
+const ALICE_DONE: &str = "/system/vendor/quasar/sounds/ru-RU/alice-iot-sounds-done.wav";
+const ALICE_GOOD: &str = "/system/vendor/quasar/sounds/ru-RU/alice-iot-sounds-good.wav";
+
+pub fn has_alice_confirmation() -> bool {
+    Path::new(ALICE_DONE).is_file() || Path::new(ALICE_GOOD).is_file()
+}
+
+fn read_confirmation(path: &Path) -> Option<DecodedSound> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > 256 * 1024 { return None; }
+    let mut pcm = Vec::new();
+    let complete = stream_wav_reader(file, |part| {
+        if pcm.len() + part.len() > NATIVE_RATE * 2 { return Ok(false); }
+        pcm.extend_from_slice(part);
+        Ok(true)
+    }).ok()?;
+    if !complete || pcm.len() < NATIVE_RATE / 10 { return None; }
+    let peak = pcm.iter().map(|v| v.unsigned_abs()).max()?;
+    if peak < 100 { return None; }
+    if peak > 12000 {
+        for v in &mut pcm { *v = (i32::from(*v) * 12000 / i32::from(peak)) as i16; }
+    }
+    Some(DecodedSound { pcm, rate: NATIVE_RATE, native: false })
+}
+
+pub fn alice_confirmation(schedule: bool) -> Option<DecodedSound> {
+    let paths = if schedule { [ALICE_GOOD, ALICE_DONE] } else { [ALICE_DONE, ALICE_GOOD] };
+    paths.into_iter().find_map(|p| read_confirmation(Path::new(p)))
 }
 
 static CACHE: OnceLock<Mutex<HashMap<(Sound, usize), Arc<DecodedSound>>>> = OnceLock::new();
@@ -642,6 +676,12 @@ pub fn decode_mp3(data: &[u8], target_rate: usize) -> Result<DecodedSound, Strin
 
 /// Декодирует Ogg Opus (по заголовку `OggS`) или MP3 (часть системных `.opus`-ассетов Яндекса).
 pub fn decode_audio(data: &[u8], target_rate: usize) -> Result<DecodedSound, String> {
+    if data.starts_with(b"RIFF") {
+        let mut pcm = Vec::new();
+        stream_wav_reader(data, |chunk| { pcm.extend_from_slice(chunk); Ok(true) })?;
+        let rate = normalize_opus_rate(target_rate);
+        return Ok(DecodedSound { pcm:resample_linear(&pcm,NATIVE_RATE,rate), rate, native:true });
+    }
     if data.starts_with(b"OggS") {
         decode_ogg_opus(data, target_rate)
     } else {
@@ -1675,6 +1715,37 @@ mod tests {
             }
         }
         wav
+    }
+
+    #[test]
+    fn alice_confirmation_is_opt_in_and_rejects_bad_audio() {
+        let mut modes: crate::settings::StationModes =
+            serde_json::from_str(r#"{"offline_speech":true}"#).unwrap();
+        assert!(!modes.alice_confirmations);
+        modes.alice_confirmations = true;
+        let saved = serde_json::to_string(&modes).unwrap();
+        let restored: crate::settings::StationModes = serde_json::from_str(&saved).unwrap();
+        assert!(restored.alice_confirmations && restored.offline_speech);
+
+        let file = std::env::temp_dir().join(format!("jarvis-{}.wav", crate::settings::rand_hex(8)));
+        assert!(read_confirmation(&file).is_none());
+        for data in [vec![0; 128], build_test_wav(1, 48000, 256), build_test_wav(1, 48000, 110000)] {
+            std::fs::write(&file, data).unwrap();
+            assert!(read_confirmation(&file).is_none());
+        }
+        let mut wav = build_test_wav(1, 48000, 24000);
+        wav[44..46].copy_from_slice(&i16::MIN.to_le_bytes());
+        std::fs::write(&file, wav).unwrap();
+        let decoded = read_confirmation(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(decoded.rate, 48000);
+        assert_eq!(decoded.pcm.len(), 24000);
+        assert_eq!(decoded.pcm[0], -12000);
+        if let Some(root) = std::env::var_os("JARVIS_TEST_MIDI_ROOTFS") {
+            for path in [ALICE_DONE, ALICE_GOOD] {
+                assert!(read_confirmation(&Path::new(&root).join(&path[1..])).is_some());
+            }
+        }
     }
 
     #[test]

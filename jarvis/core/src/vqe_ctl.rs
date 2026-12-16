@@ -21,7 +21,11 @@ pub struct VqeStatus {
     pub frames: u64,
     pub xruns: u64,
     pub muted: bool,
+    pub fallback_raw: bool,
 }
+
+#[cfg(any(target_os = "linux", test))]
+const BUNDLED_JARVISD_SH: &str = include_str!("../../../station/jarvisd.sh");
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
@@ -138,13 +142,40 @@ fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: 
     }
 }
 
-/// Устанавливает/обновляет встроенные бинарники `jarvis-vqe` и `jarvis-bio` на колонке.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ensure_jarvisd_sh(data_dir: &std::path::Path) {
+    let target = data_dir.join("jarvisd.sh");
+    if !target.is_file() {
+        return;
+    }
+    let normalized = BUNDLED_JARVISD_SH.replace('\r', "");
+    let bytes = normalized.as_bytes();
+    if std::fs::read(&target).as_deref().is_ok_and(|cur| cur == bytes) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&target)
+                && (meta.permissions().mode() & 0o111) == 0
+            {
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        return;
+    }
+    match write_executable_atomic(&target, bytes) {
+        Ok(()) => log::info!("автономный режим: обновлён jarvisd.sh"),
+        Err(e) => log::warn!("автономный режим: не удалось обновить jarvisd.sh: {e}"),
+    }
+}
+
+/// Устанавливает/обновляет встроенные бинарники `jarvis-vqe`, `jarvis-bio` и скрипт `jarvisd.sh` на колонке.
 pub fn ensure_station_helpers(data_dir: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
         if !data_dir.join("jarvisd.sh").is_file() {
             return;
         }
+        ensure_jarvisd_sh(data_dir);
         let Some(ul) = detect_station_userland(data_dir) else {
             return;
         };
@@ -157,6 +188,12 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = data_dir;
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn script_supports(data_dir: &std::path::Path, token: &str) -> bool {
+    std::fs::read_to_string(data_dir.join("jarvisd.sh"))
+        .is_ok_and(|script| script.contains(token))
 }
 
 #[cfg(any(unix, test))]
@@ -184,7 +221,10 @@ fn verify_no_alice_ready_at(
         );
     }
     let script = std::fs::read_to_string(&script_path).unwrap_or_default();
-    if !script.contains("no_alice_on") || !script.contains("jarvis-vqe") {
+    if !script.contains("no_alice_on")
+        || !script.contains("jarvis-vqe")
+        || !script.contains("apply_mode")
+    {
         return Err(
             "Служба запуска jarvisd.sh устарела и не поддерживает режим без Алисы — обновите Джарвиса через панель или установщик."
                 .into(),
@@ -305,13 +345,56 @@ pub fn loopback_test() -> Result<Value, String> {
     serde_json::from_str(&raw).map_err(|_| "неверный ответ loopback_test".into())
 }
 
+#[cfg(target_os = "linux")]
+pub fn spawn_watchdog(store: crate::settings::Store, data_dir: std::path::PathBuf) {
+    std::thread::Builder::new()
+        .name("vqe-watchdog".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut down_since: Option<std::time::Instant> = None;
+            let mut last_attempt: Option<std::time::Instant> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let no_alice = store.with(|s| s.standalone_no_alice);
+                let script = data_dir.join("jarvisd.sh");
+                if !no_alice
+                    || !script.is_file()
+                    || !data_dir.join("jarvis-vqe").is_file()
+                    || !data_dir.join("no-alice").is_file()
+                    || crate::alice::voice_daemon_running()
+                    || is_standalone_vqe()
+                {
+                    down_since = None;
+                    continue;
+                }
+                let start = *down_since.get_or_insert_with(std::time::Instant::now);
+                if start.elapsed() < std::time::Duration::from_secs(5) {
+                    continue;
+                }
+                if last_attempt.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)) {
+                    continue;
+                }
+                last_attempt = Some(std::time::Instant::now());
+                log::warn!("автономный режим: jarvis-vqe не отвечает — перезапускаю через jarvisd.sh ensure-vqe");
+                let _ = std::process::Command::new("sh")
+                    .arg(&script)
+                    .arg("ensure-vqe")
+                    .status();
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_watchdog(_store: crate::settings::Store, _data_dir: std::path::PathBuf) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_vqe_status_json() {
-        let raw = r#"{"preset":"yandexmicro","doa_deg":127.5,"active_zone":2,"omni_mic":0,"degraded":false,"mic_health":[0.98,0.97,0.96,0.99],"speak_shift_ms":14.2,"frames":4200,"xruns":0,"muted":false}"#;
+        let raw = r#"{"preset":"yandexmicro","doa_deg":127.5,"active_zone":2,"omni_mic":0,"degraded":false,"mic_health":[0.98,0.97,0.96,0.99],"speak_shift_ms":14.2,"frames":4200,"xruns":0,"muted":false,"fallback_raw":true}"#;
         let st = parse_status(raw).unwrap();
         assert!(st.available);
         assert_eq!(st.preset, "yandexmicro");
@@ -319,6 +402,35 @@ mod tests {
         assert_eq!(st.active_zone, Some(2));
         assert_eq!(st.mic_health.len(), 4);
         assert!(!st.degraded);
+        assert!(st.fallback_raw);
+
+        let without_fallback = r#"{"preset":"cucumber","frames":10}"#;
+        assert!(!parse_status(without_fallback).unwrap().fallback_raw);
+    }
+
+    #[test]
+    fn ensure_jarvisd_sh_updates_only_when_present_with_lf() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sh-test-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Skips when jarvisd.sh does not exist (non-station / desktop)
+        ensure_jarvisd_sh(&dir);
+        assert!(!dir.join("jarvisd.sh").exists());
+
+        // Updates stale script to bundled LF script
+        let target = dir.join("jarvisd.sh");
+        std::fs::write(&target, "#!/bin/sh\r\necho old\r\n").unwrap();
+        ensure_jarvisd_sh(&dir);
+        let first = std::fs::read(&target).unwrap();
+        assert!(!first.contains(&b'\r'));
+        assert!(script_supports(&dir, "apply_mode"));
+        assert!(script_supports(&dir, "reboot)"));
+
+        // Idempotent on second call
+        ensure_jarvisd_sh(&dir);
+        assert_eq!(std::fs::read(&target).unwrap(), first);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -363,8 +475,17 @@ mod tests {
         let err_sh = verify_no_alice_ready_at(&dir, Some("arm64")).unwrap_err();
         assert!(err_sh.contains("jarvisd.sh"));
 
-        // Updated jarvisd.sh + matching jarvis-vqe
+        // Outdated jarvisd.sh without apply_mode
         std::fs::write(dir.join("jarvisd.sh"), "#!/bin/sh\nno_alice_on() { exec \"$D/jarvis-vqe\"; }\n").unwrap();
+        let err_no_apply = verify_no_alice_ready_at(&dir, Some("arm64")).unwrap_err();
+        assert!(err_no_apply.contains("jarvisd.sh"));
+
+        // Updated jarvisd.sh + matching jarvis-vqe
+        std::fs::write(
+            dir.join("jarvisd.sh"),
+            "#!/bin/sh\napply_mode() { :; }\nno_alice_on() { exec \"$D/jarvis-vqe\"; }\n",
+        )
+        .unwrap();
         assert!(verify_no_alice_ready_at(&dir, Some("arm64")).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);

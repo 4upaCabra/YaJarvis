@@ -66,7 +66,6 @@
   let directConfirmed = $state(false);
   let vpnManualLink = $state("");
   let vpnManualBusy = $state(false);
-  let vpnSwitchOpen = $state(false);
   let vpnCheck = $state.raw(null);
   let vpnCheckSig = $state("");
   let vpnPluginBusy = $state(false);
@@ -284,7 +283,6 @@
     try {
       await api("PUT", "/api/vless", { link });
       vpnManualLink = "";
-      vpnSwitchOpen = false;
       vpnCheck = null;
       toast("Ссылка VPN сохранена — теперь нажмите «Проверить VPN»");
       await refreshWizard();
@@ -404,7 +402,6 @@
 
   function jumpToFixVpn() {
     vpnMode = "need";
-    vpnSwitchOpen = true;
     vpnCheck = null;
     step = 1;
   }
@@ -576,9 +573,6 @@
               {#if snapshot.vless?.set}
                 <div class={styles.panelHead}>
                   <b>Выбран сервер: {snapshot.vless.name || snapshot.vless.host || "VPN"}</b>
-                  <button type="button" class="btn sm ghost" onclick={() => { vpnSwitchOpen = !vpnSwitchOpen; }}>
-                    {vpnSwitchOpen ? "Свернуть список" : "Выбрать другой сервер"}
-                  </button>
                 </div>
                 {#if snapshot.vless.host}
                   <p class="muted">{snapshot.vless.host}:{snapshot.vless.port} · {snapshot.vless.network} + {snapshot.vless.security}</p>
@@ -592,10 +586,9 @@
                 <p class="muted">Вставьте ссылку подписки ниже — если там один сервер, он включится сам, если несколько — появятся задержки и кнопка «Выбрать».</p>
               {/if}
 
-              {#if !snapshot.vless?.set || vpnSwitchOpen}
                 <VpnSubscriptions state={snapshot} refresh={refreshWizard} />
-                <details class={styles.manualBox}>
-                  <summary>Нет ссылки на подписку? Вставить один сервер вручную (vless://, socks5://)</summary>
+                <section class={styles.manualBox}>
+                  <h3 class="pref-title">Нет ссылки на подписку? Вставить один сервер вручную (vless://, socks5://)</h3>
                   <div class={styles.manualInner}>
                     <textarea
                       bind:value={vpnManualLink}
@@ -615,8 +608,7 @@
                       </button>
                     </div>
                   </div>
-                </details>
-              {/if}
+                </section>
 
               {#if snapshot.vless?.set}
                 <button
@@ -716,9 +708,6 @@
               refresh={refreshWizard}
             />
             <div class={styles.editorFoot}>
-              <button type="button" class="btn ghost" onclick={() => { selectedVoice = ""; }}>
-                Свернуть настройки
-              </button>
               {#if selectedServiceEditor.item.on}
                 <button
                   type="button"

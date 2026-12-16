@@ -95,11 +95,20 @@ impl ChatGpt {
                 }
                 Ok::<Value,String>(Value::Null)
             }).await,
-            "voice.open"=>Box::pin(async move {
+            "voice.open" | "voice.dot.open"=>Box::pin(async move {
+                let dot = method == "voice.dot.open";
+                if dot != params["profile"]["dot_id"].as_str().is_some() {
+                    return Err("Нужен корректный режим звонка ChatGPT".into());
+                }
                 let _lock=self.voice_lock.lock().await;let id=params["id"].as_str().ok_or("Нужен ID звонка")?;
                 if self.voices.lock().unwrap().contains_key(id){return Ok(json!({"rate":48000}));}
                 if self.voices.lock().unwrap().len()>=2{return Err("Лимит: два звонка ChatGPT".into());}
-                let generation=self.generation.load(std::sync::atomic::Ordering::SeqCst);let voice=Box::pin(self.open_with_failover(&params,generation)).await?;
+                let generation=self.generation.load(std::sync::atomic::Ordering::SeqCst);let voice = if dot {
+                    // A Dot is account-specific. Never retry it on another account.
+                    rtc_voice::RtcVoice::open_auth(self, &params, self.token().await?).await?
+                } else {
+                    Box::pin(self.open_with_failover(&params,generation)).await?
+                };
                 if generation!=self.generation.load(std::sync::atomic::Ordering::SeqCst){voice.close().await;return Err("Звонок отменён".into());}
                 let model=voice.requested_model;
                 self.voices.lock().unwrap().insert(voice.id.clone(),voice);Ok::<Value,String>(json!({"rate":48000,"requested_model":model}))

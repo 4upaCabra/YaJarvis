@@ -137,7 +137,7 @@ pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Socket
     }
     let Ok(req) = serde_json::from_slice::<PasswordReq>(&body) else { return bad("пустой запрос") };
     let hash = app.store.with(|s| s.password_hash.clone());
-    if !verify(req.password, hash).await {
+    if !verify(req.password.clone(), hash).await {
         {
             let mut fails = app.fails.lock().unwrap();
             let f = fails.entry(ip).or_insert(Fail { n: 0, until: None });
@@ -151,7 +151,15 @@ pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Socket
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Неверный пароль"}));
     }
     app.fails.lock().unwrap().remove(&ip);
+    adopt_home(&app, req.password);
     with_cookie(ok(), session_cookie(&app))
+}
+
+/// Колонки с одинаковым паролем панели — один дом (ключ из пароля, без кодов). В фоне: PBKDF2
+/// на колонке занимает доли секунды, вход не ждёт.
+fn adopt_home(app: &App, password: String) {
+    let app = app.clone();
+    tokio::spawn(async move { crate::multiroom::house::adopt_password(&app, password, false).await; });
 }
 
 pub async fn logout() -> Response {
@@ -177,7 +185,8 @@ pub async fn setup(State(app): State<App>, body: axum::body::Bytes) -> Response 
         Ok(r) if check_password(&r.password).is_ok() => r,
         _ => return bad("пароль — минимум 6 символов"),
     };
-    let h = hash(req.password).await;
+    let h = hash(req.password.clone()).await;
+    adopt_home(&app, req.password);
     let _ = app.store.update(|s| {
         if !s.password_hash.is_empty() {
             return Err(std::io::Error::other("уже задан"));
@@ -205,7 +214,7 @@ pub async fn change_password(State(app): State<App>, body: axum::body::Bytes) ->
     if let Err(e) = check_password(&req.new) {
         return bad(e);
     }
-    let h = hash(req.new).await;
+    let h = hash(req.new.clone()).await;
     if let Err(e) = app.store.update(|s| {
         s.password_hash = h;
         s.session_key = rand_hex(32); // все старые входы — недействительны
@@ -213,6 +222,7 @@ pub async fn change_password(State(app): State<App>, body: axum::body::Bytes) ->
     }) {
         return bad(e.to_string());
     }
+    adopt_home(&app, req.new);
     with_cookie(ok(), session_cookie(&app))
 }
 

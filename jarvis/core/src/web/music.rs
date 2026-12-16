@@ -26,9 +26,16 @@ pub fn infer_web_music_source(action: &str, query: &str, id: &str) -> Option<&'s
             }
         }
         "playlist" => {
-            if ["PL", "RD", "LL", "UU", "OLAK5uy_", "FL"]
+            let trimmed = id.trim();
+            let bare = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+            if trimmed.contains("youtube.com")
+                || trimmed.contains("youtu.be")
+                || [
+                    "PL", "RD", "LL", "LM", "UU", "OLAK5uy_", "FL", "WL", "VL", "SS", "EC", "EL",
+                    "PU", "TL", "LP", "CL", "SE",
+                ]
                 .iter()
-                .any(|prefix| id.starts_with(prefix))
+                .any(|prefix| bare.starts_with(prefix))
             {
                 Some("youtube")
             } else {
@@ -48,6 +55,13 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let query = v["query"].as_str().unwrap_or("").trim();
     let source = v["source"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let (op, args) = match action {
+        "start" => {
+            let music = &app.engine.music;
+            return match crate::multiroom::house::start_from_panel(&app).await {
+                Ok(()) => reply(StatusCode::OK, music.snapshot(&app.plugins).await),
+                Err(error) => bad(error),
+            };
+        }
         "play" | "queue" if query.is_empty() => return bad("Что включить?"),
         "play" => ("play", json!({"query":query})),
         "id" if !query.is_empty() => (
@@ -106,13 +120,26 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
             )
         }
         "pause" | "resume" | "next" | "prev" | "stop" => (action, Value::Null),
+        "related" => ("related", json!({"play": true})),
         "seek" => match v["sec"].as_f64().filter(|s| s.is_finite() && *s >= 0.0) {
             Some(sec) => ("seek", json!({"delta":sec,"abs":true})),
             None => return bad("Неверная позиция"),
         },
-        "unqueue" => match v["index"].as_u64() {
-            Some(i) => ("unqueue", json!({"index":i})),
+        "queue_move" => {
+            let (Some(index), Some(to), Some(expected), Some(target)) = (
+                v["index"].as_u64(), v["to"].as_u64(), v["expected"].as_str(), v["target"].as_str(),
+            ) else {
+                return bad("Укажите обе позиции и идентификаторы треков");
+            };
+            (action, json!({"index":index, "to":to, "expected":expected, "target":target}))
+        }
+        "queue_play" | "unqueue" => match v["index"].as_u64() {
+            Some(i) => (action, json!({"index":i, "expected":v["expected"]})),
             None => return bad("Неверный номер в очереди"),
+        },
+        "repeat" if v.get("mode").is_some() => match v["mode"].as_str() {
+            Some(mode @ ("off" | "all" | "one")) => ("repeat", json!({"mode":mode, "on":mode == "one"})),
+            _ => return bad("Неизвестный режим повтора"),
         },
         "repeat" => match v["on"].as_bool() {
             Some(on) => ("repeat", json!({"on": on})),
@@ -215,6 +242,34 @@ pub async fn youtube_library(
         .call_provider(&app.plugins, "youtube", "library", json!({"refresh": refresh}))
         .await
     {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(error) => bad(error),
+    }
+}
+
+/// Медиатека любого музыкального плагина (`?source=yandex-music`): его плейлисты.
+pub async fn library(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let Some(source) = q.get("source").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return bad("Укажите источник");
+    };
+    match app.engine.music.call_provider(&app.plugins, source, "library", json!({"refresh": refresh})).await {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(error) => bad(error),
+    }
+}
+
+/// Треки плейлиста музыкального плагина.
+pub async fn playlist(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let Some(source) = q.get("source").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return bad("Укажите источник");
+    };
+    match app.engine.music.call_provider(&app.plugins, source, "playlist_items", json!({"id": id, "refresh": refresh})).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
     }
@@ -349,6 +404,8 @@ mod tests {
         assert_eq!(infer_web_music_source("id", "12345678901", ""), None);
         assert_eq!(infer_web_music_source("id", "98765", ""), None);
         assert_eq!(infer_web_music_source("playlist", "", "PL12345678"), Some("youtube"));
+        assert_eq!(infer_web_music_source("playlist", "", "VLPL12345678"), Some("youtube"));
+        assert_eq!(infer_web_music_source("playlist", "", "https://www.youtube.com/playlist?list=PL123"), Some("youtube"));
         assert_eq!(infer_web_music_source("playlist", "", "OLAK5uy_abc"), Some("youtube"));
         assert_eq!(infer_web_music_source("playlist", "", "1003"), None);
     }

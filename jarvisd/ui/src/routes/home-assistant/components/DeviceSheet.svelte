@@ -1,17 +1,22 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { formatNumber, isNumericSensor } from "./model.js";
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
-    kindOf, lightBubbleStyle, rgbToHex, stateText, svg,
+    kindOf, lightBubbleStyle, rgbToHex, shortName, stateText, svg,
   } from "./model.js";
 
   /** e — карточка из /panel; null закрывает окно. */
-  /** siblings — другие сущности того же устройства HA, device — {name, model} для заголовка группы. */
-  let { e, areas, haUrl, busy = false, siblings = [], device = null, onclose, onsave, onpress, onselect = () => {} } = $props();
+  /** siblings — другие сущности того же устройства HA, controls — его каналы/клавиши, device — {name, model} для заголовка группы. */
+  let { e, areas, haUrl, busy = false, siblings = [], controls = [], device = null, canSplit = false, automatic = false, split = false, onclose, onsave, onsplit, onpress, onselect = () => {} } = $props();
 
   let dialog;
   let name = $state("");
   let shownId = "";
+  let savedName = "";
+  let pendingName;
+  let revision = 0;
 
   $effect(() => {
     if (!dialog) return;
@@ -21,15 +26,29 @@
   // Поле имени заполняем при открытии другой карточки, а не на каждом живом обновлении.
   $effect(() => {
     if (e && e.entity_id !== shownId) {
+      revision++;
       shownId = e.entity_id;
       name = e.custom_name || "";
+      savedName = name;
     }
-    if (!e) shownId = "";
+    if (!e) {
+      shownId = "";
+      savedName = "";
+    }
   });
 
   let d = $derived(e ? domain(e) : "");
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
+  let numericSensor = $derived(isNumericSensor(e));
+  let canRound = $derived(d === "sensor" && (numericSensor || Boolean(e?.round)));
+  let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
+  let roundPreview = $derived.by(() => {
+    if (!numericSensor) return "";
+    const rounded = formatNumber(e.state, true);
+    const exact = formatNumber(e.state, false);
+    return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
+  });
   let bright = $state(0);
   let colorHex = $state("#ffc46b");
   let minKelvin = $derived(e?.attributes?.min_color_temp_kelvin || 2000);
@@ -57,10 +76,46 @@
     if (rgb) onpress("turn_on", { rgb_color: rgb });
   }
 
-  function saveName() {
+  let otherSiblings = $derived.by(() => {
+    if (controls.length < 2) return siblings;
+    const ids = new Set(controls.map((c) => c.entity_id));
+    return siblings.filter((x) => !ids.has(x.entity_id));
+  });
+
+  // Enter, blur and a channel click can all request the same edit.
+  async function saveName() {
+    if (!e) return false;
+    const id = e.entity_id;
+    const version = revision;
+    if (pendingName?.version === version && !(await pendingName.result)) return false;
+    if (e?.entity_id !== id || revision !== version) return false;
     const v = name.trim();
-    if (v === (e.custom_name || "")) return;
-    onsave({ name: v });
+    if (v === savedName) return true;
+    if (pendingName?.version === version) return pendingName.result;
+    const result = onsave({ name: v });
+    pendingName = { version, result };
+    const saved = await result;
+    if (pendingName?.result === result) pendingName = null;
+    if (!saved || e?.entity_id !== id || revision !== version) return false;
+    savedName = v;
+    return true;
+  }
+
+  async function switchTo(id) {
+    if (!e || id === e.entity_id) return;
+    const currentId = e.entity_id;
+    if (await saveName() && e?.entity_id === currentId) onselect(id);
+  }
+
+  function tabKey(ev) {
+    const buttons = [...ev.currentTarget.parentElement.querySelectorAll('[role="tab"]')];
+    const index = buttons.indexOf(ev.currentTarget);
+    const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: buttons.length - 1 }[ev.key];
+    if (next == null) return;
+    ev.preventDefault();
+    const button = buttons[(next + buttons.length) % buttons.length];
+    button.focus();
+    button.click();
   }
 </script>
 
@@ -76,6 +131,23 @@
         </div>
         <button type="button" class="btn ghost close" aria-label="Закрыть" onclick={() => dialog.close()}>{@html svg("x")}</button>
       </header>
+
+      {#if controls.length > 1}
+        <div class="gang-tabs" role="tablist" aria-label="Клавиши и каналы устройства">
+          {#each controls as c (c.entity_id)}
+            {@const active = c.entity_id === e.entity_id}
+            {@const con = isOn(c)}
+            <button type="button" class="gang-tab" class:on={active} class:muted={c.excluded}
+              role="tab" aria-selected={active} title={c.name}
+              tabindex={active || !controls.some(x => x.entity_id === e.entity_id) ? 0 : -1} onkeydown={tabKey}
+              onclick={() => switchTo(c.entity_id)}>
+              <span class="gt-dot" class:lit={con}></span>
+              <span class="gt-name">{shortName(c, device?.name)}</span>
+              {#if c.excluded}<span class="gt-off" title="Джарвис не видит">{@html svg("eyeOff", "ti")}</span>{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       {#if e.state !== "unavailable"}
         <section class="ctl">
@@ -190,12 +262,22 @@
             <small>Скрытое не попадёт ни в «включи свет», ни в ответы модели</small></span>
         </label>
 
+        {#if canRound}
+          <label class="sw vis">
+            <input type="checkbox" checked={Boolean(e.round)} disabled={busy}
+              onchange={(ev) => onsave({ round: ev.currentTarget.checked })}>
+            <span class="tr"></span>
+            <span><b>Округлять до целых</b>
+              <small>{roundPreview || "Показывать и озвучивать целое число без десятых"}</small></span>
+          </label>
+        {/if}
+
         <div class="f">
           <label for="dev-name">Как называть голосом</label>
           <div class="with-btn">
             <input id="dev-name" type="text" maxlength="60" bind:value={name} placeholder={e.ha_name}
               onkeydown={(ev) => { if (ev.key === "Enter") saveName(); }} onblur={saveName}>
-            {#if e.custom_name}<button type="button" class="btn ghost sm" onclick={() => { name = ""; onsave({ name: "" }); }}>Как в HA</button>{/if}
+            {#if e.custom_name}<button type="button" class="btn ghost sm" onclick={() => { name = ""; void saveName(); }}>Как в HA</button>{/if}
           </div>
           <small class="hint">Например: «Джарвис, включи {name.trim() || e.name}». В Home Assistant: «{e.ha_name}».</small>
         </div>
@@ -211,28 +293,32 @@
         {#if typed}
           <div class="f">
             <span class="lbl">Тип</span>
-            <div class="kinds" role="radiogroup" aria-label="Тип устройства">
-              <button type="button" role="radio" aria-checked={!e.kind} class:on={!e.kind} onclick={() => onsave({ kind: "" })}>
-                <b>Авто</b><small>сейчас: {KIND_LABEL[e.auto_kind] || "не свет"}</small>
-              </button>
-              {#each KINDS as [id, label, hint] (id)}
-                <button type="button" role="radio" aria-checked={e.kind === id} class:on={e.kind === id} onclick={() => onsave({ kind: id })}>
-                  <b>{label}</b><small>{hint}</small>
-                </button>
-              {/each}
-            </div>
+            <SettingSelect label="Тип устройства" value={e.kind || ""} disabled={busy}
+              options={[["", "Авто · " + (KIND_LABEL[e.auto_kind] || "не свет")], ...KINDS.map(([id, label]) => [id, label])]}
+              onchange={(kind) => onsave({ kind })} />
+            {#if e.kind}<small class="hint">{KINDS.find(([id]) => id === e.kind)?.[2] || ""}</small>{/if}
           </div>
+        {/if}
+        {#if canSplit}
+          <label class="sw vis">
+            <input type="checkbox" checked={split} disabled={busy}
+              onchange={(ev) => { const next = ev.currentTarget.checked; ev.currentTarget.checked = split; onsplit(next); }}>
+            <span class="tr"></span>
+            <span><b>Отдельные карточки</b>
+              <small>{automatic ? "Сейчас каналы разделены автоматически. Можно сбросить сохранённый выбор." : "Показывать каждый видимый канал отдельно"}</small>
+            </span>
+          </label>
         {/if}
       </section>
 
-      {#if siblings.length}
+      {#if otherSiblings.length}
         <section class="sib">
           <h3>Ещё в этом устройстве{#if device?.name} · {device.name}{/if}</h3>
           {#if device?.model}<small class="hint">{device.model}</small>{/if}
           <div class="sib-list">
-            {#each siblings as x (x.entity_id)}
+            {#each otherSiblings as x (x.entity_id)}
               {@const xk = kindOf(x)}
-              <button type="button" class="sib-row" class:muted={x.excluded} onclick={() => onselect(x.entity_id)}>
+              <button type="button" class="sib-row" class:muted={x.excluded} onclick={() => switchTo(x.entity_id)}>
                 <span class="sib-ic">{@html svg(iconOf(x))}</span>
                 <span class="sib-n">{x.name}</span>
                 {#if TYPED.includes(domain(x))}
@@ -266,6 +352,18 @@
   .ttl p { margin: 2px 0 0; color: var(--fg2); font-size: 13px; }
   .close { width: 36px; padding: 0; flex: none; }
   .close :global(.i) { width: 18px; height: 18px; }
+  .gang-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
+  .gang-tab { flex: 1 1 110px; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px;
+    padding: 6px 10px; border-radius: 9px; border: 1px solid transparent; background: none; color: var(--fg2); font: inherit;
+    font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color .14s var(--ease), color .14s var(--ease), border-color .14s var(--ease); }
+  .gang-tab:hover { color: var(--fg); background: var(--raise); }
+  .gang-tab.on { background: var(--raise2); border-color: var(--line3); color: var(--fg); font-weight: 600; }
+  .gang-tab.muted { opacity: .65; }
+  .gt-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--line3); }
+  .gt-dot.lit { background: var(--acc); box-shadow: 0 0 8px color-mix(in srgb, var(--acc) 70%, transparent); }
+  .gt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gt-off { display: inline-grid; place-items: center; color: var(--fg3); flex: none; }
+  .gt-off :global(.ti) { width: 13px; height: 13px; }
   .bubble { display: grid; place-items: center; flex: none; width: 52px; height: 52px; border-radius: 16px; background: var(--raise); color: var(--fg2); }
   .bubble :global(.i) { width: 26px; height: 26px; }
   .bubble.on { background: var(--acc); color: var(--on-acc); }
@@ -308,13 +406,6 @@
   .vis small, .hint { color: var(--fg3); font-size: 12px; }
   .with-btn { display: flex; gap: 8px; align-items: center; }
   .with-btn input { flex: 1; min-width: 0; }
-  .kinds { display: grid; gap: 6px; }
-  .kinds button { display: grid; gap: 2px; text-align: left; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line2); background: var(--card);
-    color: var(--fg); font: inherit; cursor: pointer; transition: border-color .14s var(--ease), background-color .14s var(--ease); }
-  .kinds button:hover { border-color: var(--line3); }
-  .kinds button small { color: var(--fg3); font-size: 12px; }
-  .kinds button.on { border-color: var(--acc); background: var(--acc-soft); }
-  .kinds button.on small { color: var(--acc-ink); }
   .sib { display: grid; gap: 8px; }
   .sib-list { display: grid; gap: 4px; }
   .sib-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px;

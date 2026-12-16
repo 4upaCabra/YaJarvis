@@ -103,6 +103,13 @@ impl Classic {
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
+        if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
+            self.dialog.annotate("колонки",&answer);
+            self.speak(context,&answer,generation).await?;
+            self.dialog.finish_turn("");
+            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
+            return Ok(())
+        }
         if crate::fastcmd::is_stop(command){
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();
@@ -125,6 +132,17 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
+        if let Some(answer) = crate::led::lamp_voice(command) {
+            self.dialog.annotate("подсветка", &answer);
+            if self.dialog.user_turns()==1 && !answer.starts_with("На этой колонке нет") {
+                self.play_confirmation(context,command,generation).await?;
+                self.dialog.request_close();
+            } else {
+                self.speak(context, &answer, generation).await?;
+            }
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
             self.dialog.annotate(&owner,&answer);
             self.speak(context,&answer,generation).await?;
@@ -138,6 +156,28 @@ impl Classic {
             self.dialog.on_bot(&answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
+            return Ok(());
+        }
+        if (context.settings.native_timers || context.settings.standalone_no_alice)
+                    && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| {
+                        let now = context.settings.now();
+                        let default_dismiss = if context.settings.alarm_button_only {
+                            crate::timers::DismissMode::Button
+                        } else {
+                            crate::timers::DismissMode::Both
+                        };
+                        tm.handle_voice_with(command, &now, default_dismiss)
+                    })
+                {
+            self.dialog.annotate("таймер", &answer);
+            if context.settings.modes.alice_confirmations && crate::offline_voice::confirmed_action(&answer)
+                && let Some(sound) = crate::sounds::alice_confirmation(true) {
+                self.play_decoded(&sound, generation).await?;
+            } else {
+                self.speak(context,&answer,generation).await?;
+            }
+            self.dialog.finish_turn("");
+            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(());
         }
         if let Some(question)=crate::fastcmd::clarification(command) {
@@ -187,18 +227,6 @@ impl Classic {
                     } else {
                         crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     }
-                } else if (context.settings.native_timers || context.settings.standalone_no_alice)
-                    && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| {
-                        let now = context.settings.now();
-                        let default_dismiss = if context.settings.alarm_button_only {
-                            crate::timers::DismissMode::Button
-                        } else {
-                            crate::timers::DismissMode::Both
-                        };
-                        tm.handle_voice_with(command, &now, default_dismiss)
-                    })
-                {
-                    answer
                 } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
                     let answer = match va {
                         crate::speakervol::VolumeAction::Mute(m) => {
@@ -219,6 +247,7 @@ impl Classic {
                         self.dialog.on_bot(&answer);
                         self.play_sound(crate::sounds::Sound::Volume, generation).await?;
                         self.dialog.finish_turn("");
+                        if self.dialog.user_turns()==1 { self.dialog.request_close(); }
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
@@ -241,8 +270,9 @@ impl Classic {
                     if r.ok && r.silent {
                         if self.generation.load(Ordering::SeqCst) == generation {
                             self.dialog.on_bot(&r.answer);
-                            self.play_sound(crate::sounds::iot_sound_for(command), generation).await?;
+                            self.play_confirmation(context,command,generation).await?;
                             self.dialog.finish_turn("");
+                            if self.dialog.user_turns()==1 { self.dialog.request_close(); }
                         }
                         return Ok(());
                     }
@@ -285,9 +315,20 @@ impl Classic {
         }
         Ok(())
     }
+    async fn play_confirmation(&self, context: &Context, command: &str, generation: u64) -> Result<(), String> {
+        if context.settings.modes.alice_confirmations && let Some(sound) = crate::sounds::alice_confirmation(false) {
+            return self.play_decoded(&sound, generation).await;
+        }
+        self.play_sound(crate::sounds::iot_sound_for(command), generation).await
+    }
+
     async fn play_sound(&self, kind: crate::sounds::Sound, generation: u64) -> Result<(), String> {
+        let s = crate::sounds::load(kind, self.rate());
+        self.play_decoded(&s, generation).await
+    }
+
+    async fn play_decoded(&self, s: &crate::sounds::DecodedSound, generation: u64) -> Result<(), String> {
         let rate = self.rate();
-        let s = crate::sounds::load(kind, rate);
         let samples: Vec<i16> = if s.rate == rate {
             if s.native {
                 s.pcm.iter().map(|&v| (v as f64 * 0.16) as i16).collect()
@@ -432,6 +473,17 @@ impl Capture {
 
     pub(crate) fn in_speech(&self) -> bool { self.speaking }
 
+    // Only the local recognizer sees this prefix. Keep the original capture
+    // intact until the longer end-of-speech threshold for a mid-phrase pause.
+    pub(crate) fn local_audio(&self) -> Option<(&[i16], usize)> {
+        if self.use_peak || !self.speaking || self.voiced_frames < 2 { return None; }
+        Some((&self.speech, self.silence))
+    }
+
+    pub(crate) fn seed_local(&mut self, tail: &[i16]) {
+        self.preroll.extend_from_slice(&tail[tail.len().saturating_sub(1600)..]);
+    }
+
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
         let mut started = false;
         let mut finished = Vec::new();
@@ -440,8 +492,9 @@ impl Capture {
                 || (self.use_peak && crate::engine::loud(chunk));
             if !self.speaking && !voiced {
                 self.preroll.extend_from_slice(chunk);
-                if self.preroll.len() > 4800 {
-                    let drop_n = self.preroll.len() - 4800;
+                let keep = if self.use_peak { 4800 } else { 1600 };
+                if self.preroll.len() > keep {
+                    let drop_n = self.preroll.len() - keep;
                     self.preroll.drain(..drop_n);
                 }
                 continue;
@@ -536,6 +589,25 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         (0..samples)
             .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 300.0 / 16000.0).sin() * amp as f64).round() as i16)
             .collect()
+    }
+
+    #[test]
+    fn streaming_pause_keeps_the_beginning_and_accepts_a_continuation() {
+        let mut capture = Capture::local(0.55, 24., 0);
+        capture.seed_local(&[3; 2400]);
+        assert!(capture.local_audio().is_none());
+        capture.feed_chunks(&sine_wave(6400, 800));
+        assert!(capture.feed_chunks(&[0; 2880]).1.is_empty());
+        let (prefix, gap) = capture.local_audio().unwrap();
+        assert_eq!(gap, 2880);
+        assert!(prefix.starts_with(&[3; 1600]));
+        let first = prefix.to_vec();
+        capture.feed_chunks(&sine_wave(6400, 800));
+        assert_eq!(capture.local_audio().unwrap().1, 0);
+        let full = capture.feed_chunks(&[0; 8960]).1;
+        assert_eq!(full.len(), 1);
+        assert!(full[0].starts_with(&first));
+        assert!(capture.local_audio().is_none());
     }
 
     #[test]

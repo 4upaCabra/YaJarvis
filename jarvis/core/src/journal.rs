@@ -9,7 +9,12 @@ use std::{
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Turn {
+    #[serde(skip)]
+    pub memory_scope: Option<String>,
     pub id: i64,
+    /// Ассистент, который отвечал на реплику (по слову активации или по умолчанию).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub ts: f64,
     pub text: String,
     pub answer: String,
@@ -21,6 +26,11 @@ pub struct Turn {
     pub model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Есть запись того, что ушло в облако на этой реплике («Послушать» в журнале).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub heard: bool,
+    #[serde(skip)]
+    pub heard_clip: Option<crate::heard::Clip>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -40,6 +50,9 @@ struct St {
 
 #[derive(Default)]
 pub struct Journal {
+    pub scope: Mutex<Option<Box<dyn Fn() -> Option<String> + Send + Sync>>>,
+    /// Чей это разговор: ассистент, вызванный словом активации, иначе выбранный по умолчанию.
+    pub speaker: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
     st: Mutex<St>,
     /// Реплика закончилась (общий чат ChatGPT, память).
     pub on_remember: Mutex<Option<Box<dyn Fn(Turn) + Send + Sync>>>,
@@ -47,10 +60,12 @@ pub struct Journal {
 
 impl Journal {
     pub fn new_turn(&self, route: &str, model: &str) -> i64 {
+        let memory_scope = self.scope.lock().unwrap().as_ref().and_then(|f| f());
+        let profile = self.speaker.lock().unwrap().as_ref().map(|f| f()).unwrap_or_default();
         let mut st = self.st.lock().unwrap();
         st.next += 1;
         let id = st.next;
-        st.items.push_front(Turn { id, ts: now_s(), route: route.into(), model: model.into(), ..Default::default() });
+        st.items.push_front(Turn { id, memory_scope, profile, ts: now_s(), route: route.into(), model: model.into(), ..Default::default() });
         st.items.truncate(100);
         id
     }

@@ -12,10 +12,25 @@ use std::{
 };
 
 pub const DEFAULT_PHRASE: &str = "Джарвис";
+// Panel updates replace only jarvisd. Never depend on the age of the station bundle.
+pub const BUILTIN_JARVIS: &[u8] = include_bytes!("../../../models/wake.bin");
 pub const TUNED_MODEL: &str = "plugins/training/data/wake.bin.tuned";
 pub const TUNED_PREV: &str = "plugins/training/data/wake.bin.tuned.prev";
 pub const MAX_MODEL: usize = 4 << 20;
 const MAGIC: &[u8; 4] = b"JWP1";
+
+/// Keep the training plugin's export in sync without replacing a user's own file.
+pub fn sync_builtin(data: &Path) -> std::io::Result<()> {
+    const PREVIOUS_STOCK: &str = "a6cc039f96f9c3c743ff8c2f3cda7fcbb6bc68ba3228f1c1b7c0c3a8cf9c3f7b";
+    let path = data.join("wake.bin");
+    match fs::read(&path) {
+        Ok(bytes) if bytes == BUILTIN_JARVIS || format!("{:x}", Sha256::digest(&bytes)) != PREVIOUS_STOCK => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    write_atomic(&path, BUILTIN_JARVIS, 0o644)
+}
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct Profile {

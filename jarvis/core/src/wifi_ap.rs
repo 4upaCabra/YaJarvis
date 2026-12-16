@@ -7,7 +7,7 @@ use crate::{
     led::Mode,
     mdns::MdnsResponder,
     sounds::WifiPrompt,
-    wifi::{self, ScanEntry, WPA_CONF_PATH},
+    wifi::{self, ScanEntry},
 };
 use axum::{
     Json, Router,
@@ -23,12 +23,14 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 #[cfg(target_os = "linux")]
 use std::net::SocketAddrV4;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -74,6 +76,7 @@ struct Inner {
     phase: SetupPhase,
     cached_scan: Vec<ScanEntry>,
     prev_wpa_conf: Option<String>,
+    wpa_conf_path: Option<PathBuf>,
     last_error: Option<String>,
     cancel_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
@@ -87,6 +90,7 @@ impl Default for Inner {
             phase: SetupPhase::Idle,
             cached_scan: Vec::new(),
             prev_wpa_conf: None,
+            wpa_conf_path: None,
             last_error: None,
             cancel_tx: None,
             tasks: Vec::new(),
@@ -94,6 +98,15 @@ impl Default for Inner {
             generation: 0,
         }
     }
+}
+
+fn resolve_wpa_path(inner: &Mutex<Inner>) -> PathBuf {
+    if let Some(p) = inner.lock().unwrap().wpa_conf_path.clone() {
+        return p;
+    }
+    let detected = wifi::detect_wpa_conf_path();
+    let mut st = inner.lock().unwrap();
+    st.wpa_conf_path.get_or_insert(detected).clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +292,7 @@ impl WifiSetupManager {
     }
 
     async fn start_ap_locked(self: &Arc<Self>, play_prompt: bool) -> Result<(), String> {
+        crate::led::station_event("configure");
         #[cfg(not(target_os = "linux"))]
         {
             let _ = play_prompt;
@@ -287,12 +301,13 @@ impl WifiSetupManager {
         #[cfg(target_os = "linux")]
         {
             self.teardown_servers().await;
+            let wpa_path = resolve_wpa_path(&self.inner);
             let generation = {
                 let mut st = self.inner.lock().unwrap();
                 st.phase = SetupPhase::Starting;
                 st.generation = st.generation.wrapping_add(1);
                 if st.prev_wpa_conf.is_none() {
-                    st.prev_wpa_conf = std::fs::read_to_string(WPA_CONF_PATH).ok();
+                    st.prev_wpa_conf = std::fs::read_to_string(&wpa_path).ok();
                 }
                 if play_prompt {
                     st.last_error = None;
@@ -343,7 +358,8 @@ impl WifiSetupManager {
             .and_then(|r| r)
             {
                 log::warn!("wifi_ap: ошибка запуска SoftAP: {e}; возвращаю STA");
-                let _ = tokio::task::spawn_blocking(restore_sta).await;
+                let err_wpa = wpa_path.clone();
+                let _ = tokio::task::spawn_blocking(move || restore_sta(&err_wpa)).await;
                 self.mdns.set_ap_active(false);
                 self.inner.lock().unwrap().phase = SetupPhase::Idle;
                 return Err(e);
@@ -359,7 +375,8 @@ impl WifiSetupManager {
                 }
                 Err(e) => {
                     let _ = cancel_tx.send(true);
-                    let _ = tokio::task::spawn_blocking(restore_sta).await;
+                    let err_wpa = wpa_path;
+                    let _ = tokio::task::spawn_blocking(move || restore_sta(&err_wpa)).await;
                     self.mdns.set_ap_active(false);
                     self.inner.lock().unwrap().phase = SetupPhase::Idle;
                     return Err(e);
@@ -396,7 +413,8 @@ impl WifiSetupManager {
         self.teardown_servers().await;
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(restore_sta)
+            let wpa_path = resolve_wpa_path(&self.inner);
+            tokio::task::spawn_blocking(move || restore_sta(&wpa_path))
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -502,11 +520,13 @@ impl WifiSetupManager {
         self.teardown_servers().await;
         self.mdns.set_ap_active(false);
 
+        let wpa_path = resolve_wpa_path(&self.inner);
         log::info!("wifi_ap: применяю новую сеть «{ssid}» (forget_old={forget_old})");
+        let write_path = wpa_path.clone();
         let switch_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            wifi::write_wpa_supplicant_conf(Path::new(WPA_CONF_PATH), &merged)?;
+            wifi::write_wpa_supplicant_conf(&write_path, &merged)?;
             #[cfg(target_os = "linux")]
-            restore_sta();
+            restore_sta(&write_path);
             Ok(())
         })
         .await
@@ -515,23 +535,22 @@ impl WifiSetupManager {
 
         let mut connected_ip: Option<Ipv4Addr> = None;
         let mut connected = false;
+        let mut associated = false;
+        let mut other_network = false;
         if switch_res.is_ok() {
             let deadline = tokio::time::Instant::now() + CONNECT_WAIT_TIMEOUT;
             while tokio::time::Instant::now() < deadline {
                 let target = ssid.clone();
-                let maybe_ip = tokio::task::spawn_blocking(move || {
+                let (matched, other, maybe_ip) = tokio::task::spawn_blocking(move || {
                     let st = wifi::status();
-                    if !st.connected || (!st.ssid.is_empty() && st.ssid != target) {
-                        return None;
-                    }
-                    let ip_str = wifi::has_ipv4_on_wlan0().or_else(|| {
-                        let s = st.ip.trim();
-                        (!s.is_empty()).then(|| s.to_string())
-                    })?;
-                    parse_usable_sta_ipv4(&ip_str)
-                })
-                .await
-                .unwrap_or(None);
+                    let other = st.connected && !st.ssid.is_empty() && st.ssid != target;
+                    if !st.connected || other { return (false, other, None); }
+                    let addr = wifi::has_ipv4_on_wlan0().as_deref().and_then(parse_usable_sta_ipv4)
+                        .or_else(|| parse_usable_sta_ipv4(st.ip.trim()));
+                    (true, false, addr)
+                }).await.unwrap_or_default();
+                associated |= matched;
+                other_network |= other;
                 if let Some(ip) = maybe_ip {
                     connected_ip = Some(ip);
                     connected = true;
@@ -561,14 +580,13 @@ impl WifiSetupManager {
         } else {
             log::warn!("wifi_ap: не удалось подключиться к «{ssid}», откатываю wpa_supplicant.conf и возвращаю точку настройки");
             let restore_conf = backup;
-            let _ = tokio::task::spawn_blocking(move || {
-                if !restore_conf.is_empty() {
-                    let _ = wifi::write_wpa_supplicant_conf(Path::new(WPA_CONF_PATH), &restore_conf);
-                }
-            })
-            .await;
-            self.inner.lock().unwrap().last_error =
-                Some(format!("Не удалось подключиться к «{ssid}». Проверьте пароль и попробуйте снова."));
+            let rollback_path = wpa_path;
+            let restored = tokio::task::spawn_blocking(move || {
+                restore_conf.is_empty() ||
+                    wifi::write_wpa_supplicant_conf(&rollback_path, &restore_conf).is_ok()
+            }).await.unwrap_or(false);
+            self.inner.lock().unwrap().last_error = Some(connection_failure(
+                switch_res.is_ok(), associated, other_network, restored).into());
             self.engine.leds.flash_error();
             let _ = self.start_ap_locked(false).await;
             let eng = self.engine.clone();
@@ -1086,7 +1104,8 @@ fn stop_sta_daemons() {
 }
 
 #[cfg(target_os = "linux")]
-fn start_sta_daemons() {
+fn start_sta_daemons(wpa_conf: &Path) {
+    let conf_arg = format!("-c{}", wpa_conf.display());
     let _ = Command::new("/sbin/start-stop-daemon")
         .args([
             "-S",
@@ -1097,7 +1116,7 @@ fn start_sta_daemons() {
             "-B",
             "-Dnl80211",
             "-iwlan0",
-            &format!("-c{WPA_CONF_PATH}"),
+            &conf_arg,
             "-P",
             STA_WPA_PID,
         ])
@@ -1119,7 +1138,7 @@ fn bring_up_ap() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_sta() {
+fn restore_sta(wpa_conf: &Path) {
     if let Ok(ifindex) = nl80211::wlan0_ifindex() {
         let _ = nl80211::stop_ap(ifindex);
         let _ = Command::new("/sbin/ip").args(["link", "set", "wlan0", "down"]).status();
@@ -1127,7 +1146,7 @@ fn restore_sta() {
         let _ = nl80211::set_iftype(ifindex, nl80211::IFTYPE_STATION);
     }
     let _ = Command::new("/sbin/ip").args(["link", "set", "wlan0", "up"]).status();
-    start_sta_daemons();
+    start_sta_daemons(wpa_conf);
 }
 
 // ============================================================================
@@ -2304,6 +2323,14 @@ if (!nets.length) load();
 </html>
 "#;
 
+fn connection_failure(applied: bool, associated: bool, other: bool, restored: bool) -> &'static str {
+    if !restored { "Не удалось восстановить прежние настройки Wi-Fi. Выберите сеть ещё раз." }
+    else if !applied { "Не удалось сохранить настройки Wi-Fi. Проверьте свободное место на колонке." }
+    else if associated { "Колонка подключилась к Wi-Fi, но не получила IP-адрес. Проверьте DHCP на роутере." }
+    else if other { "Колонка вернулась в другую сохранённую сеть. Проверьте доступность выбранной сети." }
+    else { "Не удалось подключиться к Wi-Fi. Проверьте сигнал, название сети и пароль." }
+}
+
 pub fn parse_usable_sta_ipv4(raw: &str) -> Option<Ipv4Addr> {
     wifi::parse_usable_sta_ipv4(raw)
 }
@@ -2312,6 +2339,14 @@ pub fn parse_usable_sta_ipv4(raw: &str) -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn setup_reports_the_failed_stage_without_blame_on_password() {
+        assert!(connection_failure(true,true,false,true).contains("DHCP"));
+        assert!(connection_failure(true,false,true,true).contains("другую"));
+        assert!(connection_failure(false,false,false,true).contains("сохранить"));
+        assert!(connection_failure(true,true,false,false).contains("восстановить"));
+    }
 
     #[test]
     fn beacon_builder_has_valid_header_and_ssid() {

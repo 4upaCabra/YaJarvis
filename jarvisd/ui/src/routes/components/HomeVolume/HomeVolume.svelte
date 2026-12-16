@@ -3,39 +3,52 @@
   import { Motion, icon } from "#helpers/core.js";
   import { mountVolume, setVolume } from "#state/player.js";
 
-  const ticks = Array.from({ length: 11 }, (_, index) => index);
+  let { embedded = false } = $props();
   let slider = $state();
   let level = $state(null);
-  let band = $derived(level === null ? undefined : level === 0 ? "mute" : level <= 3 ? "low" : level <= 7 ? "mid" : "high");
-
   onMount(() => mountVolume(slider, (value) => { level = value; }));
 
-  function step(event, delta) {
-    const button = event.currentTarget;
-    button.classList.remove("k-pop");
-    void button.offsetWidth;
-    button.classList.add("k-pop");
+  function step(delta) {
     if (level === null) return;
-    const next = Motion.clamp(level + delta, 0, 10);
+    const next = Motion.clamp(level + delta * 5, 0, 100);
     if (next !== level) setVolume(next, true);
   }
 </script>
 
-<section class="card vol-card" class:hidden={level === null} id="np-vol" data-lvl={band}>
-  <div class="card-head"><h2>Громкость колонки</h2><span class="meta">Алиса, музыка и Джарвис</span></div>
-  <div class="vol-main">
-    <div class="vol-num"><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}</b><small>из 10</small></div>
-    <div class="vol-ctl">
-      <button class="cbtn" type="button" data-vol="-1" aria-label="Тише" onclick={(event) => step(event, -1)}>{@html icon("minus")}</button>
-      <div class="vol-sl">
-        <div id="vol" bind:this={slider}></div>
-        <div class="vol-ticks" aria-hidden="true">
-          {#each ticks as tick}
-            <i data-n={tick} class:on={level !== null && tick <= level}></i>
-          {/each}
-        </div>
+<section aria-label="Громкость колонки" class={embedded ? "inline-volume" : "card vol-card"} class:hidden={level === null} id="np-vol">
+  {#if !embedded}<h2>Громкость колонки</h2>{/if}
+  <div class="meter">
+    {@html icon(level ? "speaker" : "mute")}
+    <div id="vol" bind:this={slider}></div>
+    <output id="vol-big">{level ?? "–"}%</output>
+    {#if !embedded}
+      <div class="adjust">
+        <button type="button" disabled={level===0} aria-label="Тише" onclick={()=>step(-1)}>{@html icon("minus")}</button>
+        <button type="button" disabled={level===100} aria-label="Громче" onclick={()=>step(1)}>{@html icon("plus")}</button>
       </div>
-      <button class="cbtn" type="button" data-vol="1" aria-label="Громче" onclick={(event) => step(event, 1)}>{@html icon("plus")}</button>
-    </div>
+    {/if}
   </div>
 </section>
+<style>
+  .inline-volume {min-width:0;width:100%}
+  .inline-volume .meter {grid-template-columns:37px minmax(0,1fr) 37px;gap:9px;color:#ffffffc9}
+  .inline-volume .meter :global(.ic) {width:16px;height:16px}
+  .inline-volume output {font-size:12px;font-weight:550}
+  .meter {display:grid;grid-template-columns:18px minmax(0,1fr) 4ch auto;align-items:center;gap:12px;min-width:0;color:var(--fg)}
+  .meter :global(.ic) {width:18px;height:18px}
+  .meter > :global(.ic) {opacity:.78}
+  output {text-align:right;font-size:14px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}
+  .adjust {display:flex;align-items:center;border-left:1px solid #ffffff20;padding-left:4px}
+  .adjust button {background:none;border:0;cursor:pointer;width:36px;height:32px;border-radius:10px;display:grid;place-items:center;color:inherit}
+  .adjust button:disabled {opacity:.4;cursor:default}
+  .adjust button:enabled:hover {background:#ffffff12}
+  .adjust button:active {transform:scale(.94)}
+  @media(max-width:860px) {
+    .meter {gap:8px}
+    .adjust button {width:42px;height:44px}
+  }
+  @media(max-width:360px) {
+    .vol-card .meter {grid-template-columns:minmax(0,1fr) 4ch auto;gap:6px}
+    .vol-card .meter > :global(.ic) {display:none}
+  }
+</style>

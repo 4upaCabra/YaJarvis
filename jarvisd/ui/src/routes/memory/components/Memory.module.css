@@ -1,279 +1,29 @@
-.memory {
-  display: grid;
-  gap: 18px;
-  min-width: 0;
-}
-
-.toggle {
-  margin: 0;
-  white-space: nowrap;
-}
-
-.off {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin: 0;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--raise);
-}
-
-.off :global(.ic) {
-  flex: none;
-  width: 17px;
-  height: 17px;
-  margin-top: 1px;
-  color: var(--fg3);
-}
-
-.stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.stat {
-  display: grid;
-  align-content: start;
-  gap: 2px;
-  padding: 16px 18px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--card);
-}
-
-.stat b {
-  font-size: 26px;
-  font-weight: 750;
-  line-height: 32px;
-  letter-spacing: -.02em;
-  font-variant-numeric: tabular-nums;
-}
-
-.stat span {
-  color: var(--fg2);
-  font-size: 13px;
-}
-
-.stat small {
-  color: var(--fg3);
-  font-size: 12px;
-}
-
-.section {
-  display: grid;
-  gap: 14px;
-  min-width: 0;
-  padding: 22px;
-}
-
-.heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.heading > div:first-child {
-  flex: 1 1 280px;
-  min-width: 0;
-}
-
-.heading h2 {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0;
-  font-size: 17px;
-}
-
-.heading h2 :global(.ic) {
-  width: 18px;
-  height: 18px;
-  color: var(--acc-ink);
-}
-
-.heading p {
-  margin: 4px 0 0;
-  font-size: 13px;
-  line-height: 19px;
-}
-
-.empty {
-  margin: 0;
-  color: var(--fg3);
-  font-size: 14px;
-}
-
-.facts {
-  display: grid;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.fact {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 10px 9px 14px;
-  border: 1px solid transparent;
-  border-radius: 11px;
-  background: var(--raise);
-  transition: border-color .2s, background .2s;
-}
-
-.fact span {
-  flex: 1;
-  min-width: 0;
-  font-size: 14px;
-  line-height: 20px;
-  overflow-wrap: anywhere;
-}
-
-.fact span::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin: 0 10px 2px 0;
-  border-radius: 50%;
-  background: var(--acc);
-}
-
-.fact :global(.ib) {
-  opacity: 0;
-  transition: opacity .15s;
-}
-
-.fact:is(:hover, :focus-within) :global(.ib) {
-  opacity: 1;
-}
-
-.editFact {
-  flex-wrap: wrap;
-  padding: 6px;
-  border-color: color-mix(in srgb, var(--acc) 45%, var(--line2));
-  background: var(--card);
-}
-
-.editFact input,
-.add input {
-  flex: 1;
-  min-width: 0;
-}
-
-.add {
-  display: flex;
-  gap: 8px;
-}
+/* Факт — строка группы: текст переносится, кнопки справа. */
+.fact:global(.f) {display:flex;align-items:center;gap:12px}
+.fact > span:first-child {flex:1;min-width:0;font-size:14px;line-height:20px;overflow-wrap:anywhere}
+.fact > input {flex:1;min-width:0}
+.fact :global(.ctl) {flex:none}
+.fact :global(.ib) {opacity:.55;transition:opacity .15s}
+.fact:is(:hover,:focus-within) :global(.ib) {opacity:1}
+@media (hover:none) {.fact :global(.ib) {opacity:1}}
 
 .text {
   max-height: 360px;
-  margin: 0;
-  padding: 14px 16px;
+  margin: 12px 0;
+  padding: 12px 14px;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
   color: var(--ink2);
   font-size: 13px;
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.editText {display:grid;gap:12px;padding-block:12px}
+.editText textarea {min-height:200px;font-size:13.5px;line-height:1.55}
 
-.editText {
-  display: grid;
-  gap: 14px;
-}
-
-.editText textarea {
-  min-height: 200px;
-  font-size: 13.5px;
-  line-height: 1.55;
-}
-
-.months {
-  display: grid;
-  gap: 8px;
-}
-
-.month {
-  padding: 0;
-  border-radius: 12px;
-  background: var(--raise);
-}
-
-.month > summary,
-.monthHeading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 10px 10px 16px;
-}
-
-.month > summary {
-  color: var(--fg);
-  font-size: 14px;
-  list-style: none;
-  cursor: pointer;
-}
-
-.month > summary::-webkit-details-marker {
-  display: none;
-}
-
-.month > summary small {
-  color: var(--fg3);
-  font-size: 12.5px;
-}
-
-.month[open] > summary {
-  border-bottom: 1px solid var(--line);
-}
-
-.month .text {
-  margin: 12px;
-}
-
-.editMonth .editText {
-  margin: 0 12px 12px;
-}
-
-.push {
-  margin-left: auto;
-}
-
-.danger {
-  border-color: color-mix(in srgb, var(--bad) 22%, var(--line));
-}
-
-@media (hover: none) {
-  .fact :global(.ib) {
-    opacity: 1;
-  }
-}
-
-@media (max-width: 760px) {
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 520px) {
-  .section {
-    padding: 16px;
-  }
-
-  .add {
-    flex-direction: column;
-  }
-
-  .editFact input {
-    flex-basis: 100%;
-  }
-}
+.month + .month {border-top:1px solid var(--soft-line)}
+.monthHeading {display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 0 0;font-size:14px}
+.monthHeading small {color:var(--fg2);font-size:13px}
+.push {margin-left:auto}

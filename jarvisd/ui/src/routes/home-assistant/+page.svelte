@@ -1,5 +1,5 @@
 <script>
-  import SmartHome from "./components/SmartHome.svelte";
+  import JarvisHome from "./components/native/JarvisHome.svelte";
 </script>
 
-<SmartHome />
+<JarvisHome />

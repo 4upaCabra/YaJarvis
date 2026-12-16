@@ -20,6 +20,7 @@
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
   import { api } from "#helpers/core.js";
   import { getPanel } from "#state/panelContext.js";
@@ -87,12 +88,7 @@
     <h1>Графики</h1>
     <p class="sub">Раз в 15 секунд за последние сутки. История живёт в памяти колонки и начинается заново после перезапуска Джарвиса</p>
   </div>
-  <div class="seg" role="group" aria-label="Период графиков">
-    {#each ranges as [seconds, label] (seconds)}
-      <button type="button" class:on={seconds === range} aria-pressed={seconds === range}
-        onclick={() => selectRange(seconds)}>{label}</button>
-    {/each}
-  </div>
+  <SettingSelect label="Период графиков" value={range} options={ranges} onchange={selectRange} />
 </header>
 
 {#if loadError}

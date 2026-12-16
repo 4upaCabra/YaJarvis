@@ -99,15 +99,54 @@ fn reply_name(profile: &Profile, phrase: &str) -> String {
     voice_preview::stable_sample_name(&voice, &format!("wake-reply/v1/{phrase}"))
 }
 
-fn count_ready(directory: &Path, profile: &Profile) -> usize {
-    PHRASES
-        .iter()
-        .filter(|&&phrase| {
-            let path = directory.join(reply_name(profile, phrase));
-            voice_preview::Sample::read(&path).is_some_and(|s| short_enough(&s))
-        })
-        .count()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplySet {
+    Wake,
 }
+
+impl ReplySet {
+    fn phrases(self) -> Vec<&'static str> {
+        match self {
+            Self::Wake => PHRASES.to_vec(),
+        }
+    }
+
+    fn directory(self, data: &Path) -> std::path::PathBuf {
+        let root = data.join("wake-replies");
+        match self {
+            Self::Wake => root,
+        }
+    }
+
+    pub(super) fn name(self, profile: &Profile, phrase: &str) -> String {
+        match self {
+            Self::Wake => reply_name(profile, phrase),
+        }
+    }
+
+    fn key(self, profile: &Profile) -> String {
+        match self {
+            Self::Wake => identity_key(profile),
+        }
+    }
+
+    fn valid(self, sample: &voice_preview::Sample) -> bool {
+        match self {
+            Self::Wake => short_enough(sample),
+        }
+    }
+
+    fn read(self, path: &Path) -> Option<voice_preview::Sample> {
+        voice_preview::Sample::read(path).filter(|s| self.valid(s))
+    }
+
+    fn count(self, directory: &Path, profile: &Profile) -> usize {
+        self.phrases().iter().filter(|phrase| {
+            self.read(&directory.join(self.name(profile, phrase))).is_some()
+        }).count()
+    }
+}
+
 
 fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
     if profile.is_classic() && profile.effective_tts_engine() == "none" {
@@ -119,32 +158,39 @@ fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, pro
 impl Engine {
     /// Текущий статус кеша и ручной генерации быстрых откликов для активного ассистента.
     pub fn wake_reply_status(&self) -> Value {
-        self.wake_reply_status_for("")
+        self.reply_status_for("", ReplySet::Wake)
     }
 
     /// Статус откликов для профиля по ID (пусто или неизвестный ID — активный профиль).
-    pub fn wake_reply_status_for(&self, profile_id: &str) -> Value {
+    pub(crate) fn reply_status_for(&self, profile_id: &str, set: ReplySet) -> Value {
         let settings = self.store.get();
         let profile = profile_by_id(&settings, profile_id);
         let (engine, voice, model, _) = identity(&profile);
-        let dir = self.data.join("wake-replies");
-        let ready = count_ready(&dir, &profile);
+        let dir = set.directory(&self.data);
+        let total = set.phrases().len();
         let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         let running = self.wake_replies.running.load(Ordering::Acquire);
-        let id_key = identity_key(&profile);
+        let id_key = set.key(&profile);
         let st = self.wake_replies.state.lock().unwrap();
         let same_profile = st.identity == id_key;
+        let done = st.done;
+        let error = if same_profile { st.error.clone() } else { String::new() };
+        let code = if same_profile { st.error_code.clone() } else { String::new() };
+        drop(st);
+        let ready = if running && same_profile { done } else { set.count(&dir, &profile) };
         json!({
+            "voice_key": "",
+            "busy": running && !same_profile,
             "engine": engine,
             "engine_name": crate::voice_error::provider_display(engine),
             "voice": if voice.is_empty() { "по умолчанию" } else { voice },
             "model": model,
             "ready": ready,
-            "total": PHRASES.len(),
+            "total": total,
             "running": running && same_profile,
-            "done": if running && same_profile { st.done } else { ready },
-            "error": if same_profile { &st.error } else { "" },
-            "error_code": if same_profile { &st.error_code } else { "" },
+            "done": ready,
+            "error": error,
+            "error_code": code,
             "can_generate": missing.is_empty(),
             "missing": missing,
             "profile": profile.id,
@@ -153,7 +199,7 @@ impl Engine {
 
     /// Явный запуск генерации недостающих фраз по команде из панели.
     /// Без фоновых циклов и без прожига запасных ключей: при первом лимите сразу стоп.
-    pub fn start_wake_reply_generation(self: &Arc<Self>, profile_id: &str) -> Result<Value, String> {
+    pub(crate) fn start_reply_generation(self: &Arc<Self>, profile_id: &str, set: ReplySet, _expected: &str) -> Result<Value, String> {
         let settings = self.store.get();
         let profile = profile_by_id(&settings, profile_id);
         let missing = tts_missing_for_replies(&self.host, &settings, &profile);
@@ -173,17 +219,17 @@ impl Engine {
                 return Err(format!("{}. {}", f.detail, f.action));
             }
         }
-        let directory = self.data.join("wake-replies");
-        let pending: Vec<(&'static str, std::path::PathBuf)> = PHRASES
+        let directory = set.directory(&self.data);
+        let pending: Vec<(&'static str, std::path::PathBuf)> = set.phrases()
             .iter()
             .filter_map(|&phrase| {
-                let path = directory.join(reply_name(&profile, phrase));
-                let ok = voice_preview::Sample::read(&path).is_some_and(|s| short_enough(&s));
+                let path = directory.join(set.name(&profile, phrase));
+                let ok = set.read(&path).is_some();
                 (!ok).then_some((phrase, path))
             })
             .collect();
         if pending.is_empty() {
-            return Ok(self.wake_reply_status_for(&profile.id));
+            return Ok(self.reply_status_for(&profile.id, set));
         }
         if self
             .wake_replies
@@ -191,18 +237,19 @@ impl Engine {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            return Err("Генерация откликов уже идёт".into());
+            return Err("Генерация фраз уже идёт".into());
         }
 
         let gen_id = self.wake_replies.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let id_key = identity_key(&profile);
-        let initial_ready = PHRASES.len().saturating_sub(pending.len());
+        let id_key = set.key(&profile);
+        let total = set.phrases().len();
+        let initial_ready = total.saturating_sub(pending.len());
         {
             let mut st = self.wake_replies.state.lock().unwrap();
             st.error.clear();
             st.error_code.clear();
             st.done = initial_ready;
-            st.total = PHRASES.len();
+            st.total = total;
             st.identity = id_key.clone();
         }
 
@@ -224,23 +271,23 @@ impl Engine {
                     engine.wake_replies.generation.load(Ordering::SeqCst) != gen_id
                         || engine.talking()
                         || engine.player.playing()
-                        || engine.store.with(|s| identity_key(&profile_by_id(s, &profile_id)) != id_key)
+                        || engine.store.with(|s| s.profiles.iter().find(|p| p.id == profile_id).is_none_or(|p| set.key(p) != id_key))
                 };
                 log::info!(
-                    "Отклики на активацию: начинаю генерацию {} недостающих фраз (уже готово {initial_ready} из {}, движок={})",
+                    "Голосовые фразы: начинаю генерацию {} недостающих фраз (уже готово {initial_ready} из {}, движок={})",
                     pending.len(),
-                    PHRASES.len(),
+                    total,
                     profile.engine
                 );
-                let res = engine.record_wake_replies(
-                    settings,
+                let res = engine.record_replies(
+                    set, settings,
                     &profile,
                     &directory,
                     &pending,
                     initial_ready,
                     &cancelled,
                 );
-                let now_ready = count_ready(&directory, &profile);
+                let now_ready = set.count(&directory, &profile);
                 let mut st = engine.wake_replies.state.lock().unwrap();
                 st.done = now_ready;
                 match res {
@@ -248,55 +295,67 @@ impl Engine {
                         st.error.clear();
                         st.error_code.clear();
                         log::info!(
-                            "Отклики на активацию: готово {now_ready} из {} (добавлено {recorded})",
-                            PHRASES.len()
+                            "Голосовые фразы: готово {now_ready} из {} (добавлено {recorded})",
+                            total
                         );
                     }
                     Err((code, error)) if error == INTERRUPTED => {
                         st.error_code = code;
                         st.error = if now_ready > 0 {
-                            format!("Генерация остановлена. Уже готово {now_ready} из {} фраз — они работают.", PHRASES.len())
+                            format!("Генерация остановлена. Уже готово {now_ready} из {} фраз — они работают.", total)
                         } else {
                             "Генерация остановлена.".into()
                         };
-                        log::info!("Отклики на активацию: генерация остановлена (готово {now_ready}/{})", PHRASES.len());
+                        log::info!("Голосовые фразы: генерация остановлена (готово {now_ready}/{})", total);
                     }
                     Err((code, error)) => {
                         st.error_code = code;
                         st.error = if now_ready > 0 {
-                            format!("Остановлено на {now_ready} из {}: {error}. Уже готовые {now_ready} фраз сохранены и работают.", PHRASES.len())
+                            format!("Остановлено на {now_ready} из {}: {error}. Уже готовые {now_ready} фраз сохранены и работают.", total)
                         } else {
-                            format!("Не удалось сгенерировать отклики: {error}")
+                            format!("Не удалось сгенерировать фразы: {error}")
                         };
-                        log::warn!("Отклики на активацию: остановил генерацию на {now_ready}/{}: {error}", PHRASES.len());
+                        log::warn!("Голосовые фразы: остановил генерацию на {now_ready}/{}: {error}", total);
                     }
                 }
             })
-            .map_err(|e| format!("не запустить поток генерации: {e}"))?;
+            .map_err(|e| {
+                self.wake_replies.running.store(false, Ordering::Release);
+                format!("не запустить поток генерации: {e}")
+            })?;
 
-        Ok(self.wake_reply_status_for(&status_id))
+        Ok(self.reply_status_for(&status_id, set))
     }
 
     pub fn cancel_wake_reply_generation(&self) {
         self.wake_replies.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn clear_wake_reply_cache(&self, profile_id: &str) -> usize {
-        self.cancel_wake_reply_generation();
+    pub(crate) fn cancel_reply_set(&self, profile_id: &str, set: ReplySet) {
+        let key = self.store.with(|s| set.key(&profile_by_id(s, profile_id)));
+        if self.wake_replies.state.lock().unwrap().identity == key {
+            self.cancel_wake_reply_generation();
+        }
+    }
+
+    pub(crate) fn clear_reply_cache(&self, profile_id: &str, set: ReplySet, _expected: &str) -> Result<usize, String> {
         let profile = self.store.with(|s| profile_by_id(s, profile_id));
-        let dir = self.data.join("wake-replies");
+        if self.wake_replies.running.load(Ordering::Acquire) {
+            return Err("Сначала остановите генерацию фраз.".into());
+        }
+        let dir = set.directory(&self.data);
         let mut removed = 0;
-        for &phrase in PHRASES {
-            let path = dir.join(reply_name(&profile, phrase));
+        for phrase in set.phrases() {
+            let path = dir.join(set.name(&profile, phrase));
             if fs::remove_file(path).is_ok() {
                 removed += 1;
             }
         }
         let mut st = self.wake_replies.state.lock().unwrap();
-        st.error.clear();
-        st.error_code.clear();
-        st.done = 0;
-        removed
+        if st.identity == set.key(&profile) {
+            *st = ManagerState::default();
+        }
+        Ok(removed)
     }
 
     fn open_wake_reply_session(
@@ -331,8 +390,9 @@ impl Engine {
         }
     }
 
-    fn record_wake_replies(
+    fn record_replies(
         &self,
+        set: ReplySet,
         settings: Settings,
         profile: &Profile,
         directory: &Path,
@@ -427,19 +487,20 @@ impl Engine {
                 };
                 consecutive_timeouts = 0;
                 retried = false;
-                if short_enough(&sample) {
+                if cancelled() { return Err(("cancelled".into(), INTERRUPTED.into())); }
+                if set.valid(&sample) {
                     recorded += 1;
                     crate::settings::write_atomic(path, &sample.encode(), 0o600)
                         .map_err(|error| ("io".into(), error.to_string()))?;
-                    voice_preview::prune(directory, path, CACHE_BUDGET);
+                    let budget = CACHE_BUDGET;
+                    voice_preview::prune(directory, path, budget);
                     let mut st = self.wake_replies.state.lock().unwrap();
                     st.done = initial_ready + recorded;
                 } else {
                     let duration_ms = sample.pcm.len() as u128 * 1000 / sample.rate as u128;
-                    log::warn!(
-                        "Отклики на активацию: фраза «{phrase}» длиннее порога ({duration_ms} мс > {} мс), пропускаю",
-                        MAX_REPLY.as_millis()
-                    );
+                    log::warn!("Фраза «{phrase}» не подходит ({duration_ms} мс), пропускаю");
+                    skipped += 1;
+                    last_skip_err = "Запись пустая или слишком длинная".into();
                 }
                 idx += 1;
             }
@@ -454,7 +515,13 @@ impl Engine {
 
     pub(super) fn cached_wake_reply(&self, profile: &Profile) -> Option<voice_preview::Sample> {
         let directory = self.data.join("wake-replies");
-        let start = self.wake_reply_sequence.fetch_add(1, Ordering::Relaxed) as usize;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().subsec_nanos() as usize;
+        let choices = [0,0,0,1,1,1,2,2,3,4,5,6,7,8,9,10,11];
+        let last = self.wake_reply_sequence.load(Ordering::Relaxed) as usize;
+        let mut start = choices[seed % choices.len()];
+        if start == last { start = (start + 1) % PHRASES.len(); }
+        self.wake_reply_sequence.store(start as _, Ordering::Relaxed);
         (0..PHRASES.len()).find_map(|offset| {
             let path = directory.join(reply_name(
                 profile,
@@ -477,7 +544,7 @@ impl Engine {
             WakeCue::Voice(sample) => self.play_wake_reply(sample, engine, opening_at),
             WakeCue::Alice => {
                 let sound = crate::sounds::load(crate::sounds::Sound::SpotterStart, crate::sounds::NATIVE_RATE);
-                if self.player.start(sound.rate).is_err() {
+                if self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).is_err() {
                     return;
                 }
                 self.player.set_direct(sound.native);
@@ -493,8 +560,13 @@ impl Engine {
     }
 
     pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) {
+        let before = opening_at.elapsed();
         if self.player.start(sample.rate).is_err() {
             return;
+        }
+        let started = opening_at.elapsed();
+        if started > Duration::from_millis(600) {
+            log::info!("отклик: запуск звука {:.2} с (с {:.2} с после слова)", (started - before).as_secs_f64(), before.as_secs_f64());
         }
         self.player.set_boost(sample.boost * 0.65);
         self.leds.set(Mode::Listening);

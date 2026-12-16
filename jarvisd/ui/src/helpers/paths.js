@@ -1,4 +1,4 @@
-const LEGACY_PAGES = new Set(["characters", "charts", "home-assistant", "logs", "memory", "player", "security", "speaker", "training"]);
+const LEGACY_PAGES = new Set(["characters", "charts", "console", "home-assistant", "logs", "memory", "player", "security", "speaker", "training"]);
 
 export function profilePath(id) {
   return "/profiles/" + encodeURIComponent(id);
@@ -9,7 +9,7 @@ export function legacyHashPath(hash) {
   const route = hash.slice(1).replace(/^\/+/, "");
   if (!route) return "";
   if (route === "home") return "/";
-  if (route === "plugins") return "/connections/plugins";
+  if (route === "plugins") return "/plugins";
   if (route === "connections" || route.startsWith("connections/")) return "/" + route;
   if (route.startsWith("p/")) {
     const raw = route.slice(2);

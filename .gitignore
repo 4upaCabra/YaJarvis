@@ -11,6 +11,7 @@ seed.json
 *.wav
 *.pcm
 *.mp3
+!/jarvis/core/assets/stereo-check.mp3
 *.zip
 *.tgz
 *.bak

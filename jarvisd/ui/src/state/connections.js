@@ -212,6 +212,15 @@ function connBody(key, items = connItems()) {
   return true;
 }
 
+// Страница плагина: то же содержимое, что в окне, но прямо на странице — без окна.
+export function connShowInline(id) {
+  const items = connItems();
+  const item = items.find((entry) => entry.kind === "pl" && entry.x?.inst?.id === id);
+  if (!item || !connBody(item.key, items)) return false;
+  CONN.open = item.key;
+  return true;
+}
+
 export function getService(id) {
   const item = connDefs().find((service) => service.id === id);
   if (!item) return null;
@@ -406,16 +415,18 @@ export async function serviceAction(t, root, redraw) {
     }
   }
 
-  if (t.matches("input[data-vpn]")) {
-    const svc = t.dataset.vpn, on = t.checked;
+  if (t.matches("[data-vpn]")) {
+    const svc = t.dataset.vpn;
+    const isCheck = t.type === "checkbox";
+    const on = isCheck ? t.checked : t.value === "true";
     try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); toast(`${VPN_NAMES.find(([id]) => id === svc)?.[1] || svc}: ${on ? "через VPN" : "напрямую"}`); }
-    catch (err) { t.checked = !on; toast(err.message, true); }
+    catch (err) { if (isCheck) t.checked = !on; else t.value = String(!on); toast(err.message, true); }
     return;
   }
   if (t.id === "cg-auto") {
-    const enabled = t.checked;
+    const enabled = t.value === "true";
     try { await api("POST", "/api/chatgpt/accounts", {action:"auto", enabled}); await redraw(); }
-    catch(error) { t.checked = !enabled; toast(error.message, true); }
+    catch(error) { t.value = String(!enabled); toast(error.message, true); }
     return;
   }
   const cg = t.closest("[data-cg-select], [data-cg-remove]");

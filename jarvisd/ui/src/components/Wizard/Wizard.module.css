@@ -181,13 +181,6 @@
   padding-top: 6px;
 }
 
-.manualBox summary {
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg2);
-  user-select: none;
-}
 
 .manualInner {
   display: grid;

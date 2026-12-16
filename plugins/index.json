@@ -7,6 +7,7 @@
       "name": "Погода",
       "kind": "lua",
       "version": "1.2.0",
+      "size": 3540,
       "icon": "cloud",
       "recommended": true,
       "description": "Погода сейчас и на три дня по Open-Meteo, без ключей."
@@ -17,6 +18,7 @@
       "name": "Курсы валют",
       "kind": "lua",
       "version": "1.1.0",
+      "size": 2072,
       "icon": "bolt",
       "description": "Официальные курсы ЦБ РФ или Нацбанка Беларуси и пересчёт сумм."
     },
@@ -26,6 +28,7 @@
       "name": "Монетка и кубик",
       "kind": "lua",
       "version": "1.1.0",
+      "size": 1247,
       "icon": "puzzle",
       "description": "Подбросить монетку, бросить кубик, случайное число. Пример простого плагина."
     },
@@ -35,6 +38,7 @@
       "category": "home",
       "name": "Home Assistant",
       "version": "1.2.2",
+      "size": 1488986,
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"
@@ -45,6 +49,7 @@
       "category": "home",
       "name": "Быстрые фразы (Vosk)",
       "version": "1.0.1",
+      "size": 430742,
       "icon": "mic",
       "description": "«Джарвис, включи пылесос» — сценарий Home Assistant запускается сразу, не дожидаясь ИИ. Фразы слушает Vosk у вас дома.",
       "min_core": "0.10.29"
@@ -55,6 +60,7 @@
       "category": "home",
       "name": "Яндекс Умный дом",
       "version": "1.2.0",
+      "size": 12630,
       "icon": "home",
       "description": "Управление Яндекс Умным домом и чтение показаний устройств с единицами и временем обновления.",
       "min_core": "0.10.0"
@@ -65,6 +71,7 @@
       "category": "home",
       "name": "Smart Life",
       "version": "1.0.2",
+      "size": 1338213,
       "icon": "home",
       "description": "Устройства и команды Smart Life (Tuya) через облако и домашнюю сеть.",
       "min_core": "0.10.0"
@@ -75,6 +82,7 @@
       "category": "home",
       "name": "Xiaomi Home",
       "version": "1.0.3",
+      "size": 1268912,
       "icon": "home",
       "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
       "min_core": "0.10.0"
@@ -85,6 +93,7 @@
       "category": "system",
       "name": "VPN",
       "version": "0.3.9",
+      "size": 1318941,
       "icon": "shield",
       "description": "Подключение по ссылке VLESS или через прокси SOCKS5 / HTTP / HTTPS для выбранных сервисов.",
       "min_core": "0.10.0"
@@ -94,7 +103,8 @@
       "kind": "rust",
       "category": "media",
       "name": "YouTube",
-      "version": "1.1.7",
+      "version": "1.1.13",
+      "size": 2158308,
       "icon": "music",
       "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
       "min_core": "0.10.0"
@@ -104,7 +114,8 @@
       "kind": "lua",
       "category": "media",
       "name": "Яндекс Музыка",
-      "version": "1.0.2",
+      "version": "1.1.3",
+      "size": 18420,
       "icon": "music",
       "description": "Поиск треков, «Моя волна», «Мне нравится» и плейлисты Яндекс Музыки напрямую без Алисы.",
       "min_core": "0.10.35"
@@ -115,6 +126,7 @@
       "category": "system",
       "name": "Обучение слова",
       "version": "1.4.1",
+      "size": 1402802,
       "icon": "mic",
       "description": "Смена фразы активации, голосовая и ручная разметка срабатываний, обучение и экспорт примеров.",
       "min_core": "0.10.0"
@@ -125,6 +137,7 @@
       "category": "assistant",
       "name": "Telegram-бот",
       "version": "1.0.1",
+      "size": 5984,
       "icon": "voice",
       "description": "Общение с Джарвисом в Telegram текстом и голосовыми сообщениями (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
       "min_core": "0.10.26"

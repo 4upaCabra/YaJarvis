@@ -49,6 +49,7 @@ fn collect_root_files(data_dir: &Path, out: &mut BTreeSet<String>) {
             out.insert(name.to_string());
         }
     }
+    walk_dir(&data_dir.join("profile-memory"), "profile-memory", out);
     let pd = data_dir.join("plugins-data");
     if let Ok(entries) = fs::read_dir(pd) {
         for entry in entries.flatten() {

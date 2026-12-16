@@ -2,6 +2,19 @@
   margin-top: 14px;
 }
 
+.embed {
+  margin-top: 0 !important;
+  padding: 0 !important;
+  background: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.embed::after {
+  display: none !important;
+}
+
 .headRow {
   display: flex;
   flex-wrap: wrap;
@@ -75,13 +88,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 
 .select {
   width: auto;
   min-width: 140px;
-  height: 34px;
+  height: 42px;
   padding: 0 32px 0 11px;
   border-radius: 9px;
   font-size: 13px;
@@ -91,7 +104,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 34px;
+  height: 42px;
   padding: 0 12px;
   border: 1px solid var(--line2);
   border-radius: 9px;
@@ -124,8 +137,7 @@
 }
 
 .scrollList {
-  max-height: 460px;
-  overflow-y: auto;
+  overflow-y: visible;
   padding-right: 2px;
 }
 
@@ -196,3 +208,43 @@
     margin-left: 0;
   }
 }
+
+.filters :global(.section-pills) {margin:0}
+@media(max-width:600px){
+  .field {min-width:0}
+  .form {gap:8px}
+  .searchBtn {min-width:0;padding:0 12px}
+  .rowActions {gap:0}
+  .rowActions .actionIcon {width:40px;height:44px}
+  .thumbWrap {width:42px;height:42px;border-radius:9px}
+  .durBadge {font-size:10px;padding:1px 3px}
+}
+
+.filters :global(.section-pills.result-types) {min-width:0;gap:2px;padding:3px;border-radius:14px}
+.filters :global(.result-types button) {min-height:34px;padding:6px 13px;font-size:13px;border-radius:10px}
+@media (min-width:861px) and (max-width:960px) {
+  .filters :global(.result-types button) {padding-inline:9px}
+}
+@media(max-width:860px) {
+  .filters :global(.section-pills.result-types) {display:grid;grid-auto-flow:column;grid-auto-columns:auto}
+  .filters :global(.result-types button) {min-height:39px;padding:4px 5px;font-size:clamp(11px,3vw,13px)}
+}
+
+.tools {display:flex;align-items:center;gap:7px;margin-left:auto}
+.tools .toggleChip {height:38px;border-color:var(--soft-line);background:#ffffff08}
+.tools .toggleChip:is(:hover,.on) {background:var(--raise);color:var(--fg)}
+.tools .toggleChip.on {color:var(--acc-ink);background:var(--acc-soft)}
+.tools .sort {position:relative;width:38px;justify-content:center;padding:0}
+.sort:focus-within {outline:2px solid var(--acc);outline-offset:2px}
+.sort select {position:absolute;inset:0;opacity:0;width:100%;height:100%;padding:0;cursor:pointer}
+.popup {margin:auto;box-sizing:border-box;width:min(350px,calc(100vw - 28px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:20px;background:#1f1f25;color:var(--fg);box-shadow:0 22px 65px #0008;overscroll-behavior:contain}
+.popup::backdrop {background:#08080b80;backdrop-filter:blur(4px)}
+.popup form {display:grid;gap:16px}
+.popup header,.popup footer {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.popup h2 {margin:0;font-size:19px}
+.popup label {display:grid;gap:7px;color:var(--fg2);font-weight:550;font-size:13px}
+.popup .select {width:100%;color:var(--fg)}
+.popup .toggleChip {justify-self:start}
+.popup footer {border-top:1px solid var(--soft-line);padding-top:16px}
+.scrollList .mixed {background-color:rgb(255 255 255 / var(--service-tone));border-top-color:transparent}
+.scrollList .mixed:is(:hover,:focus-within) {background-color:rgb(255 255 255 / calc(var(--service-tone) + .04))}

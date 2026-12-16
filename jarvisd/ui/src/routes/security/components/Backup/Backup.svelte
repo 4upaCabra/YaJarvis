@@ -1,11 +1,11 @@
 <script>
-  import { icon, toast, upload, waitRestart } from "#helpers/core.js";
+  import { toast, upload, waitRestart } from "#helpers/core.js";
   import { showGate } from "#state/panelState.js";
-  import styles from "./Backup.module.css";
 
   const controller = new AbortController();
   const { signal } = controller;
   let busy = $state("");
+  let picker = $state();
 
   function filenameFrom(response) {
     const header = response.headers.get("Content-Disposition") || "";
@@ -69,18 +69,18 @@
   }
 </script>
 
-<div class={styles.backup}>
-  <div class={["row", styles.actions]}>
-    <button class="btn sm primary" type="button" disabled={!!busy} onclick={downloadBackup}>
-      {busy === "download" ? "Собираю…" : "Скачать бэкап"}
-    </button>
-    <label class={["btn sm ghost", styles.file]} data-tip="Восстановить из .zip архива резервной копии">
-      {@html icon("upload")}
-      {busy === "restore" ? "Восстанавливаю…" : "Восстановить из файла…"}
-      <input type="file" accept=".zip,application/zip" disabled={!!busy} onchange={restoreBackup}>
-    </label>
-  </div>
-  <small class="muted">
-    В архиве сохраняются настройки, ключи, ассистенты, память и данные плагинов (без аудиозаписей обучения). Храните файл в надёжном месте.
-  </small>
+<div class="f">
+  <label for="backup-download">Скачать резервную копию</label>
+  <button id="backup-download" class="btn" type="button" disabled={!!busy} onclick={downloadBackup}>
+    {busy === "download" ? "Собираю…" : "Скачать"}
+  </button>
+  <small>Настройки, ключи, ассистенты, память и данные плагинов в одном .zip. Храните его в надёжном месте.</small>
+</div>
+<div class="f">
+  <label for="backup-restore">Восстановить из файла</label>
+  <button id="backup-restore" class="btn" type="button" disabled={!!busy} onclick={() => picker.click()}>
+    {busy === "restore" ? "Восстанавливаю…" : "Выбрать .zip"}
+  </button>
+  <input bind:this={picker} type="file" accept=".zip,application/zip" hidden disabled={!!busy} onchange={restoreBackup}>
+  <small>Текущие настройки заменятся, Джарвис перезапустится.</small>
 </div>

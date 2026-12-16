@@ -15,6 +15,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Cucumber output levels in dB relative to step 10. Level zero is always mute.
+const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
+fn volume_table() -> &'static [i64;11] {
+    static TABLE: std::sync::OnceLock<[i64;11]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        if std::path::Path::new("/sys/class/leds/cucumber:white:clock-a1").exists() {
+            std::array::from_fn(|i| if i==0 {0} else {softvol_pct(MIDI_DB[i]-MIDI_DB[10])})
+        } else { DIRECT_MASTER_PCT }
+    })
+}
 const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
 static MUTED: AtomicBool = AtomicBool::new(false);
 
@@ -23,7 +33,7 @@ pub fn is_alice_available() -> bool {
 }
 
 pub fn direct_master_pct(lvl: i64) -> i64 {
-    DIRECT_MASTER_PCT[lvl.clamp(0, 10) as usize]
+    volume_table()[lvl.clamp(0, 10) as usize]
 }
 
 /// Плавное отображение уровня громкости 0.0..10.0 в проценты ALSA Master (линейная интерполяция шагов).
@@ -32,14 +42,18 @@ pub fn direct_master_pct_f(level: f64) -> i64 {
     let lo = (lvl.floor() as usize).min(9);
     let hi = lo + 1;
     let frac = (lvl - lo as f64).clamp(0.0, 1.0);
-    let p0 = DIRECT_MASTER_PCT[lo] as f64;
-    let p1 = DIRECT_MASTER_PCT[hi] as f64;
+    let p0 = volume_table()[lo] as f64;
+    let p1 = volume_table()[hi] as f64;
     (p0 + (p1 - p0) * frac).round() as i64
 }
 
 /// Целевой уровень громкости колонки (0.0..10.0) для плавного будильника в момент `elapsed_s`.
 pub fn alarm_ramp_level(elapsed_s: f64, fade_in_s: u16, target_level: u8) -> f64 {
     let target = f64::from(target_level.clamp(1, 10));
+    if fade_in_s == crate::timers::GENTLE_RAMP_S {
+        let t = if elapsed_s.is_finite() { (elapsed_s / 60.0).clamp(0.0, 1.0) } else { 0.0 };
+        return 1.0 + (target - 1.0) * t;
+    }
     if fade_in_s == 0 {
         return target;
     }
@@ -57,7 +71,7 @@ pub fn alarm_ramp_master_pct(elapsed_s: f64, fade_in_s: u16, target_level: u8) -
 }
 
 pub fn master_level_from_pct(pct: i64) -> f64 {
-    DIRECT_MASTER_PCT
+    volume_table()
         .iter()
         .enumerate()
         .min_by_key(|&(_, p)| (p - pct).abs())
@@ -233,6 +247,79 @@ pub fn claim_step(dir: i64) -> bool {
 /// Шаг от штатного распознавателя: запоминаем, чтобы расшифровка той же фразы не шагнула второй раз.
 pub fn note_step(dir: i64) {
     *LAST_STEP.lock().unwrap() = Some((dir.signum(), Instant::now()));
+}
+
+/// Последний шаг кнопками по 5 %: уровень с половинкой и какой Master он дал.
+static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default);
+
+/// Шаг кнопками громкости по 5 % (полуровня: 5, 10, 15 … 100). Возвращает уровень 0.0..10.0.
+/// С Алисой или во время будильника — обычный шаг на целый уровень.
+pub fn step_volume_fine(dir: i64) -> f64 {
+    if is_alarm_vol_active() || is_alice_available() {
+        return step_volume(dir) as f64;
+    }
+    let _write = VOLUME_WRITE.lock().unwrap();
+    // Кнопки жмут подряд: только что выставленному уровню верим без повторного чтения amixer
+    // (каждый запуск amixer на колонке — десятки миллисекунд, а шагов бывает много подряд).
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)) && ducked_level().is_none();
+    let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
+    let current = cached.unwrap_or_else(|| {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+            .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
+    });
+    let next = ((current * 2.0).round() + dir.signum() as f64).clamp(0.0, 20.0) / 2.0;
+    let pct = direct_master_pct_f(next);
+    let applied = match amixer_set_read(&format!("{pct}%")) {
+        Ok(applied) => applied,
+        Err(e) => {
+            log::info!("громкость: {e}");
+            return current;
+        }
+    };
+    let rounded = next.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((next, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
+    log::info!("громкость колонки: {:.0}%", next * 10.0);
+    next
+}
+
+/// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
+pub fn speaker_percent() -> Option<i64> {
+    let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
+        None
+    } else {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+    };
+    let level = fine.or_else(|| speaker_volume().map(|l| l as f64))?;
+    Some(((level * 2.0).round() * 5.0) as i64)
+}
+
+/// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
+/// по её шкале 0..10. Возвращает выставленный процент.
+pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
+    let pct = (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5;
+    let level = pct as f64 / 10.0;
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(lvl * 10);
+    }
+    let master = direct_master_pct_f(level);
+    amixer_set(&[&format!("{master}%")])?;
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, master_percent().unwrap_or(master)));
+    log::info!("громкость колонки: {pct}%");
+    Ok(pct)
 }
 
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
@@ -595,6 +682,15 @@ pub fn duck_end() {
     }
 }
 
+/// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
+/// (amixer печатает новое состояние; округление до шага регулятора видно только там).
+fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
+    let out = Command::new("amixer").args(["-c", "0", "sset", "Master", value]).output().ok().filter(|o| o.status.success())
+        .or_else(|| Command::new("amixer").args(["sset", "Master", value]).output().ok().filter(|o| o.status.success()))
+        .ok_or_else(|| "amixer не смог изменить Master".to_string())?;
+    Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
+}
+
 fn amixer_set(args: &[&str]) -> Result<(), String> {
     let ok = Command::new("amixer")
         .args(["-c", "0", "sset", "Master"])
@@ -861,7 +957,7 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     if pre_muted {
         let _ = apply_mute(false);
     }
-    let start_level = if fade_in_s > 0 { 0.0 } else { f64::from(target_level) };
+    let start_level = alarm_ramp_level(0.0,fade_in_s,target_level);
     let start_pct = direct_master_pct_f(start_level);
     let alice_worker_active = VOL.lock().unwrap().busy;
     let hw_ok = !alice_worker_active && pre_master_pct.is_some() && amixer_set(&[&format!("{start_pct}%")]).is_ok();
@@ -882,7 +978,8 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
         });
         if fade_in_s > 0 {
             log::info!(
-                "будильник: плавная громкость 0 → {target_level} за {fade_in_s} с (Master {start_pct}% → {}%)",
+                "будильник: плавная громкость {start_level} → {target_level} за {} с (Master {start_pct}% → {}%)",
+                if fade_in_s == crate::timers::GENTLE_RAMP_S { 60 } else { fade_in_s },
                 direct_master_pct(i64::from(target_level))
             );
         } else {
@@ -1355,6 +1452,25 @@ pcm.dmix_spk {
         assert_eq!(parse_volume_command("выключи звук"), Some(VolumeAction::Mute(true)));
         assert_eq!(parse_volume_command("включи звук"), Some(VolumeAction::Mute(false)));
         assert_eq!(parse_volume_command("почему громкость такая?"), None);
+    }
+
+    #[test]
+    fn gentle_alarm_starts_at_one_and_never_overshoots() {
+        for target in 1..=10u8 {
+            let at = |s| alarm_ramp_level(s, crate::timers::GENTLE_RAMP_S, target);
+            assert_eq!(at(0.0), 1.0);
+            assert_eq!(at(30.0), (1.0 + f64::from(target)) / 2.0);
+            assert_eq!(at(60.0), f64::from(target));
+            assert_eq!(at(200.0), f64::from(target));
+            for i in 1..=300 {
+                let step = at(i as f64 / 5.) - at((i - 1) as f64 / 5.);
+                assert!((0.0..=0.031).contains(&step));
+            }
+        }
+        let preset = crate::timers::DEFAULT_ALARM_FADE_IN_S;
+        let volume = crate::timers::DEFAULT_ALARM_VOLUME;
+        assert_eq!(alarm_ramp_master_pct(0., preset, volume), direct_master_pct(1));
+        assert_eq!(alarm_ramp_level(60., preset, volume), 7.);
     }
 
     #[test]

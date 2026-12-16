@@ -1,0 +1,705 @@
+//! Свой умный дом Джарвиса без Home Assistant: Zigbee-устройства на модуле колонки, сценарии и голос.
+//! Другие источники (HA, Яндекс, Xiaomi, Smart Life) остаются плагинами; сценарии могут звать и их
+//! через действие «команда».
+
+pub mod hci;
+pub mod library;
+pub mod scenarios;
+pub mod voice;
+pub mod zcl;
+pub mod zigbee;
+
+use crate::settings::write_atomic;
+use scenarios::{Scenario, Trigger};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    time::{Duration, Instant},
+};
+use zigbee::{Coordinator, Endpoint, Event};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub ieee: String,
+    #[serde(default)]
+    pub nwk: u16,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub room: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposes: Vec<String>,
+    #[serde(default)]
+    pub endpoints: Vec<Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_type: Option<u16>,
+    #[serde(default)]
+    pub interviewed: bool,
+    #[serde(default)]
+    pub state: Map<String, Value>,
+    #[serde(default)]
+    pub last_seen: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lqi: Option<u8>,
+    /// Имя придумали мы, а не хозяин — его можно уточнять после опроса.
+    #[serde(default)]
+    pub auto_name: bool,
+}
+
+impl Device {
+    fn has_in(&self, c: u16) -> bool {
+        self.endpoints.iter().any(|e| e.inputs.contains(&c))
+    }
+    fn has_out(&self, c: u16) -> bool {
+        self.endpoints.iter().any(|e| e.outputs.contains(&c))
+    }
+}
+
+pub fn infer_kind(d: &Device) -> &'static str {
+    use zcl::cluster::*;
+    let model = d.model.to_lowercase();
+    let light_type = d.endpoints.iter().any(|e| (0x0100..=0x010D).contains(&e.device) || (0x0200..=0x0210).contains(&e.device));
+    if d.has_in(ON_OFF) && (d.has_in(COLOR) || light_type || (d.has_in(LEVEL) && !model.contains("dimmer") && !model.contains("switch"))) {
+        return "light";
+    }
+    if d.has_in(ON_OFF) {
+        let plug = d.has_in(ELECTRICAL) || d.has_in(METERING) || model.contains("plug") || d.endpoints.iter().any(|e| matches!(e.device, 0x0009 | 0x0051));
+        return if plug { "socket" } else { "switch" };
+    }
+    if d.has_in(MULTISTATE_INPUT)
+        || d.has_out(ON_OFF)
+        || d.has_out(SCENES)
+        || ["remote", "button", "sensor_switch", "switch"].iter().any(|k| model.contains(k))
+    {
+        return "button";
+    }
+    if [TEMPERATURE, HUMIDITY, PRESSURE, ILLUMINANCE, OCCUPANCY, IAS_ZONE].iter().any(|c| d.has_in(*c)) || model.contains("sensor") || model.contains("weather") {
+        return "sensor";
+    }
+    if d.endpoints.is_empty() { "" } else { "other" }
+}
+
+pub fn default_name(d: &Device) -> String {
+    use zcl::cluster::*;
+    match d.kind.as_str() {
+        "light" => if d.has_in(COLOR) { "Цветная лампа" } else { "Лампа" }.into(),
+        "socket" => "Розетка".into(),
+        "switch" => "Реле".into(),
+        "button" => "Кнопка".into(),
+        "sensor" => match d.zone_type {
+            Some(0x0015) => "Датчик открытия".into(),
+            Some(0x000D) => "Датчик движения".into(),
+            Some(0x002A) => "Датчик протечки".into(),
+            Some(0x0028) => "Датчик дыма".into(),
+            Some(0x002B) => "Датчик газа".into(),
+            _ if d.has_in(OCCUPANCY) || d.model.contains("motion") => "Датчик движения".into(),
+            _ if d.has_in(TEMPERATURE) || d.model.contains("weather") || d.model.contains("sensor_ht") => "Датчик климата".into(),
+            _ if d.has_in(ILLUMINANCE) => "Датчик освещённости".into(),
+            _ => "Датчик".into(),
+        },
+        _ => "Новое устройство".into(),
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+    #[serde(default)]
+    devices: BTreeMap<String, Device>,
+}
+
+pub struct Hooks {
+    pub rt: tokio::runtime::Handle,
+    pub now: Arc<dyn Fn() -> jiff::Zoned + Send + Sync>,
+    pub say: Arc<dyn Fn(String) + Send + Sync>,
+    pub music: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    pub music_ctl: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    /// Любая команда умного дома голосом через другие источники (HA, Яндекс, Xiaomi…).
+    pub command: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    pub volume: Arc<dyn Fn(i64) + Send + Sync>,
+    pub room: Arc<dyn Fn() -> String + Send + Sync>,
+}
+
+pub(crate) enum Signal {
+    Changed { device: String, property: String, value: Value },
+    Button { device: String, action: String },
+    Run { id: String, reason: String },
+}
+
+pub struct Home {
+    dir: PathBuf,
+    library: Arc<library::Library>,
+    devices: Mutex<BTreeMap<String, Device>>,
+    scenarios: Mutex<Vec<Scenario>>,
+    zigbee: Mutex<Option<Arc<Coordinator>>>,
+    zigbee_note: Mutex<String>,
+    log: Mutex<VecDeque<(i64, String)>>,
+    pub(crate) hooks: OnceLock<Hooks>,
+    signals: Mutex<Option<mpsc::Sender<Signal>>>,
+    dirty: Mutex<Option<Instant>>,
+    me: OnceLock<Weak<Home>>,
+}
+
+static HOME: OnceLock<Arc<Home>> = OnceLock::new();
+
+pub fn get() -> Option<Arc<Home>> {
+    HOME.get().cloned()
+}
+
+fn now_s() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+impl Home {
+    pub fn open(dir: PathBuf) -> Arc<Self> {
+        let library = Arc::new(library::Library::load(&dir));
+        let mut store: Store = std::fs::read(dir.join("home-devices.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for d in store.devices.values_mut() {
+            if d.exposes.is_empty() {
+                let prof = library.match_device(&d.model, &d.manufacturer);
+                d.exposes = library::derive_exposes(d, prof);
+            }
+        }
+        let scenarios: Vec<Scenario> = std::fs::read(dir.join("home-scenarios.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let h = Arc::new(Self {
+            dir,
+            library,
+            devices: Mutex::new(store.devices),
+            scenarios: Mutex::new(scenarios),
+            zigbee: Mutex::new(None),
+            zigbee_note: Mutex::new(String::new()),
+            log: Mutex::new(VecDeque::new()),
+            hooks: OnceLock::new(),
+            signals: Mutex::new(None),
+            dirty: Mutex::new(None),
+            me: OnceLock::new(),
+        });
+        let _ = h.me.set(Arc::downgrade(&h));
+        let _ = HOME.set(h.clone());
+        h
+    }
+
+    /// Запустить сценарии и (если можно) Zigbee. `no_alice` — колонка работает без Алисы.
+    pub fn start(self: &Arc<Self>, hooks: Hooks, no_alice: bool) {
+        let _ = self.hooks.set(hooks);
+        let (tx, rx) = mpsc::channel();
+        *self.signals.lock().unwrap() = Some(tx);
+        scenarios::spawn_engine(Arc::downgrade(self), rx);
+        let w = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("home-save".into()).stack_size(128 * 1024).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let Some(h) = w.upgrade() else { return };
+                let due = h.dirty.lock().unwrap().is_some_and(|t| t.elapsed() > Duration::from_secs(20));
+                if due {
+                    h.save_devices();
+                }
+            }
+        });
+        if !zigbee::hardware_present() {
+            *self.zigbee_note.lock().unwrap() = "На этой колонке нет модуля Zigbee.".into();
+            return;
+        }
+        if !no_alice {
+            *self.zigbee_note.lock().unwrap() = "Zigbee работает в режиме без Алисы: сейчас модулем пользуется Алиса.".into();
+            return;
+        }
+        let w = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("zigbee-start".into()).stack_size(256 * 1024).spawn(move || {
+            for attempt in 0..30 {
+                let Some(h) = w.upgrade() else { return };
+                if zigbee::alice_owns_radio() {
+                    *h.zigbee_note.lock().unwrap() = "Модулем Zigbee пользуется Алиса. Жду, пока она остановится.".into();
+                    drop(h);
+                    std::thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+                let sink: Weak<dyn zigbee::Sink> = w.clone();
+                match Coordinator::open(sink) {
+                    Ok(c) => {
+                        *h.zigbee_note.lock().unwrap() = String::new();
+                        *h.zigbee.lock().unwrap() = Some(c.clone());
+                        // устройства, которые не успели опросить
+                        let todo: Vec<(String, u16)> =
+                            h.devices.lock().unwrap().values().filter(|d| !d.interviewed && d.nwk != 0).map(|d| (d.ieee.clone(), d.nwk)).collect();
+                        for (ieee, nwk) in todo {
+                            c.spawn_interview(ieee, nwk);
+                        }
+                        h.push_log("Zigbee запущен");
+                        return;
+                    }
+                    Err(e) => {
+                        log::warn!("zigbee: запуск не удался ({attempt}): {e}");
+                        *h.zigbee_note.lock().unwrap() = format!("Zigbee не запустился: {e}");
+                    }
+                }
+                drop(h);
+                std::thread::sleep(Duration::from_secs(20));
+            }
+        });
+    }
+
+    fn me(&self) -> Option<Arc<Home>> {
+        self.me.get().and_then(Weak::upgrade)
+    }
+
+    pub fn push_log(&self, s: &str) {
+        let mut l = self.log.lock().unwrap();
+        if l.len() >= 60 {
+            l.pop_front();
+        }
+        l.push_back((now_s(), s.to_string()));
+    }
+
+    fn save_devices(&self) {
+        *self.dirty.lock().unwrap() = None;
+        let store = Store { devices: self.devices.lock().unwrap().clone() };
+        if let Ok(b) = serde_json::to_vec_pretty(&store) {
+            let _ = write_atomic(&self.dir.join("home-devices.json"), &b, 0o600);
+        }
+    }
+
+    fn mark_dirty(&self) {
+        let mut d = self.dirty.lock().unwrap();
+        if d.is_none() {
+            *d = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn save_scenarios(&self) {
+        let list = self.scenarios.lock().unwrap().clone();
+        if let Ok(b) = serde_json::to_vec_pretty(&list) {
+            let _ = write_atomic(&self.dir.join("home-scenarios.json"), &b, 0o600);
+        }
+    }
+
+    pub(crate) fn signal(&self, s: Signal) {
+        if let Some(tx) = self.signals.lock().unwrap().as_ref() {
+            let _ = tx.send(s);
+        }
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        self.devices.lock().unwrap().values().cloned().collect()
+    }
+
+    pub fn device(&self, id: &str) -> Option<Device> {
+        self.devices.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn scenarios(&self) -> Vec<Scenario> {
+        self.scenarios.lock().unwrap().clone()
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let z = self.zigbee.lock().unwrap().clone();
+        let zigbee = match &z {
+            Some(c) => {
+                let i = c.info.lock().unwrap().clone();
+                json!({"available": true, "running": true, "channel": i.channel, "pan": format!("{:04X}", i.pan),
+                    "permit_left": c.permit_left(), "note": ""})
+            }
+            None => json!({"available": zigbee::hardware_present(), "running": false, "permit_left": 0, "note": self.zigbee_note.lock().unwrap().clone()}),
+        };
+        let log: Vec<Value> = self.log.lock().unwrap().iter().rev().take(30).map(|(t, s)| json!({"at": t, "text": s})).collect();
+        json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": self.scenarios(), "log": log})
+    }
+
+    pub fn permit(&self, seconds: u16) -> Result<(), String> {
+        let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
+        c.permit_join(seconds)?;
+        self.push_log(if seconds > 0 { "Поиск новых устройств Zigbee" } else { "Поиск устройств остановлен" });
+        Ok(())
+    }
+
+    fn not_running(&self) -> String {
+        let n = self.zigbee_note.lock().unwrap().clone();
+        if n.is_empty() { "Zigbee ещё запускается.".into() } else { n }
+    }
+
+    pub fn update_device(&self, id: &str, patch: &Value) -> Result<Device, String> {
+        let mut ds = self.devices.lock().unwrap();
+        let d = ds.get_mut(id).ok_or("устройство не найдено")?;
+        if let Some(n) = patch.get("name").and_then(Value::as_str) {
+            let n = n.trim();
+            if !n.is_empty() {
+                d.name = n.chars().take(60).collect();
+                d.auto_name = false;
+            }
+        }
+        if let Some(r) = patch.get("room").and_then(Value::as_str) {
+            d.room = r.trim().chars().take(40).collect();
+        }
+        if let Some(k) = patch.get("kind").and_then(Value::as_str).filter(|k| ["light", "socket", "switch", "sensor", "button", "other"].contains(k)) {
+            d.kind = k.into();
+        }
+        let out = d.clone();
+        drop(ds);
+        self.save_devices();
+        Ok(out)
+    }
+
+    pub fn remove_device(&self, id: &str) -> Result<(), String> {
+        let d = self.devices.lock().unwrap().remove(id).ok_or("устройство не найдено")?;
+        if let Some(c) = self.zigbee.lock().unwrap().clone() {
+            let _ = c.leave(&d.ieee, d.nwk);
+        }
+        self.save_devices();
+        self.push_log(&format!("Удалено: {}", d.name));
+        Ok(())
+    }
+
+    /// Выполнить команду на устройстве (блокирующе — вызывать из потока или spawn_blocking).
+    pub fn control(&self, id: &str, cmd: &Value) -> Result<(), String> {
+        let d = self.device(id).ok_or("устройство не найдено")?;
+        let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
+        let mut cmd = cmd.clone();
+        if cmd.get("brightness").is_some() || cmd.get("color").is_some() || cmd.get("temperature_k").is_some() {
+            // яркость и цвет включают лампу сами (move to level with on/off), но не всякая лампа так умеет
+            if d.state.get("on") == Some(&json!(false)) && cmd.get("on").is_none() {
+                cmd["on"] = json!(true);
+            }
+        }
+        zigbee::control(&c, d.nwk, &d.endpoints, &d.model, &d.manufacturer, Some(&self.library), &cmd)?;
+        let mut patch = Map::new();
+        for k in ["on", "brightness", "temperature_k", "target_temperature", "system_mode", "child_lock"] {
+            if let Some(v) = cmd.get(k) {
+                patch.insert(k.into(), v.clone());
+            }
+        }
+        if cmd.get("toggle") == Some(&json!(true)) {
+            patch.insert("on".into(), json!(d.state.get("on") != Some(&json!(true))));
+        }
+        if let Some(c) = cmd.get("color") {
+            patch.insert("color".into(), c.clone());
+        }
+        self.merge_state(id, patch, None, true);
+        Ok(())
+    }
+
+    fn merge_state(&self, id: &str, patch: Map<String, Value>, lqi: Option<u8>, local: bool) {
+        let mut changed = vec![];
+        {
+            let mut ds = self.devices.lock().unwrap();
+            let Some(d) = ds.get_mut(id) else { return };
+            if !local {
+                d.last_seen = now_s();
+                if lqi.is_some() {
+                    d.lqi = lqi;
+                }
+            }
+            for (k, v) in patch {
+                if d.state.get(&k) != Some(&v) {
+                    changed.push((k.clone(), v.clone()));
+                    d.state.insert(k, v);
+                }
+            }
+        }
+        self.mark_dirty();
+        for (property, value) in changed {
+            self.signal(Signal::Changed { device: id.to_string(), property, value });
+        }
+    }
+
+    pub fn find_by_ieee(&self, ieee: &str) -> Option<String> {
+        let id = format!("zb:{ieee}");
+        self.devices.lock().unwrap().contains_key(&id).then_some(id)
+    }
+
+    pub fn save_scenario(&self, mut s: Scenario) -> Result<Scenario, String> {
+        s.normalize()?;
+        if s.id.is_empty() {
+            s.id = crate::settings::rand_hex(4);
+        }
+        {
+            let mut l = self.scenarios.lock().unwrap();
+            match l.iter_mut().find(|x| x.id == s.id) {
+                Some(x) => {
+                    let last = x.last_run;
+                    *x = s.clone();
+                    x.last_run = last;
+                }
+                None => l.push(s.clone()),
+            }
+        }
+        self.save_scenarios();
+        Ok(s)
+    }
+
+    pub fn delete_scenario(&self, id: &str) -> Result<(), String> {
+        let mut l = self.scenarios.lock().unwrap();
+        let n = l.len();
+        l.retain(|s| s.id != id);
+        if l.len() == n {
+            return Err("сценарий не найден".into());
+        }
+        drop(l);
+        self.save_scenarios();
+        Ok(())
+    }
+
+    pub fn run_scenario(&self, id: &str, reason: &str) -> Result<String, String> {
+        let s = self.scenarios.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or("сценарий не найден")?;
+        self.signal(Signal::Run { id: id.into(), reason: reason.into() });
+        Ok(s.name)
+    }
+
+    /// Фразы голосовых сценариев (для быстрого пути и подсказок распознаванию).
+    pub fn phrases(&self) -> Vec<String> {
+        self.scenarios
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.enabled)
+            .flat_map(|s| s.triggers.iter())
+            .filter_map(|t| match t {
+                Trigger::Phrase { phrases } => Some(phrases.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Строка для инструкций модели: что есть дома и в каком состоянии.
+    pub fn context(&self) -> String {
+        let ds = self.devices();
+        let sc = self.scenarios();
+        if ds.is_empty() && sc.is_empty() {
+            return String::new();
+        }
+        let mut b = String::from("\nУстройства умного дома Джарвиса (управляй через home_control):");
+        for d in ds.iter().filter(|d| !d.kind.is_empty()) {
+            let st = voice::state_brief(d);
+            let room = if d.room.is_empty() { String::new() } else { format!(", {}", d.room) };
+            b += &format!("\n- {} (id={}, {}{room}){}", d.name, d.id, voice::kind_title(&d.kind), if st.is_empty() { String::new() } else { format!(": {st}") });
+        }
+        let named: Vec<String> = sc.iter().filter(|s| s.enabled).map(|s| format!("«{}» (id={})", s.name, s.id)).collect();
+        if !named.is_empty() {
+            b += &format!("\nСценарии Джарвиса (запуск через home_control scenario_id): {}.", named.join(", "));
+        }
+        b
+    }
+
+    pub fn has_anything(&self) -> bool {
+        !self.devices.lock().unwrap().is_empty() || !self.scenarios.lock().unwrap().is_empty()
+    }
+
+    pub fn zigbee_unknown(&self) -> Vec<String> {
+        self.zigbee.lock().unwrap().as_ref().map(|c| c.unknown.lock().unwrap().iter().cloned().collect()).unwrap_or_default()
+    }
+}
+
+impl zigbee::Sink for Home {
+    fn zigbee(&self, ev: Event) {
+        match ev {
+            Event::Joined { ieee, nwk } => {
+                let id = format!("zb:{ieee}");
+                let fresh = {
+                    let mut ds = self.devices.lock().unwrap();
+                    let fresh = !ds.contains_key(&id);
+                    let d = ds.entry(id.clone()).or_insert_with(|| Device {
+                        id: id.clone(),
+                        ieee: ieee.clone(),
+                        name: "Новое устройство".into(),
+                        auto_name: true,
+                        ..Default::default()
+                    });
+                    d.nwk = nwk;
+                    d.last_seen = now_s();
+                    fresh
+                };
+                if fresh {
+                    self.push_log("Найдено новое устройство Zigbee");
+                }
+                self.save_devices();
+            }
+            Event::Info { ieee, manufacturer, model, endpoints, zone_type, interviewed } => {
+                let id = format!("zb:{ieee}");
+                let mut done_name = None;
+                {
+                    let mut ds = self.devices.lock().unwrap();
+                    let Some(d) = ds.get_mut(&id) else { return };
+                    if let Some(m) = manufacturer {
+                        d.manufacturer = m;
+                    }
+                    if let Some(m) = model {
+                        d.model = m;
+                    }
+                    if let Some(e) = endpoints {
+                        d.endpoints = e;
+                    }
+                    if zone_type.is_some() {
+                        d.zone_type = zone_type;
+                    }
+                    let profile = self.library.match_device(&d.model, &d.manufacturer);
+                    d.kind = profile
+                        .map(|p| p.kind.as_str())
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or_else(|| infer_kind(d))
+                        .into();
+                    d.exposes = library::derive_exposes(d, profile);
+                    if d.auto_name {
+                        let base = default_name(d);
+                        if d.name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end() != base {
+                            d.name = base;
+                        }
+                    }
+                    if interviewed {
+                        d.interviewed = true;
+                        done_name = Some(d.name.clone());
+                    }
+                }
+                self.dedupe_name(&id);
+                if done_name.is_some() {
+                    let n = self.device(&id).map(|d| d.name).unwrap_or_default();
+                    self.push_log(&format!("Подключено: {n}"));
+                }
+                self.save_devices();
+            }
+            Event::State { ieee, state, lqi } => {
+                if let Some(id) = self.find_by_ieee(&ieee) {
+                    self.merge_state(&id, state, lqi, false);
+                }
+            }
+            Event::Action { ieee, action, endpoint } => {
+                if let Some(id) = self.find_by_ieee(&ieee) {
+                    let mut p = Map::new();
+                    p.insert("action".into(), json!(action));
+                    p.insert("action_at".into(), json!(now_s()));
+                    if endpoint > 1 {
+                        p.insert("action_button".into(), json!(endpoint));
+                    }
+                    self.merge_state(&id, p, None, false);
+                    let action = if endpoint > 1 { format!("{action}_{endpoint}") } else { action };
+                    self.signal(Signal::Button { device: id, action });
+                }
+            }
+            Event::Left { ieee } => {
+                if let Some(id) = self.find_by_ieee(&ieee) {
+                    self.devices.lock().unwrap().remove(&id);
+                    self.save_devices();
+                    self.push_log("Устройство вышло из сети");
+                }
+            }
+            Event::Log(s) => self.push_log(&s),
+        }
+    }
+
+    fn lookup_nwk(&self, nwk: u16) -> Option<(String, Vec<Endpoint>, Option<u16>, String, String)> {
+        self.devices
+            .lock()
+            .unwrap()
+            .values()
+            .find(|d| d.nwk == nwk)
+            .map(|d| (d.ieee.clone(), d.endpoints.clone(), d.zone_type, d.model.clone(), d.manufacturer.clone()))
+    }
+
+    fn lookup_ieee(&self, ieee: &str) -> Option<(u16, Vec<Endpoint>, String)> {
+        self.devices.lock().unwrap().get(&format!("zb:{ieee}")).map(|d| (d.nwk, d.endpoints.clone(), d.model.clone()))
+    }
+
+    fn library(&self) -> Option<Arc<library::Library>> {
+        Some(self.library.clone())
+    }
+}
+
+impl Home {
+    /// «Лампа», «Лампа 2», «Лампа 3» — чтобы голосом можно было различить.
+    fn dedupe_name(&self, id: &str) {
+        let mut ds = self.devices.lock().unwrap();
+        let Some(d) = ds.get(id) else { return };
+        if !d.auto_name {
+            return;
+        }
+        let base = d.name.clone();
+        let taken: Vec<String> = ds.values().filter(|x| x.id != id).map(|x| x.name.clone()).collect();
+        if !taken.contains(&base) {
+            return;
+        }
+        let name = (2..).map(|n| format!("{base} {n}")).find(|n| !taken.contains(n)).unwrap();
+        if let Some(d) = ds.get_mut(id) {
+            d.name = name;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(inputs: &[u16], outputs: &[u16], device: u16) -> Endpoint {
+        Endpoint { id: 1, profile: 0x0104, device, inputs: inputs.to_vec(), outputs: outputs.to_vec() }
+    }
+
+    #[test]
+    fn kinds() {
+        use zcl::cluster::*;
+        let mut d = Device { endpoints: vec![ep(&[0, ON_OFF, LEVEL, COLOR], &[], 0x010D)], ..Default::default() };
+        assert_eq!(infer_kind(&d), "light");
+        d.endpoints = vec![ep(&[0, ON_OFF, ELECTRICAL, METERING], &[], 0x0051)];
+        assert_eq!(infer_kind(&d), "socket");
+        d.endpoints = vec![ep(&[0, ON_OFF], &[], 0x0100)];
+        assert_eq!(infer_kind(&d), "light");
+        d.endpoints = vec![ep(&[0, ON_OFF], &[], 0x0002)];
+        assert_eq!(infer_kind(&d), "switch");
+        d.endpoints = vec![ep(&[0, POWER], &[ON_OFF, LEVEL], 0x0820)];
+        assert_eq!(infer_kind(&d), "button");
+        d.endpoints = vec![ep(&[0, POWER, TEMPERATURE, HUMIDITY], &[], 0x0302)];
+        assert_eq!(infer_kind(&d), "sensor");
+        d.kind = "sensor".into();
+        assert_eq!(default_name(&d), "Датчик климата");
+    }
+
+    #[test]
+    fn names_are_unique_and_state_signals() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        let (tx, rx) = mpsc::channel();
+        *h.signals.lock().unwrap() = Some(tx);
+        use zigbee::Sink;
+        for ieee in ["0000000000000001", "0000000000000002"] {
+            h.zigbee(Event::Joined { ieee: ieee.into(), nwk: 0x1000 });
+            h.zigbee(Event::Info {
+                ieee: ieee.into(),
+                manufacturer: Some("IKEA".into()),
+                model: Some("TRADFRI bulb".into()),
+                endpoints: Some(vec![ep(&[0, 6, 8], &[], 0x0100)]),
+                zone_type: None,
+                interviewed: true,
+            });
+        }
+        let mut names: Vec<String> = h.devices().into_iter().map(|d| d.name).collect();
+        names.sort();
+        assert_eq!(names, vec!["Лампа", "Лампа 2"]);
+        let mut st = Map::new();
+        st.insert("on".into(), json!(true));
+        h.zigbee(Event::State { ieee: "0000000000000001".into(), state: st, lqi: Some(200) });
+        match rx.try_recv().unwrap() {
+            Signal::Changed { property, value, .. } => assert_eq!((property.as_str(), value), ("on", json!(true))),
+            _ => panic!(),
+        }
+        h.zigbee(Event::Joined { ieee: "0000000000000003".into(), nwk: 0x1002 });
+        h.zigbee(Event::Info {
+            ieee: "0000000000000003".into(),
+            manufacturer: Some("_TZE204_ztc6ggyl".into()),
+            model: Some("TS0601".into()),
+            endpoints: Some(vec![ep(&[0, zcl::cluster::TUYA], &[], 0x0051)]),
+            zone_type: None,
+            interviewed: true,
+        });
+        let radar = h.device("zb:0000000000000003").unwrap();
+        assert_eq!(radar.kind, "sensor");
+        assert!(radar.exposes.contains(&"distance".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

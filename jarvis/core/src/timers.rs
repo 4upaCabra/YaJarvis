@@ -45,11 +45,13 @@ impl DismissMode {
     }
 }
 
-pub const DEFAULT_ALARM_FADE_IN_S: u16 = 30;
+// Keep the stored preset id distinct from a manual 60-second fade from silence.
+pub const GENTLE_RAMP_S: u16 = 61;
+pub const DEFAULT_ALARM_FADE_IN_S: u16 = GENTLE_RAMP_S;
 pub const MAX_ALARM_FADE_IN_S: u16 = 300;
 pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
-pub const DEFAULT_ALARM_VOLUME: u8 = 10;
+pub const DEFAULT_ALARM_VOLUME: u8 = 7;
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
 
 fn default_alarm_volume() -> u8 {
@@ -72,9 +74,23 @@ pub struct Item {
     pub stream_url: String,
     #[serde(default = "default_alarm_volume")]
     pub volume: u8,
+    #[serde(default)]
+    pub paused_s: Option<i64>,
+    #[serde(default)]
+    pub snooze_at: Option<i64>,
 }
 
 impl Item {
+    pub fn deadline(&self) -> i64 {
+        self.snooze_at.filter(|&t| !self.enabled || t < self.fire_at).unwrap_or(self.fire_at)
+    }
+
+    pub fn active(&self) -> bool { self.enabled || self.snooze_at.is_some() }
+
+    pub fn remaining(&self, now: i64) -> i64 {
+        self.paused_s.unwrap_or_else(|| (self.deadline() - now).max(0))
+    }
+
     /// Целевая громкость будильника (1..=10).
     pub fn effective_volume(&self) -> u8 {
         self.volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME)
@@ -95,23 +111,32 @@ impl Default for Item {
             fade_in_s: 0,
             stream_url: String::new(),
             volume: DEFAULT_ALARM_VOLUME,
+            paused_s: None, snooze_at: None,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TimerCmd {
+    Clarify(&'static str),
     SetTimer { secs: i64, label: String },
-    SetAlarm { hour: u8, minute: u8, repeat_days: Vec<u8>, label: String },
+    SetAlarm { hour: u8, minute: u8, relative_s: Option<i64>, repeat_days: Vec<u8>, label: String },
     SetReminder { fire_at: i64, label: String },
     List { kind: Option<Kind> },
     Cancel { kind: Option<Kind>, all: bool },
     Dismiss,
+    Control(&'static str, String),
+    ShiftTimer { seconds: i64, label: String },
+    UntilAlarm,
+    Snooze(i64),
+    AlarmVolume(u8),
 }
 
 struct State {
     items: Vec<Item>,
     ringing: Option<(Item, Instant)>,
+    preview: Option<(String, Instant)>,
+    clock_requested: Option<Instant>,
 }
 
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
@@ -148,7 +173,7 @@ impl Timers {
         }
         Arc::new(Self {
             path,
-            st: Mutex::new(State { items, ringing: None }),
+            st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None }),
             on_reminder: OnceLock::new(),
         })
     }
@@ -160,20 +185,44 @@ impl Timers {
 
     /// Напоминание ещё ждёт своего времени (не удалено и не сработало).
     pub fn is_pending(&self, id: &str) -> bool {
-        self.st.lock().unwrap().items.iter().any(|i| i.id == id)
+        self.st.lock().unwrap().items.iter().any(|i| i.id == id && i.active())
     }
 
-    fn save_items(&self, items: &[Item]) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(items) {
+    fn save_items(&self, items: &[Item]) -> Result<(), String> {
+        let write = || -> std::io::Result<()> {
+            let bytes = serde_json::to_vec_pretty(items)?;
             if let Some(dir) = self.path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                std::fs::create_dir_all(dir)?;
             }
-            let _ = write_atomic(&self.path, &bytes, 0o600);
-        }
+            write_atomic(&self.path, &bytes, 0o600)
+        };
+        write().map_err(|error| {
+            log::warn!("Ошибка записи расписания: {error}");
+            "Не удалось сохранить расписание на колонке. Проверьте свободное место.".to_string()
+        })
+    }
+
+    /// Подтверждаем изменения только после атомарной записи. Пока держим
+    /// блокировку, ни дисплей, ни обработчик сигнала не видят черновик.
+    fn commit(&self, st: &mut State, mut items: Vec<Item>) -> Result<(), String> {
+        items.sort_by_key(Item::deadline);
+        self.save_items(&items)?;
+        st.items = items;
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<Item> {
         self.st.lock().unwrap().items.clone()
+    }
+
+    /// Список и начало сигнала берём под одной блокировкой. При срабатывании
+    /// таймер уже удалён из списка, но дисплей ещё должен показывать нули.
+    pub fn display_items(&self) -> (Vec<Item>, Option<Duration>) {
+        let st = self.st.lock().unwrap();
+        let elapsed = st.ringing.as_ref()
+            .filter(|(item, _)| item.kind == Kind::Timer)
+            .map(|(_, since)| since.elapsed());
+        (st.items.clone(), elapsed)
     }
 
     pub fn is_ringing(&self) -> bool {
@@ -209,7 +258,12 @@ impl Timers {
         st.ringing.take().is_some()
     }
 
+    #[cfg(test)]
     pub fn add(&self, kind: Kind, fire_at: i64, duration_s: i64, label: String, repeat_days: Vec<u8>) -> Item {
+        self.try_add(kind, fire_at, duration_s, label, repeat_days).unwrap()
+    }
+
+    pub fn try_add(&self, kind: Kind, fire_at: i64, duration_s: i64, label: String, repeat_days: Vec<u8>) -> Result<Item, String> {
         let fade_in_s = if kind == Kind::Alarm { DEFAULT_ALARM_FADE_IN_S } else { 0 };
         self.insert_item(Item {
             id: rand_hex(4),
@@ -223,9 +277,11 @@ impl Timers {
             fade_in_s,
             stream_url: String::new(),
             volume: DEFAULT_ALARM_VOLUME,
+            paused_s: None, snooze_at: None,
         })
     }
 
+    #[cfg(test)]
     pub fn add_alarm(
         &self,
         fire_at: i64,
@@ -246,6 +302,7 @@ impl Timers {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_alarm_with_stream(
         &self,
@@ -257,7 +314,7 @@ impl Timers {
         enabled: bool,
         stream_url: String,
     ) -> Item {
-        self.add_alarm_with_options(
+        self.try_add_alarm_with_options(
             fire_at,
             label,
             repeat_days,
@@ -266,11 +323,11 @@ impl Timers {
             enabled,
             stream_url,
             DEFAULT_ALARM_VOLUME,
-        )
+        ).unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_alarm_with_options(
+    pub fn try_add_alarm_with_options(
         &self,
         fire_at: i64,
         label: String,
@@ -280,7 +337,7 @@ impl Timers {
         enabled: bool,
         stream_url: String,
         volume: u8,
-    ) -> Item {
+    ) -> Result<Item, String> {
         self.insert_item(Item {
             id: rand_hex(4),
             kind: Kind::Alarm,
@@ -293,22 +350,27 @@ impl Timers {
             fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
             stream_url,
             volume: volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME),
+            paused_s: None, snooze_at: None,
         })
     }
 
-    fn insert_item(&self, item: Item) -> Item {
+    fn insert_item(&self, item: Item) -> Result<Item, String> {
         {
             let mut st = self.st.lock().unwrap();
-            st.items.push(item.clone());
-            st.items.sort_by_key(|i| i.fire_at);
-            self.save_items(&st.items);
+            let mut items = st.items.clone();
+            items.push(item.clone());
+            self.commit(&mut st, items)?;
+            if item.enabled {
+                st.preview = Some((item.id.clone(), Instant::now()));
+            }
         }
-        if item.kind == Kind::Reminder
+        log::info!("Расписание: сохранено {:?}, id={}, срок={}", item.kind, item.id, item.fire_at);
+        if item.kind == Kind::Reminder && item.enabled
             && let Some(f) = self.on_reminder.get()
         {
             f(item.clone());
         }
-        item
+        Ok(item)
     }
 
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Item) -> Result<(), String>) -> Result<Item, String> {
@@ -318,21 +380,25 @@ impl Timers {
         };
         let mut draft = st.items[idx].clone();
         f(&mut draft)?;
-        st.items[idx] = draft.clone();
-        st.items.sort_by_key(|i| i.fire_at);
-        self.save_items(&st.items);
+        let retell = draft.kind == Kind::Reminder && draft.active()
+            && (draft.label != st.items[idx].label || !st.items[idx].active());
+        let mut items = st.items.clone();
+        items[idx] = draft.clone();
+        self.commit(&mut st, items)?;
+        drop(st);
+        if retell && let Some(f) = self.on_reminder.get() { f(draft.clone()); }
         Ok(draft)
     }
 
-    pub fn remove(&self, id: &str) -> bool {
+    pub fn remove(&self, id: &str) -> Result<bool, String> {
         let mut st = self.st.lock().unwrap();
-        let before = st.items.len();
-        st.items.retain(|i| i.id != id);
-        let changed = st.items.len() != before;
+        let mut items = st.items.clone();
+        items.retain(|i| i.id != id);
+        let changed = items.len() != st.items.len();
         if changed {
-            self.save_items(&st.items);
+            self.commit(&mut st, items)?;
         }
-        changed
+        Ok(changed)
     }
 
     /// Проверяет сработавшие элементы на момент `now_unix`. Возвращает сработавший элемент.
@@ -343,39 +409,173 @@ impl Timers {
         {
             st.ringing = None;
         }
-        let mut fired: Option<Item> = None;
-        let mut dirty = false;
-        let mut remove_ids = vec![];
-        for item in &mut st.items {
-            if !item.enabled || item.fire_at > now_unix {
-                continue;
-            }
-            if fired.is_none() {
-                fired = Some(item.clone());
-            }
-            if !item.repeat_days.is_empty() {
-                if let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
-                    item.fire_at = next;
-                } else {
-                    item.enabled = false;
-                }
-            } else if item.kind == Kind::Timer {
-                remove_ids.push(item.id.clone());
+        // A single player owns the signal. Leave simultaneous deadlines pending.
+        if st.ringing.is_some() { return None; }
+        let idx = st.items.iter().enumerate()
+            .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
+            .min_by_key(|(_, i)| i.deadline())?.0;
+        let item = &mut st.items[idx];
+        let fired = item.clone();
+        item.snooze_at = None;
+        if item.kind == Kind::Timer {
+            st.items.remove(idx);
+        } else if item.enabled && item.fire_at <= now_unix {
+            if !item.repeat_days.is_empty()
+                && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
+                item.fire_at = next;
             } else {
                 item.enabled = false;
             }
-            dirty = true;
         }
-        if !remove_ids.is_empty() {
-            st.items.retain(|i| !remove_ids.contains(&i.id));
+        st.items.sort_by_key(Item::deadline);
+        // Уже сохранённый сигнал должен прозвучать даже при отказе диска.
+        let _ = self.save_items(&st.items);
+        st.ringing = Some((fired.clone(), Instant::now()));
+        Some(fired)
+    }
+
+    pub fn snooze(&self, now: i64, seconds: i64) -> Result<(), String> {
+        if !(1..=86400).contains(&seconds) { return Err("Укажите задержку до 24 часов.".into()); }
+        let mut st = self.st.lock().unwrap();
+        let id = st.ringing.as_ref().filter(|(i,_)| i.kind == Kind::Alarm)
+            .map(|(i,_)| i.id.clone()).ok_or("Сейчас будильник не звонит.")?;
+        let mut items = st.items.clone();
+        let alarm = items.iter_mut().find(|i| i.id == id).ok_or("Будильник удалён.")?;
+        alarm.snooze_at = Some(now + seconds);
+        self.commit(&mut st, items)?;
+        st.preview = Some((id, Instant::now()));
+        st.ringing = None;
+        Ok(())
+    }
+
+    pub fn show_clock(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.preview = None;
+        st.clock_requested = Some(Instant::now());
+    }
+
+    pub fn clock_requested(&self) -> bool {
+        self.st.lock().unwrap().clock_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+
+    /// Временное подтверждение, без записи в файл. Отмена сразу убирает его с дисплея.
+    pub fn preview(&self) -> Option<Item> {
+        let st = self.st.lock().unwrap();
+        let (id, since) = st.preview.as_ref()?;
+        if since.elapsed() >= Duration::from_secs(5) { return None; }
+        st.items.iter().find(|i| i.id == *id && (i.active() || i.paused_s.is_some())).cloned()
+    }
+
+    fn show_item(&self, item: &Item) {
+        self.st.lock().unwrap().preview = Some((item.id.clone(), Instant::now()));
+    }
+
+    fn shift_timer(&self, id: Option<&str>, label: &str, seconds: i64, now: i64) -> String {
+        if !(1..=86400).contains(&seconds) {
+            return "Укажите сдвиг от секунды до суток.".into();
         }
-        if dirty {
-            self.save_items(&st.items);
+        let mut st = self.st.lock().unwrap();
+        let label = norm(label);
+        let matches = |i: &Item| i.kind == Kind::Timer && id.map_or_else(
+            || label.is_empty() || norm(&i.label) == label, |id| id == i.id);
+        // Сработавший таймер уже вынут из списка. Продлеваем именно его.
+        let mut items = st.items.clone();
+        let ringing = st.ringing.as_ref().filter(|(i, _)| matches(i));
+        let was_ringing = ringing.is_some();
+        let item = if let Some((i, _)) = ringing {
+            let mut i = i.clone();
+            i.fire_at = now + seconds;
+            i.duration_s = seconds;
+            items.push(i);
+            items.last_mut().unwrap()
+        } else {
+            let mut candidates = items.iter_mut().filter(|i| matches(i) && (i.enabled || i.paused_s.is_some()));
+            let Some(i) = candidates.next() else { return "Такого таймера нет.".into() };
+            if candidates.next().is_some() { return "Какой таймер продлить? Назовите его.".into(); }
+            let left = i.remaining(now) + seconds;
+            if left > 86400 { return "Таймер можно продлить максимум до суток.".into(); }
+            if i.paused_s.is_some() { i.paused_s = Some(left); } else { i.fire_at = now + left; }
+            i
+        };
+        let left = item.remaining(now);
+        let paused = item.paused_s.is_some();
+        let target = item.id.clone();
+        if let Err(e) = self.commit(&mut st, items) { return e; }
+        if was_ringing { st.ringing = None; }
+        st.preview = Some((target, Instant::now()));
+        format!("Продлил таймер на {}. Осталось {}.{}", format_duration_spoken_ru(seconds),
+            format_duration_spoken_ru(left), if paused { " Таймер на паузе." } else { "" })
+    }
+
+    pub fn timer_action(&self, id: &str, action: &str, now: i64) -> Result<Item,String> {
+        self.update(id, |i| {
+            if i.kind != Kind::Timer { return Err("Выберите таймер.".into()); }
+            match action {
+                "pause" if i.enabled && i.fire_at > now => {
+                    i.paused_s = Some(i.fire_at - now);
+                    i.enabled = false;
+                }
+                "resume" if i.paused_s.is_some() => {
+                    i.fire_at = now + i.paused_s.take().unwrap();
+                    i.enabled = true;
+                }
+                "restart" => {
+                    i.fire_at = now + i.duration_s;
+                    i.paused_s = None;
+                    i.enabled = true;
+                }
+                _ => return Err("Действие недоступно для этого таймера.".into()),
+            }
+            Ok(())
+        })
+    }
+
+    fn control(&self, action: &str, query: &str, now: i64) -> String {
+        let mut items: Vec<_> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Timer && match action {
+                "pause" => i.enabled, "resume" => i.paused_s.is_some(), _ => true,
+            }).collect();
+        let q = format!(" {} ", norm(query));
+        let named: Vec<_> = items.iter().filter(|i| !i.label.is_empty()
+            && q.contains(&format!(" {} ", norm(&i.label)))).cloned().collect();
+        if !named.is_empty() { items = named; }
+        else if let Some((_,tail)) = q.trim().split_once("таймер ")
+            && !tail.is_empty() && !matches!(tail, "на паузу"|"заново"|"с паузы"|"снова"|"осталось"|"остался")
+            && action != "remaining" {
+            return "Таймер с таким названием не найден.".into();
         }
-        if let Some(ref item) = fired {
-            st.ringing = Some((item.clone(), Instant::now()));
+        if items.is_empty() { return "Подходящих таймеров нет.".into(); }
+        if action == "remaining" {
+            self.show_item(&items[0]);
+            return items.iter().map(|i| format!("Таймер {}{} — осталось {}.",
+                i.label, if i.paused_s.is_some() { " на паузе" } else { "" },
+                format_duration_spoken_ru(i.remaining(now)))).collect::<Vec<_>>().join(" ");
         }
-        fired
+        if items.len() != 1 { return "Уточните название таймера.".into(); }
+        let id = &items[0].id;
+        if action == "cancel" {
+            return match self.remove(id) {
+                Ok(true) => "Отменил таймер.".into(),
+                Ok(false) => "Таймер уже сработал.".into(),
+                Err(e) => e,
+            };
+        }
+        match self.timer_action(id, action, now) {
+            Ok(i) => format!("{}. Осталось {}.", match action {
+                "pause" => "Таймер на паузе", "resume" => "Продолжаю отсчёт", _ => "Запустил заново",
+            }, format_duration_spoken_ru(i.remaining(now))),
+            Err(e) => e,
+        }
+    }
+
+    fn until_alarm(&self, now: i64) -> String {
+        self.list().into_iter().filter(|i| i.kind == Kind::Alarm && i.active())
+            .min_by_key(Item::deadline)
+            .map(|i| {
+                self.show_item(&i);
+                format!("До будильника осталось {}.", format_duration_spoken_ru(i.remaining(now)))
+            })
+            .unwrap_or_else(|| "Активных будильников нет.".into())
     }
 
     pub fn start<F>(self: &Arc<Self>, tz_fn: impl Fn() -> jiff::Zoned + Send + 'static, on_fire: F)
@@ -387,31 +587,118 @@ impl Timers {
         std::thread::Builder::new()
             .name("timers".into())
             .spawn(move || {
+                let mut worker: Option<std::thread::JoinHandle<()>> = None;
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(250));
+                    // Don't let an old loop inherit the next ringing item after dismiss.
+                    if worker.as_ref().is_some_and(|h| !h.is_finished()) {
+                        let mut st = this.st.lock().unwrap();
+                        if st.ringing.as_ref().is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(180)) {
+                            st.ringing = None;
+                        }
+                        continue;
+                    }
                     let now_z = tz_fn();
                     let now_u = now_z.timestamp().as_second();
                     if let Some(item) = this.check_due(now_u, &now_z) {
                         let cb = on_fire.clone();
-                        std::thread::spawn(move || cb(item));
+                        worker = Some(std::thread::spawn(move || cb(item)));
                     }
                 }
             })
             .ok();
     }
 
+    fn parse_command(&self, text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
+        if self.ringing_is_alarm() && crate::bluetooth::parse_bt_command(text) == Some(false) {
+            return Some(TimerCmd::Dismiss);
+        }
+        parse_voice_command(text, now)
+    }
+
     pub fn matches_voice(&self, text: &str, now: &jiff::Zoned) -> bool {
-        parse_voice_command(text, now).is_some()
+        match self.parse_command(text, now) {
+            Some(TimerCmd::Snooze(_)) => self.ringing_is_alarm(),
+            Some(TimerCmd::Dismiss) => self.is_ringing(),
+            other => other.is_some(),
+        }
     }
 
     pub fn handle_voice(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
         self.handle_voice_with(text, now, DismissMode::Both)
     }
 
-    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> Option<String> {
-        let cmd = parse_voice_command(text, now)?;
+    /// Другой колонке разрешено только создать запись. Не выдаём уточнение
+    /// или ошибку записи за успешное выполнение удалённой команды.
+    pub fn create_voice(&self, text: &str, now: &jiff::Zoned, default_dismiss: DismissMode) -> Result<String, String> {
+        let cmd = parse_voice_command(text, now).ok_or("Уточните время и текст команды.")?;
+        self.create_command(cmd, now, default_dismiss)
+    }
+
+    fn create_command(&self, cmd: TimerCmd, now: &jiff::Zoned, default_dismiss: DismissMode) -> Result<String, String> {
         let now_u = now.timestamp().as_second();
         match cmd {
+            TimerCmd::Clarify(message) => Err(message.into()),
+            TimerCmd::SetTimer { secs, label } => {
+                if !(1..=86400).contains(&secs) {
+                    return Err("Могу поставить таймер от 1 секунды до 24 часов.".into());
+                }
+                let item = self.try_add(Kind::Timer, now_u + secs, secs, label, vec![])?;
+                Ok(timer_set_reply(secs, &item.label))
+            }
+            TimerCmd::SetAlarm { hour, minute, relative_s, repeat_days, label } => {
+                let fire_at = match relative_s {
+                    Some(delay) => now_u.checked_add(delay),
+                    None => next_clock_fire(now, hour, minute, &repeat_days),
+                }.ok_or("Не удалось вычислить время будильника.")?;
+                let rep = match repeat_days.as_slice() {
+                    [] => "",
+                    [0, 1, 2, 3, 4] => " по будням",
+                    [5, 6] => " по выходным",
+                    [0, 1, 2, 3, 4, 5, 6] => " каждый день",
+                    _ => " с повтором",
+                };
+                self.try_add_alarm_with_options(fire_at, label, repeat_days, default_dismiss,
+                    DEFAULT_ALARM_FADE_IN_S, true, String::new(), DEFAULT_ALARM_VOLUME)?;
+                Ok(format!("Поставил будильник на {hour:02}:{minute:02}{rep}."))
+            }
+            TimerCmd::SetReminder { fire_at, label } => {
+                if label.trim().is_empty() {
+                    return Err("О чём напомнить?".into());
+                }
+                let target = jiff::Timestamp::from_second(fire_at)
+                    .map_err(|_| "Проверьте время напоминания.")?.to_zoned(now.time_zone().clone());
+                let item = self.try_add(Kind::Reminder, fire_at, 0, label, vec![])?;
+                Ok(format!("Напомню {} в {:02}:{:02} — {}.",
+                    reminder_day(now, &target), target.hour(), target.minute(), item.label))
+            }
+            _ => Err("Можно только поставить таймер, будильник или напоминание.".into()),
+        }
+    }
+
+    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> Option<String> {
+        let cmd = self.parse_command(text, now)?;
+        let now_u = now.timestamp().as_second();
+        match cmd {
+            TimerCmd::Control(action,q) => Some(self.control(action,&q,now_u)),
+            TimerCmd::ShiftTimer { seconds, label } => Some(self.shift_timer(None, &label, seconds, now_u)),
+            TimerCmd::UntilAlarm => Some(self.until_alarm(now_u)),
+            TimerCmd::AlarmVolume(volume) => {
+                let mut st = self.st.lock().unwrap();
+                let mut items = st.items.clone();
+                let a = items.iter_mut().filter(|i| i.kind == Kind::Alarm && i.active()).min_by_key(|i| i.deadline());
+                let Some(a) = a else { return Some("Активных будильников нет.".into()); };
+                a.volume = volume;
+                if let Err(e) = self.commit(&mut st, items) { return Some(e); }
+                Some(format!("Громкость ближайшего будильника — {volume} из десяти."))
+            }
+            TimerCmd::Snooze(secs) => {
+                if !self.ringing_is_alarm() { return None; }
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
+                    return Some(ALARM_BUTTON_ONLY_REPLY.into());
+                }
+                Some(self.snooze(now_u, secs).map(|_| format!("Отложил на {}.",format_duration_spoken_ru(secs))).unwrap_or_else(|e| e))
+            }
             TimerCmd::Dismiss => {
                 if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
                     return Some(ALARM_BUTTON_ONLY_REPLY.into());
@@ -422,49 +709,13 @@ impl Timers {
                     None
                 }
             }
-            TimerCmd::SetTimer { secs, label } => {
-                if secs <= 0 || secs > 24 * 3600 {
-                    return Some("Могу поставить таймер от 1 секунды до 24 часов.".into());
-                }
-                self.add(Kind::Timer, now_u + secs, secs, label.clone(), vec![]);
-                Some(timer_set_reply(secs, &label))
-            }
-            TimerCmd::SetAlarm { hour, minute, repeat_days, label } => {
-                let fire_at = next_clock_fire(now, hour, minute, &repeat_days)?;
-                self.add_alarm(
-                    fire_at,
-                    label,
-                    repeat_days.clone(),
-                    default_alarm_dismiss,
-                    DEFAULT_ALARM_FADE_IN_S,
-                    true,
-                );
-                let rep = if repeat_days.len() == 5 && repeat_days == [0, 1, 2, 3, 4] {
-                    " по будням"
-                } else if !repeat_days.is_empty() {
-                    " с повтором"
-                } else {
-                    ""
-                };
-                Some(format!("Поставил будильник на {hour:02}:{minute:02}{rep}."))
-            }
-            TimerCmd::SetReminder { fire_at, label } => {
-                let target_z = jiff::Timestamp::from_second(fire_at)
-                    .ok()?
-                    .to_zoned(now.time_zone().clone());
-                self.add(Kind::Reminder, fire_at, 0, label.clone(), vec![]);
-                let what = if label.is_empty() { "дела".into() } else { format!("«{label}»") };
-                Some(format!(
-                    "Напомню про {what} в {:02}:{:02}.",
-                    target_z.hour(),
-                    target_z.minute()
-                ))
-            }
+            TimerCmd::SetTimer { .. } | TimerCmd::SetAlarm { .. } | TimerCmd::SetReminder { .. }
+            | TimerCmd::Clarify(_) => Some(self.create_command(cmd, now, default_alarm_dismiss).unwrap_or_else(|e| e)),
             TimerCmd::List { kind } => {
                 let items: Vec<Item> = self
                     .list()
                     .into_iter()
-                    .filter(|i| i.enabled && kind.is_none_or(|k| i.kind == k))
+                    .filter(|i| (i.active() || i.paused_s.is_some()) && kind.is_none_or(|k| i.kind == k))
                     .collect();
                 if items.is_empty() {
                     return Some(match kind {
@@ -474,16 +725,20 @@ impl Timers {
                         None => "Таймеров, будильников и напоминаний нет.".into(),
                     });
                 }
+                self.show_item(&items[0]);
                 let parts: Vec<String> = items
                     .into_iter()
                     .take(4)
                     .map(|i| match i.kind {
-                        Kind::Timer => format!("таймер ({})", format_duration_ru((i.fire_at - now_u).max(0))),
+                        Kind::Timer => format!("таймер ({})", format_duration_spoken_ru(i.remaining(now_u))),
                         Kind::Alarm | Kind::Reminder => {
-                            let z = jiff::Timestamp::from_second(i.fire_at)
+                            let z = jiff::Timestamp::from_second(i.deadline())
                                 .map(|t| t.to_zoned(now.time_zone().clone()))
                                 .unwrap_or_else(|_| now.clone());
-                            let prefix = if i.kind == Kind::Alarm { "будильник" } else { "напоминание" };
+                            if i.kind == Kind::Reminder {
+                                return format!("{} в {:02}:{:02} — {}", reminder_day(now, &z), z.hour(), z.minute(), i.label);
+                            }
+                            let prefix = "будильник";
                             if i.label.is_empty() {
                                 format!("{prefix} на {:02}:{:02}", z.hour(), z.minute())
                             } else {
@@ -505,21 +760,37 @@ impl Timers {
                     st.ringing = None;
                     return Some("Сигнал выключен.".into());
                 }
-                let before = st.items.len();
-                if all {
-                    st.items.retain(|i| kind.is_some_and(|k| i.kind != k));
-                } else if let Some(pos) = st
-                    .items
-                    .iter()
-                    .rposition(|i| i.enabled && kind.is_none_or(|k| i.kind == k))
-                {
-                    st.items.remove(pos);
+                if kind == Some(Kind::Timer) && !all {
+                    drop(st);
+                    return Some(self.control("cancel", text, now_u));
                 }
-                let removed = before - st.items.len();
-                self.save_items(&st.items);
+                let mut items = st.items.clone();
+                if all {
+                    items.retain(|i| kind.is_some_and(|k| i.kind != k));
+                } else {
+                    let query = norm(text);
+                    let words: Vec<_> = query.split_whitespace().collect();
+                    let at = words.iter().enumerate()
+                        .find(|(_, w)| matches!(**w, "на" | "в"))
+                        .and_then(|(i, _)| parse_clock_slice(&words[i+1..]))
+                        .map(|(h, m, _)| (h, m));
+                    let mut matches = items.iter().enumerate().filter(|(_, i)|
+                        i.active() && kind.is_none_or(|k| i.kind == k)
+                        && at.is_none_or(|hm| item_clock_hm(i.deadline(), now.time_zone()) == Some(hm)));
+                    if let Some((pos, _)) = matches.next() {
+                        if matches.next().is_some() {
+                            return Some(if kind == Some(Kind::Alarm) {
+                                "Уточните время будильника."
+                            } else { "Уточните напоминание." }.into());
+                        }
+                        items.remove(pos);
+                    }
+                }
+                let removed = st.items.len() - items.len();
                 if removed == 0 {
                     Some("Отменять нечего — активных нет.".into())
                 } else {
+                    if let Err(e) = self.commit(&mut st, items) { return Some(e); }
                     Some(match kind {
                         Some(Kind::Alarm) => "Отменил будильник.".into(),
                         Some(Kind::Reminder) => "Удалил напоминание.".into(),
@@ -536,28 +807,67 @@ impl Timers {
     }
 
     pub fn handle_tool_with(&self, args: &Value, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> String {
-        let act = args["action"].as_str().unwrap_or("");
+        let mut act = args["action"].as_str().unwrap_or("");
+        let kind = match args["kind"].as_str() {
+            Some("timer") => Some(Kind::Timer),
+            Some("alarm") => Some(Kind::Alarm),
+            Some("reminder") => Some(Kind::Reminder),
+            Some(_) if matches!(act, "cancel" | "dismiss") => return "Уточните тип записи.".into(),
+            _ => None,
+        };
+        // Модель иногда присылает dismiss вместо cancel. Сигнал другого
+        // типа и запись с чужим id должны оставаться нетронутыми.
+        if act == "dismiss" && kind.is_some() && self.ringing_item().is_none_or(|i| kind != Some(i.kind)) {
+            act = "cancel";
+        }
         let label = args["label"].as_str().unwrap_or("").trim().to_string();
         let now_u = now.timestamp().as_second();
         match act {
+            "resume" if args["kind"] == "timer" && duration_arg(args) > 0
+                && !self.list().iter().any(|i| i.kind == Kind::Timer && i.paused_s.is_some()) =>
+                self.shift_timer(args["id"].as_str(), &label, duration_arg(args), now_u),
+            "extend" => self.shift_timer(args["id"].as_str(), &label, duration_arg(args), now_u),
+            "pause" | "resume" | "restart" => {
+                if let Some(id) = args["id"].as_str() {
+                    return self.timer_action(id,act,now_u).map(|_| "Готово.".into()).unwrap_or_else(|e|e);
+                }
+                self.control(act,&label,now_u)
+            }
+            "remaining" if args["kind"] == "alarm" => self.until_alarm(now_u),
+            "remaining" => self.control(act,&label,now_u),
+            "snooze" => {
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) { return ALARM_BUTTON_ONLY_REPLY.into(); }
+                self.snooze(now_u, args["minutes"].as_i64().unwrap_or(10).saturating_mul(60))
+                    .map(|_| "Отложил будильник.".into()).unwrap_or_else(|e|e)
+            }
             "dismiss" => {
-                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
+                let mut st = self.st.lock().unwrap();
+                let Some((item, _)) = &st.ringing else { return "Сейчас ничего не звенит.".into(); };
+                if kind.is_some_and(|k| k != item.kind) || args["id"].as_str().is_some_and(|id| id != item.id) {
+                    return "Такой сигнал сейчас не звучит.".into();
+                }
+                if item.kind == Kind::Alarm && !item.dismiss_mode.allows_voice() {
                     return ALARM_BUTTON_ONLY_REPLY.into();
                 }
-                if self.dismiss() { "Сигнал выключен.".into() } else { "Сейчас ничего не звенит.".into() }
+                st.ringing = None;
+                "Сигнал выключен.".into()
             }
             "list" => {
-                let active: Vec<Value> = self
-                    .list()
-                    .into_iter()
-                    .filter(|i| i.enabled)
+                let list = self.list();
+                let wanted = kind;
+                if let Some(item) = list.iter().find(|i| wanted == Some(i.kind) && (i.active() || i.paused_s.is_some())) {
+                    self.show_item(item);
+                }
+                let active: Vec<Value> = list.into_iter()
+                    .filter(|i| wanted.is_none_or(|k| k == i.kind))
+                    .filter(|i| i.active() || i.paused_s.is_some())
                     .map(|i| {
-                        let z = jiff::Timestamp::from_second(i.fire_at)
+                        let z = jiff::Timestamp::from_second(i.deadline())
                             .map(|t| t.to_zoned(now.time_zone().clone()))
                             .ok();
                         json!({
                             "id": i.id, "kind": i.kind, "label": i.label,
-                            "remaining_s": (i.fire_at - now_u).max(0),
+                            "remaining_s": i.remaining(now_u), "paused": i.paused_s.is_some(),
                             "at": z.map(|z| format!("{:02}:{:02}", z.hour(), z.minute()))
                         })
                     })
@@ -565,30 +875,40 @@ impl Timers {
                 json!(active).to_string()
             }
             "cancel" => {
-                if let Some(id) = args["id"].as_str() {
-                    return if self.remove(id) { "Удалено.".into() } else { "Элемент не найден.".into() };
+                let id = args["id"].as_str().filter(|v| !v.is_empty());
+                if id.is_none() && kind.is_none() && label.is_empty() {
+                    return "Уточните, что отменить: таймер, будильник или напоминание.".into();
                 }
-                let kind = match args["kind"].as_str() {
-                    Some("timer") => Some(Kind::Timer),
-                    Some("alarm") => Some(Kind::Alarm),
-                    Some("reminder") => Some(Kind::Reminder),
-                    _ => None,
-                };
                 let mut st = self.st.lock().unwrap();
-                let before = st.items.len();
-                st.items.retain(|i| kind.is_some_and(|k| i.kind != k));
-                self.save_items(&st.items);
-                if st.items.len() < before { "Отменено.".into() } else { "Ничего не найдено.".into() }
+                if let Some((item, _)) = &st.ringing
+                    && kind.is_none_or(|k| k == item.kind)
+                    && id.is_none_or(|v| v == item.id)
+                    && (label.is_empty() || norm(&item.label) == norm(&label))
+                {
+                    if item.kind == Kind::Alarm && !item.dismiss_mode.allows_voice() {
+                        return ALARM_BUTTON_ONLY_REPLY.into();
+                    }
+                    st.ringing = None;
+                    return "Сигнал выключен.".into();
+                }
+                let mut candidates = st.items.iter().filter(|i| id.map_or_else(
+                    || i.active() || i.paused_s.is_some(), |v| v == i.id)
+                    && kind.is_none_or(|k| i.kind == k) && (label.is_empty() || norm(&i.label) == norm(&label)));
+                let Some(first) = candidates.next() else { return "Ничего не найдено.".into() };
+                if candidates.next().is_some() { return "Уточните, что отменить. Используйте list и id.".into(); }
+                let id = first.id.clone();
+                let mut items = st.items.clone();
+                items.retain(|i| i.id != id);
+                if let Err(e) = self.commit(&mut st, items) { return e; }
+                "Отменено.".into()
             }
             "set_timer" => {
-                let secs = args["seconds"].as_i64().unwrap_or(0)
-                    + args["minutes"].as_i64().unwrap_or(0) * 60
-                    + args["hours"].as_i64().unwrap_or(0) * 3600;
+                let secs = duration_arg(args);
                 if !(1..=86400).contains(&secs) {
                     return "Укажи длительность таймера от 1 секунды до 24 часов.".into();
                 }
-                self.add(Kind::Timer, now_u + secs, secs, label.clone(), vec![]);
-                timer_set_reply(secs, &label)
+                self.try_add(Kind::Timer, now_u + secs, secs, label, vec![])
+                    .map(|item| timer_set_reply(secs, &item.label)).unwrap_or_else(|e| e)
             }
             "set_alarm" => {
                 let days: Vec<u8> = args["repeat_days"]
@@ -597,10 +917,7 @@ impl Timers {
                     .flatten()
                     .filter_map(|v| v.as_u64().and_then(|d| u8::try_from(d).ok()).filter(|d| *d < 7))
                     .collect();
-                let rel_secs = args["seconds"].as_i64().unwrap_or(0)
-                    + args["minutes"].as_i64().unwrap_or(0) * 60
-                    + args["in_minutes"].as_i64().unwrap_or(0) * 60
-                    + args["hours"].as_i64().unwrap_or(0) * 3600;
+                let rel_secs = duration_arg(args);
                 let (fire_at, hour, minute) = if let Some(t) = args["time"].as_str().and_then(parse_hhmm) {
                     let Some(ts) = next_clock_fire(now, t.0, t.1, &days) else {
                         return "Не удалось вычислить время будильника.".into();
@@ -626,7 +943,7 @@ impl Timers {
                     .as_i64()
                     .map(|v| v.clamp(i64::from(MIN_ALARM_VOLUME), i64::from(MAX_ALARM_VOLUME)) as u8)
                     .unwrap_or(DEFAULT_ALARM_VOLUME);
-                self.add_alarm_with_options(
+                if let Err(e) = self.try_add_alarm_with_options(
                     fire_at,
                     label,
                     days,
@@ -635,26 +952,31 @@ impl Timers {
                     true,
                     String::new(),
                     volume,
-                );
+                ) { return e; }
                 format!("Будильник поставлен на {hour:02}:{minute:02}.")
             }
             "set_reminder" => {
-                let fire_at = if let Some(mins) = args["in_minutes"].as_i64().filter(|m| *m > 0) {
-                    now_u + mins * 60
-                } else if let Some((h, m)) = args["time"].as_str().and_then(parse_hhmm) {
-                    let Some(ts) = next_clock_fire(now, h, m, &[]) else {
-                        return "Не удалось вычислить время напоминания.".into();
-                    };
-                    ts
-                } else {
-                    return "Укажи in_minutes или time (ЧЧ:ММ) для напоминания.".into();
+                if label.is_empty() { return "О чём напомнить?".into(); }
+                let fire_at = match reminder_fire(now, args) {
+                    Ok(t) => t,
+                    Err(message) => return message.into(),
                 };
-                self.add(Kind::Reminder, fire_at, 0, label, vec![]);
-                "Напоминание сохранено.".into()
+                let z = jiff::Timestamp::from_second(fire_at).unwrap().to_zoned(now.time_zone().clone());
+                if let Err(e) = self.try_add(Kind::Reminder, fire_at, 0, label, vec![]) { return e; }
+                format!("Напомню {} в {:02}:{:02}.", reminder_day(now, &z), z.hour(), z.minute())
             }
             _ => "Неизвестное действие schedule.".into(),
         }
     }
+}
+
+pub(crate) fn duration_arg(args: &Value) -> i64 {
+    let seconds = args["seconds"].as_i64().unwrap_or(0);
+    let minutes = args["minutes"].as_i64().filter(|v| *v != 0)
+        .or_else(|| args["in_minutes"].as_i64()).unwrap_or(0);
+    let hours = args["hours"].as_i64().unwrap_or(0);
+    if seconds < 0 || minutes < 0 || hours < 0 { return 0; }
+    seconds.saturating_add(minutes.saturating_mul(60)).saturating_add(hours.saturating_mul(3600))
 }
 
 /// Готовый синтезированный сигнал таймера/будильника (16 кГц моно).
@@ -687,6 +1009,34 @@ pub(crate) fn item_clock_hm(fire_at: i64, tz: &jiff::tz::TimeZone) -> Option<(u8
         .ok()?
         .to_zoned(tz.clone());
     Some((z.hour() as u8, z.minute() as u8))
+}
+
+fn reminder_day(now: &jiff::Zoned, target: &jiff::Zoned) -> String {
+    if target.date() == now.date() { "сегодня".into() }
+    else if now.date().tomorrow().ok() == Some(target.date()) { "завтра".into() }
+    else { target.strftime("%d.%m.%Y").to_string() }
+}
+
+pub(crate) fn reminder_fire(now: &jiff::Zoned, args: &Value) -> Result<i64, &'static str> {
+    let current = now.timestamp().as_second();
+    if args["time"].is_null() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
+        let secs = duration_arg(args);
+        if !(1..=31_536_000).contains(&secs) { return Err("Укажите задержку от секунды до года"); }
+        return Ok(current + secs);
+    }
+    let (h,m) = args["time"].as_str().and_then(parse_hhmm).ok_or("Укажите время напоминания")?;
+    let Some(date) = args.get("date").filter(|v| !v.is_null()) else {
+        return next_clock_fire(now, h, m, &[]).ok_or("Не удалось вычислить время напоминания");
+    };
+    let date = date.as_str().and_then(|d| d.parse::<jiff::civil::Date>().ok())
+        .ok_or("Укажите дату в формате ГГГГ-ММ-ДД")?;
+    let when = date.at(h as i8, m as i8, 0, 0).to_zoned(now.time_zone().clone())
+        .map_err(|_| "Проверьте время напоминания")?;
+    if when.date() != date || when.hour() != h as i8 || when.minute() != m as i8 {
+        return Err("Этого времени нет из-за перевода часов");
+    }
+    let ts = when.timestamp().as_second();
+    (ts > current).then_some(ts).ok_or("Это время уже прошло")
 }
 
 pub(crate) fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
@@ -809,13 +1159,17 @@ fn ru_num(w: &str) -> Option<i64> {
         "тридцать" => Some(30),
         "сорок" => Some(40),
         "пятьдесят" => Some(50),
+        "шестьдесят" => Some(60),
+        "семьдесят" => Some(70),
+        "восемьдесят" => Some(80),
+        "девяносто" => Some(90),
         _ => None,
     }
 }
 
 fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     let a = ru_num(words.first()?)?;
-    if (20..=50).contains(&a) && a % 10 == 0
+    if (20..=90).contains(&a) && a % 10 == 0
         && let Some(b) = words.get(1).and_then(|w| ru_num(w)).filter(|b| (1..=9).contains(b))
     {
         return Some((a + b, 2));
@@ -823,69 +1177,69 @@ fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     Some((a, 1))
 }
 
+/// Restricted grammar for an active signal. Never dispatch home or media commands.
+pub fn ringing_delay(text: &str) -> Option<i64> {
+    let n=norm(text);
+    let mut words=n.split_whitespace().collect::<Vec<_>>();
+    if words.last()==Some(&"пожалуйста") { words.pop(); }
+    let (verb,mut rest)=words.split_first()?;
+    match *verb {
+        "дай" if rest.starts_with(&["поспать"])=>rest=&rest[1..],
+        "отложи"|"перенеси"|"продли"|"еще"=>{},
+        _=>return None,
+    }
+    if matches!(rest.first().copied(),Some("таймер"|"будильник"|"сигнал")) {rest=&rest[1..];}
+    if rest.is_empty() && matches!(*verb,"отложи"|"дай") {return Some(600)}
+    if rest.first()==Some(&"на") {rest=&rest[1..];}
+    let (secs,n)=parse_duration_slice(rest)?;
+    (n==rest.len() && (1..=86400).contains(&secs)).then_some(secs)
+}
+
+fn duration_unit(word: &str) -> Option<i64> {
+    match word {
+        "ч" | "час" | "часа" | "часов" => Some(3600),
+        "мин" | "минута" | "минуту" | "минуты" | "минут" => Some(60),
+        "сек" | "секунда" | "секунду" | "секунды" | "секунд" => Some(1),
+        "день" | "дня" | "дней" | "сутки" | "суток" => Some(86400),
+        "неделя" | "неделю" | "недели" | "недель" => Some(604800),
+        _ => None,
+    }
+}
+
+fn duration_part(words: &[&str]) -> Option<(i64, usize)> {
+    let w = *words.first()?;
+    if w == "полчаса" { return Some((1800, 1)); }
+    if w == "полминуты" { return Some((30, 1)); }
+    if matches!(w, "пол" | "полтора" | "полторы") {
+        let unit = duration_unit(words.get(1)?)?;
+        return Some((if w == "пол" { unit / 2 } else { unit + unit / 2 }, 2));
+    }
+    if let Some((n, used)) = consume_ru_num(words) {
+        return Some((n.checked_mul(duration_unit(words.get(used)?)?)?, used + 1));
+    }
+    if let Some(i) = w.find(|c: char| !c.is_ascii_digit()).filter(|&i| i > 0) {
+        let n = w[..i].parse::<i64>().ok()?;
+        return Some((n.checked_mul(duration_unit(&w[i..])?)?, 1));
+    }
+    if matches!(w, "минут" | "секунд" | "часов") {
+        let start = 1 + usize::from(words.get(1) == Some(&"на"));
+        let (n, used) = consume_ru_num(&words[start..])?;
+        return Some((n.checked_mul(duration_unit(w)?)?, start + used));
+    }
+    matches!(w, "час" | "минуту" | "минута" | "секунду" | "секунда" | "день" | "сутки" | "неделю")
+        .then(|| (duration_unit(w).unwrap(), 1))
+}
+
 fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
     let mut i = 0;
     let mut total = 0i64;
-    let mut matched_any = false;
     while i < words.len() {
-        let w = words[i];
-        if w == "полчаса" || w == "пол часа" {
-            total += 1800;
-            i += 1;
-            matched_any = true;
-            continue;
-        }
-        if w == "полминуты" {
-            total += 30;
-            i += 1;
-            matched_any = true;
-            continue;
-        }
-        if w.starts_with("полтор") && i + 1 < words.len() {
-            let u = words[i + 1];
-            let mul = if u.starts_with("час") { 3600 } else if u.starts_with("минут") { 60 } else { 0 };
-            if mul > 0 {
-                total += mul + mul / 2;
-                i += 2;
-                matched_any = true;
-                continue;
-            }
-        }
-        if w.starts_with("час") {
-            total += 3600;
-            i += 1;
-            matched_any = true;
-            continue;
-        }
-        if w.starts_with("минут") {
-            total += 60;
-            i += 1;
-            matched_any = true;
-            continue;
-        }
-        if let Some((n, used)) = consume_ru_num(&words[i..])
-            && i + used < words.len()
-        {
-            let u = words[i + used];
-            let mul = if u.starts_with("час") {
-                Some(3600)
-            } else if u.starts_with("минут") {
-                Some(60)
-            } else if u.starts_with("секунд") {
-                Some(1)
-            } else {
-                None
-            };
-            if let Some(m) = mul {
-                total += n * m;
-                i += used + 1;
-                matched_any = true;
-                continue;
-            }
-        }
-        break;
+        let start = i + usize::from(i != 0 && words[i] == "и");
+        let Some((seconds, used)) = duration_part(&words[start..]) else { break };
+        total = total.checked_add(seconds)?;
+        i = start + used;
     }
-    matched_any.then_some((total, i))
+    (i > 0).then_some((total, i))
 }
 
 fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
@@ -949,7 +1303,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     let mut words: Vec<&str> = raw.split_whitespace().collect();
     while words
         .first()
-        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "алиса" | "пожалуйста"))
+        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "алиса" | "яндекс" | "пожалуйста"))
     {
         words.remove(0);
     }
@@ -959,7 +1313,57 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     if words.is_empty() {
         return None;
     }
+    if words.len() > 1 && matches!(words[0], "можешь" | "можно" | "давай") { words.remove(0); }
+    if words.first() == Some(&"не") { return None; }
     let clean = words.join(" ");
+    let create = matches!(words[0], "поставь" | "создай" | "добавь" | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "поставить" | "создать");
+    let object = if create {
+        let start = 1 + words[1..].iter().take_while(|w| matches!(**w, "мне" | "пожалуйста")).count();
+        &words[start..]
+    } else {
+        words.as_slice()
+    };
+
+    if let ["напомни" | "напоминание", rest @ ..] = object {
+        let rest = rest.strip_prefix(&["мне"]).unwrap_or(rest);
+        let day = rest.iter().position(|w| matches!(*w, "сегодня" | "завтра" | "послезавтра"));
+        for (i, &prep) in rest.iter().enumerate() {
+            let tail = &rest[i+1..];
+            let (fire_at, consumed) = match prep {
+                "через" | "спустя" | "на" if day.is_none() && (prep != "на" || parse_duration_slice(tail).is_some()) => {
+                    let Some((secs,n)) = parse_duration_slice(tail) else { continue };
+                    if !(1..=31_536_000).contains(&secs) {
+                        return Some(TimerCmd::Clarify("Укажите задержку от секунды до года."));
+                    }
+                    (now.timestamp().as_second() + secs, n)
+                }
+                "в" | "на" | "к" => {
+                    let Some((h,m,n)) = parse_clock_slice(tail) else { continue };
+                    let mut args = json!({"time": format!("{h:02}:{m:02}")});
+                    if let Some(pos) = day {
+                        let days = match rest[pos] { "сегодня" => 0, "завтра" => 1, _ => 2 };
+                        args["date"] = json!(now.date().checked_add(jiff::Span::new().days(days)).ok()?.to_string());
+                    }
+                    match reminder_fire(now, &args) {
+                        Ok(ts) => (ts, n),
+                        Err(msg) => return Some(TimerCmd::Clarify(msg)),
+                    }
+                }
+                _ => continue,
+            };
+            let label = rest.iter().enumerate().filter_map(|(idx,w)| {
+                (!(i..=i+consumed).contains(&idx) && Some(idx) != day &&
+                    !(*w == "на" && day == Some(idx+1))).then_some(*w)
+            }).collect::<Vec<_>>().join(" ");
+            return Some(TimerCmd::SetReminder { fire_at, label });
+        }
+        // «Напомни, как работает…» остаётся обычным вопросом.
+        if object.first() == Some(&"напоминание") || rest.is_empty() || day.is_some() ||
+            rest.iter().any(|w| matches!(*w, "через" | "спустя")) {
+            return Some(TimerCmd::Clarify("Когда и о чём напомнить?"));
+        }
+        return None;
+    }
 
     if ["хватит звенеть", "отключи сигнал", "выключи сигнал"]
         .iter()
@@ -968,10 +1372,42 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
         return Some(TimerCmd::Dismiss);
     }
 
+    if clean.contains("сколько") && (clean.contains("спать") || clean.contains("до подъема")
+        || clean.contains("будильник") && (clean.contains("остал") || clean.contains("до будильника"))) {
+        return Some(TimerCmd::UntilAlarm);
+    }
+    if clean.contains("громкость будильника") {
+        let n = ru_num(words.last()?).or_else(|| words.last()?.parse().ok())?;
+        return (1..=10).contains(&n).then_some(TimerCmd::AlarmVolume(n as u8));
+    }
+    if clean.starts_with("отложи будильник") || clean.starts_with("еще ") || clean.starts_with("дай поспать") {
+        let delay = (0..words.len()).find_map(|i| parse_duration_slice(&words[i..]).map(|v|v.0));
+        if delay.is_some() || !clean.starts_with("еще ") { return Some(TimerCmd::Snooze(delay.unwrap_or(600))); }
+    }
+    if clean.contains("таймер") && !(words[0] == "добавь" && object.first() == Some(&"таймер"))
+        && words.iter().any(|w| matches!(*w,
+        "перенеси" | "перенести" | "отложи" | "продли" | "продлить" | "добавь" | "сдвинь" | "увеличь"))
+    {
+        let pos = words.iter().position(|w| w.starts_with("таймер"))?;
+        let (at, (seconds, used)) = (0..words.len()).find_map(|i| parse_duration_slice(&words[i..]).map(|v| (i, v)))?;
+        let label = words.iter().enumerate().skip(pos+1)
+            .filter(|(i,w)| !(at..at+used).contains(i) && !matches!(**w, "на"|"к"|"еще"|"позже"))
+            .map(|(_,w)| *w).collect::<Vec<_>>().join(" ");
+        return Some(TimerCmd::ShiftTimer { seconds, label });
+    }
+    if clean.contains("таймер") || clean == "сколько осталось" || clean == "сколько времени осталось" {
+        let action = if clean.contains("сколько") || clean.contains("остаток") { Some("remaining") }
+            else if clean.contains("на пауз") || clean.starts_with("пауза таймер") || clean.contains("приостанови") { Some("pause") }
+            else if clean.contains("продолж") || clean.contains("возобнов") || clean.contains("сними с паузы") { Some("resume") }
+            else if clean.contains("заново") || clean.contains("перезапусти") { Some("restart") }
+            else { None };
+        if let Some(a) = action { return Some(TimerCmd::Control(a,clean)); }
+    }
+
     // Отмена / удаление
-    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи", "отключи"]
+    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи", "отключи", "выруби", "отключить", "выключить"]
         .iter()
-        .any(|v| words[0] == *v)
+        .any(|v| words[0] == *v || (words[0] == "будильник" && words.get(1) == Some(v)))
         && ["таймер", "будильник", "напомин"].iter().any(|k| clean.contains(k))
     {
         let kind = if clean.contains("будильник") {
@@ -986,7 +1422,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Статус / список
-    if ["сколько осталось", "какие", "когда будильник", "список таймер", "список будильник", "есть ли таймер"]
+    if ["проверь", "покажи", "на сколько", "во сколько", "сколько осталось", "какие", "когда будильник", "список таймер", "список будильник", "есть ли таймер"]
         .iter()
         .any(|p| clean.starts_with(p))
         && ["таймер", "будильник", "напомин"].iter().any(|k| clean.contains(k))
@@ -1004,16 +1440,24 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Таймер: "поставь таймер на ...", "засеки ...", "таймер на ..."
-    if clean.contains("таймер") || clean.starts_with("засеки") {
-        let idx = words.iter().position(|w| matches!(*w, "на" | "через") || parse_duration_slice(&[*w]).is_some())?;
-        let start = if matches!(words[idx], "на" | "через") { idx + 1 } else { idx };
-        let (secs, used) = parse_duration_slice(&words[start..])?;
-        let label = words[start + used..].join(" ");
+    if let ["таймер" | "засеки", rest @ ..] = object {
+        let rest = rest.strip_prefix(&["мне"]).unwrap_or(rest);
+        let Some((start, (secs, used))) = (0..rest.len()).find_map(|i| {
+            parse_duration_slice(&rest[i..]).map(|span| (i, span))
+        }) else { return Some(TimerCmd::Clarify("На сколько поставить таймер?")); };
+        let mut label = rest[start + used..].join(" ");
+        if label.is_empty() {
+            let prefix = &rest[..start];
+            label = match prefix {
+                [name @ .., "на" | "через"] => name.join(" "),
+                _ => prefix.join(" "),
+            };
+        }
         return Some(TimerCmd::SetTimer { secs, label });
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if clean.contains("будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
+    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -1024,38 +1468,40 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
             vec![]
         };
         if let Some(pos) = words.iter().position(|w| matches!(*w, "через" | "спустя")) {
-            let (secs, used) = parse_duration_slice(&words[pos + 1..])?;
-            let target = (now.timestamp() + jiff::Span::new().seconds(secs)).to_zoned(now.time_zone().clone());
+            let Some((secs, used)) = parse_duration_slice(&words[pos + 1..]) else {
+                return Some(TimerCmd::Clarify("Через сколько разбудить?"));
+            };
+            if !(1..=86400).contains(&secs) { return Some(TimerCmd::Clarify("Укажите интервал от секунды до суток.")); }
+            let target = now.timestamp().checked_add(jiff::Span::new().seconds(secs)).ok()?.to_zoned(now.time_zone().clone());
             let label = words[pos + 1 + used..].join(" ");
             return Some(TimerCmd::SetAlarm {
                 hour: target.hour() as u8,
                 minute: target.minute() as u8,
+                relative_s: Some(secs),
                 repeat_days,
                 label,
             });
         }
-        let pos = words.iter().position(|w| matches!(*w, "на" | "в" | "к"))?;
-        let (hour, minute, _) = parse_clock_slice(&words[pos + 1..])?;
-        return Some(TimerCmd::SetAlarm { hour, minute, repeat_days, label: String::new() });
+        let Some((hour, minute, _)) = words.iter().enumerate()
+            .filter(|(_, w)| matches!(**w, "на" | "в" | "к" | "будильник" | "завтра" | "сегодня" | "послезавтра"))
+            .find_map(|(i, _)| parse_clock_slice(&words[i+1..])) else {
+                return Some(TimerCmd::Clarify("На какое время поставить будильник?"));
+            };
+        let mut relative_s = None;
+        if repeat_days.is_empty()
+            && let Some(day) = words.iter().find(|w| matches!(**w, "сегодня" | "завтра" | "послезавтра"))
+        {
+            let days = match *day { "сегодня" => 0, "завтра" => 1, _ => 2 };
+            let date = now.date().checked_add(jiff::Span::new().days(days)).ok()?;
+            let when = json!({"time": format!("{hour:02}:{minute:02}"), "date": date.to_string()});
+            match reminder_fire(now, &when) {
+                Ok(ts) => relative_s = Some(ts - now.timestamp().as_second()),
+                Err(msg) => return Some(TimerCmd::Clarify(msg)),
+            }
+        }
+        return Some(TimerCmd::SetAlarm { hour, minute, relative_s, repeat_days, label: String::new() });
     }
 
-    // Напоминание: "напомни через ..." / "напомни в ..."
-    if clean.starts_with("напомни") {
-        if let Some(pos) = words.iter().position(|w| matches!(*w, "через" | "спустя")) {
-            let (secs, used) = parse_duration_slice(&words[pos + 1..])?;
-            let label = words[pos + 1 + used..].join(" ");
-            return Some(TimerCmd::SetReminder {
-                fire_at: now.timestamp().as_second() + secs,
-                label,
-            });
-        }
-        if let Some(pos) = words.iter().position(|w| matches!(*w, "в" | "на")) {
-            let (hour, minute, used) = parse_clock_slice(&words[pos + 1..])?;
-            let fire_at = next_clock_fire(now, hour, minute, &[])?;
-            let label = words[pos + 1 + used..].join(" ");
-            return Some(TimerCmd::SetReminder { fire_at, label });
-        }
-    }
 
     None
 }
@@ -1066,6 +1512,232 @@ mod tests {
 
     fn test_now() -> jiff::Zoned {
         "2026-11-28T10:00:00+03:00[Europe/Moscow]".parse().unwrap()
+    }
+
+    #[test]
+    fn spoken_timer_and_reminder_survive_restart_and_both_fire() {
+        let p = std::env::temp_dir().join(format!("voice-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        let text = crate::fastcmd::command_for_phrase("Jarvis, поставь таймер на 5 минут.", "Джарвис");
+        assert!(t.matches_voice(&text, &z));
+        assert_eq!(t.handle_voice(&text, &z).unwrap(), "Хорошо, 5 минут, отсчёт пошёл.");
+        assert_eq!(t.preview().unwrap().remaining(now), 300);
+        let reply = t.create_voice("заведи напоминание через пять минут выключить плиту", &z, DismissMode::Both);
+        assert!(reply.unwrap().contains("выключить плиту"));
+        let t = Timers::open(&p);
+        assert_eq!(t.list().len(), 2);
+        assert!(t.check_due(now + 299, &z).is_none());
+        let timer = t.check_due(now + 300, &z).unwrap();
+        assert_eq!(timer.kind, Kind::Timer);
+        assert_eq!(timer.duration_s, 300);
+        assert!(timer.label.is_empty());
+        assert!(t.check_due(now + 300, &z).is_none());
+        t.dismiss();
+        let reminder = t.check_due(now + 301, &z).unwrap();
+        assert_eq!(reminder.kind, Kind::Reminder);
+        assert_eq!(reminder.label, "выключить плиту");
+        assert!(!t.is_pending(&reminder.id));
+        assert!(Timers::open(&p).check_due(now + 302, &z).is_none());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn spoken_durations_dates_and_partial_commands() {
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        for phrase in ["таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
+            "можешь поставить мне таймер на 5мин", "Jarvis, поставь, пожалуйста, таймер минут на пять"] {
+            let cmd = parse_voice_command(phrase, &z);
+            assert_eq!(cmd, Some(TimerCmd::SetTimer { secs: 300, label: String::new() }), "{phrase}");
+        }
+        assert_eq!(parse_voice_command("таймер чай на 1 минуту и 12 секунд", &z),
+            Some(TimerCmd::SetTimer { secs: 72, label: "чай".into() }));
+        assert_eq!(parse_voice_command("поставь напоминание на 5 минут достать пирог", &z),
+            Some(TimerCmd::SetReminder { fire_at: now + 300, label: "достать пирог".into() }));
+        assert_eq!(parse_voice_command("поставь мне напоминание на завтра в 12:30 забрать заказ", &z),
+            Some(TimerCmd::SetReminder { fire_at: now + 26 * 3600 + 1800, label: "забрать заказ".into() }));
+        assert_eq!(parse_voice_command("разбуди завтра в 12", &z),
+            Some(TimerCmd::SetAlarm { hour: 12, minute: 0, relative_s: Some(26 * 3600),
+                repeat_days: vec![], label: String::new() }));
+        for phrase in ["не ставь таймер на 5 минут", "расскажи про таймер на 5 минут", "напомни как готовить рис"] {
+            assert!(parse_voice_command(phrase, &z).is_none(), "{phrase}");
+        }
+        let p = std::env::temp_dir().join(format!("partial-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        for phrase in ["поставь напоминание", "напомни через минуту", "напомни сегодня в 9 проверить свет",
+            "таймер на", "таймер на 0 минут", "таймер на 25 часов", "поставь будильник"] {
+            assert!(t.matches_voice(phrase, &z), "{phrase}");
+            assert!(t.create_voice(phrase, &z, DismissMode::Both).is_err(), "{phrase}");
+        }
+        assert!(t.list().is_empty());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn only_a_ringing_timer_pulses_until_dismissed() {
+        let p = std::env::temp_dir().join(format!("panel-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        for (offset, kind) in [(1, Kind::Timer), (2, Kind::Alarm), (3, Kind::Reminder)] {
+            t.add(kind, now + offset, offset, "Тест".into(), vec![]);
+        }
+        assert!(t.display_items().1.is_none());
+        for (offset, kind) in [(1, Kind::Timer), (2, Kind::Alarm), (3, Kind::Reminder)] {
+            assert_eq!(t.check_due(now + offset, &z).unwrap().kind, kind);
+            let (items, elapsed) = t.display_items();
+            assert_eq!(elapsed.is_some(), kind == Kind::Timer);
+            assert!(items.iter().all(|i| i.kind != Kind::Timer));
+            assert!(t.dismiss());
+            assert!(t.display_items().1.is_none());
+        }
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn schedule_cancel_reminder_never_removes_or_dismisses_timer() {
+        let p = std::env::temp_dir().join(format!("cancel-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        t.handle_tool(&json!({"action":"set_timer", "minutes":5}), &z);
+        let timer = t.list()[0].clone();
+        t.handle_tool(&json!({"action":"set_reminder", "seconds":330, "label":"Проверить рис"}), &z);
+        assert_eq!(t.list().len(), 2);
+        t.handle_tool(&json!({"action":"cancel", "kind":"reminder", "id":timer.id}), &z);
+        assert_eq!(t.list().len(), 2);
+        t.handle_tool(&json!({"action":"cancel", "kind":"reminder"}), &z);
+        t.handle_tool(&json!({"action":"cancel"}), &z);
+        assert_eq!(Timers::open(&p).list(), vec![timer.clone()]);
+        assert_eq!(t.check_due(now + 300, &z), Some(timer.clone()));
+        t.handle_tool(&json!({"action":"dismiss", "kind":"reminder"}), &z);
+        assert_eq!(t.ringing_item(), Some(timer));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn failed_write_never_acknowledges_or_starts_a_signal() {
+        let p = std::env::temp_dir().join(format!("storage-{}.json", rand_hex(6)));
+        let blocked = p.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let t = Timers::open(&p);
+        let z = test_now();
+        t.set_on_reminder(Box::new(|_| panic!("не должна запускаться озвучка")));
+        assert!(t.handle_voice("поставь таймер на 5 минут", &z).unwrap().contains("Не удалось сохранить"));
+        assert!(t.create_voice("напомни через минуту проверить чай", &z, DismissMode::Both).is_err());
+        assert!(t.handle_tool(&json!({"action":"set_alarm","time":"07:00"}), &z).contains("Не удалось сохранить"));
+        assert!(t.list().is_empty());
+        assert!(t.preview().is_none());
+        std::fs::remove_dir(&blocked).unwrap();
+        let timer = t.add(Kind::Timer, z.timestamp().as_second() + 60, 60, "".into(), vec![]);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(t.remove(&timer.id).is_err());
+        assert!(t.timer_action(&timer.id, "pause", z.timestamp().as_second()).is_err());
+        assert_eq!(t.get(&timer.id), Some(timer));
+        assert_eq!(t.list(), Timers::open(&p).list());
+        std::fs::remove_dir(blocked).unwrap();
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn checking_an_alarm_never_removes_it_and_cancel_uses_explicit_time() {
+        let p = std::env::temp_dir().join(format!("check-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let a = t.add(Kind::Alarm, now+3600, 0, "".into(), vec![]);
+        t.add(Kind::Alarm, now+7200, 0, "".into(), vec![]);
+        assert!(t.handle_voice("проверь будильники", &z).unwrap().contains("11:00"));
+        t.show_clock();
+        assert!(t.preview().is_none() && t.clock_requested());
+        assert!(t.handle_voice("выключи будильник", &z).unwrap().contains("Уточните"));
+        assert_eq!(t.list().len(), 2);
+        t.handle_voice("выключи будильник на 12:00", &z);
+        assert_eq!(t.list().len(), 1);
+        assert!(t.get(&a.id).is_some());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn model_dismiss_for_pending_alarm_never_cancels_other_items() {
+        let p = std::env::temp_dir().join(format!("alarm-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let timer = t.add(Kind::Timer, now+60, 60, "".into(), vec![]);
+        t.add(Kind::Alarm, now+600, 0, "".into(), vec![]);
+        assert_eq!(t.handle_tool(&json!({"action":"dismiss","kind":"alarm"}), &z), "Отменено.");
+        assert_eq!(t.list().len(), 1);
+        assert!(t.get(&timer.id).is_some());
+        t.handle_tool(&json!({"action":"resume","kind":"timer","minutes":2}), &z);
+        assert_eq!(t.get(&timer.id).unwrap().remaining(now), 180);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn shift_keeps_identity_pause_and_ringing_timer() {
+        let p = std::env::temp_dir().join(format!("shift-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let i = t.add(Kind::Timer, now+60, 60, "чай".into(), vec![]);
+        assert!(t.handle_voice("перенеси таймер на две минуты", &z).unwrap().contains("3 минуты"));
+        assert_eq!(t.preview().unwrap().id, i.id);
+        t.timer_action(&i.id, "pause", now).unwrap();
+        t.handle_voice("продли таймер чай на минуту", &z).unwrap();
+        assert_eq!(Timers::open(&p).get(&i.id).unwrap().paused_s, Some(240));
+        let j = t.add(Kind::Timer, now, 60, "кофе".into(), vec![]);
+        assert!(t.handle_voice("перенеси таймер на 2 минуты", &z).unwrap().contains("Какой"));
+        t.check_due(now, &z).unwrap();
+        t.handle_tool(&json!({"action":"extend","minutes":2}), &z);
+        assert!(!t.is_ringing());
+        assert_eq!(t.get(&j.id).unwrap().fire_at, now+120);
+        assert_eq!(t.list().len(), 2);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn ringing_commands_require_a_complete_phrase() {
+        assert_eq!(ringing_delay("отложи"),Some(600));
+        assert_eq!(ringing_delay("Ещё пять минут"),Some(300));
+        assert_eq!(ringing_delay("продли таймер на 2 минуты"),Some(120));
+        assert_eq!(ringing_delay("ещё пять минут музыки"),None);
+        assert_eq!(ringing_delay("перенеси встречу на десять минут"),None);
+    }
+
+    #[test]
+    fn bluetooth_confusion_only_dismisses_a_ringing_alarm() {
+        let p = std::env::temp_dir().join(format!("dismiss-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        t.add(Kind::Alarm, now, 0, "".into(), vec![]);
+        assert!(t.handle_voice("выключи блютуз", &z).is_none());
+        t.check_due(now, &z).unwrap();
+        assert!(t.handle_voice("выключи блютуз", &z).is_some());
+        assert!(!t.is_ringing());
+        t.handle_voice("поставь будильник на 7:30", &z).unwrap();
+        assert_eq!(t.preview().unwrap().kind, Kind::Alarm);
+        assert_eq!(t.handle_tool(&json!({"action":"set_reminder","in_minutes":7}), &z), "О чём напомнить?");
+        assert_eq!(t.preview().unwrap().kind, Kind::Alarm);
+        assert!(t.handle_tool(&json!({"action":"set_reminder","in_minutes":7,"label":"Чай"}), &z).contains("10:07"));
+        assert_eq!(t.preview().unwrap().kind, Kind::Reminder);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn reminder_uses_speaker_date_and_keeps_text_before_or_after_time() {
+        let z = test_now();
+        let fire_at = z.timestamp().as_second() + 26 * 3600;
+        for phrase in ["напомни мне завтра в 12:00 забрать заказ", "напомни забрать заказ завтра в двенадцать"] {
+            assert_eq!(parse_voice_command(phrase, &z), Some(TimerCmd::SetReminder {fire_at, label:"забрать заказ".into()}));
+        }
+        assert_eq!(reminder_fire(&z, &json!({"date":"2026-11-29","time":"12:00"})), Ok(fire_at));
+        assert!(reminder_fire(&z, &json!({"date":"2026-11-28","time":"08:00"})).is_err());
+        assert!(reminder_fire(&z, &json!({"date":"2026-11-31","time":"12:00"})).is_err());
+        assert!(reminder_fire(&z, &json!({"in_minutes":i64::MAX})).is_err());
     }
 
     #[test]
@@ -1081,11 +1753,11 @@ mod tests {
         );
         assert_eq!(
             parse_voice_command("поставь будильник на 7:30 по будням", &now),
-            Some(TimerCmd::SetAlarm { hour: 7, minute: 30, repeat_days: vec![0, 1, 2, 3, 4], label: String::new() })
+            Some(TimerCmd::SetAlarm { hour: 7, minute: 30, relative_s: None, repeat_days: vec![0, 1, 2, 3, 4], label: String::new() })
         );
         assert_eq!(
             parse_voice_command("разбуди меня в восемь вечера", &now),
-            Some(TimerCmd::SetAlarm { hour: 20, minute: 0, repeat_days: vec![], label: String::new() })
+            Some(TimerCmd::SetAlarm { hour: 20, minute: 0, relative_s: None, repeat_days: vec![], label: String::new() })
         );
         assert_eq!(
             parse_voice_command("напомни через 15 минут проверить духовку", &now),
@@ -1098,6 +1770,33 @@ mod tests {
             parse_voice_command("отмени все будильники", &now),
             Some(TimerCmd::Cancel { kind: Some(Kind::Alarm), all: true })
         );
+    }
+
+    #[test]
+    fn paused_timer_and_snooze_survive_restart() {
+        let p = std::env::temp_dir().join(format!("timers-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let u = z.timestamp().as_second();
+        let id = t.add(Kind::Timer,u+70,70,"чай".into(),vec![]).id;
+        t.add(Kind::Timer,u+70,70,"рис".into(),vec![]);
+        assert!(t.handle_voice("поставь таймер чай на паузу",&z).unwrap().contains("паузе"));
+        assert!(t.handle_voice("сколько осталось на таймере чай",&z).unwrap().contains("1 минута 10 секунд"));
+        t.add(Kind::Alarm,u,0,String::new(),vec![1,3]);
+        t.check_due(u,&z).unwrap();
+        t.handle_voice("ещё десять минут",&z).unwrap();
+        let t = Timers::open(&p);
+        assert!(t.handle_voice("сколько мне осталось спать",&z).unwrap().contains("10 минут"));
+        assert_eq!(t.get(&id).unwrap().paused_s,Some(70));
+        t.handle_voice("продолжи таймер чай",&z).unwrap();
+        t.check_due(u+70,&z).unwrap();
+        assert!(t.check_due(u+70,&z).is_none());
+        t.dismiss();
+        t.check_due(u+70,&z).unwrap();
+        t.dismiss();
+        assert_eq!(t.check_due(u+600,&z).unwrap().kind,Kind::Alarm);
+        assert!(t.list()[0].enabled);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
@@ -1265,17 +1964,18 @@ mod tests {
         .unwrap();
         let t = Timers::open(&p);
         assert_eq!(t.get("leg").unwrap().volume, DEFAULT_ALARM_VOLUME);
-        assert_eq!(t.get("leg").unwrap().effective_volume(), 10);
+        assert_eq!(t.get("leg").unwrap().effective_volume(), 7);
         assert_eq!(t.get("low").unwrap().volume, 1);
         assert_eq!(t.get("low").unwrap().effective_volume(), 1);
         assert_eq!(t.get("high").unwrap().volume, 10);
         assert_eq!(t.get("high").unwrap().effective_volume(), 10);
 
         let now = test_now();
-        t.handle_tool_with(&json!({"action": "set_alarm", "time": "07:15", "volume": 7}), &now, DismissMode::Both);
+        t.handle_tool_with(&json!({"action": "set_alarm", "time": "07:15", "volume": 10}), &now, DismissMode::Both);
         t.handle_tool_with(&json!({"action": "set_alarm", "time": "08:00"}), &now, DismissMode::Both);
         let items = t.list();
-        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.volume == 7));
+        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.id.len() == 8
+            && it.volume == 7 && it.fade_in_s == GENTLE_RAMP_S));
         assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.id.len() == 8 && it.volume == 10));
         let _ = std::fs::remove_file(&p);
     }
@@ -1290,6 +1990,7 @@ mod tests {
             Some(TimerCmd::SetAlarm {
                 hour: 23,
                 minute: 0,
+                relative_s: Some(36000),
                 repeat_days: vec![],
                 label: String::new(),
             })
@@ -1299,6 +2000,7 @@ mod tests {
             Some(TimerCmd::SetAlarm {
                 hour: 15,
                 minute: 30,
+                relative_s: Some(9000),
                 repeat_days: vec![],
                 label: String::new(),
             })
@@ -1319,6 +2021,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, Kind::Alarm);
         assert_eq!(items[0].fire_at, now_u + 36_000);
+        t.handle_voice("разбуди меня через десять секунд", &now_1300).unwrap();
+        assert!(t.list().iter().any(|i| i.fire_at == now_u + 10));
+        assert!(!t.matches_voice("еще пять минут", &now_1300));
         let _ = std::fs::remove_file(&p);
     }
 }

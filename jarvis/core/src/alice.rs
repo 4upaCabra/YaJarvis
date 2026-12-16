@@ -580,6 +580,53 @@ pub(crate) fn voice_daemon_running() -> bool {
     voice_daemon_processes().next().is_some()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_factory_midi_running() -> bool {
+    voice_daemon_processes().any(|(_, factory)| factory)
+}
+
+const CLOCK_SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
+
+/// Настройки часов прошивки: рисует ли Алиса время сама.
+fn firmware_clock_on(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return true };
+    ["isClockOn", "clockEnabled"].iter().all(|k| v.get(*k).and_then(|x| x.as_bool()) != Some(false))
+}
+
+/// Дисплей занят часами Алисы. На Миди Джарвис один раз тихо выключает их и рисует свои,
+/// чтобы работали его настройки. Пока прошивка не записала, что её часы выключены, дисплей остаётся
+/// за ней: два источника не должны мигать поверх друг друга.
+pub(crate) fn clock_belongs_to_alice(take_over: bool) -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, alice)) = *cache && at.elapsed() < Duration::from_secs(2) {
+        return alice;
+    }
+    let running = voice_daemon_running();
+    let alice = running && (!take_over || std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw)));
+    *cache = Some((Instant::now(), alice));
+    drop(cache);
+    if alice && take_over {
+        request_clock_off();
+    }
+    alice
+}
+
+fn request_clock_off() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    std::thread::spawn(|| match text("выключи часы", true) {
+        Ok(()) => log::info!("Часы Алисы: попросил выключить, дисплей рисует Джарвис"),
+        Err(e) => log::warn!("Часы Алисы не выключены: {e}"),
+    });
+}
+
 pub(crate) fn voice_daemon_maps() -> Vec<String> {
     voice_daemon_processes()
         .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
@@ -700,6 +747,15 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn firmware_clock_state_follows_both_flags() {
+        let on = r#"{"brightness":0.6,"clockEnabled":true,"isClockOn":true,"showClockDuringDnd":true}"#;
+        assert!(firmware_clock_on(on));
+        assert!(!firmware_clock_on(&on.replace(r#""isClockOn":true"#, r#""isClockOn":false"#)));
+        assert!(!firmware_clock_on(&on.replace(r#""clockEnabled":true"#, r#""clockEnabled":false"#)));
+        assert!(firmware_clock_on("not json"));
+    }
 
     #[test]
     fn voice_daemon_match_requires_the_stock_daemon_and_exact_argument() {

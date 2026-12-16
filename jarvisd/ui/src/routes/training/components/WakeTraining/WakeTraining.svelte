@@ -36,8 +36,10 @@
   let samples = $state.raw([]);
   let reviewed = $state(0);
   let prompt = $state("");
+  let badSample = $state(null);
   let previewUrl = $state("");
   let audio = $state();
+  let modelPicker = $state();
   let complete = $derived(samples.length === totalSamples);
   let instructions = $derived(busy === "train" ? "Обучаю и проверяю модель…" : prompt || sampleInstructions(samples.length));
 
@@ -61,7 +63,14 @@
     try {
       await action();
     } catch (error) {
-      if (!signal.aborted) toast(error.message, true);
+      if (signal.aborted) return;
+      const match = operation === "train" && /(?:«Фраза |В записи )(\d+)/iu.exec(error.message);
+      if (match && +match[1] >= 1 && +match[1] <= positives) {
+        badSample = +match[1] - 1;
+        listen(badSample);
+      } else {
+        toast(error.message, true);
+      }
     } finally {
       busy = "";
     }
@@ -133,6 +142,7 @@
         const next = samples.slice();
         next[index] = pcm;
         samples = next;
+        if (index === badSample) badSample = null;
       } finally {
         if (!signal.aborted) {
           prompt = "";
@@ -166,6 +176,7 @@
       if (signal.aborted) return;
       clearPreview();
       samples = [];
+      badSample = null;
       reviewed = 0;
       phrase = defaultPhrase;
       await refresh();
@@ -180,67 +191,80 @@
   <p class="note" role="status">Загружаю фразы…</p>
 {:else}
   <section class="sec">
-    <div class="sec-h"><h2>Сохранённые фразы</h2></div>
-    <div class={["sec-b", styles.fields]}>
-      <div class="stack">
+    <div class="sec-h"><h2>Фразы активации</h2></div>
+    <div class="sec-b">
+      <div class="f">
+        <label for="wake-pick">Активная фраза</label>
+        <select id="wake-pick" value={data.selected} disabled={!!busy} onchange={changeProfile}>
+          {#each data.profiles as profile (profile.id)}
+            <option value={profile.id}>{modelLabel(profile)}</option>
+          {/each}
+        </select>
+      </div>
+      {#each data.profiles.filter((profile) => profile.id) as profile (profile.id)}
+        {@const owner = (S?.profiles || []).find((p) => profileWakeWords(p).includes("profile:" + profile.id))}
         <div class="f">
-          <label for="wake-pick">Активная фраза</label>
-          <select id="wake-pick" value={data.selected} disabled={!!busy} onchange={changeProfile}>
-            {#each data.profiles as profile (profile.id)}
-              <option value={profile.id}>{modelLabel(profile)}</option>
-            {/each}
-          </select>
-        </div>
-        {#each data.profiles.filter((profile) => profile.id) as profile (profile.id)}
-          {@const owner = (S?.profiles || []).find((p) => profileWakeWords(p).includes("profile:" + profile.id))}
-          <div class="row">
-            <span class={styles.savedPhrase}>{profile.phrase}{#if owner} <small class="muted">→ {owner.name}</small>{/if}</span>
+          <label for={"wake-test-" + profile.id}>«{profile.phrase}»</label>
+          <span class="ctl">
             {#if data.training}
-              <button class="btn" type="button" disabled={!!busy} onclick={() => testProfile(profile)}>Проверить</button>
-              <span role="status">{results.get(profile.id) || ""}</span>
+              <button id={"wake-test-" + profile.id} class="btn" type="button" disabled={!!busy} onclick={() => testProfile(profile)}>Проверить</button>
             {/if}
             {#if profile.id !== data.selected && !owner}
-              <button class="btn" type="button" disabled={!!busy} onclick={() => removeProfile(profile)}>Удалить</button>
+              <button class="btn ghost danger" type="button" disabled={!!busy} onclick={() => removeProfile(profile)}>Удалить</button>
             {/if}
-          </div>
-        {/each}
-      </div>
+          </span>
+          {#if results.get(profile.id) || owner}
+            <small role="status">{[owner && "У ассистента " + owner.name, results.get(profile.id)].filter(Boolean).join(" · ")}</small>
+          {/if}
+        </div>
+      {/each}
     </div>
   </section>
 
   <section class="sec">
     <div class="sec-h">
-      <h2>Обучить фразу</h2>
+      <h2>Новая фраза</h2>
       <p>{data.training
         ? "Оставьте «Джарвис», чтобы дообучить его на своём голосе, или введите свою фразу. Проверьте модель перед включением."
         : "Загрузите модель для «Джарвис» или другой фразы."}</p>
     </div>
-    <div class={["sec-b", styles.fields]}>
+    <div class="sec-b">
       <div class="f">
         <label for="wake-phrase">Слово или фраза</label>
         <input id="wake-phrase" type="text" maxlength="48" autocomplete="off" bind:this={phraseInput} bind:value={phrase}
           readonly={!!busy || samples.length > 0}>
       </div>
       {#if data.training}
-        <div class={styles.recorder}>
-          <p class="muted" role="status">{instructions}</p>
-          <div class="row">
-            <button class="btn" type="button" disabled={!!busy || complete} onclick={() => record(samples.length)}>Записать</button>
-            <select value={reviewed} disabled={!!busy || !samples.length} aria-label="Запись для прослушивания"
-              onchange={(event) => listen(Number(event.currentTarget.value))}>
-              {#each samples as _, index (index)}<option value={index}>{sampleLabel(index)}</option>{/each}
-            </select>
-            <button class="btn" type="button" disabled={!!busy || !samples.length} onclick={() => record(reviewed)}>Перезаписать</button>
-            <button class="btn primary" type="button" disabled={!!busy || !complete} onclick={train}>Обучить</button>
-          </div>
-          {#if previewUrl}
-            <audio bind:this={audio} src={previewUrl} controls preload="metadata"></audio>
+        <div class="f">
+          <label for="wake-record">Записи · {samples.length} из {totalSamples}</label>
+          <span class="ctl">
+            {#if samples.length}
+              <select value={reviewed} disabled={!!busy} aria-label="Запись для прослушивания"
+                onchange={(event) => listen(Number(event.currentTarget.value))}>
+                {#each samples as _, index (index)}<option value={index}>{sampleLabel(index)}</option>{/each}
+              </select>
+              <button class="btn" type="button" disabled={!!busy} onclick={() => record(reviewed)}>Перезаписать</button>
+            {/if}
+            <button id="wake-record" class="btn" type="button" disabled={!!busy || complete} onclick={() => record(samples.length)}>Записать</button>
+          </span>
+          {#if badSample !== null && !busy}
+            <small class="err" role="alert">«{sampleLabel(badSample)}» — перезапишите с короткой паузой до и после. Остальные записи сохранены.</small>
+          {:else}
+            <small role="status">{instructions}</small>
           {/if}
+        </div>
+        {#if previewUrl}
+          <div class={styles.player}><audio bind:this={audio} src={previewUrl} controls preload="metadata"></audio></div>
+        {/if}
+        <div class="f">
+          <label for="wake-train">Обучить модель</label>
+          <button id="wake-train" class="btn primary" type="button" disabled={!!busy || !complete} onclick={train}>Обучить</button>
         </div>
       {/if}
       <div class="f">
-        <label for="wake-model">Загрузить готовую модель</label>
-        <input id="wake-model" class={styles.file} type="file" accept=".bin,application/octet-stream"
+        <label for="wake-model">Готовая модель</label>
+        <button class="btn" type="button" disabled={!!busy || samples.length > 0} onclick={() => modelPicker.click()}>Загрузить .bin</button>
+        <input id="wake-model" bind:this={modelPicker} type="file" accept=".bin,application/octet-stream" hidden
           disabled={!!busy || samples.length > 0} onchange={uploadModel}>
       </div>
     </div>

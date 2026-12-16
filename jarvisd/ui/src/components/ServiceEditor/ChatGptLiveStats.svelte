@@ -38,13 +38,13 @@
   {:else}<small>Учёт начнётся со следующего соединения. Прошлые разговоры не восстановлены.</small>{/if}
   <p class="note">Соединение может оставаться открытым в ожидании. Аудиопотоки включают тишину. Это измерения колонки, а не списанные минуты или остаток квоты OpenAI. Разговоры на других устройствах не учитываются. Сохранение — раз в минуту и при закрытии.</p>
   {#if stats?.limit_events?.length}
-    <details><summary>Последние сообщения о лимите</summary>
+    <section class="pref-group"><h3 class="pref-title">Последние сообщения о лимите</h3>
       <ul>{#each stats.limit_events as event}<li>{date(event.at)} — {event.message}</li>{/each}</ul>
-    </details>
+    </section>
   {/if}
 </section>
 <style>
   .live-stats{margin-top:16px;padding-top:14px;border-top:1px solid var(--line,#5555)}
   dl{margin:12px 0}dl>div{display:flex;justify-content:space-between;gap:12px;margin:6px 0;flex-wrap:wrap}dt{opacity:.8}dd{margin:0;font-variant-numeric:tabular-nums}
-  small{opacity:.7}p{margin:8px 0}details{margin-top:10px}ul{padding-left:18px}li{margin:6px 0}
+  small{opacity:.7}p{margin:8px 0}ul{padding-left:18px}li{margin:6px 0}
 </style>

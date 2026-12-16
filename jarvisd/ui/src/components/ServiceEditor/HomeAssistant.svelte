@@ -1,4 +1,5 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
 
@@ -394,9 +395,8 @@
 <div class="row"><a class="btn primary" href="/home-assistant">{current.configured ? "Открыть «Умный дом»" : "Подключить Home Assistant"}</a></div>
 {:else}
 <div class="ha-settings">
-  <div class="seg" role="group" aria-label="Разделы настроек">{#each sections as tab}
-    <button type="button" class:on={section === tab} aria-pressed={section === tab} onclick={() => { section = tab; saveMessage = ""; }}>{tab}</button>
-  {/each}</div>
+  <SettingSelect label="Разделы настроек" value={section} options={sections.map(tab => [tab, tab])}
+    onchange={(tab) => { section = tab; saveMessage = ""; }} />
   <div class="ha-body">
   {#if saveMessage}<p role="status">{saveMessage}</p>{/if}
   {#if error}<p class="ha-error" role="alert">{error} <button class="btn" onclick={reload}>Повторить</button></p>{/if}
@@ -413,10 +413,10 @@
   <input id="ha-token" type="password" autocomplete="off" bind:value={token} placeholder={current.configured ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте токен"}>
 </div>
 <div class="f">
-  <label class="sw">
-    <input id="ha-insecure-tls" type="checkbox" bind:checked={insecureTls}>
-    <span class="tr"></span>Принимать самоподписанный HTTPS-сертификат
-  </label>
+  <label class="f">
+          <span class="lbl">Принимать самоподписанный HTTPS-сертификат</span>
+          <SettingSelect id="ha-insecure-tls" label="Принимать самоподписанный HTTPS-сертификат" value={Boolean(insecureTls)} onchange={(next) => insecureTls = next} />
+        </label>
 </div>
 <div class="row">
   <button type="button" class="btn primary save" id="ha-save" disabled={saving || !connectionChanged} onclick={save}>Проверить и сохранить</button>
@@ -585,9 +585,9 @@
         </div>
       </div>
       <div class="f">
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.currentVolume}><span class="tr"></span>
-          Использовать текущую громкость колонки
+        <label class="f">
+          <span class="lbl">Использовать текущую громкость колонки</span>
+          <SettingSelect label="Использовать текущую громкость колонки" value={Boolean(phrase.currentVolume)} onchange={(next) => phrase.currentVolume = next} />
         </label>
         {#if !phrase.currentVolume}
           <label for={"ha-ph-vol-" + index}>Громкость фразы · <b>{phrase.volume} / 10</b></label>
@@ -595,13 +595,13 @@
         {/if}
       </div>
       <div class="row">
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.chime}>
-          <span class="tr"></span>Звуковой сигнал
+        <label class="f">
+          <span class="lbl">Звуковой сигнал</span>
+          <SettingSelect label="Звуковой сигнал" value={Boolean(phrase.chime)} onchange={(next) => phrase.chime = next} />
         </label>
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.respect_night}>
-          <span class="tr"></span>Тишина ночью
+        <label class="f">
+          <span class="lbl">Тишина ночью</span>
+          <SettingSelect label="Тишина ночью" value={Boolean(phrase.respect_night)} onchange={(next) => phrase.respect_night = next} />
         </label>
       </div>
       <p class="note">

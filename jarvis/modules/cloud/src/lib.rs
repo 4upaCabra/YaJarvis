@@ -193,6 +193,20 @@ impl Provider {
                     .post(self.base.join(&format!("v1beta/models/{model}:generateContent")).unwrap())
                     .json(&params["body"])
             }
+            #[cfg(feature = "gemini")]
+            ("gemini", "interactions.create") => client
+                .post(self.base.join("v1beta/interactions").unwrap())
+                .json(&params["body"]),
+            #[cfg(feature = "gemini")]
+            ("gemini", "interactions.get") => {
+                let id = params["id"].as_str().unwrap_or("");
+                if !interaction_id_valid(id) {
+                    return Err("Неверный ID задачи Gemini".into());
+                }
+                client.get(self.base.join(&format!("v1beta/interactions/{id}")).unwrap())
+            }
+            #[cfg(feature = "gemini")]
+            ("gemini", "agents.list") => client.get(self.base.join("v1beta/agents").unwrap()),
             #[cfg(feature = "openai")]
             ("openai", "tts") => {
                 binary = true;
@@ -258,7 +272,9 @@ impl Provider {
             return Err("Неверный API-ключ".into());
         }
         let op = params["op"].as_str().unwrap_or("");
-        if matches!(op, "text" | "tts" | "realtime.session") && !params["body"].is_object() {
+        if matches!(op, "text" | "tts" | "realtime.session" | "interactions.create")
+            && !params["body"].is_object()
+        {
             return Err("Нужен объект body".into());
         }
         if op == "realtime.session" && params["body"].to_string().len() > 128 * 1024 {
@@ -333,13 +349,15 @@ impl Provider {
         let mut retry_after = header_retry_after(response.headers());
         let limit = if binary { 16 * 1024 * 1024 } else { 4 * 1024 * 1024 };
         let mut bytes = read_body(&mut response, limit).await?;
-        if self.id == "gemini" && op == "text" && gemini_rejected_key(status, &bytes) {
+        if self.id == "gemini"
+            && (op == "text" || op.starts_with("interactions.") || op == "agents.list")
+            && gemini_rejected_key(status, &bytes)
+        {
             // Match the working Live API credential transport and keep the same network route.
-            let url = self.base.join(&format!("v1beta/models/{model}:generateContent")).unwrap();
-            let mut response = active_client
-                .post(url)
+            let (retry_req, _) =
+                self.build_request(&active_client, op, &params, model, stt_audio.as_deref())?;
+            let mut response = retry_req
                 .query(&[("key", key)])
-                .json(&params["body"])
                 .send()
                 .await
                 .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?;
@@ -409,6 +427,16 @@ fn segment_valid(value: &str) -> bool {
         && value.len() <= 180
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         && !matches!(value, "." | "..")
+}
+
+#[cfg(feature = "gemini")]
+fn interaction_id_valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~:+=".contains(&b))
 }
 
 #[cfg(feature = "gemini")]
@@ -1056,5 +1084,85 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(feature = "gemini")]
+    #[tokio::test]
+    async fn gemini_interactions_and_agents_build_expected_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut provider = Provider::new("gemini").unwrap();
+        provider.base = format!("http://{addr}/").parse().unwrap();
+
+        let err = provider
+            .request(json!({"key":"AIza-test","op":"interactions.get","id":"../bad"}), json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Неверный ID"), "{err}");
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for reply_body in [
+                r#"{"id":"inter-1","status":"in_progress"}"#,
+                r#"{"id":"inter-1","status":"completed","outputs":[{"type":"text","text":"готово"}]}"#,
+                r#"{"agents":[{"name":"agents/research-1"}]}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    raw.push(socket.read_u8().await.unwrap());
+                    assert!(raw.len() < 16 * 1024);
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                assert!(head.contains("x-goog-api-key: aiza-test"), "{head}");
+                if let Some(len) = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::trim))
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    let mut req_body = vec![0; len];
+                    socket.read_exact(&mut req_body).await.unwrap();
+                }
+                seen.push(first_line);
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                            reply_body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+
+        let created = provider
+            .request(
+                json!({"key":"AIza-test","op":"interactions.create","body":{"agent":"deep-research-pro-preview-12-2025","input":"hi"}}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["id"], "inter-1");
+
+        let fetched = provider
+            .request(json!({"key":"AIza-test","op":"interactions.get","id":"inter-1"}), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(fetched["status"], "completed");
+
+        let listed = provider
+            .request(json!({"key":"AIza-test","op":"agents.list"}), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["agents"][0]["name"], "agents/research-1");
+
+        let seen = server.await.unwrap();
+        assert!(seen[0].starts_with("post /v1beta/interactions "), "{seen:?}");
+        assert!(seen[1].starts_with("get /v1beta/interactions/inter-1 "), "{seen:?}");
+        assert!(seen[2].starts_with("get /v1beta/agents "), "{seen:?}");
     }
 }

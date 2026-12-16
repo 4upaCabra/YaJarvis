@@ -61,21 +61,51 @@ static int (*tf_t_copy_out)(const void *, void *, size_t);
         }                                                                  \
     } while (0)
 
+static const char *const LIB_DIRS[] = {
+    "/system/vendor/quasar/libs",
+    "/system/vendor/quasar/lib",
+    "/system/vendor/lib64",
+    "/system/vendor/lib",
+    "/system/lib64",
+    "/system/lib",
+    "/usr/lib",
+    NULL,
+};
+
+static void *open_lib_in(const char *dir, const char *name) {
+    if (!dir || !*dir) return NULL;
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (access(p, R_OK) != 0) return NULL;
+    return dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+}
+
 static int load_tflite(void) {
     const char *dir = getenv("JARVIS_QUASAR_LIBS");
-    if (!dir || !*dir) dir = QUASAR_LIBS;
-    char p[512];
-    snprintf(p, sizeof(p), "%s/libiconv.so", dir);
-    dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+    if (!(dir && *dir && open_lib_in(dir, "libiconv.so"))) {
+        for (int i = 0; LIB_DIRS[i]; i++) {
+            if (open_lib_in(LIB_DIRS[i], "libiconv.so")) break;
+        }
+    }
 
+    void *lib = NULL;
     const char *override = getenv("JARVIS_TFLITE_LIB");
-    if (override && *override) snprintf(p, sizeof(p), "%s", override);
-    else snprintf(p, sizeof(p), "%s/libtflite.so", dir);
-
-    void *lib = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
-    if (!lib) {
-        fprintf(stderr, "jarvis-bio: dlopen %s: %s\n", p, dlerror());
-        return -1;
+    if (override && *override) {
+        lib = dlopen(override, RTLD_NOW | RTLD_GLOBAL);
+        if (!lib) {
+            fprintf(stderr, "jarvis-bio: dlopen %s: %s\n", override, dlerror());
+            return -1;
+        }
+    } else {
+        if (dir && *dir) lib = open_lib_in(dir, "libtflite.so");
+        for (int i = 0; !lib && LIB_DIRS[i]; i++) {
+            lib = open_lib_in(LIB_DIRS[i], "libtflite.so");
+        }
+        if (!lib) lib = dlopen("libtflite.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!lib) {
+            fprintf(stderr, "jarvis-bio: dlopen libtflite.so: %s\n", dlerror());
+            return -1;
+        }
     }
 
     TFL_SYM(tf_model_file, "TfLiteModelCreateFromFile", 1);

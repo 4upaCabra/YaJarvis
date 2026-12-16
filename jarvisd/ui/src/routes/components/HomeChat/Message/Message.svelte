@@ -18,7 +18,7 @@
 
 <script>
   import { untrack } from "svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import { animateAnswer } from "./animateAnswer.js";
 
   let { row, animate, follow } = $props();
@@ -26,6 +26,27 @@
   let node = $state();
   let previousAnswer;
   let previousSize;
+  let playing = $state(false);
+  let player;
+
+  // «Послушать»: звук реплики ровно таким, каким его получила нейросеть.
+  function listen() {
+    if (playing) {
+      player?.pause();
+      playing = false;
+      return;
+    }
+    player = new Audio(row.heard + "?t=" + Date.now());
+    player.onended = () => { playing = false; };
+    player.onerror = () => {
+      playing = false;
+      toast("Записи уже нет: колонка хранит звук только последних разговоров", true);
+    };
+    playing = true;
+    player.play().catch(() => { playing = false; });
+  }
+
+  $effect(() => () => player?.pause());
 
   $effect.pre(() => {
     if (row.answer === previousAnswer) return;
@@ -40,6 +61,12 @@
   {:else if row.kind === "message" || row.kind === "error"}
     <span class="t">{row.text}</span>
     <span class="m">
+      {#if row.heard}
+        <button class="heard" class:on={playing} type="button" onclick={listen}
+          data-tip="Послушать, что услышала нейросеть" aria-label={playing ? "Остановить" : "Послушать, что услышала нейросеть"}>
+          {@html icon(playing ? "stop" : "play", "solid")}{playing ? "Стоп" : "Послушать"}
+        </button>
+      {/if}
       {row.time}
       {#if row.kind === "message"}{@html icon(row.answered ? "read" : "sent")}{/if}
     </span>

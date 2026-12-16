@@ -1,0 +1,880 @@
+//! Opt-in music distribution on the home network. Only decoded stereo program
+//! audio enters the stream. Each connection has its own authenticated timebase.
+use crate::{
+    mp3_stream::{Aplay, Eq as MusicEq, mini1_helper, output_command},
+    web::{App, bad, reply},
+};
+use axum::{Json, extract::State, http::StatusCode, response::Response};
+use ring::{aead, hmac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io,
+    net::Ipv4Addr,
+    process::Stdio,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::broadcast,
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
+};
+
+pub mod house;
+const PORT: u16 = 42780;
+const FILE: &str = "speaker-group.json";
+const BUFFER: i64 = 260_000;
+const LIMIT: usize = 32768;
+fn us() -> i64 {
+    static ZERO: OnceLock<Instant> = OnceLock::new();
+    ZERO.get_or_init(Instant::now).elapsed().as_micros() as i64
+}
+fn invalid() -> io::Error {
+    io::Error::other("group protocol")
+}
+fn random() -> io::Result<[u8; 16]> {
+    let mut b = [0; 16];
+    getrandom::fill(&mut b).map_err(|_| invalid())?;
+    Ok(b)
+}
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+    Both,
+    Left,
+    Right,
+}
+impl Side {
+    fn other(self) -> Self {
+        match self {
+            Self::Both => self,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+    fn split(self, l: f32, r: f32) -> (f32, f32) {
+        match self {
+            Self::Both => (l, r),
+            Self::Left => (l, l),
+            Self::Right => (r, r),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Config {
+    host: Option<Ipv4Addr>,
+    key: [u8; 16],
+    side: Side,
+    delay: i64,
+    #[serde(default)]
+    remote_only: bool,
+    #[serde(default)]
+    local_only: bool,
+    #[serde(default)]
+    partner: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Output {
+    Shared(Side),
+    Local,
+    Remote,
+}
+impl Output {
+    fn side(self) -> Side {
+        match self {
+            Self::Shared(side) => side,
+            Self::Local | Self::Remote => Side::Both,
+        }
+    }
+
+    fn from_config(cfg: &Config) -> Self {
+        if cfg.local_only { Self::Local }
+        else if cfg.remote_only { Self::Remote }
+        else { Self::Shared(cfg.side) }
+    }
+
+    fn apply(self, cfg: &Config) -> Config {
+        Config {
+            side: self.side(), remote_only: self == Self::Remote,
+            local_only: self == Self::Local, ..cfg.clone()
+        }
+    }
+}
+struct Group {
+    cfg: Config,
+    // Preserve the authenticated stream while switching stereo sides.
+    output: Mutex<Output>,
+    app: Weak<crate::web::Web>,
+    tx: broadcast::Sender<Frame>,
+    listener_failed: AtomicBool,
+    peers: AtomicUsize,
+    last: AtomicU64,
+}
+#[derive(Clone)]
+struct Frame {
+    side: Side,
+    at: i64,
+    bytes: Arc<[u8]>,
+}
+static ACTIVE: Mutex<Option<(Arc<Group>, JoinHandle<()>)>> = Mutex::new(None);
+static EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn current() -> Option<Arc<Group>> {
+    ACTIVE.lock().unwrap().as_ref().map(|(g, _)| g.clone())
+}
+pub fn receiving() -> bool {
+    current().is_some_and(|g| {
+        g.cfg.host.is_some()
+            && g.peers.load(Acquire) > 0
+            && g.last.load(Acquire) != 0
+            && (us() as u64).saturating_sub(g.last.load(Acquire)) < 600_000
+    })
+}
+fn local(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+fn install(app: &App, cfg: Option<Config>, save: bool) -> io::Result<()> {
+    let mut slot = ACTIVE.lock().unwrap();
+    let file = app.data_dir.join(FILE);
+    if save {
+        if let Some(c) = &cfg {
+            crate::settings::write_atomic(&file, &serde_json::to_vec(c)?, 0o600)?;
+        } else if file.exists() {
+            std::fs::remove_file(&file)?;
+        }
+    }
+    if let Some((_, task)) = slot.take() {
+        task.abort();
+    }
+    if let Some(cfg) = cfg {
+        let g = Arc::new(Group {
+            output: Mutex::new(Output::from_config(&cfg)),
+            cfg,
+            app: Arc::downgrade(app),
+            tx: broadcast::channel(24).0,
+            listener_failed: AtomicBool::new(false),
+            peers: AtomicUsize::new(0),
+            last: AtomicU64::new(0),
+        });
+        let run = g.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if let Some(host) = run.cfg.host {
+                    let addr = run
+                        .cfg
+                        .partner
+                        .as_deref()
+                        .and_then(house::address)
+                        .unwrap_or(host);
+                    let res = receive(&run, addr).await;
+                    if run.peers.swap(0, AcqRel) > 0 {
+                        run.last.store(0, Release);
+                        log::info!(
+                            "Колонки: поток прерван, переподключаюсь ({})",
+                            res.err().map_or_else(|| "EOF".to_owned(), |e| e.to_string())
+                        );
+                    }
+                } else if serve(&run).await.is_err() {
+                    run.peers.store(0, Release);
+                    run.listener_failed.store(true, Release);
+                }
+                sleep(Duration::from_millis(800)).await;
+            }
+        });
+        *slot = Some((g, handle));
+    }
+    Ok(())
+}
+pub async fn restore(app: &App) {
+    if let Ok(bytes) = std::fs::read(app.data_dir.join(FILE))
+        && let Ok(cfg) = serde_json::from_slice::<Config>(&bytes)
+        && cfg.host.is_none_or(local)
+        && (-120..=120).contains(&cfg.delay)
+    {
+        // Pairing survives a restart. A destination selected for an old
+        // playback session must never send a new song to another room.
+        let cfg = if cfg.host.is_none() && cfg.partner.is_some() {
+            Output::Local.apply(&cfg)
+        } else { cfg };
+        let _ = install(app, Some(cfg), false);
+    }
+}
+fn state() -> Value {
+    let Some(g) = current() else {
+        return json!({"mode":"off"});
+    };
+    let output = *g.output.lock().unwrap();
+    json!({"mode":if g.cfg.host.is_none() {"lead"}else{"follow"},"host":g.cfg.host,"side":output.side(),"local_only":output==Output::Local,
+        "listener_failed":g.listener_failed.load(Acquire),"delay":g.cfg.delay,"peers":g.peers.load(Acquire),"receiving":receiving(),"streaming":g.peers.load(Acquire)>0 && g.last.load(Acquire)>0 && (us() as u64).saturating_sub(g.last.load(Acquire))<600_000})
+}
+pub async fn status() -> Response {
+    reply(StatusCode::OK, state())
+}
+pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    let _guard = EDIT.lock().await;
+    let delay = v["delay"].as_i64().unwrap_or_default().clamp(-120, 120);
+    let old = current();
+    let cfg = match v["mode"].as_str() {
+        Some("off") => None,
+        Some("lead") => {
+            let Ok(side) = serde_json::from_value(v["side"].clone()) else {
+                return bad("Выберите каналы");
+            };
+            let Ok(key) = random() else {
+                return bad("Не удалось создать код");
+            };
+            Some(Config {
+                host: None,
+                key,
+                side,
+                remote_only: false,
+                local_only: false,
+                partner: None,
+                delay,
+            })
+        }
+        Some("follow") => {
+            let Some((host, code)) = v["invite"].as_str().unwrap_or("").trim().split_once('/')
+            else {
+                return bad("Вставьте код с ведущей колонки");
+            };
+            let Ok(ip) = host.parse::<Ipv4Addr>() else {
+                return bad("Проверьте адрес колонки");
+            };
+            let mut key = [0; 16];
+            if !local(ip) || hex::decode_to_slice(code, &mut key).is_err() {
+                return bad("Нужен код из домашней сети");
+            }
+            if old
+                .as_ref()
+                .is_some_and(|g| g.cfg.key == key && g.cfg.host.is_none())
+            {
+                return bad("Откройте панель второй колонки");
+            }
+            Some(Config {
+                host: Some(ip),
+                key,
+                side: Side::Both,
+                remote_only: false,
+                local_only: false,
+                partner: None,
+                delay,
+            })
+        }
+        Some("delay") => {
+            let Some(g) = old else {
+                return bad("Группа отключена");
+            };
+            Some(Config {
+                delay,
+                ..g.config()
+            })
+        }
+        Some("invite") => {
+            let Some(g) = old.filter(|g| g.cfg.host.is_none()) else {
+                return bad("Сначала создайте группу");
+            };
+            let mut res = state();
+            res["code"] = json!(hex::encode(g.cfg.key));
+            return reply(StatusCode::OK, res);
+        }
+        _ => return bad("Выберите режим воспроизведения"),
+    };
+    if install(&app, cfg, true).is_err() {
+        return bad("Не удалось сохранить группу");
+    }
+    reply(StatusCode::OK, state())
+}
+
+struct Cipher {
+    key: aead::LessSafeKey,
+    seq: u64,
+}
+impl Cipher {
+    fn new(secret: &[u8; 16], challenge: &[u8; 32]) -> Self {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let derived = hmac::sign(&key, challenge);
+        let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, derived.as_ref()).unwrap();
+        Self {
+            key: aead::LessSafeKey::new(key),
+            seq: 0,
+        }
+    }
+    fn nonce(&mut self) -> aead::Nonce {
+        self.seq += 1;
+        let mut b = [0; 12];
+        b[4..].copy_from_slice(&self.seq.to_be_bytes());
+        aead::Nonce::assume_unique_for_key(b)
+    }
+    async fn send(
+        &mut self,
+        s: &mut (impl tokio::io::AsyncWrite + Unpin),
+        mut data: Vec<u8>,
+    ) -> io::Result<()> {
+        if data.len() > LIMIT - 16 {
+            return Err(invalid());
+        }
+        let n = self.nonce();
+        self.key
+            .seal_in_place_append_tag(n, aead::Aad::empty(), &mut data)
+            .map_err(|_| invalid())?;
+        s.write_u16(data.len() as u16).await?;
+        s.write_all(&data).await
+    }
+    async fn read(&mut self, s: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+        let len = s.read_u16().await? as usize;
+        if !(16..=LIMIT).contains(&len) {
+            return Err(invalid());
+        }
+        let mut data = vec![0; len];
+        s.read_exact(&mut data).await?;
+        let n = self.nonce();
+        let len = self
+            .key
+            .open_in_place(n, aead::Aad::empty(), &mut data)
+            .map_err(|_| invalid())?
+            .len();
+        data.truncate(len);
+        Ok(data)
+    }
+}
+async fn hello(s: &mut TcpStream, key: &[u8; 16], lead: bool) -> io::Result<(Cipher, i64)> {
+    s.set_nodelay(true)?;
+    let mut challenge = [0; 32];
+    let (a, b) = challenge.split_at_mut(16);
+    if lead {
+        a.copy_from_slice(&random()?);
+        s.write_all(a).await?;
+        s.read_exact(b).await?;
+    } else {
+        s.read_exact(a).await?;
+        b.copy_from_slice(&random()?);
+        s.write_all(b).await?;
+    }
+    let proof = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut signed = b"Jarvis speaker v1".to_vec();
+    signed.extend_from_slice(&challenge);
+    if lead {
+        let mut tag = [0; 32];
+        s.read_exact(&mut tag).await?;
+        hmac::verify(&proof, &signed, &tag).map_err(|_| invalid())?;
+    } else {
+        s.write_all(hmac::sign(&proof, &signed).as_ref()).await?;
+    }
+    let mut cipher = Cipher::new(key, &challenge);
+    let mut best = (i64::MAX, 0);
+    for _ in 0..6 {
+        if lead {
+            if s.read_u8().await? != 1 {
+                return Err(invalid());
+            }
+            cipher.send(s, us().to_be_bytes().to_vec()).await?;
+        } else {
+            let start = us();
+            s.write_u8(1).await?;
+            let at = i64::from_be_bytes(cipher.read(s).await?.try_into().map_err(|_| invalid())?);
+            let end = us();
+            if end - start < best.0 {
+                best = (end - start, start + (end - start) / 2 - at);
+            }
+        }
+    }
+    Ok((cipher, best.1))
+}
+
+async fn serve(g: &Arc<Group>) -> io::Result<()> {
+    let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?;
+    g.listener_failed.store(false, Release);
+    let mut clients = JoinSet::new();
+    loop {
+        while clients.try_join_next().is_some() {}
+        let (mut stream, peer) = socket.accept().await?;
+        if !matches!(peer.ip(),std::net::IpAddr::V4(ip) if local(ip)) || clients.len() >= 8 {
+            continue;
+        }
+        let group = g.clone();
+        clients.spawn(async move {
+            let Ok(Ok((mut cipher, _))) = timeout(
+                Duration::from_secs(3),
+                hello(&mut stream, &group.cfg.key, true),
+            )
+            .await
+            else {
+                return;
+            };
+            let mut rx = group.tx.subscribe();
+            group.peers.fetch_add(1, AcqRel);
+            loop {
+                let mut data = Vec::new();
+                match timeout(Duration::from_secs(1), rx.recv()).await {
+                    Ok(Ok(f)) => {
+                        data.extend_from_slice(&f.at.to_be_bytes());
+                        data.push(match f.side {
+                            Side::Left => 1,
+                            Side::Right => 2,
+                            Side::Both => 0,
+                        });
+                        data.extend_from_slice(&f.bytes);
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        // The remaining packets may already be past their playout time.
+                        rx = group.tx.subscribe();
+                        continue;
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {}
+                }
+                if !matches!(
+                    timeout(Duration::from_secs(2), cipher.send(&mut stream, data)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            group.peers.fetch_sub(1, AcqRel);
+        });
+    }
+}
+
+fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
+    eq.refresh();
+    let mut out = Vec::with_capacity(raw.len());
+    for x in raw.chunks_exact(4) {
+        let (l, r) = side.split(
+            i16::from_le_bytes([x[0], x[1]]) as f32,
+            i16::from_le_bytes([x[2], x[3]]) as f32,
+        );
+        let (l, r) = eq.process(l, r);
+        if mono {
+            out.extend_from_slice(&(((l + r) * 0.5) as i16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(l as i16).to_le_bytes());
+            out.extend_from_slice(&(r as i16).to_le_bytes());
+        }
+    }
+    out
+}
+async fn wait_until(at: i64) {
+    if let Ok(delta) = u64::try_from(at - us()) {
+        sleep(Duration::from_micros(delta)).await;
+    }
+}
+
+// Measure sustained lateness by elapsed time. After a sink stall the TCP
+// buffer can deliver dozens of stale packets within a single millisecond.
+#[derive(Default)]
+struct LateFrames(Option<i64>);
+impl LateFrames {
+    fn expired(&mut self, now: i64) -> bool {
+        now.saturating_sub(*self.0.get_or_insert(now)) >= 300_000
+    }
+    fn reset(&mut self) { self.0 = None; }
+}
+
+async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
+    let mut s = timeout(Duration::from_secs(4), TcpStream::connect((host, PORT))).await??;
+    let (mut cipher, offset) =
+        timeout(Duration::from_secs(4), hello(&mut s, &g.cfg.key, false)).await??;
+    g.peers.store(1, Release);
+    log::info!("Колонки: музыкальный канал подключён");
+    // Close ALSA via SIGINT like the local player. SIGKILL can leave dmix
+    // blocked on the next track, especially on Lite.
+    let mut child: Option<Aplay> = None;
+    let mut last_bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+    let mut eq = MusicEq::new();
+    let mut last_at = 0;
+    let mut late = LateFrames::default();
+    let helper = mini1_helper(&g.app.upgrade().ok_or_else(invalid)?.data_dir);
+    loop {
+        let pkt = timeout(Duration::from_secs(4), cipher.read(&mut s)).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "audio network"))??;
+        if pkt.is_empty() {
+            child = None;
+            last_at = 0;
+            late.reset();
+            g.last.store(0, Release);
+            continue;
+        }
+        if pkt.len() <= 9 || (pkt.len() - 9) % 4 != 0 {
+            return Err(invalid());
+        }
+        let at = i64::from_be_bytes(pkt[..8].try_into().unwrap())
+            .saturating_add(offset)
+            .saturating_add(g.cfg.delay * 1000);
+        let side = match pkt[8] {
+            0 => Side::Both,
+            1 => Side::Left,
+            2 => Side::Right,
+            _ => return Err(invalid()),
+        };
+        if at < us() - 80_000 {
+            // Isolated late frames are harmless. A whole run of them means
+            // we should renegotiate the clock instead of staying silent.
+            if late.expired(us()) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "audio clock"));
+            }
+            continue;
+        }
+        late.reset();
+        if at <= last_at { continue; }
+        if at > us() + 1_000_000 {
+            return Err(invalid());
+        }
+        let app = g.app.upgrade().ok_or_else(invalid)?;
+        let e = &app.engine;
+        if house::in_call()
+            || e.timers.is_ringing()
+            || e.is_alarm_streaming()
+            || e.is_alarm_previewing()
+            || e.music_playing()
+            || e.talking()
+            || e.player.playing()
+        {
+            child = None;
+            continue;
+        }
+        let cur_bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        if cur_bt_pcm != last_bt_pcm {
+            child = None;
+            last_bt_pcm = cur_bt_pcm;
+        }
+        // A short gap (next track or Wi-Fi jitter) can reuse the open output.
+        // An idle heartbeat, alarm or explicit disconnect closes it above.
+        if child.is_none() {
+            let process = output_command(helper.as_deref())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            child = Some(Aplay(Some(process)));
+        }
+        if last_at == 0 || at - last_at > 150_000 {
+            eq = MusicEq::new();
+        }
+        last_at = at;
+        let pcm = convert(&pkt[9..], side, &mut eq, helper.is_some() && last_bt_pcm.is_none());
+        wait_until(at).await;
+        let stdin = child
+            .as_mut()
+            .and_then(|guard| guard.0.as_mut())
+            .and_then(|c| c.stdin.as_mut())
+            .ok_or_else(invalid)?;
+        let result = timeout(Duration::from_millis(1200), stdin.write_all(&pcm)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            // Recover only ALSA. Skip the stale part of the stream without
+            // disconnecting the second speaker or restarting the decoder.
+            log::warn!("Колонки: перезапускаю аудиовыход ({})",
+                if result.is_err() { "тайм-аут ALSA" } else { "канал закрыт" });
+            child = None;
+            g.last.store(0, Release);
+            last_at = 0;
+            late.reset();
+            continue;
+        }
+        let now = us() as u64;
+        let last = g.last.swap(now, AcqRel);
+        if last == 0 || now.saturating_sub(last) > 600_000 {
+            log::info!("Колонки: начат вывод PCM ({side:?})");
+        }
+    }
+}
+
+/// Buffer local output by the same amount as followers. Delay is only
+/// introduced while there is a connected peer, including mid-track joins.
+pub struct Lead {
+    group: Arc<Group>,
+    next: i64,
+    queue: std::collections::VecDeque<(i64, Vec<u8>)>,
+}
+impl Group {
+    fn config(&self) -> Config {
+        self.output.lock().unwrap().apply(&self.cfg)
+    }
+
+    fn set_output(&self, app: &App, output: Output) -> io::Result<()> {
+        let cfg = output.apply(&self.cfg);
+        crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)?;
+        *self.output.lock().unwrap() = output;
+        Ok(())
+    }
+
+    fn can_share(&self) -> bool {
+        self.peers.load(Acquire) > 0 && self.is_music_source()
+    }
+
+    fn routes_music(&self) -> bool {
+        self.is_music_source() && (self.peers.load(Acquire) > 0
+            || *self.output.lock().unwrap() == Output::Remote)
+    }
+
+    fn is_music_source(&self) -> bool {
+        self.cfg.host.is_none()
+            && !crate::speakervol::is_alarm_vol_active()
+            && self.app.upgrade().is_some_and(|app| {
+                let e = &app.engine;
+                !e.timers.is_ringing() && !e.is_alarm_streaming() && !e.is_alarm_previewing()
+            })
+    }
+}
+// Only the explicitly requested test clip may cross a local-only route.
+// The player and concurrent tasks keep their own destination.
+tokio::task_local! { static CHANNEL_CHECK: Side; }
+
+fn frame_output(normal: Output) -> Output {
+    CHANNEL_CHECK.try_with(|side| Output::Shared(*side)).unwrap_or(normal)
+}
+
+impl Lead {
+    pub fn stale(&self) -> bool {
+        !current().is_some_and(|g| Arc::ptr_eq(&g, &self.group) && g.routes_music())
+    }
+    pub fn connected() -> Option<Self> {
+        let group = current()?;
+        if !group.routes_music() {
+            return None;
+        }
+        Some(Self {
+            group,
+            next: us() + BUFFER,
+            queue: Default::default(),
+        })
+    }
+    pub async fn push(
+        &mut self,
+        bytes: &[u8],
+        eq: &mut MusicEq,
+        mono: bool,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> io::Result<()> {
+        let g = &self.group;
+        let at = self.next.max(us() + BUFFER - 60_000);
+        self.next = at + (bytes.len() as i64 * 1_000_000) / 192000;
+        wait_until(at - BUFFER).await;
+        let output = frame_output(*g.output.lock().unwrap());
+        let local_side = output.side();
+        let sent = output != Output::Local && current().is_some_and(|x| Arc::ptr_eq(g, &x))
+            && g.can_share()
+            && g.tx
+                .send(Frame {
+                    side: local_side.other(),
+                    at,
+                    bytes: Arc::from(bytes),
+                })
+                .is_ok();
+        if sent {
+            let now = us() as u64;
+            let last = g.last.swap(now, AcqRel);
+            if last == 0 || now.saturating_sub(last) > 600_000 {
+                log::info!("Колонки: передаю PCM из плеера ({local_side:?})");
+            }
+        }
+        let side = if sent { local_side } else { Side::Both };
+        let deadline = at + g.cfg.delay * 1000;
+        self.queue.push_back((
+            deadline,
+            if output == Output::Remote {
+                vec![0; bytes.len() / if mono { 2 } else { 1 }]
+            } else {
+                convert(bytes, side, eq, mono)
+            },
+        ));
+        while self
+            .queue
+            .front()
+            .is_some_and(|(t, _)| *t <= self.next - BUFFER)
+        {
+            self.output(writer).await?;
+        }
+        Ok(())
+    }
+    async fn output(&mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin)) -> io::Result<()> {
+        if let Some((at, mut data)) = self.queue.pop_front() {
+            wait_until(at).await;
+            // A transfer can happen while older frames are still buffered.
+            if frame_output(*self.group.output.lock().unwrap()) == Output::Remote { data.fill(0); }
+            timeout(Duration::from_secs(2), writer.write_all(&data)).await??;
+        }
+        Ok(())
+    }
+    pub async fn finish(&mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin)) -> io::Result<()> {
+        while !self.queue.is_empty() {
+            self.output(writer).await?;
+        }
+        Ok(())
+    }
+}
+
+/// One synchronized PCM stream per official YouTube process. Keep the final
+/// ALSA writer in the plugin so cancellation and old cores still work locally.
+pub(crate) struct PluginOutput {
+    lead: Option<Lead>,
+    eq: MusicEq,
+}
+
+impl PluginOutput {
+    pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
+        if request["first"] == true {
+            *slot = None;
+        }
+        let mut local = Vec::new();
+        let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        if raw.is_empty() {
+            if let Some(output) = slot {
+                if let Some(lead) = output.lead.as_mut() {
+                    lead.output(&mut local).await.map_err(|e| e.to_string())?;
+                    if lead.queue.is_empty() {
+                        *slot = None;
+                    }
+                } else {
+                    *slot = None;
+                }
+            }
+            let mut resp = json!({"active": slot.is_some(), "paced": true, "pcm": B64.encode(local)});
+            if let Some(dev) = bt_device {
+                resp["device"] = dev.into();
+            }
+            return Ok(resp);
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && Lead::connected().is_some()))
+        {
+            // Buffer belongs to the old pair or transitioning between solo EQ and multiroom.
+            *slot = None;
+        }
+        if slot.is_none() {
+            if let Some(lead) = Lead::connected() {
+                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new() });
+            } else if crate::mp3_stream::eq_active() {
+                *slot = Some(Self { lead: None, eq: MusicEq::new() });
+            }
+        }
+        let Some(output) = slot else {
+            return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
+        };
+        let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
+        if bytes.len() < 4 || bytes.len() % 4 != 0 {
+            return Err("PCM".into());
+        }
+        let paced = if let Some(lead) = output.lead.as_mut() {
+            lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
+            true
+        } else {
+            output.eq.process_s16le(&mut bytes);
+            local = bytes;
+            false
+        };
+        let mut resp = json!({"active": slot.is_some(), "paced": paced, "pcm": B64.encode(local)});
+        if let Some(dev) = bt_device {
+            resp["device"] = dev.into();
+        }
+        Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn loopback_stream_and_clock() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let key = random().unwrap();
+        let job = tokio::spawn(async move {
+            let (mut s, _) = server.accept().await.unwrap();
+            let (mut c, _) = hello(&mut s, &key, true).await.unwrap();
+            for n in 0..24 {
+                c.send(&mut s, vec![n; 4608]).await.unwrap();
+            }
+        });
+        let mut s = TcpStream::connect(address).await.unwrap();
+        let (mut c, offset) = hello(&mut s, &key, false).await.unwrap();
+        assert!(offset.abs() < 50_000);
+        for n in 0..24 {
+            assert_eq!(c.read(&mut s).await.unwrap(), vec![n; 4608]);
+        }
+        job.await.unwrap();
+    }
+    #[test]
+    fn draining_buffered_frames_is_not_clock_drift() {
+        let mut late = LateFrames::default();
+        for now in 0..100 { assert!(!late.expired(now)); }
+        late.reset();
+        assert!(!late.expired(900_000));
+        assert!(late.expired(1_200_000));
+    }
+
+    #[tokio::test]
+    async fn sound_check_does_not_change_the_next_song_or_parallel_player() {
+        CHANNEL_CHECK.scope(Side::Right, async {
+            assert_eq!(frame_output(Output::Local), Output::Shared(Side::Right));
+            let other = tokio::spawn(async { frame_output(Output::Local) }).await.unwrap();
+            assert_eq!(other, Output::Local);
+        }).await;
+        assert_eq!(frame_output(Output::Local), Output::Local);
+    }
+
+    #[test]
+    fn output_changes_preserve_pair_identity_and_clear_the_previous_destination() {
+        let mut cfg = Config {
+            host: None, key: [2; 16], side: Side::Right, delay: -5,
+            remote_only: false, local_only: false, partner: Some("partner".into()),
+        };
+        for wanted in [Output::Remote, Output::Local, Output::Shared(Side::Left)] {
+            cfg = serde_json::from_slice(&serde_json::to_vec(&wanted.apply(&cfg)).unwrap()).unwrap();
+            assert_eq!(Output::from_config(&cfg), wanted);
+            assert!(!(cfg.local_only && cfg.remote_only));
+            assert_eq!(cfg.partner.as_deref(), Some("partner"));
+            assert_eq!(cfg.delay, -5);
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_music_silences_pcm_already_queued_on_the_leader() {
+        let group = Arc::new(Group {
+            cfg: Config {
+                host: None, key: [3; 16], side: Side::Both, delay: 0,
+                remote_only: false, local_only: false, partner: Some("listener".into()),
+            },
+            output: Mutex::new(Output::Shared(Side::Both)),
+            app: Weak::new(),
+            tx: broadcast::channel(24).0,
+            listener_failed: AtomicBool::new(false),
+            peers: AtomicUsize::new(1),
+            last: AtomicU64::new(0),
+        });
+        let mut lead = Lead { group, next: 0, queue: Default::default() };
+        let mut speaker = Vec::new();
+        // Both blocks were decoded before the destination changed.
+        lead.queue.push_back((0, vec![1, 2, 3, 4]));
+        lead.queue.push_back((0, vec![5, 6, 7, 8]));
+        lead.output(&mut speaker).await.unwrap();
+        *lead.group.output.lock().unwrap() = Output::Remote;
+        lead.finish(&mut speaker).await.unwrap();
+        assert_eq!(speaker, [1, 2, 3, 4, 0, 0, 0, 0]);
+
+        *lead.group.output.lock().unwrap() = Output::Shared(Side::Both);
+        lead.queue.push_back((0, vec![9, 10, 11, 12]));
+        lead.finish(&mut speaker).await.unwrap();
+        assert_eq!(&speaker[8..], &[9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn stereo_roles_and_mono_output() {
+        let mut eq = MusicEq::new();
+        let input = [12, 0, 20, 0];
+        assert_eq!(Side::Left.other().split(12., 20.), (20., 20.));
+        assert_eq!(convert(&input, Side::Left, &mut eq, false), [12, 0, 12, 0]);
+        assert_eq!(convert(&input, Side::Right, &mut eq, true), [20, 0]);
+        assert_eq!(convert(&input, Side::Both, &mut eq, true), [16, 0]);
+    }
+}

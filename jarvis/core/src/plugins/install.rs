@@ -253,11 +253,35 @@ async fn download_to_temp(url: &str, max: usize, path: &Path) -> Result<String, 
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn offline_plugin<'a>(raw: &[u8], pins: &'a str) -> Option<&'a str> {
+    use sha2::{Digest, Sha256};
+    let actual = hex::encode(Sha256::digest(raw));
+    pins.split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(id, hash)| (valid_id(id) && hash == actual).then_some(id))
+}
+
 impl Host {
     /// Поставить (или обновить) плагин из zip. source — owner/repo или file.
     pub async fn install(self: &Arc<Self>, raw: &[u8], source: &str, official: bool) -> Result<Installation, String> {
         if raw.len() > ZIP_MAX {
             return Err(format!("архив плагина больше {} МБ", ZIP_MAX >> 20));
+        }
+        // A tester distribution includes an immutable list of exact catalog ZIPs.
+        // Leave the normal catalog, ID, version, platform and archive checks in place.
+        if source == "file"
+            && let Some(pins) = option_env!("JARVIS_TESTER_PACKAGES")
+            && let Some(id) = offline_plugin(raw, pins)
+        {
+            let request = InstallRequest {
+                id: id.into(),
+                repo: crate::DEFAULT_REPO.into(),
+                expected_version: String::new(),
+                update: false,
+            };
+            return self
+                .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                .await;
         }
         // An offline maintenance build can pin one trusted training ZIP.
         if source == "file" && option_env!("JARVIS_OFFLINE_TRAINING_SHA256").is_some_and(|expected| {
@@ -446,8 +470,8 @@ impl Host {
     }
 
     /// Скачать релиз репозитория GitHub и поставить. tag "" — последний релиз.
-    /// Ищется jarvis-plugin-<arch>.zip, иначе jarvis-plugin.zip; для официальных — plugin-<id>[-arch].zip
-    /// в релизе самого Джарвиса.
+    /// Ищется jarvis-plugin-<arch>.zip, иначе jarvis-plugin.zip. Официальные плагины живут каждый
+    /// в своём репозитории (`newfpv/yajarvis-plugin-<id>`), версия — из каталога ядра.
     pub async fn install_repo(self: &Arc<Self>, request: &InstallRequest, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
         let repo = if request.repo.is_empty() { crate::DEFAULT_REPO } else { &request.repo };
         let id = request.id.as_str();
@@ -462,31 +486,15 @@ impl Host {
             if super::modules::is_embedded(id) {
                 return Err(format!("«{id}» уже встроен в ядро Джарвиса"));
             }
-            let native = super::modules::official_rust(id) || {
-                let (items, _) = self.official_catalog(false).await;
-                items.iter().any(|item| item["id"] == id && item["kind"] == "rust")
-            };
-            if native {
-                let tmp_path = self.dir().join(format!("{id}.dl.zip"));
-                let _guard = TempFile(tmp_path.clone());
-                download_official_rust(id, &tmp_path).await?;
-                let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-                return self.install_reader(std::io::BufReader::new(file), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
-            }
+            let (items, _) = self.official_catalog(false).await;
+            let item = items.iter().find(|item| item["id"] == id);
+            let tmp_path = self.dir().join(format!("{id}.dl.zip"));
+            let _guard = TempFile(tmp_path.clone());
+            download_official(id, item, &tmp_path).await?;
+            let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
+            return self.install_reader(std::io::BufReader::new(file), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
         }
-        #[cfg(feature = "lua")]
-        if official {
-            let raw = download_official_lua(id).await?;
-            return self.install_reader(std::io::Cursor::new(&raw), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
-        }
-        let names: Vec<String> = if official {
-            if !valid_id(id) {
-                return Err("не указан плагин".into());
-            }
-            vec![format!("plugin-{id}.zip")]
-        } else {
-            vec![format!("jarvis-plugin-{}.zip", super::arch()), "jarvis-plugin.zip".into()]
-        };
+        let names: Vec<String> = vec![format!("jarvis-plugin-{}.zip", super::arch()), "jarvis-plugin.zip".into()];
         let api = super::catalog::github_api();
         let rel_url = format!("{api}/repos/{repo}/releases/latest");
         let rel = crate::net::get_json(&rel_url).await.map_err(|e| {
@@ -515,18 +523,19 @@ impl Host {
     }
 }
 
-async fn download_official_rust(id: &str, tmp_path: &Path) -> Result<(), String> {
-    let asset = format!("plugin-{id}-{}.zip", super::arch());
-    let base = if let Some(base) = option_env!("JARVIS_PLUGIN_ASSETS") {
-        base.to_owned()
-    } else {
-        let tag = format!("v{}", crate::version());
-        format!("https://github.com/{}/releases/download/{tag}", crate::DEFAULT_REPO)
-    };
+/// Официальный плагин из его репозитория: архив релиза и SHA256SUMS того же релиза.
+/// Версия — из каталога; каталог недоступен — последний релиз.
+async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path: &Path) -> Result<(), String> {
+    let rust = item.map_or(super::modules::official_rust(id), |item| item["kind"] == "rust");
+    let asset = if rust { format!("jarvis-plugin-{}.zip", super::arch()) } else { "jarvis-plugin.zip".to_owned() };
+    let version = item
+        .and_then(|item| item["version"].as_str())
+        .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)));
+    let base = official_release(id, version);
     let sums = crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await
-        .map_err(|error| format!("Пакеты для этой версии недоступны: {error}"))?;
+        .map_err(|error| format!("Релиз плагина недоступен: {error}"))?;
     let sums = std::str::from_utf8(&sums).map_err(|_| "Неверный список контрольных сумм")?;
-    let expected = jarvis_station::checksum(sums, &asset).ok_or("Для этой архитектуры нет официального пакета")?;
+    let expected = jarvis_station::checksum(sums, &asset).ok_or("В релизе плагина нет пакета для этой колонки")?;
     let actual = download_to_temp(&format!("{base}/{asset}"), ZIP_MAX, tmp_path).await?;
     if actual != expected {
         return Err("Контрольная сумма официального пакета не совпала".into());
@@ -534,10 +543,23 @@ async fn download_official_rust(id: &str, tmp_path: &Path) -> Result<(), String>
     let file = std::fs::File::open(tmp_path).map_err(|e| e.to_string())?;
     let mut zr = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|_| "это не zip-архив плагина".to_string())?;
     let plan = inspect_archive(&mut zr)?;
-    if plan.manifest.id != id || plan.manifest.kind != "rust" {
+    if plan.manifest.id != id || (plan.manifest.kind == "rust") != rust {
         return Err("В архиве другой плагин".into());
     }
     Ok(())
+}
+
+/// Где лежит релиз официального плагина. JARVIS_PLUGIN_ASSETS — локальный сервер для проверок.
+fn official_release(id: &str, version: Option<&str>) -> String {
+    if let Some(base) = option_env!("JARVIS_PLUGIN_ASSETS") {
+        return format!("{base}/{id}");
+    }
+    let web = super::catalog::github_web();
+    let source = super::catalog::official_source(id);
+    match version {
+        Some(version) => format!("{web}/{source}/releases/download/v{version}"),
+        None => format!("{web}/{source}/releases/latest/download"),
+    }
 }
 
 fn replace_package(tmp: &Path, dst: &Path, backup: &Path) -> std::io::Result<()> {
@@ -574,23 +596,6 @@ fn replace_package(tmp: &Path, dst: &Path, backup: &Path) -> std::io::Result<()>
 }
 
 #[cfg(feature = "lua")]
-async fn download_official_lua(id: &str) -> Result<Vec<u8>, String> {
-    if !valid_id(id) { return Err("Не указан плагин".into()); }
-    let manifest = crate::net::download(&super::catalog::official_url(&format!("{id}/plugin.json")), 64 << 10).await?;
-    let m: Manifest = serde_json::from_slice(&manifest).map_err(|e| format!("plugin.json: {e}"))?;
-    m.validate()?;
-    if m.id != id || m.kind != "lua" || m.main != "main.lua" {
-        return Err("Исходники не соответствуют запрошенному Lua-плагину".into());
-    }
-    let script = crate::net::download(&super::catalog::official_url(&format!("{id}/main.lua")), 512 << 10).await?;
-    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (name, text) in [("plugin.json", manifest), ("main.lua", script)] {
-        archive.start_file(name, zip::write::SimpleFileOptions::default()).map_err(|e| e.to_string())?;
-        archive.write_all(&text).map_err(|e| e.to_string())?;
-    }
-    Ok(archive.finish().map_err(|e| e.to_string())?.into_inner())
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -615,5 +620,16 @@ pub(super) mod tests {
         assert!(unpack(&bad).unwrap_err().contains("недопустимый путь"));
         let nomain = make_zip(&[("plugin.json", r#"{"id":"dice","name":"К","kind":"lua","category":"fun","main":"main.lua"}"#)]);
         assert!(unpack(&nomain).unwrap_err().contains("нет main.lua"));
+    }
+
+    #[test]
+    fn offline_plugin_matches_exact_sha256_pin() {
+        use sha2::{Digest, Sha256};
+        let payload = b"plugin-zip-bytes";
+        let sum = hex::encode(Sha256::digest(payload));
+        let pins = format!("youtube={sum},../bad={sum},weather={}", "0".repeat(64));
+        assert_eq!(offline_plugin(payload, &pins), Some("youtube"));
+        assert_eq!(offline_plugin(b"tampered", &pins), None);
+        assert_eq!(offline_plugin(payload, &format!("../bad={sum}")), None);
     }
 }

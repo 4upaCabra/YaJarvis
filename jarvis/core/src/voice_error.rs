@@ -39,6 +39,7 @@ pub enum FailureKind {
     ChatGptVoiceLimit,
     BillingRequired,
     ModelUnavailable,
+    ProviderBusy,
     VpnBlocked,
     RtcConnect,
     NetworkError,
@@ -59,6 +60,7 @@ impl FailureKind {
             FailureKind::QuotaUnknown => "quota_exceeded",
             FailureKind::ChatGptVoiceLimit => "chatgpt_voice_limit",
             FailureKind::BillingRequired => "billing_required",
+            FailureKind::ProviderBusy => "provider_busy",
             FailureKind::ModelUnavailable => "model_unavailable",
             FailureKind::VpnBlocked => "vpn_blocked",
             FailureKind::RtcConnect => "rtc_connect",
@@ -203,6 +205,7 @@ impl VoiceFailure {
                     format!("У {svc_gen} недостаточно оплаченных кредитов или не включён биллинг{model_ctx}.")
                 }
             }
+            FailureKind::ProviderBusy => format!("{svc} сейчас перегружен. Попробуйте ещё раз чуть позже."),
             FailureKind::ModelUnavailable => {
                 format!("Выбранная голосовая модель {svc_gen} недоступна. Проверьте настройки ассистента.")
             }
@@ -548,6 +551,9 @@ pub fn classify(
         expected: false,
     };
 
+    if provider == "gemini" && (lower.contains("experiencing high demand") || lower.contains("model is overloaded")) {
+        return mk(stage, FailureKind::ProviderBusy, retry_after_s, "Gemini временно перегружен. Повторите запрос чуть позже.", true);
+    }
     if stage == Stage::Audio {
         return mk(stage, FailureKind::AudioError, None, "Проверьте динамик колонки и повторите попытку.", true);
     }
@@ -794,6 +800,9 @@ mod tests {
         assert!(!region_phrase.contains("лимит"), "{region_phrase}");
         assert!(!region_phrase.contains("отклонены"), "{region_phrase}");
 
+        let busy = classify("gemini", Stage::Connect, "This model is currently experiencing high demand.", None, false);
+        assert_eq!(busy.kind, FailureKind::ProviderBusy);
+        assert!(busy.retryable);
         let perm = classify("gemini", Stage::Connect, "gemini ответил 403: PERMISSION_DENIED", None, false);
         assert_eq!(perm.kind, FailureKind::AccessDenied);
 

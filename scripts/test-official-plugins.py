@@ -1,4 +1,9 @@
-"""Exercise official plugin installation via the same API as the first-run wizard."""
+"""Exercise official plugin installation via the same API as the first-run wizard.
+
+Official plugins live in their own repositories (newfpv/yajarvis-plugin-<id>). Here a local server
+plays their releases: <assets>/index.json and <assets>/<id>/{SHA256SUMS, jarvis-plugin-<arch>.zip},
+and a protocol smoke worker stands in for every plugin binary.
+"""
 import functools
 import hashlib
 import http.cookiejar
@@ -13,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 
 class QuietServer(http.server.SimpleHTTPRequestHandler):
@@ -21,18 +27,24 @@ class QuietServer(http.server.SimpleHTTPRequestHandler):
 
 
 def check(core, worker, work):
-    catalog = json.loads(Path("plugins/index.json").read_text(encoding="utf-8"))
-    ids = [item["id"] for item in catalog["plugins"] if item["kind"] == "rust"]
+    index = Path("plugins/index.json").read_text(encoding="utf-8")
+    catalog = json.loads(index)
+    rust = [item for item in catalog["plugins"] if item["kind"] == "rust"]
+    ids = [item["id"] for item in rust]
     assets = work / "assets"
     assets.mkdir()
-    names = []
-    for plugin_id in ids:
-        subprocess.run([sys.executable, "scripts/pack-official.py", assets, "x86_64", plugin_id, worker], check=True)
-        names.append(f"plugin-{plugin_id}-x86_64.zip")
-    (assets / "SHA256SUMS").write_text(
-        "".join(f"{hashlib.sha256((assets / name).read_bytes()).hexdigest()}  {name}\n" for name in names),
-        encoding="utf-8",
-    )
+    (assets / "index.json").write_text(index, encoding="utf-8")
+    for item in rust:
+        release = assets / item["id"]
+        release.mkdir()
+        manifest = {key: item[key] for key in ("id", "name", "version", "description", "category")}
+        manifest.update(kind="rust", main="plugin", api=1, arch="x86_64", provides=[item["id"]])
+        name = "jarvis-plugin-x86_64.zip"
+        with zipfile.ZipFile(release / name, "w", zipfile.ZIP_DEFLATED) as package:
+            package.writestr("plugin.json", json.dumps(manifest, ensure_ascii=False))
+            package.write(worker, "plugin")
+        digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
+        (release / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="utf-8")
     data = work / "data"
     data.mkdir()
     (data / "wake.bin").write_bytes(Path("models/wake.bin").read_bytes())
@@ -110,10 +122,6 @@ def lifecycle(data, ids):
             assert len(batch["errors"]) == 1 and batch["errors"][0]["id"] == plugin_id, batch
             current, = request("/api/plugins")["installed"]
             assert current["running"] and current["version"] == row["version"], current
-        if plugin_id == "training":
-            assert request("/api/train/records")["local"] == 0
-            assert request("/api/train/model", "PUT", raw=(data / "wake.bin").read_bytes())["ok"]
-            assert (root / "data" / "wake.bin.tuned").is_file()
         assert request(f"/api/plugins/{plugin_id}/enable", "POST", {"on": False})["ok"]
         assert not request("/api/plugins")["installed"][0]["running"]
         assert request(f"/api/plugins/{plugin_id}", "DELETE")["ok"]

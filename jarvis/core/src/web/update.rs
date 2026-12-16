@@ -17,6 +17,8 @@ pub struct Settings {
     repo: Option<String>,
     check: Option<bool>,
     auto: Option<bool>,
+    auto_official: Option<bool>,
+    auto_community: Option<bool>,
     stats: Option<bool>,
 }
 
@@ -32,8 +34,21 @@ pub async fn put(State(app): State<App>, Json(input): Json<Settings>) -> Respons
         if let Some(check) = input.check {
             settings.update_check = check;
         }
+        // Старая настройка «автообновление» не трогает выбор для плагинов, если он уже сделан отдельно.
         if let Some(auto) = input.auto {
+            if input.auto_official.is_none() && settings.update_auto_official.is_none() {
+                settings.update_auto_official = Some(settings.update_auto);
+            }
+            if input.auto_community.is_none() && settings.update_auto_community.is_none() {
+                settings.update_auto_community = Some(settings.update_auto);
+            }
             settings.update_auto = auto;
+        }
+        if let Some(on) = input.auto_official {
+            settings.update_auto_official = Some(on);
+        }
+        if let Some(on) = input.auto_community {
+            settings.update_auto_community = Some(on);
         }
         if let Some(stats) = input.stats {
             settings.no_stats = !stats;
@@ -56,6 +71,7 @@ pub async fn install(State(app): State<App>) -> Response {
     if app.engine.talking() || app.engine.music.playing() {
         return bad("Остановите разговор и музыку перед обновлением");
     }
+    crate::led::station_event("update_downloading");
     match app.updater.install_build(None).await {
         Ok(()) => ok(),
         Err(error) => bad(error),
@@ -78,6 +94,7 @@ pub async fn upload(State(app): State<App>, Query(input): Query<Upload>, data: B
     {
         return bad("Неверный идентификатор нового модуля");
     }
+    crate::led::station_event("update_applying");
     match app.updater.upload(data, input.module.as_deref()).await {
         Ok(()) => ok(),
         Err(error) => bad(error),
@@ -109,16 +126,16 @@ pub fn automatic(app: App) {
         tokio::time::sleep(Duration::from_secs(120)).await;
         let mut plugins_checked = None;
         loop {
-            let (enabled, auto, now) = app
+            let (enabled, core, plugins, now) = app
                 .store
-                .with(|s| (s.update_check, s.update_auto, s.now()));
+                .with(|s| (s.update_check, s.update_auto, s.auto_official_plugins() || s.auto_community_plugins(), s.now()));
             if enabled {
                 if app.updater.check_due() {
                     let _ = app.updater.check().await;
                 }
-                if auto && (3..6).contains(&now.hour()) && super::plugins::idle(&app) {
-                    let installing_core = app.updater.available() && app.updater.install_build(None).await.is_ok();
-                    if !installing_core && plugins_checked != Some(now.date()) && super::plugins::automatic(&app).await {
+                if (core || plugins) && (3..6).contains(&now.hour()) && super::plugins::idle(&app) {
+                    let installing_core = core && app.updater.available() && app.updater.install_build(None).await.is_ok();
+                    if !installing_core && plugins && plugins_checked != Some(now.date()) && super::plugins::automatic(&app).await {
                         plugins_checked = Some(now.date());
                     }
                 }

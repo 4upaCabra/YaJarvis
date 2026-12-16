@@ -21,7 +21,8 @@ function serviceText(turn, label) {
   return turn.answer && turn.answer !== "Готово." ? label + " · " + turn.answer : label;
 }
 
-export function chatMessages(journal, phase) {
+// who(turn) — имя ассистента, если ответил не тот, что выбран по умолчанию.
+export function chatMessages(journal, phase, who = () => "") {
   const turns = journal.filter((turn) => turn.route !== "ложное срабатывание" || turn.text).slice(0, 40);
   const rows = [];
   const today = localDay(new Date());
@@ -45,7 +46,8 @@ export function chatMessages(journal, phase) {
     const service = services.get(turn.route);
     const answered = Boolean(turn.answer || turn.error || service);
     if (turn.text) {
-      rows.push({ key: "me:" + id, kind: "message", text: turn.text, time, answered });
+      const heard = turn.heard && turn.id != null ? `/api/journal/${turn.id}/heard` : "";
+      rows.push({ key: "me:" + id, kind: "message", text: turn.text, time, answered, heard });
     } else if (turn.live && !answered) {
       rows.push({ key: "me:" + id, kind: "listening" });
     }
@@ -53,7 +55,8 @@ export function chatMessages(journal, phase) {
       rows.push({ key: "service:" + id, kind: "service", text: serviceText(turn, service) });
     } else if (turn.answer) {
       const delay = typeof turn.audio_s === "number" && turn.audio_s > 0 ? `ответ через ${turn.audio_s.toFixed(1)} с · ` : "";
-      rows.push({ key: "him:" + id, kind: "answer", answer: turn.answer, time: delay + time });
+      const name = who(turn);
+      rows.push({ key: "him:" + id, kind: "answer", answer: turn.answer, time: (name ? name + " · " : "") + delay + time });
     } else if (turn.live && !answered && turn.text) {
       rows.push({ key: "him:" + id, kind: phase === "speaking" ? "speaking" : "thinking" });
     }

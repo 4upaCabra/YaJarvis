@@ -1,0 +1,352 @@
+"""Offline player controls. Build the panel and run python scripts/test-player.py --channel chrome."""
+
+import argparse
+from importlib import import_module
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+from playwright.sync_api import expect, sync_playwright
+
+panel = import_module("test-panel")
+
+
+class Player(panel.Fixture):
+    def __init__(self):
+        super().__init__()
+        self.commands = []
+        self.music.update(track=None, playing=False, paused=False)
+
+    def intercept(self, route):
+        request = route.request
+        url = urlparse(request.url)
+        if (url.hostname, url.path, request.method) == ("panel.test", "/api/music", "POST"):
+            body = request.post_data_json
+            self.commands.append(body)
+            op = body["action"]
+            if op == "queue_move":
+                rows = self.music["next"]
+                assert rows[body["index"]]["ID"] == body["expected"]
+                assert rows[body["to"]]["ID"] == body["target"]
+                rows.insert(body["to"], rows.pop(body["index"]))
+            if op in ("play", "start"):
+                if not self.music["sources"]:
+                    return route.fulfill(status=400, json=dict(error="Включите музыкальный плагин"))
+                self.music.update(playing=True, paused=False, track=dict(
+                    ID="abcdefghijk", Title=body.get("query", "Летний вечер"), Author="Исполнитель"))
+            elif op == "stop":
+                self.music.update(track=None, playing=False, paused=False)
+            elif op in ("pause", "resume"):
+                self.music.update(playing=op == "resume", paused=op == "pause")
+            elif op == "repeat":
+                self.music.update(repeat_mode=body["mode"], repeat=body["mode"] == "one")
+        return super().intercept(route)
+
+
+def check(browser, width):
+    fixture = Player()
+    errors = []
+    page = browser.new_page(viewport=dict(width=width, height=800), has_touch=width <= 860,
+                            is_mobile=width <= 860, service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(5000)
+    page.goto(panel.ORIGIN + "/")
+    expect(page.locator("#np-artist")).to_have_text("Моя волна")
+    expect(page.locator("#np .open-player")).to_have_attribute("href", "/player")
+    page.locator("#np-form button").click()
+    expect(page.locator("#np")).to_have_attribute("data-state", "playing")
+    assert fixture.commands == [dict(action="start")]
+    page.locator('#np [data-m="stop"]').click()
+    page.locator("#np-q").fill("Джаз")
+    page.locator("#np-form button").click()
+    expect(page.locator("#np-title")).to_have_text("Джаз")
+    assert fixture.commands[-1] == dict(action="play", query="Джаз")
+    page.locator('#np [data-m="stop"]').click()
+    expect(page.locator("#np-form")).to_be_visible()
+    fixture.music.update(
+        source="youtube",
+        source_name="YouTube", repeat_mode="off",
+        sources=[dict(id="youtube", name="YouTube")],
+        next=[dict(ID="q1", Title="Queue 1", Author="Artist Q")],
+        history=[dict(ID="h1", Title="Hist 1", Author="Artist H")],
+    )
+    page.goto(panel.ORIGIN + "/player")
+    expect(page.locator("#plh")).to_contain_text("Музыка с YouTube")
+    toggle = page.locator("#pl-toggle")
+    for action, state in [("start", "playing"), ("pause", "paused"), ("resume", "playing")]:
+        toggle.click()
+        expect(page.locator("#plh")).to_have_attribute("data-state", state)
+        assert fixture.commands[-1] == dict(action=action)
+    assert not page.locator('#plh [aria-expanded], #plh [href="/speaker#house"], #plh #pl-radio').count()
+    for selector in ("#pl-like", "#pl-related", "#pl-video", "#pl-repeat", "#plh a"):
+        expect(page.locator(selector)).to_be_visible()
+    assert page.locator("#plh").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    expect(page.locator("#player-queue-title")).to_be_visible()
+    expect(page.locator("#player-history-title")).to_be_visible()
+    if width > 860:
+        assert page.locator(".dj-tree").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert page.locator(".dj-filter input").evaluate("el => el.scrollWidth <= el.clientWidth + 2")
+        page.get_by_role("button", name="Поиск музыки").click()
+        expect(page.get_by_role("button", name="Всё", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Очередь", exact=True).click()
+    if width >= 861:
+        assert page.evaluate("""() => {
+            const detail = document.querySelector('.dj-detail.is-queue');
+            const lists = [...document.querySelectorAll('#player-queue ul')];
+            return Boolean(detail && lists.length === 2 &&
+                getComputedStyle(detail).overflowY === 'hidden' &&
+                lists.every(el => getComputedStyle(el).overflowY === 'auto'));
+        }"""), "2-column queue/history lists must scroll independently on desktop"
+    expect(page.get_by_text("После очереди включать похожие треки")).to_have_count(0)
+    for mode in ("all", "one", "off"):
+        page.locator("#pl-repeat").click()
+        expect(page.locator("#pl-repeat")).to_have_attribute("data-repeat", mode)
+        assert fixture.commands[-1] == dict(action="repeat", mode=mode, source="youtube")
+    page.locator("#pl-related").click()
+    assert fixture.commands[-1] == dict(action="related")
+    fixture.music.update(track=None, playing=False, paused=False, sources=[])
+    page.reload()
+    expect(page.locator("#plh")).to_contain_text("Подключите музыку")
+    toggle.click()
+    expect(page.locator("#toast")).to_have_text("Включите музыкальный плагин")
+    expect(page.locator("#toast")).to_be_visible()
+    assert page.locator("#toast").evaluate("""el => {
+        const r = el.getBoundingClientRect()
+        return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+            [...document.querySelectorAll('#pl-toggle, .phone-dock')].every(item => {
+                const b = item.getBoundingClientRect()
+                return !b.width || r.bottom <= b.top || r.top >= b.bottom || r.left >= b.right || r.right <= b.left
+            })
+    }""")
+    expect(toggle).to_be_enabled()
+    fixture.music.update(source="soundcloud", source_name="SoundCloud", playing=True, paused=False,
+                         loading=False, track=dict(ID="sc:1", Title="Track", Author="Artist"), pos=0,
+                         sources=[dict(id="soundcloud", name="SoundCloud")])
+    page.reload()
+    expect(page.locator("#plh")).to_contain_text("Подключаюсь к SoundCloud")
+    expect(page.locator("#pl-stop")).to_be_enabled()
+    page.wait_for_timeout(1150)
+    expect(page.locator("#pl-cur")).to_have_text("0:00")
+    fixture.music.update(pos=12)
+    page.reload()
+    expect(page.locator("#plh")).to_contain_text("Artist")
+    fixture.music.update(playing=False, error="треки не открылись")
+    page.goto(panel.ORIGIN + "/")
+    expect(page.locator("#np-artist")).to_contain_text("SoundCloud не открыл поток")
+    assert not errors, errors
+    if width == 390:
+        dock = page.locator(".phone-dock")
+        expect(dock).not_to_have_class(panel.re.compile(r"dock-hidden")) if hasattr(panel, "re") else None
+        assert page.evaluate("() => !document.querySelector('.phone-dock')?.classList.contains('dock-hidden')")
+        scroll_ok = page.evaluate("""async () => {
+            const view = document.getElementById('view');
+            const doc = document.documentElement;
+            const target = (view && view.scrollHeight - view.clientHeight >= 140) ? view : doc;
+            if (target.scrollHeight - target.clientHeight < 140) return 'short';
+            const getY = () => target === doc ? scrollY : target.scrollTop;
+            const setY = y => { if (target === doc) scrollTo(0, y); else target.scrollTop = y; };
+            for (let y = 10; y <= 180; y += 10) {
+                setY(y);
+                await new Promise(r => setTimeout(r, 15));
+            }
+            const hiddenAfterDown = document.querySelector('.phone-dock')?.classList.contains('dock-hidden');
+            for (let y = getY() - 6; y >= Math.max(0, getY() - 48); y -= 6) {
+                setY(y);
+                await new Promise(r => setTimeout(r, 15));
+            }
+            const hiddenAfterUp = document.querySelector('.phone-dock')?.classList.contains('dock-hidden');
+            setY(0);
+            return hiddenAfterDown === true && hiddenAfterUp === false ? 'ok' : `bad:${hiddenAfterDown}:${hiddenAfterUp}`;
+        }""")
+        assert scroll_ok in ("ok", "short"), scroll_ok
+    page.close()
+    print(f"Player {width}px OK", flush=True)
+
+
+def check_library(browser, width):
+    fixture = Player()
+    rows = [dict(ID=str(n), Title=f"Трек {n}", Author="Исполнитель") for n in range(4)]
+    fixture.music.update(next=rows, can_reorder=True, queue=0, radio=True, playing=True, track=rows[-1])
+    page = browser.new_page(viewport=dict(width=width, height=920), service_workers="block", has_touch=width <= 860)
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", fixture.intercept)
+    page.goto(panel.ORIGIN + "/player")
+    grips = page.locator("[data-queue-index] button[aria-label^=Переместить]")
+    expect(grips).to_have_count(4)
+    expect(page.locator("#player-queue")).not_to_contain_text("в очереди")
+    assert page.locator("[data-queue-index]").first.bounding_box()["height"] < 74
+    # Hold the reply while rendering several frames. The order must already be
+    # final when the pointer is released, even on a slow station.
+    page.evaluate("""() => {
+        const send = window.fetch;
+        window.fetch = async (url, opts) => {
+            if (String(url).endsWith('/api/music') && opts?.method === 'POST' &&
+                JSON.parse(opts.body).action === 'queue_move') {
+                const accept = await new Promise(resolve => { window.finishMove = resolve });
+                window.finishMove = null;
+                if (!accept) return Response.json({error:'Очередь уже изменилась'}, {status:400});
+            }
+            return send(url, opts);
+        };
+    }""")
+    def finish_move(position, accept=True):
+        page.wait_for_function("() => !!window.finishMove")
+        assert page.evaluate("""async pos => {
+            for (let i=0; i<10; i++) {
+                await new Promise(requestAnimationFrame);
+                const row = document.querySelector('[data-queue-index="' + pos + '"]');
+                if (row.querySelector('b').textContent !== 'Трек 0' ||
+                    getComputedStyle(row).opacity !== '1' || document.querySelector('body > li[inert]')) return false;
+            }
+            return true;
+        }""", position)
+        page.evaluate("ok => window.finishMove(ok)", accept)
+        expect(page.locator('[data-queue-index="0"] button[aria-label^=Включить]')).to_be_enabled()
+    if width > 860:
+        page.locator("#pl-like").hover()
+        hint = page.locator("body > .panel-tip")
+        expect(hint).to_be_visible()
+        assert hint.evaluate("e => e.matches(':popover-open') && e.getBoundingClientRect().right <= innerWidth")
+        assert grips.first.get_attribute("data-tip") is None
+        grips.first.hover()
+        page.mouse.down()
+        ghost = page.locator('body > li[inert]')
+        expect(ghost).to_be_visible()
+        before = ghost.bounding_box()
+        page.mouse.move(before["x"] + 55, before["y"] + 100)
+        after = ghost.bounding_box()
+        assert after["x"] > before["x"] + 24 and after["y"] > before["y"] + 55
+        page.keyboard.press("Escape")
+        page.mouse.up()
+        expect(ghost).to_have_count(0)
+        expect(grips.first).to_have_attribute("aria-label", "Переместить «Трек 0»")
+        grips.first.drag_to(grips.nth(2))
+        finish_move(2)
+        expect(grips.nth(2)).to_have_attribute("aria-label", "Переместить «Трек 0»")
+        assert fixture.commands[-1]["action"] == "queue_move"
+        grips.nth(2).press("ArrowUp")
+        finish_move(1)
+        expect(grips.nth(1)).to_have_attribute("aria-label", "Переместить «Трек 0»")
+        grips.nth(1).drag_to(grips.first)
+        finish_move(0, accept=False)
+        expect(grips.nth(1)).to_have_attribute("aria-label", "Переместить «Трек 0»")
+        expect(page.locator("#toast")).to_have_text("Очередь уже изменилась")
+    else:
+        first, third = grips.first.bounding_box(), grips.nth(2).bounding_box()
+        touch = page.context.new_cdp_session(page)
+        for step in range(10):
+            point = dict(x=first["x"]+9, y=first["y"]+12+(third["y"]-first["y"])*step/9, id=1)
+            touch.send("Input.dispatchTouchEvent", dict(type="touchMove" if step else "touchStart", touchPoints=[point]))
+        touch.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
+        finish_move(2)
+        expect(grips.nth(2)).to_have_attribute("aria-label", "Переместить «Трек 0»")
+        assert fixture.commands[-1]["to"] == 2
+        touch.detach()
+    page.locator(".dj-mtabs button" if width <= 860 else ".dj-tree .dj-item").nth(1).click()
+    page.locator(".sources button", has_text="Все").click()
+    page.locator('input[placeholder="Поиск по всем сервисам…"]').fill("Тест")
+    page.get_by_role("button", name="Найти", exact=True).click()
+    results = page.locator(".dj-pane:not([hidden]) li")
+    expect(results).to_have_count(2)
+    expect(results.first).to_contain_text("Яндекс Музыка")
+    expect(results.last).to_contain_text("YouTube")
+    assert results.evaluate_all("rows=>new Set(rows.map(r=>getComputedStyle(r).backgroundColor)).size") == 2
+    results.last.locator("button").first.click()
+    page.wait_for_timeout(100)
+    assert fixture.commands[-1]["source"] == "youtube"
+    page.locator(".sources button", has_text="YouTube").click()
+    dialog = page.get_by_role("dialog", name="Фильтры YouTube")
+    filters = page.get_by_role("button", name="Фильтры")
+    expect(dialog).not_to_be_visible()
+    filters.click()
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1 && d.getBoundingClientRect().right <= innerWidth")
+    dialog.get_by_label("Дата загрузки").select_option("week")
+    page.keyboard.press("Escape")
+    filters.click()
+    expect(dialog.get_by_label("Дата загрузки")).to_have_value("")
+    dialog.get_by_label("Дата загрузки").select_option("today")
+    dialog.get_by_label("Длительность").select_option("long")
+    dialog.get_by_role("button", name="Только эфиры").click()
+    def searched(r): return urlparse(r.url).path == "/api/music/search" and "date=today" in r.url
+    with page.expect_request(searched) as request:
+        dialog.get_by_role("button", name="Применить").click()
+    params = parse_qs(urlparse(request.value.url).query)
+    assert params["duration"] == ["long"] and params["live"] == ["1"]
+    with page.expect_request(lambda r: searched(r) and "sort=views" in r.url):
+        page.get_by_label("Сортировка").select_option("views")
+    page.locator(".result-types button", has_text="Плейлисты").click()
+    filters.click()
+    expect(dialog.get_by_label("Длительность")).to_have_count(0)
+    dialog.get_by_role("button", name="Сбросить").click()
+    dialog.get_by_role("button", name="Применить").click()
+    if width <= 860:
+        page.locator(".dj-mtabs button").nth(2).click()
+    page.locator('[data-tree-item="wave"]').click()
+    wave = page.get_by_role("button", name="Слушать Мою волну")
+    expect(wave).to_be_visible()
+    if width <= 860:
+        assert wave.evaluate("button => button.getBoundingClientRect().bottom < innerHeight - 70")
+    if width > 860:
+        assert page.evaluate("""() => {
+            const center = el => {const r = el.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]};
+            const a = center(document.querySelector('.dj-detail')), b = center(document.querySelector('.wave-stage'));
+            return a.every((v,i)=>Math.abs(v-b[i])<5);
+        }""")
+    page.route("**/api/music", lambda r: r.fulfill(status=400,json={"error":"Ошибка запуска"})
+               if r.request.method=="POST" else r.fallback())
+    wave.click()
+    expect(page.locator("#toast")).to_have_text("Ошибка запуска")
+    expect(wave).to_be_visible()
+    page.unroute("**/api/music")
+    wave.click()
+    expect(page.locator("#player-queue-title")).to_be_visible()
+    assert fixture.commands[-1] == dict(action="play", source="yandex-music", query="Моя волна")
+    # The plugin only returns the next 50 rows, even for a long playlist.
+    rows = [dict(ID=str(n), Title=f"Запись {n}", Author="Исполнитель") for n in range(50)]
+    for total, visible in ((627, 627), (0, 50)):
+        fixture.music.update(queue=total, next=rows, wave=total == 0)
+        page.reload()
+        expect(page.locator("[data-queue-index]")).to_have_count(50)
+        expect(page.locator("#player-queue")).not_to_contain_text("в очереди")
+        expect(page.get_by_role("button", name="Очередь", exact=True).locator("small")).to_have_text(str(visible))
+    queue = page.locator('#player-queue ul[aria-label="Дальше"]')
+    port = queue if width > 860 else page.locator("html")
+    assert port.evaluate("el => getComputedStyle(el).scrollbarWidth === 'none' && el.scrollHeight > el.clientHeight")
+    thumb = page.locator(".scroll-thumb.shown")
+    expect(thumb).to_have_count(0)
+    queue.evaluate("e=>e.append(e.lastElementChild.cloneNode(true))")
+    port.evaluate("e=>e.scrollTop=70")
+    page.wait_for_timeout(120)
+    assert thumb.count() == 0
+    queue.evaluate("e=>e.lastElementChild.remove()")
+    queue.locator("li").nth(2).hover()
+    page.mouse.wheel(0, 100)
+    expect(thumb).to_have_count(1)
+    assert abs(thumb.bounding_box()["x"] + 12 - port.evaluate("el=>el.getBoundingClientRect().right")) < 2
+    assert thumb.evaluate("""e=>['::before','::after'].every(p =>
+        getComputedStyle(e,p).backgroundImage.startsWith('repeating-linear-gradient'))""")
+    expect(thumb).to_have_count(0, timeout=2200)
+    with page.expect_request(lambda r: r.method == "POST" and urlparse(r.url).path == "/api/music") as selected:
+        page.locator('[data-queue-index="49"] button[aria-label^=Включить]').click()
+    assert selected.value.post_data_json == dict(action="queue_play", source="yandex-music", index=49, expected="49")
+    assert not errors, errors
+    page.close()
+    print(f"Library {width}px OK", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--channel")
+    parser.add_argument("--panel", type=Path, default=panel.PANEL)
+    args = parser.parse_args()
+    panel.PANEL = args.panel.resolve()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel=args.channel)
+        for width in (320, 390, 861, 1280):
+            check(browser, width)
+        for width in (390, 1440):
+            check_library(browser, width)
+        browser.close()

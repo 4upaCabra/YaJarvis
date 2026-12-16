@@ -4,17 +4,23 @@
 </script>
 
 {#snippet toggle()}
-  <label class="sw">
-    <input type="checkbox" data-vpn={id} {checked} onchange={action}>
-    <span class="tr"></span>{label}
+  <label class="sw vpn-sw">
+    <span class="lbl">{label}</span>
+    <input type="checkbox" role="switch" data-vpn={id} {checked} onchange={action}>
+    <span class="tr"></span>
   </label>
 {/snippet}
 
 {#if describe}
   <div class="cn-vpn">
     {@render toggle()}
-    <small class="muted">{!state.vless?.set ? "VPN не задан — галочка заработает, когда добавите его в «Сеть → VPN»" : checked ? "идёт через ваш VPN" : "напрямую, без VPN"}</small>
+    <small class="muted">{!state.vless?.set ? "Сначала добавьте VPN в разделе «Сеть → VPN»" : checked ? "идёт через ваш VPN" : "напрямую, без VPN"}</small>
   </div>
 {:else}
   {@render toggle()}
 {/if}
+
+<style>
+  .vpn-sw { width: 100%; justify-content: space-between; min-height: 36px; gap: 12px; }
+  .vpn-sw .lbl { font-weight: 500; color: var(--fg); }
+</style>

@@ -175,6 +175,7 @@ pub struct OwwHead {
     thresholds: [f32; 10],
     cooldown: u32,
     pub last_prob: f32,
+    near_wake: Option<crate::NearWake>,
     pending: u32,
     peak: f32,
     pub last_wake_prob: f32,
@@ -231,6 +232,7 @@ impl OwwHead {
             thresholds,
             cooldown: 0,
             last_prob: 0.0,
+            near_wake: None,
             pending: 0,
             peak: 0.0,
             last_wake_prob: 0.0,
@@ -243,6 +245,10 @@ impl OwwHead {
     }
 
     pub fn eval(&mut self, ring: &[Vec<f32>], sensitivity: i64) -> bool {
+        self.eval_with_minimum(ring, sensitivity, 0.0)
+    }
+
+    fn eval_with_minimum(&mut self, ring: &[Vec<f32>], sensitivity: i64, min_prob: f32) -> bool {
         if ring.len() < self.seq {
             return false;
         }
@@ -262,10 +268,11 @@ impl OwwHead {
             acc += a * self.w3[j];
         }
         let p = (1.0 / (1.0 + (-(acc as f64)).exp())) as f32;
-        self.detect(p, sensitivity)
+        let s = sensitivity.clamp(1, 10) as usize;
+        self.detect(p, self.thresholds[s - 1].max(min_prob))
     }
 
-    fn detect(&mut self, p: f32, sensitivity: i64) -> bool {
+    fn detect(&mut self, p: f32, threshold: f32) -> bool {
         self.last_prob = p;
         if self.cooldown > 0 {
             self.cooldown -= 1;
@@ -281,11 +288,12 @@ impl OwwHead {
             }
             return false;
         }
-        let s = sensitivity.clamp(1, 10) as usize;
-        if p >= self.thresholds[s - 1] {
+        if p >= threshold {
             // ждём 1 кадр (80 мс) на хвост/пик слова вместо 240 мс
             self.pending = 1;
             self.peak = p;
+        } else {
+            crate::NearWake::observe(&mut self.near_wake, p, threshold);
         }
         false
     }
@@ -641,8 +649,20 @@ impl MultiOww {
     }
 
     pub fn feed(&mut self, pcm: &[i16]) -> Option<(usize, f32)> {
+        self.feed_with_tuning(pcm, None)
+    }
+
+    /// Переопределяет чувствительность одной фразы поверх общих признаков.
+    pub fn feed_with_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning: Option<(usize, crate::WakeTuning)>,
+    ) -> Option<(usize, f32)> {
         let mut best_hit: Option<(usize, f32)> = None;
         let heads = &mut self.heads;
+        for head in heads.iter_mut() {
+            head.near_wake = None;
+        }
         let sens_fn = &self.sensitivity;
         let last_prob = &mut self.last_prob;
         let last_wake_prob = &mut self.last_wake_prob;
@@ -651,7 +671,12 @@ impl MultiOww {
             let mut max_p = 0.0f32;
             let mut step_best: Option<(usize, f32)> = None;
             for (idx, head) in heads.iter_mut().enumerate() {
-                let hit = head.eval(&feats.ring, sens);
+                let hit = match tuning {
+                    Some((slot, value)) if slot == idx => {
+                        head.eval_with_minimum(&feats.ring, value.sensitivity, value.min_prob)
+                    }
+                    _ => head.eval(&feats.ring, sens),
+                };
                 max_p = max_p.max(head.last_prob);
                 if hit {
                     let wp = head.last_wake_prob;
@@ -692,6 +717,10 @@ impl MultiOww {
 
     pub fn head_last_prob(&self, idx: usize) -> f32 {
         self.heads.get(idx).map_or(0.0, |h| h.last_prob)
+    }
+
+    pub fn head_near_wake(&self, idx: usize) -> Option<crate::NearWake> {
+        self.heads.get(idx)?.near_wake
     }
 }
 
@@ -775,16 +804,16 @@ mod tests {
         let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
         let mut oww = Oww::load(&feat, &head, Box::new(|| 5)).unwrap();
         let thr = oww.head.thresholds[4];
-        assert!(!oww.head.detect(0.01, 5));
-        assert!(!oww.head.detect((thr - 0.01).max(0.0), 5));
-        assert!(!oww.head.detect(thr, 5));
-        assert!(oww.head.detect(0.99, 5));
+        assert!(!oww.head.detect(0.01, thr));
+        assert!(!oww.head.detect((thr - 0.01).max(0.0), thr));
+        assert!(!oww.head.detect(thr, thr));
+        assert!(oww.head.detect(0.99, thr));
         assert_eq!(oww.wake_prob(), 0.99);
         for _ in 0..21 {
-            assert!(!oww.head.detect(0.99, 5));
+            assert!(!oww.head.detect(0.99, thr));
         }
-        assert!(!oww.head.detect(0.99, 5));
-        assert!(oww.head.detect(0.99, 5));
+        assert!(!oww.head.detect(0.99, thr));
+        assert!(oww.head.detect(0.99, thr));
     }
 
     #[test]
@@ -813,11 +842,36 @@ mod tests {
         // Different sensitivities/thresholds: winning head suppresses sibling cooldown
         multi.heads[0].thresholds[4] = 0.2;
         multi.heads[1].thresholds[4] = 0.5;
-        assert!(!multi.heads[0].detect(0.6, 5));
-        assert!(!multi.heads[1].detect(0.4, 5));
+        assert!(!multi.heads[0].detect(0.6, 0.2));
+        assert!(!multi.heads[1].detect(0.4, 0.5));
         // Next frame: head 0 fires at 0.7; manually emulate suppression check
-        assert!(multi.heads[0].detect(0.7, 5));
+        assert!(multi.heads[0].detect(0.7, 0.2));
         multi.heads[1].suppress(21);
-        assert!(!multi.heads[1].detect(0.9, 5));
+        assert!(!multi.heads[1].detect(0.9, 0.5));
+    }
+
+    #[test]
+    fn tuning_one_head_respects_its_floor_and_leaves_other_heads_at_base() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
+        let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
+        let mut multi = MultiOww::load(&feat, &[&head, &head], Box::new(|| 5)).unwrap();
+        for head in &mut multi.heads {
+            head.w3.fill(0.0);
+            head.b3 = 4.0_f32.ln(); // 0,80 на каждом кадре.
+            head.thresholds[4] = 0.9;
+            head.thresholds[9] = 0.7;
+        }
+        let warmup = vec![0; STEP * 50];
+        let tuning = crate::WakeTuning { sensitivity: 10, min_prob: 0.88 };
+        assert!(multi.feed_with_tuning(&warmup, Some((1, tuning))).is_none());
+        assert_eq!(multi.head_near_wake(0).unwrap().threshold, 0.9);
+        assert_eq!(multi.head_near_wake(1).unwrap().threshold, 0.88);
+
+        let frame = [0; STEP];
+        let tuning = crate::WakeTuning { min_prob: 0.0, ..tuning };
+        assert!(multi.feed_with_tuning(&frame, Some((1, tuning))).is_none());
+        assert_eq!(multi.feed_with_tuning(&frame, Some((1, tuning))).unwrap().0, 1);
+        assert!(multi.head_near_wake(1).is_none());
     }
 }

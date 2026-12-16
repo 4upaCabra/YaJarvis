@@ -1,4 +1,5 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { api, toast, upload } from "#helpers/core.js";
   import {
@@ -939,23 +940,11 @@
       </div>
     </div>
 
-    <div class="trig-cards" role="radiogroup" aria-label="Когда запускать">
-      {#each TRIG_TYPES as tt (tt.id)}
-        <button
-          type="button"
-          class="tcard"
-          class:on={trigType === tt.id}
-          role="radio"
-          aria-checked={trigType === tt.id}
-          onclick={() => { trigType = tt.id; }}
-        >
-          <span class="tc-ic">{@html svg(tt.icon)}</span>
-          <span class="tc-txt">
-            <b>{tt.title}</b>
-            <small>{tt.hint}</small>
-          </span>
-        </button>
-      {/each}
+    <div class="f">
+      <label for="rule-when">Когда запускать</label>
+      <SettingSelect id="rule-when" label="Когда запускать" value={trigType}
+        options={TRIG_TYPES.map(tt => [tt.id, tt.title])} onchange={(id) => trigType = id} />
+      <small class="hint">{TRIG_TYPES.find(tt => tt.id === trigType)?.hint}</small>
     </div>
 
     <div class="trig-cfg">
@@ -1019,10 +1008,8 @@
 
       {:else if trigType === "sun"}
         <div class="row">
-          <div class="seg" role="group" aria-label="Событие солнца">
-            <button type="button" class:on={trigSun === "sunset"} onclick={() => trigSun = "sunset"}>На закате</button>
-            <button type="button" class:on={trigSun === "sunrise"} onclick={() => trigSun = "sunrise"}>На рассвете</button>
-          </div>
+          <SettingSelect label="Событие солнца" value={trigSun} options={[["sunset", "На закате"], ["sunrise", "На рассвете"]]}
+            onchange={(next) => trigSun = next} />
           <select aria-label="Смещение по времени" bind:value={trigSunOffset}>
             {#each sunOffsetsList as [val, label] (val)}
               <option value={val}>{label}</option>
@@ -1145,8 +1132,8 @@
     </div>
   </section>
 
-  <details class="step-box">
-    <summary>Описание и поведение при повторном запуске</summary>
+  <section class="step-box">
+    <h3 class="pref-title">Описание и поведение при повторном запуске</h3>
     <div class="f">
       <label for="rb-description">Описание сценария</label>
       <textarea id="rb-description" maxlength="400" bind:value={description}></textarea>
@@ -1160,7 +1147,7 @@
         <option value="parallel">Запустить параллельно</option>
       </select>
     </div>
-  </details>
+  </section>
 
   <div class="flow-sep" aria-hidden="true">
     <span>{@html svg("arrowDown", "ti")} ТОГДА ВЫПОЛНИТЬ ПО ПОРЯДКУ</span>
@@ -1248,12 +1235,12 @@
                       <input type="range" min="5" max="100" step="5" bind:value={st.volume}>
                     </label>
                   {/if}
-                  <details>
-                    <summary>Загрузить свой сигнал</summary>
+                  <section class="pref-group">
+                    <h3 class="pref-title">Загрузить свой сигнал</h3>
                     <p class="note">Ogg Opus (.opus или .ogg), до 5 секунд и 128 КиБ.</p>
                     <label class="say-prof">Название <input type="text" maxlength="80" bind:value={soundName} placeholder="Имя из файла"></label>
                     <input type="file" aria-label="Загрузить звуковой сигнал" accept=".opus,.ogg,audio/ogg" disabled={soundBusy} onchange={event => uploadSound(event, st)}>
-                  </details>
+                  </section>
                   {#if soundError}<p class="note" role="alert">{soundError}</p>{/if}
                 </div>
               {:else if st.kind === "say"}
@@ -1642,12 +1629,8 @@
           <button type="button" class="btn ghost sm" onclick={() => picker = null}>Готово</button>
         </div>
         {#if pickerRooms.length > 0}
-          <div class="pk-rooms">
-            <button type="button" class="pchip" class:on={pickerRoom === "all"} onclick={() => pickerRoom = "all"}>Все</button>
-            {#each pickerRooms as r (r)}
-              <button type="button" class="pchip" class:on={pickerRoom === r} onclick={() => pickerRoom = r}>{r}</button>
-            {/each}
-          </div>
+          <SettingSelect label="Комната" value={pickerRoom} options={[["all", "Все комнаты"], ...pickerRooms.map(r => [r, r])]}
+            onchange={(room) => pickerRoom = room} />
         {/if}
         {#if actionDevices.length === 0}
           <p class="hint">Ничего не найдено — попробуйте сбросить поиск или комнату.</p>
@@ -1777,19 +1760,6 @@
   .sb-head small { display: block; color: var(--fg3); font-size: 12px; }
   .badge-num { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--acc); color: var(--on-acc); font-weight: 700; font-size: 14px; }
 
-  .trig-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
-  .tcard { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 11px 12px; text-align: left; border-radius: 12px;
-    border: 1px solid var(--line2); background: var(--card); color: var(--fg); cursor: pointer;
-    transition: border-color .14s var(--ease), background-color .14s var(--ease); }
-  .tcard:hover { border-color: var(--line3); }
-  .tcard.on { border-color: var(--acc); background: var(--acc-soft); }
-  .tc-ic { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--raise); color: var(--fg2); flex: none; }
-  .tcard.on .tc-ic { background: var(--acc); color: var(--on-acc); }
-  .tc-ic :global(.i) { width: 17px; height: 17px; }
-  .tc-txt { display: grid; gap: 2px; min-width: 0; }
-  .tc-txt b { font-size: 13.5px; }
-  .tc-txt small { font-size: 11.5px; color: var(--fg3); line-height: 15px; }
-  .tcard.on .tc-txt small { color: var(--acc-ink); }
 
   .trig-cfg { display: grid; gap: 12px; min-width: 0; }
   .hint { margin: 0; font-size: 12px; color: var(--fg3); line-height: 1.45; }
@@ -1883,9 +1853,6 @@
   .picker { display: grid; gap: 10px; min-width: 0; padding: 12px; border-radius: 12px; background: var(--card); border: 1px solid var(--line2); }
   .pk-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
   .pk-head input { flex: 1; min-width: 0; height: 34px; }
-  .pk-rooms { display: flex; flex-wrap: wrap; gap: 6px; }
-  .pchip { height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); color: var(--fg2); font-size: 12px; cursor: pointer; }
-  .pchip.on { background: var(--acc-soft); border-color: var(--acc); color: var(--acc-ink); }
   .pk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; max-height: 250px; overflow-y: auto; padding-right: 2px; }
   .pk-item { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg);
     text-align: left; cursor: pointer; transition: border-color .14s var(--ease), background-color .14s var(--ease); }

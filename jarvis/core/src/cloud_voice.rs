@@ -73,7 +73,7 @@ fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
 
 pub struct Voice {
     id: String,
-    dialog: Dialog,
+    dialog: Arc<Dialog>,
     rt: tokio::runtime::Handle,
     pending: Mutex<Vec<i16>>,
     output: Mutex<Option<SyncSender<Vec<i16>>>>,
@@ -130,7 +130,7 @@ impl Voice {
         let (commands, command_rx) = tokio::sync::mpsc::channel(16);
         let me = Arc::new(Self {
             id: id.clone(),
-            dialog: Dialog::new(journal, &id, &profile.live_model),
+            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model)),
             rt: rt.clone(),
             pending: Mutex::default(),
             output: Mutex::new(Some(tx)),
@@ -667,6 +667,10 @@ impl Voice {
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
         let mut gemini_nudged_turn = 0i64;
+        // Gemini Live продолжает говорить после каждого ответа инструмента. Если модель вызвала
+        // несколько инструментов сразу (настроение + музыка), отдельные ответы дают два одинаковых
+        // ответа подряд — поэтому отдаём их одним сообщением, когда закончатся все.
+        let mut gemini_responses: Vec<Value> = Vec::new();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -698,6 +702,13 @@ impl Voice {
                         music_turn_id = turn_id;
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
+                    if tasks.is_empty() && self.dialog.user_turns()==1
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "smart_home" | "alice_command")
+                        && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
+                        && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
+                    {
+                        self.dialog.request_close_after_reply();
+                    }
                     if self.dialog.stop_requested() {
                         return Ok(());
                     }
@@ -716,6 +727,15 @@ impl Voice {
                         } else if let Some(out_slot) = value.pointer_mut("/item/output") {
                             *out_slot = Value::String(short_hint);
                         }
+                    }
+                    if self.id == "gemini" {
+                        if let Some(items) = value.pointer("/toolResponse/functionResponses").and_then(Value::as_array) {
+                            gemini_responses.extend(items.iter().cloned());
+                        }
+                        if !tasks.is_empty() {
+                            continue;
+                        }
+                        value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
                     }
                     send(&mut socket, value).await?;
                     if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {
@@ -739,6 +759,7 @@ impl Voice {
                         pcm.resize(SAMPLES_PER_TICK, 0);
                     }
                     let has_signal = pcm.iter().any(|&s| s != 0);
+                    self.dialog.sent_audio(&pcm);
                     if diag.input_rate == 24_000 {
                         let input = up.run(&pcm);
                         pcm = input.iter().skip(phase).step_by(2).copied().collect();
@@ -995,7 +1016,9 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
-                        if declared {
+                        let dialog = self.dialog.clone();
+                        let turn_id = dialog.user_turn_snapshot().turn_id;
+                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp")) {
                             self.dialog.note_tool_call();
                         }
                         self.dialog.working(1);
@@ -1004,12 +1027,35 @@ impl Voice {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
-                            let limit = if name == "play_music" { 35 } else { 15 };
+                            let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
                             let music = declared && name == "play_music";
                             if music {
                                 music_loading.fetch_add(1, Ordering::SeqCst);
                             }
-                            let result = if declared {
+                            // Keep reading the websocket while waiting for the end of the phrase.
+                            // Taking the cloud claim before this point could create a second timer
+                            // here while the full request is being delivered to the named speaker.
+                            let local = if declared && matches!(name.as_str(), "schedule" | "set_lamp") {
+                                let mut turn = dialog.user_turn_snapshot();
+                                for _ in 0..32 {
+                                    if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                                        || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    turn = dialog.user_turn_snapshot();
+                                }
+                                if (turn_id != 0 && turn.turn_id != turn_id) || tools.speaker_handles(&turn.text) {
+                                    true
+                                } else if name == "schedule" {
+                                    let key = serde_json::from_str::<Value>(&arguments).unwrap_or_default().to_string();
+                                    !dialog.claim_cloud_schedule(key)
+                                } else {
+                                    dialog.note_tool_call();
+                                    false
+                                }
+                            } else { false };
+                            let result = if local {
+                                "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
+                            } else if declared {
                                 match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
                                     Ok(result) => result,
                                     Err(_) => {

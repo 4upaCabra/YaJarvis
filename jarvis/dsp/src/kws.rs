@@ -79,6 +79,8 @@ pub struct Kws {
     smooth: [f32; 3],
     si: usize,
     sensitivity: Box<dyn Fn() -> i64 + Send>,
+    near_wake: Option<crate::NearWake>,
+    last_wake_prob: f32,
     pub cooldown: u32,
     pub last_prob: f32,
 }
@@ -213,6 +215,8 @@ impl Kws {
             smooth: [0.0; 3],
             si: 0,
             sensitivity,
+            near_wake: None,
+            last_wake_prob: 0.0,
             cooldown: 0,
             last_prob: 0.0,
             h,
@@ -255,10 +259,12 @@ impl Kws {
     pub fn last_raw(&self) -> f32 {
         self.smooth[(self.si + 2) % 3]
     }
-}
+    pub fn near_wake(&self) -> Option<crate::NearWake> {
+        self.near_wake
+    }
 
-impl crate::Wake for Kws {
-    fn feed(&mut self, pcm: &[i16]) -> bool {
+    pub fn feed_with_tuning(&mut self, pcm: &[i16], tuning: Option<crate::WakeTuning>) -> bool {
+        self.near_wake = None;
         self.buf.extend(pcm.iter().map(|&s| s as f32 / 32768.0));
         let mut hit = false;
         let mut off = 0;
@@ -276,10 +282,14 @@ impl crate::Wake for Kws {
                 self.cooldown -= 1;
                 continue;
             }
-            let s = (self.sensitivity)().clamp(1, 10) as usize;
-            if avg >= self.h.thresholds[s - 1] as f32 {
+            let s = tuning.map_or_else(|| (self.sensitivity)(), |t| t.sensitivity).clamp(1, 10) as usize;
+            let threshold = (self.h.thresholds[s - 1] as f32).max(tuning.map_or(0.0, |t| t.min_prob));
+            if avg >= threshold {
                 self.cooldown = 150; // 1,5 с
+                self.last_wake_prob = avg;
                 hit = true;
+            } else {
+                crate::NearWake::observe(&mut self.near_wake, avg, threshold);
             }
         }
         let rem = self.buf.len() - off;
@@ -288,6 +298,12 @@ impl crate::Wake for Kws {
             self.buf.truncate(rem);
         }
         hit
+    }
+}
+
+impl crate::Wake for Kws {
+    fn feed(&mut self, pcm: &[i16]) -> bool {
+        self.feed_with_tuning(pcm, None)
     }
 
     fn reset(&mut self) {
@@ -302,6 +318,10 @@ impl crate::Wake for Kws {
 
     fn last_prob(&self) -> f32 {
         self.last_prob
+    }
+
+    fn wake_prob(&self) -> f32 {
+        self.last_wake_prob
     }
 }
 

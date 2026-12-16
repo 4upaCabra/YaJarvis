@@ -441,7 +441,7 @@ impl Script {
                         }
                         Request::Configure(s) => {
                             if let Err(e) = vm.configure(s) {
-                                *st.lock().unwrap() = super::clip(&e.to_string(), 200);
+                                *st.lock().unwrap() = super::clip(&user_error(&e.to_string()), 200);
                             }
                         }
                         Request::Event(ev) => {
@@ -451,7 +451,11 @@ impl Script {
                         }
                         Request::Call(name, args, reply) => {
                             if !reply.is_closed() {
-                                let _ = reply.send(vm.call(&name, args).map_err(|e| e.to_string()));
+                                let _ = reply.send(vm.call(&name, args).map_err(|e| {
+                                    let full = e.to_string();
+                                    log::debug!("Lua {name}: {}", super::clip(&full, 600));
+                                    user_error(&full)
+                                }));
                             }
                         }
                     }
@@ -676,10 +680,30 @@ impl Drop for Vm {
     }
 }
 
+/// Ошибка Lua для человека: текст из error() без «runtime error», места в скрипте и трассировки стека.
+pub(crate) fn user_error(raw: &str) -> String {
+    let mut s = raw.split("stack traceback:").next().unwrap_or(raw).trim();
+    for prefix in ["runtime error:", "callback error:", "error:"] {
+        s = s.strip_prefix(prefix).map_or(s, str::trim);
+    }
+    while let Some(rest) = s.strip_prefix("[string \"").and_then(|r| r.split_once("\"]:")).map(|(_, r)| r) {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        s = rest.strip_prefix(':').unwrap_or(rest).trim();
+    }
+    if s.is_empty() { raw.trim().to_string() } else { s.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Hooks, Host};
+
+    #[test]
+    fn user_error_hides_lua_location_and_traceback() {
+        let raw = "runtime error: [string \"main.lua\"]:361: Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»\nstack traceback:\n  [C]: in ?\n  [C]: in function 'error'";
+        assert_eq!(user_error(raw), "Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»");
+        assert_eq!(user_error("плагин остановлен"), "плагин остановлен");
+    }
     #[tokio::test]
     async fn installs_example_zip_and_runs_it() {
         use std::io::Write;
@@ -722,12 +746,20 @@ mod tests {
         permissions: Vec<&str>,
         hooks: Hooks,
     ) -> (Arc<Host>, PathBuf) {
+        fixture_with(source, permissions, hooks, &["127.0.0.1"]).await
+    }
+    async fn fixture_with(
+        source: &str,
+        permissions: Vec<&str>,
+        hooks: Hooks,
+        network_allow: &[&str],
+    ) -> (Arc<Host>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("jarvis-lua-{}", crate::settings::rand_hex(6)));
         let plugin = dir.join("plugins/demo");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join("main.lua"), source).unwrap();
         std::fs::write(plugin.join("plugin.json"),json!({"id":"demo","name":"Lua demo","version":"1","kind":"lua","category":"fun","main":"main.lua","permissions":permissions,
-            "network_allow":["127.0.0.1"],"settings":[{"key":"answer","type":"text","default":"орел"}]}).to_string()).unwrap();
+            "network_allow":network_allow,"settings":[{"key":"answer","type":"text","default":"орел"}]}).to_string()).unwrap();
         let host = Host::new(dir.clone(), hooks);
         host.load().await;
         (host, dir)
@@ -937,6 +969,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn fetch_allows_ip_inside_cidr_and_rejects_outside() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let head = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let bytes = match path.as_str() {
+                    "/redirect-out" => {
+                        "HTTP/1.1 302 Found\r\nLocation: http://8.8.8.8/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "/redirect-in" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ninside".to_string(),
+                };
+                socket.write_all(bytes.as_bytes()).await.unwrap();
+            }
+        });
+        let source = format!(
+            r#"return {{tools={{{{name='http',description='x',parameters={{}},handler=function(a)
+          if a.mode == 'denied' then return jarvis.fetch('http://8.8.8.8/') end
+          if a.mode == 'redirect_out' then return jarvis.fetch('http://127.0.0.1:{port}/redirect-out') end
+          if a.mode == 'redirect_in' then return jarvis.fetch('http://127.0.0.1:{port}/redirect-in') end
+          if a.mode == 'ipv6' then return jarvis.fetch('http://[::1]:1/') end
+          return jarvis.fetch('http://127.0.0.1:{port}/')
+        end}}}}}}"#
+        );
+        let (host, dir) = fixture_with(
+            &source,
+            vec!["tools", "network"],
+            Hooks::default(),
+            &["127.0.0.0/8", "::1/128"],
+        )
+        .await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let inside: Value =
+            serde_json::from_str(&host.call_tool("http", "{}").await.unwrap()).unwrap();
+        assert_eq!(inside["status"], 200);
+        assert_eq!(inside["body"], "inside");
+        assert!(
+            host.call_tool("http", r#"{"mode":"denied"}"#)
+                .await
+                .unwrap()
+                .contains("network_allow")
+        );
+        let redirected: Value = serde_json::from_str(
+            &host.call_tool("http", r#"{"mode":"redirect_in"}"#)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(redirected["status"], 200);
+        assert!(
+            host.call_tool("http", r#"{"mode":"redirect_out"}"#)
+                .await
+                .unwrap()
+                .contains("запрещённый")
+        );
+        // AC-3: [::1] в URL проходит allowlist ::1/128; отказ уже на подключении, не в network_allow.
+        let ipv6 = host.call_tool("http", r#"{"mode":"ipv6"}"#).await.unwrap();
+        assert!(!ipv6.contains("network_allow"), "{ipv6}");
+        server.await.unwrap();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
     async fn weather_picks_town_by_region_and_accepts_coordinates() {
         let weather = concat!(
             r#"
@@ -956,7 +1059,7 @@ mod tests {
             return {ok=true,status=200,body=jarvis.json.encode(value)}
           end
         "#,
-            include_str!("../../../../plugins/weather/main.lua")
+            include_str!("testdata/weather/main.lua")
         );
         let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
         let penza = host
@@ -987,7 +1090,7 @@ mod tests {
             return {ok=true,status=200,body=jarvis.json.encode(value)}
           end
         "#,
-            include_str!("../../../../plugins/weather/main.lua")
+            include_str!("testdata/weather/main.lua")
         );
         let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
         let answer = host
@@ -1004,7 +1107,7 @@ mod tests {
         let currency = concat!(
             r#"jarvis.fetch=function(url) return {ok=true,status=200,body=jarvis.json.encode({Valute={USD={Value=90,Nominal=1},EUR={Value=100,Nominal=1}}})} end
         "#,
-            include_str!("../../../../plugins/currency/main.lua")
+            include_str!("testdata/currency/main.lua")
         );
         let (host, dir) = fixture(currency, vec!["tools", "commands", "storage"]).await;
         let answer = host.command("сколько 100 евро").await.unwrap();
@@ -1021,7 +1124,7 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(
-            include_str!("../../../../plugins/dice/main.lua"),
+            include_str!("testdata/dice/main.lua"),
             vec!["tools", "commands"],
         )
         .await;
@@ -1257,9 +1360,9 @@ mod tests {
             use std::io::Write;
             let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
             z.start_file("plugin.json", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(include_bytes!("../../../../plugins/yandexhome/plugin.json")).unwrap();
+            z.write_all(include_bytes!("testdata/yandexhome/plugin.json")).unwrap();
             z.start_file("main.lua", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(include_bytes!("../../../../plugins/yandexhome/main.lua")).unwrap();
+            z.write_all(include_bytes!("testdata/yandexhome/main.lua")).unwrap();
             z.finish().unwrap();
         }
         assert!(host_unoff.install(&zip_bytes, "file", false).await.is_err());
@@ -1276,12 +1379,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut manifest: Value = serde_json::from_str(include_str!("../../../../plugins/yandexhome/plugin.json")).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("testdata/yandexhome/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1"]);
         let src = format!(
             "jarvis.yandex_api = '{}'\n{}",
             url,
-            include_str!("../../../../plugins/yandexhome/main.lua")
+            include_str!("testdata/yandexhome/main.lua")
         );
         let pdir = dir.join("plugins/yandexhome");
         std::fs::create_dir_all(&pdir).unwrap();
@@ -1593,12 +1696,12 @@ mod tests {
         let pdir = dir.join("plugins/telegram");
         std::fs::create_dir_all(&pdir).unwrap();
         let mut manifest: Value =
-            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+            serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
         std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
         let source = format!(
             "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
-            include_str!("../../../../plugins/telegram/main.lua")
+            include_str!("testdata/telegram/main.lua")
         );
         std::fs::write(pdir.join("main.lua"), source).unwrap();
 
@@ -1746,12 +1849,12 @@ mod tests {
         let pdir = dir.join("plugins/telegram");
         std::fs::create_dir_all(&pdir).unwrap();
         let mut manifest: Value =
-            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+            serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
         std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
         let source = format!(
             "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
-            include_str!("../../../../plugins/telegram/main.lua")
+            include_str!("testdata/telegram/main.lua")
         );
         std::fs::write(pdir.join("main.lua"), source).unwrap();
 
@@ -2007,12 +2110,12 @@ mod tests {
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(
             pdir.join("plugin.json"),
-            include_str!("../../../../plugins/yandex-music/plugin.json"),
+            include_str!("testdata/yandex-music/plugin.json"),
         )
         .unwrap();
         std::fs::write(
             pdir.join("main.lua"),
-            include_str!("../../../../plugins/yandex-music/main.lua"),
+            include_str!("testdata/yandex-music/main.lua"),
         )
         .unwrap();
         std::fs::write(
@@ -2052,6 +2155,12 @@ mod tests {
         assert!(snap["value"]["liked_ids"].is_array());
         assert!(p.runtime.notify("volume", json!({"v": 0.42})).await.is_ok());
 
+        let ym_src = include_str!("testdata/yandex-music/main.lua");
+        assert!(
+            ym_src.find("local function editorial(").unwrap()
+                < ym_src.find("local function parse_album_item(").unwrap(),
+            "editorial must be declared before parse_album_item in Lua chunk"
+        );
         let need_tok = host.command("включи мою волну").await.unwrap();
         assert!(need_tok.contains("OAuth-токен"));
 

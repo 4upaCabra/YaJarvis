@@ -11,10 +11,10 @@
 
 const FRAME: usize = 320;
 const BLOCK: usize = 80;
-/// Догоняем, только если в очереди больше этого (60 мс): живой звук не трогаем.
-const CATCH_UP_ABOVE: usize = 960;
-/// Сколько тишины оставить перед речью и в паузе между словами (100 мс).
-const KEEP_PAUSE: usize = 1_600;
+/// Догоняем, только если в очереди больше этого (30 мс): живой звук не трогаем.
+const CATCH_UP_ABOVE: usize = 480;
+/// Сколько тишины оставить перед речью и в паузе между словами (40 мс).
+const KEEP_PAUSE: usize = 640;
 /// Тишина — блок не громче шума очереди ×QUIET_RATIO (по RMS), но не выше QUIET_MAX:
 /// тихая речь издалека громче. Ниже QUIET_MIN — тишина всегда (цифровая тишина, очень тихая комната).
 const QUIET_RATIO: f64 = 2.5;
@@ -123,7 +123,7 @@ mod tests {
         let mut queue = voice(3_200);
         queue.extend(vec![0i16; 9_600]); // 600 мс
         queue.extend(voice(3_200));
-        queue.extend(vec![0i16; 800]); // 50 мс — не трогаем
+        queue.extend(vec![0i16; 480]); // 30 мс — не трогаем
         queue.extend(voice(1_600));
         let mut mic = MicClock::new();
         let mut out = vec![];
@@ -131,7 +131,7 @@ mod tests {
             out.extend(mic.take(&mut queue));
         }
         // Последний кадр добит нулями до 20 мс.
-        assert_eq!(out.len(), (3_200 + KEEP_PAUSE + 3_200 + 800 + 1_600_usize).div_ceil(FRAME) * FRAME);
+        assert_eq!(out.len(), (3_200 + KEEP_PAUSE + 3_200 + 480 + 1_600_usize).div_ceil(FRAME) * FRAME);
     }
 
     fn noise(n: usize, amp: i16) -> Vec<i16> {

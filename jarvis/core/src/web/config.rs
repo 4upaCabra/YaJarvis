@@ -1,6 +1,6 @@
 //! Общие настройки панели. Учётные записи и протоколы подключений остаются у модулей.
 use super::{App, bad, ok, reply};
-use crate::settings::{MAX_TRAIN_LIMIT_MB, Profile, Prompt, Settings};
+use crate::settings::{MAX_TRAIN_LIMIT_MB, MIC_BOOST_DB, MIC_GAIN_DB, Profile, Prompt, Settings};
 use axum::{
     Json,
     extract::{Query, State},
@@ -54,6 +54,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "mic_boost_db",
         "mic_gain_db",
         "smart_volume",
+        "smart_speaker_volume",
+        "music_eq",
+        "room_eq",
         "memory",
         "follow_up_s",
         "city",
@@ -72,15 +75,25 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "train_voice_review",
         "train_limit_mb",
         "night",
+        "modes",
         "radio",
         "standalone_no_alice",
         "native_timers",
         "alarm_button_only",
+        "music_source",
         "offline_home_commands",
-        "standalone_clock",
         "bio_enabled",
         "counteractivation_enabled",
         "gemini_voice_likes",
+        "bt_name",
+        "bt_mode",
+        "bt_codec_quality",
+        "bt_auto_connect",
+        "bt_active_mac",
+        "bt_route_mic",
+        "bt_route_voice",
+        "bt_route_music",
+        "bt_route_sounds",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {
@@ -127,9 +140,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            if let Some(en) = obj.get("enabled") {
-                let enabled = en.as_bool().ok_or_else(|| invalid("led.enabled должен быть true/false"))?;
-                out[k]["enabled"] = enabled.into();
+            for key in ["enabled", "music", "eyes", "moods", "auto_brightness"] {
+                if let Some(value) = obj.get(key) {
+                    let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
+                    out[k][key] = enabled.into();
+                    updated = true;
+                }
+            }
+            if let Some(value) = obj.get("eye_style") {
+                let value = value.as_str().filter(|v| ["small", "big"].contains(v))
+                    .ok_or_else(|| invalid("Глаза — small или big"))?;
+                out[k]["eye_style"] = value.into();
                 updated = true;
             }
             if let Some(st) = obj.get("style") {
@@ -140,8 +161,44 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 out[k]["style"] = style.into();
                 updated = true;
             }
+            if let Some(mode) = obj.get("music_mode") {
+                let mode: crate::settings::MusicLedMode = serde_json::from_value(mode.clone())
+                    .map_err(|_| invalid("Неизвестный режим подсветки музыки"))?;
+                out[k]["music_mode"] = json!(mode);
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_color") {
+                let value = value.as_str().filter(|v| color(v))
+                    .ok_or_else(|| invalid("Цвет подсветки музыки — #rrggbb"))?;
+                out[k]["music_color"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("brightness") {
+                let value = value.as_i64().filter(|v| (5..=100).contains(v))
+                    .ok_or_else(|| invalid("Яркость кольца — от 5 до 100"))?;
+                out[k]["brightness"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_brightness") {
+                let value = value.as_i64().filter(|v| (5..=100).contains(v))
+                    .ok_or_else(|| invalid("Яркость подсветки музыки — от 5 до 100"))?;
+                out[k]["music_brightness"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("alice_preset") {
+                let preset: crate::settings::AliceSpectrum = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("Неизвестный эффект подсветки Алисы"))?;
+                out[k]["alice_preset"] = json!(preset);
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_display") {
+                let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("Неизвестный эквалайзер дисплея"))?;
+                out[k]["music_display"] = json!(value);
+                updated = true;
+            }
             if !updated {
-                return Err(invalid("Нужно led.enabled или led.style"));
+                return Err(invalid("Нет настроек подсветки для изменения"));
             }
         } else {
             out[k] = v.clone();
@@ -158,12 +215,24 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
         return Err(invalid("Неизвестный способ управления домом"));
     }
+    if !["sink", "source"].contains(&next.bt_mode.as_str()) {
+        return Err(invalid("Неизвестный режим Bluetooth"));
+    }
+    if !["auto", "xq+", "xq", "high", "medium"].contains(&next.bt_codec_quality.as_str()) {
+        return Err(invalid("Неизвестное качество кодека Bluetooth"));
+    }
+    next.bt_name = next.bt_name.trim().into();
+    if !next.bt_name.is_empty() && crate::bluetooth::clean_name(&next.bt_name).is_none() {
+        return Err(invalid("Имя Bluetooth — 1–32 символа без спецсимволов"));
+    }
     next.wake_sensitivity = next.wake_sensitivity.clamp(1, 10);
-    next.mic_boost_db = next.mic_boost_db.clamp(0, 18);
-    next.mic_gain_db = next.mic_gain_db.clamp(0, 30);
+    next.mic_boost_db = next.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
+    next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
+    next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
+    next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.gemini_voice_likes.len() > 100 {
         return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
@@ -192,6 +261,11 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             return Err(invalid("Время ночного режима — HH:MM"));
         }
     }
+    if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
+        || next.modes.brightness > 100
+        {
+        return Err(invalid("Проверьте время, яркость и точку будильника."));
+    }
     next.night.fill();
     *s = next;
     Ok(())
@@ -203,6 +277,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
+    crate::mp3_stream::set_eq(s.music_eq);
+    crate::mp3_stream::set_room(s.room_eq);
+    crate::bluetooth::sync_settings(&s);
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
     }
@@ -350,12 +427,25 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     if !p.is_classic() && p.engine == "chatgpt" {
+        p.chatgpt_dot_id = p.chatgpt_dot_id.trim().to_owned();
+        if !p.chatgpt_dot_id.is_empty() && !crate::chatgpt::valid_dot_id(&p.chatgpt_dot_id) {
+            return bad("Укажите ID Dot без ссылки и пробелов.");
+        }
         let Some(voice) = crate::chatgpt::voice(&p.voice) else { return bad("Этот голос недоступен для подписки ChatGPT") };
         p.voice = voice;
+    }
+    if p.engine == "gemini" || (p.is_classic() && p.llm_engine == "gemini") {
+        p.gemini_agent_id = p.gemini_agent_id.trim().to_owned();
+        if !p.gemini_agent_id.is_empty() && !crate::gemini_agent::valid_agent_id(&p.gemini_agent_id) {
+            return bad("Укажите ID агента Gemini без пробелов и ссылок.");
+        }
+    } else {
+        p.gemini_agent_id.clear();
     }
     let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
         Ok(()) => {
+            crate::gemini_agent::reset_session(&p.id);
             app.engine.listener.request_reload();
             reply(StatusCode::OK, json!({"ok":true,"id":p.id}))
         }
@@ -377,6 +467,7 @@ pub async fn delete_profile(
         Ok(())
     }) {
         Ok(()) => {
+            crate::gemini_agent::reset_session(id);
             app.engine.listener.request_reload();
             ok()
         }
@@ -397,6 +488,7 @@ pub async fn active(State(app): State<App>, Json(v): Json<Value>) -> Response {
         Ok(())
     }) {
         Ok(()) => {
+            app.engine.reset_last_profile();
             app.engine.leds.configure(&app.store.with(|s| s.led_for()));
             ok()
         }
@@ -474,8 +566,21 @@ mod tests {
         let block = &src[src.find("const ALLOWED: &[&str] = &[").unwrap()..];
         let block = &block[..block.find("];").unwrap()];
         let state = include_str!("state.rs");
-        // эти панель читает из других ответов
-        let elsewhere = ["dev_mode", "train_voice_review", "train_limit_mb"];
+        // эти панель читает из других ответов (/api/bluetooth и др.)
+        let elsewhere = [
+            "dev_mode",
+            "train_voice_review",
+            "train_limit_mb",
+            "bt_name",
+            "bt_mode",
+            "bt_codec_quality",
+            "bt_auto_connect",
+            "bt_active_mac",
+            "bt_route_mic",
+            "bt_route_voice",
+            "bt_route_music",
+            "bt_route_sounds",
+        ];
         let keys: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
         assert!(keys.contains(&"wake_reply_instant"));
         for key in keys {

@@ -1,5 +1,5 @@
 export function readMetrics(system = {}, points) {
-  const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm } = system;
+  const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm, disk_total_mb, disk_free_mb } = system;
   const used = (mem_total_mb || 0) - (mem_avail_mb || 0);
   const last = points.at(-1) || {};
   const cpu = points.length > 1 ? Math.round(last.cpu) : null;
@@ -28,6 +28,13 @@ export function readMetrics(system = {}, points) {
       fraction: wifi == null ? 0 : (wifi + 90) / 60, series: points.map((p) => p.wifi || null),
       level: wifi < -70 ? "warn" : "",
       tip: "Уровень сигнала: от −30 до −60 дБм — отлично, до −70 — нормально, ниже — связь может рваться, и Джарвис будет отвечать с задержкой.",
+    },
+    {
+      id: "disk", label: "Свободно на диске",
+      value: disk_total_mb && disk_free_mb != null ? disk_free_mb : null, unit: "МБ",
+      fraction: (disk_free_mb || 0) / (disk_total_mb || 1),
+      description: disk_total_mb ? 'всего ' + disk_total_mb + ' МБ' : "",
+      series: [], level: disk_free_mb < 5 ? "bad" : disk_free_mb < 50 ? "warn" : "",
     },
   ];
 }

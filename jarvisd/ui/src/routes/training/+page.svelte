@@ -1,6 +1,7 @@
 <script>
-  import TrainingPage from "./components/TrainingPage.svelte";
-  import { S } from "#state/panelState.js";
-</script>
+  // Обучение переехало на страницу плагина «Обучение слова».
+  import { goto } from "$app/navigation";
+  import { onMount } from "svelte";
 
-<TrainingPage enabled={Boolean(S.settings.wake_training)} showRecords={Boolean(S.settings.training_records)} />
+  onMount(() => { void goto("/plugins/training", { replaceState: true }); });
+</script>

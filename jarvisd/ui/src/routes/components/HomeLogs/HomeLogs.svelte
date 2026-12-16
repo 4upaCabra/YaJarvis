@@ -3,7 +3,7 @@
   import { api, icon } from "#helpers/core.js";
   import { parseShortLogLine } from "#helpers/logs.js";
 
-  const minHeight = 170;
+  const minHeight = 60;
   const lineHeight = 19;
   const refreshInterval = 5000;
 

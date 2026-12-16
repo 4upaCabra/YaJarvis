@@ -5,12 +5,13 @@
   import { getPanel } from "#state/panelContext.js";
   import { S, reload, speaker } from "#state/panelState.js";
   import HomeAssistant from "#components/ServiceEditor/HomeAssistant.svelte";
-  import { CATS, SCENARIO, buildUnits, catOrder, domain, isOn, isService, svg } from "./model.js";
+  import { CATS, HUB_CONTROLS, SCENARIO, buildUnits, catOrder, deviceControls, domain, isControl, isOn, isService, svg } from "./model.js";
   import Tile from "./Tile.svelte";
   import DeviceSheet from "./DeviceSheet.svelte";
   import Connect from "./Connect.svelte";
   import Scenarios from "./Scenarios.svelte";
 
+  let { embedded = false } = $props();
   const TABS = ["Устройства", "Сценарии", "Настройки"];
   const POLL_MS = 6000;
 
@@ -23,6 +24,7 @@
   let entities = $state.raw([]);
   let areas = $state.raw([]);
   let devices = $state.raw({});
+  let splitDevices = $state.raw([]);
   let live = $state(false);
   let loading = $state(false);
   let loadedOnce = $state(false);
@@ -88,6 +90,7 @@
   let openedId = $state(null);
 
   const busyIds = new SvelteSet();
+  let splitBusy = $state(false);
   let visibilityBusy = $state(false);
   let lastHidden = $state.raw([]);
   let requestSeq = 0;
@@ -108,6 +111,7 @@
     if (pluginMissing || !ha.configured) {
       entities = [];
       areas = [];
+      splitDevices = [];
       live = false;
       loadedOnce = false;
       openedId = null;
@@ -127,6 +131,7 @@
       entities = data.entities || [];
       areas = data.areas || [];
       devices = data.devices || {};
+      splitDevices = data.split_devices || [];
       live = Boolean(data.live);
       panelError = "";
       loadedOnce = true;
@@ -200,10 +205,27 @@
       await loadPanel({ quiet: true });
       void reload().catch(() => {});
       toast("Сохранено");
+      return true;
+    } catch (err) {
+      toast(err.message, true);
+      return false;
+    } finally {
+      busyIds.delete(entity.entity_id);
+    }
+  }
+
+  async function saveDeviceSplit(deviceId, split) {
+    if (!deviceId || splitBusy) return;
+    splitBusy = true;
+    try {
+      await api("POST", "/api/home-assistant/device", { device_id: deviceId, split });
+      await loadPanel({ quiet: true });
+      void reload().catch(() => {});
+      toast("Сохранено");
     } catch (err) {
       toast(err.message, true);
     } finally {
-      busyIds.delete(entity.entity_id);
+      splitBusy = false;
     }
   }
 
@@ -234,8 +256,9 @@
     deviceEntities.filter((e) => (showHidden || !e.excluded) && (showService || !isService(e))),
   );
 
-  // Одна карточка — один прибор: сущности собраны по device_id реестра HA.
-  let units = $derived(buildUnits(baseDevices, devices));
+  let splitSet = $derived(new Set(splitDevices));
+  // Одна карточка — один прибор: сущности собраны по device_id реестра HA (если устройство не разделено вручную).
+  let units = $derived(buildUnits(baseDevices, devices, splitSet));
   /** Сколько всего сущностей у каждого устройства, включая служебные и скрытые. */
   let perDevice = $derived.by(() => {
     const m = new Map();
@@ -292,25 +315,36 @@
   });
 
   let activeSummary = $derived.by(() => {
-    const all = buildUnits(deviceEntities.filter((e) => !e.excluded && !isService(e)), devices);
+    const all = buildUnits(deviceEntities.filter((e) => !e.excluded && !isService(e)), devices, splitSet);
     return { total: all.length, onCount: all.filter(unitOn).length, entities: deviceEntities.length };
   });
+
+  let openedDeviceSplitInfo = $derived.by(() => {
+    const devId = openedEntity?.device_id;
+    if (!devId) return { canSplit: false, visible: 0 };
+    const visible = baseDevices.filter((x) => x.device_id === devId);
+    const automatic = visible.filter(isControl).length > HUB_CONTROLS;
+    const total = deviceEntities.filter((x) => x.device_id === devId && !isService(x)).length;
+    return { canSplit: splitSet.has(devId) || (!automatic && total >= 2), automatic };
+  });
+  let openedDeviceSplit = $derived(Boolean(openedEntity?.device_id && splitSet.has(openedEntity.device_id)));
 
   let openedSiblings = $derived(
     openedEntity?.device_id
       ? deviceEntities.filter((x) => x.device_id === openedEntity.device_id && x.entity_id !== openedEntity.entity_id).slice(0, 40)
       : [],
   );
+  let openedControls = $derived(deviceControls(deviceEntities, openedEntity));
   let openedDevice = $derived.by(() => {
     const d = openedEntity?.device_id ? devices[openedEntity.device_id] : null;
     return d ? { name: d.name, model: [d.manufacturer, d.model].filter(Boolean).join(" ") } : null;
   });
 </script>
 
-<header class="ph">
+<header class={embedded ? "ha-sub" : "ph"}>
   <div class="head-row">
     <div>
-      <h1>Умный дом</h1>
+      {#if embedded}<h2>Home Assistant</h2>{:else}<h1>Умный дом</h1>{/if}
       {#if !pluginMissing && ha.configured}
         <p class="sub">
           <span class="st" class:ok={live} class:warn={!live && loadedOnce}>
@@ -490,7 +524,8 @@
           <div class="grid">
             {#each group.items as u (u.key)}
               <Tile e={u.primary} name={u.name} deviceName={u.deviceName} showRoom={room === "all"} extras={u.controls.slice(1)} more={moreOf(u)}
-                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)} onopen={() => openedId = u.primary.entity_id}
+                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)}
+                onopen={() => openedId = u.primary.entity_id} onopenEntity={(x) => openedId = x.entity_id}
                 onpress={(action, extra) => control(u.primary, action, extra)} onpressEntity={(x, action) => control(x, action)} />
             {/each}
           </div>
@@ -501,7 +536,8 @@
     <div class="grid">
       {#each visibleUnits as u (u.key)}
         <Tile e={u.primary} name={u.name} deviceName={u.deviceName} showRoom={room === "all"} extras={u.controls.slice(1)} more={moreOf(u)}
-                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)} onopen={() => openedId = u.primary.entity_id}
+                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)}
+                onopen={() => openedId = u.primary.entity_id} onopenEntity={(x) => openedId = x.entity_id}
                 onpress={(action, extra) => control(u.primary, action, extra)} onpressEntity={(x, action) => control(x, action)} />
       {/each}
     </div>
@@ -512,8 +548,13 @@
   e={openedEntity}
   areas={roomNames}
   haUrl={ha.url || ""}
-  busy={openedEntity ? busyIds.has(openedEntity.entity_id) : false}
+  busy={splitBusy || (openedEntity && busyIds.has(openedEntity.entity_id))}
+  canSplit={openedDeviceSplitInfo.canSplit}
+  automatic={openedDeviceSplitInfo.automatic}
+  split={openedDeviceSplit}
+  onsplit={(v) => openedEntity?.device_id && saveDeviceSplit(openedEntity.device_id, v)}
   siblings={openedSiblings}
+  controls={openedControls}
   device={openedDevice}
   onselect={(id) => openedId = id}
   onclose={() => openedId = null}
@@ -522,6 +563,8 @@
 />
 
 <style>
+  .ha-sub { margin-bottom: 16px; }
+  .ha-sub h2 { margin: 0 0 4px; font-size: 17px; }
   .head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   .head-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .head-acts :global(.ti) { width: 14px; height: 14px; }

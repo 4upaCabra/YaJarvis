@@ -3,6 +3,9 @@
  * отдельным процессом для jarvisd.
  *
  * Читает со stdin звук: моно, 16 кГц, s16le (тот же обработанный микрофон, что идёт в jarvisd).
+ * С JARVIS_SPOT_CH3=1 — три чередующихся канала, как у штатной Алисы: основной vqe_0, шумоподавитель
+ * фона BNR и синхронный сырой главный микрофон. Модель получает каждый канал своего типа:
+ * 0 — основной, 3 — BNR (bnr-channel в flags.txt), 4 — сырой (freq-filter-audio-channel raw-mic).
  * Каждое услышанное слово пишет в stdout строкой "HIT <фраза>". Сообщения о работе — в stderr.
  * Модель и библиотека — штатные файлы прошивки: libyandex_evil.so и spotter_models/command.
  * Отдельный процесс, а не код внутри maind: если что-то пойдёт не так, Алиса этого не заметит.
@@ -253,28 +256,37 @@ int main(int argc, char **argv) {
     int rate = conf_rate(conf, &err);
     failed("частота", err);
 
-    /* у нас один канал — обработанный микрофон; им заполняем все каналы, которые просит модель */
-    int types[MAXCH], n = 0;
+    /* Моно: обработанным микрофоном заполняем все каналы модели. Три канала: каждому типу — свой. */
+    const char *ch3_env = getenv("JARVIS_SPOT_CH3");
+    int ch3 = ch3_env && strcmp(ch3_env, "1") == 0;
+    int in_ch = ch3 ? 3 : 1;
+    int types[MAXCH], src[MAXCH], n = 0;
     for (int t = 0; t < TYPES; t++) {
         err = NULL;
         long c = conf_chans(conf, t, &err);
         if (failed("каналы", err)) continue;
-        for (long i = 0; i < c && c < 8 && n < MAXCH; i++) types[n++] = t;
+        for (long i = 0; i < c && c < 8 && n < MAXCH; i++) {
+            src[n] = !ch3 ? 0 : t == 3 ? 1 : t == 4 ? 2 : 0;
+            types[n++] = t;
+        }
     }
-    if (n == 0) types[n++] = 0;
+    if (n == 0) {
+        src[n] = 0;
+        types[n++] = 0;
+    }
     err = NULL;
     P sp = sp_create(conf, 16000, n, types, false, &err);
     if (failed("создание", err) || !sp) return 4;
-    fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d)\n", model, rate, n);
+    fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d, на входе %d)\n", model, rate, n, in_ch);
 
-    short in[160], out[160 * MAXCH];
+    short in[160 * 3], out[160 * MAXCH];
     /* Пауза 1,2 с — для одного и того же слова. Разные слова проходят: у модели «громче» порог
      * втрое ниже «тише», и ложное «громче» в начале «тише» не должно глушить само «тише». */
     char last_ph[8][32] = {{0}};
     long long last_t[8] = {0};
     long long prev_in = 0;
     for (;;) {
-        size_t got = fread(in, sizeof(short), 160, stdin);
+        size_t got = fread(in, sizeof(short) * in_ch, 160, stdin);
         if (got == 0) break;
         long long t_now = now_ms();
         if (prev_in != 0 && t_now - prev_in > 2000 && sp_reset_timings) {
@@ -284,7 +296,7 @@ int main(int argc, char **argv) {
         }
         prev_in = t_now;
         for (size_t i = 0; i < got; i++)
-            for (int c = 0; c < n; c++) out[i * n + c] = in[i];
+            for (int c = 0; c < n; c++) out[i * n + c] = in[i * in_ch + src[c]];
         err = NULL;
         sp_submit(sp, out, got * n * sizeof(short), &err);
         if (failed("звук", err)) continue;

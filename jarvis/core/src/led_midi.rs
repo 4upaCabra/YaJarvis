@@ -1,0 +1,1289 @@
+use crate::led::gamma_brightness;
+use crate::music_meter::{BANDS, Sound};
+use crate::settings::MusicDisplayStyle;
+use serde::Deserialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub const FPS: u32 = 30;
+pub const MAX_FRAMES: usize = 900;
+pub const SEGMENTS: [&str; 45] = [
+    "a1", "b1", "c1", "d1", "e1", "f1", "g1",
+    "a2", "b2", "c2", "d2", "e2", "f2", "g2",
+    "a3", "b3", "c3", "d3", "e3", "f3", "g3",
+    "a4", "b4", "c4", "d4", "e4", "f4", "g4",
+    "h1", "h2", "l1", "l2", "m1", "m2", "p1", "p2", "p3", "p4", "p5",
+    "q1", "q2", "q3", "q4", "q5", "deg",
+];
+pub type Frame = [u8; SEGMENTS.len()];
+pub type Rgb = [f64; 3];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MusicLook {
+    pub colors: [Rgb; 3],
+    /// Сколько цветов обложки участвует (1..3); 0 — свой цвет без изменений.
+    pub count: usize,
+    pub brightness: i64,
+    /// RGB: радуга бежит по кругу, на ударах быстрее.
+    pub rainbow: bool,
+    pub display: MusicDisplayStyle,
+    /// Режим «Как у Алисы»: пресет её анимации спектра вместо капель.
+    pub alice: Option<crate::settings::AliceSpectrum>,
+}
+
+pub fn blend(a: Rgb, b: Rgb, amount: f64) -> Rgb {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * amount)
+}
+
+pub fn spectrum(hue: f64) -> Rgb {
+    [5.0, 3.0, 1.0].map(|offset| {
+        let x = (offset + 6.0 * hue).rem_euclid(6.0);
+        1.0 - 0.98 * x.min(4.0 - x).clamp(0.0, 1.0)
+    })
+}
+
+/// Чистый насыщенный цвет оттенка (градусы): без белого и без серого.
+pub fn vivid(hue: f64) -> Rgb {
+    spectrum(hue.rem_euclid(360.0) / 360.0).map(|v| if v < 0.03 { 0.0 } else { v })
+}
+
+/// Оттенок цвета в градусах; None — цвет почти серый/белый/чёрный и для света не годится.
+pub fn hue_of([r, g, b]: Rgb) -> Option<f64> {
+    let high = r.max(g).max(b);
+    let low = r.min(g).min(b);
+    let chroma = high - low;
+    if high < 0.08 || chroma / high < 0.22 {
+        return None;
+    }
+    let h = if high == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if high == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    };
+    Some(h * 60.0)
+}
+
+/// Расстояние между оттенками по кругу, 0..180.
+pub fn hue_gap(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// Ход радуги в режиме RGB «по кругу».
+#[derive(Default)]
+pub struct Rhythm {
+    /// Поворот радуги, доля круга.
+    pub phase: f64,
+}
+
+impl Rhythm {
+    /// Радуга обходит кольцо за ~6 с в тишине и разгоняется на ударах.
+    pub fn advance(&mut self, sound: &Sound) {
+        self.phase += sound.dt * (0.16 + 1.1 * sound.kick.powi(2) + 0.25 * sound.loud);
+        self.phase = self.phase.rem_euclid(1.0);
+    }
+}
+
+/// Общий тон света: к какому цвету тянет музыка прямо сейчас. Цвет 0 — бас, 1 — середина,
+/// 2 — верха (у двух цветов второй отвечает за середину и верха). Побеждает громкое, и тон
+/// быстро, но без рывка переезжает к нему по кругу оттенков — через насыщенные цвета, не через серый.
+#[derive(Default)]
+pub struct Tone {
+    hue: Option<f64>,
+}
+
+impl Tone {
+    pub fn follow(&mut self, anchors: &[f64], sound: &Sound) -> f64 {
+        let mean = |r: std::ops::Range<usize>| {
+            let n = r.len() as f64;
+            sound.bands[r].iter().sum::<f64>() / n
+        };
+        let bass = mean(0..4) + 0.9 * sound.kick;
+        let middle = mean(4..8);
+        let high = mean(8..BANDS) + 0.5 * sound.hats;
+        let weights: &[f64] = match anchors.len() {
+            0 => return self.hue.unwrap_or(0.0),
+            1 => &[1.0],
+            2 => &[bass, 0.6 * middle + 0.6 * high],
+            _ => &[bass, middle, high],
+        };
+        let (mut x, mut y) = (0.0, 0.0);
+        for (&hue, &w) in anchors.iter().zip(weights) {
+            let w = w.powi(3);
+            x += w * hue.to_radians().cos();
+            y += w * hue.to_radians().sin();
+        }
+        let target = if x.hypot(y) < 1e-6 { self.hue.unwrap_or(anchors[0]) } else { y.atan2(x).to_degrees() };
+        let hue = match self.hue {
+            None => target,
+            Some(current) => {
+                let delta = (target - current + 540.0).rem_euclid(360.0) - 180.0;
+                current + delta * (1.0 - (-sound.dt / 0.09).exp())
+            }
+        };
+        let hue = hue.rem_euclid(360.0);
+        self.hue = Some(hue);
+        hue
+    }
+}
+
+fn scale(c: Rgb, k: f64) -> Rgb {
+    c.map(|v| (v * k).clamp(0.0, 1.0))
+}
+
+pub const RING: usize = 24;
+pub const LOGO: usize = 6;
+
+fn band_at(bands: &[f64; BANDS], pos: f64) -> f64 {
+    let x = pos.clamp(0.0, 1.0) * (BANDS - 1) as f64;
+    let i = (x.floor() as usize).min(BANDS - 2);
+    bands[i] + (bands[i + 1] - bands[i]) * (x - i as f64)
+}
+
+/// Плавный порог: ниже `from` — полная темнота, выше — мягко до 1.
+fn gate(v: f64, from: f64) -> f64 {
+    ((v - from) / (1.0 - from)).clamp(0.0, 1.0)
+}
+
+/// Состояние капель на кольце между кадрами.
+pub struct Lights {
+    drops: [(f64, f64); RING],
+    seed: u32,
+}
+
+impl Default for Lights {
+    fn default() -> Self {
+        Self { drops: [(0.0, 0.0); RING], seed: 0x9e37_79b9 }
+    }
+}
+
+impl Lights {
+    fn random(&mut self) -> f64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        f64::from(self.seed) / f64::from(u32::MAX)
+    }
+
+    /// Кадр кольца «Капли»: в темноте вспыхивают и гаснут отдельные точки — чем громче, тем их больше.
+    /// Линейная яркость каналов 0..1 (гамма и общая яркость — при записи).
+    /// `color(pos, around)`: pos — место на шкале частот (0 бас, 1 верха), around — доля круга 0..1.
+    pub fn ring(&mut self, sound: &Sound, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; RING] {
+        let kick = sound.kick;
+        let around = |i: usize| i as f64 / RING as f64;
+        let fade = (-sound.dt / 0.28).exp();
+        for (light, _) in &mut self.drops {
+            *light *= fade;
+        }
+        // капель тем больше, чем громче; бас и удары дают яркие, верха — мелкие
+        let chance = sound.dt * (26.0 * sound.loud + 30.0 * sound.hats);
+        let mut budget = chance;
+        while budget > 0.0 {
+            if self.random() < budget.min(1.0) {
+                let i = (self.random() * RING as f64) as usize % RING;
+                let pos = self.random();
+                let power = 0.6 + 0.4 * band_at(&sound.bands, pos);
+                if self.drops[i].0 < power {
+                    self.drops[i] = (power, pos);
+                }
+            }
+            budget -= 1.0;
+        }
+        if sound.beat {
+            for _ in 0..3 {
+                let i = (self.random() * RING as f64) as usize % RING;
+                self.drops[i] = (kick.max(0.7), 0.0);
+            }
+        }
+        std::array::from_fn(|i| {
+            let (light, pos) = self.drops[i];
+            scale(color(pos, around(i)), gate(light, 0.04))
+        })
+    }
+
+    /// Кнопка Алисы сверху — только бас: вспыхивает на удар бочки и гаснет.
+    pub fn logo(&self, sound: &Sound, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; LOGO] {
+        std::array::from_fn(|i| scale(color(0.0, i as f64 / LOGO as f64), sound.kick.powf(0.9)))
+    }
+}
+
+/// Расстояние между точками кольца по кругу.
+pub fn ring_gap(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(RING as f64);
+    d.min(RING as f64 - d)
+}
+
+pub struct Strip<const PIXELS: usize> {
+    file: File,
+    channels: [usize; 3],
+    /// Джарвис что-то записал во фреймбуфер — при возврате системе его надо погасить.
+    dirty: bool,
+    /// Приглушение по освещённости комнаты (1 — как есть).
+    dim: f64,
+    /// Что сейчас горит (линейно, уже с яркостью) — от этого начинается плавный переход.
+    shown: [Rgb; PIXELS],
+    from: Option<([Rgb; PIXELS], std::time::Instant)>,
+}
+
+/// Переход между картинками кольца (громкость, настроение, состояние, музыка) — секунд.
+pub const RING_FADE: f64 = 0.45;
+
+impl<const PIXELS: usize> Strip<PIXELS> {
+    pub fn discover(device: &str, name: &str) -> Option<Self> {
+        if !fs::read("/proc/device-tree/model").ok()?.starts_with(b"Yandex Cucumber") {
+            return None;
+        }
+        let sys = Path::new("/sys/class/graphics").join(device);
+        for (attr, expected) in [("name", name.to_owned()), ("virtual_size", format!("{PIXELS},1")), ("stride", (PIXELS * 3).to_string())] {
+            if fs::read_to_string(sys.join(attr)).ok()?.trim() != expected {
+                return None;
+            }
+        }
+        let file = OpenOptions::new().read(true).write(true).open(Path::new("/dev").join(device)).ok()?;
+        let channels = framebuffer_channels(&file, PIXELS as u32)?;
+        Some(Self { file, channels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None })
+    }
+
+    /// Записать кадр: линейные цвета 0..1, общая яркость 0..1, гамма как у остальной подсветки.
+    pub fn paint(&mut self, pixels: &[Rgb; PIXELS], brightness: f64) {
+        self.dirty = true;
+        let k = brightness * self.dim;
+        let mut want: [Rgb; PIXELS] = std::array::from_fn(|i| pixels[i].map(|c| (c * k).clamp(0.0, 1.0)));
+        if let Some((from, at)) = self.from {
+            let x = (at.elapsed().as_secs_f64() / RING_FADE).clamp(0.0, 1.0);
+            if x >= 1.0 {
+                self.from = None;
+            } else {
+                let s = x * x * (3.0 - 2.0 * x);
+                want = std::array::from_fn(|i| std::array::from_fn(|c| from[i][c] * (1.0 - s) + want[i][c] * s));
+            }
+        }
+        self.shown = want;
+        let mut frame = [[0; 3]; PIXELS];
+        for (pixel, rgb) in frame.iter_mut().zip(&want) {
+            for (color, &index) in rgb.iter().zip(&self.channels) {
+                pixel[index] = gamma_brightness(*color, 255) as u8;
+            }
+        }
+        self.write_frame(frame.as_flattened());
+    }
+
+    /// Следующие кадры плавно перетекают из того, что горит сейчас.
+    pub fn crossfade(&mut self) {
+        self.from = Some((self.shown, std::time::Instant::now()));
+    }
+
+    /// Следующий кадр — сразу, без перехода (громкость загорается резко).
+    pub fn cut(&mut self) {
+        self.from = None;
+    }
+
+    /// Приглушить всё, что рисуется дальше (освещённость комнаты), 0..1.
+    pub fn set_dim(&mut self, k: f64) {
+        self.dim = k.clamp(0.0, 1.0);
+    }
+
+    /// Переход ещё идёт: держится, пока последний кадр перехода не дорисован целиком —
+    /// иначе кольцо могло остаться гореть полупрозрачным кадром.
+    pub fn fading(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// Горит ли сейчас хоть что-то.
+    pub fn lit(&self) -> bool {
+        self.shown.iter().flatten().any(|&v| v > 0.004)
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) {
+        let _ = self.file.rewind().and_then(|_| self.file.write_all(frame));
+    }
+
+    /// Вернуть кольцо системе — тёмным. Раньше сюда записывался «сохранённый» кадр, но если
+    /// в момент сохранения горел свет (перезапуск Джарвиса посреди музыки), кольцо так и
+    /// оставалось гореть.
+    pub fn restore(&mut self) {
+        if self.dirty || self.shown.iter().flatten().any(|&v| v > 0.0) {
+            self.write_frame(&vec![0; PIXELS * 3]);
+        }
+        self.dirty = false;
+        self.shown = [[0.0; 3]; PIXELS];
+        self.from = None;
+    }
+
+    /// Отдаём полосу обратно прошивке без обнуления кадра — чтобы не погасить анимацию Алисы.
+    pub fn yield_to_system(&mut self) {
+        self.dirty = false;
+        self.shown = [[0.0; 3]; PIXELS];
+        self.from = None;
+    }
+
+    /// Погасить то, что могло остаться во фреймбуфере от прошлого запуска.
+    pub fn clear(&mut self) {
+        self.write_frame(&vec![0; PIXELS * 3]);
+        self.shown = [[0.0; 3]; PIXELS];
+        self.from = None;
+        self.dirty = false;
+    }
+}
+
+const DIGIT_COLUMNS: [(usize, usize); 4] = [(0, 0), (1, 1), (4, 2), (5, 3)];
+/// Средние полоски между цифрами: (столбик, [нижняя, средняя, верхняя]).
+const CENTRE_COLUMNS: [(usize, [usize; 3]); 2] = [(2, [30, 32, 28]), (3, [31, 33, 29])];
+/// Горизонтальные полоски цифры: нижняя d, средняя g, верхняя a.
+const DIGIT_ROWS: [usize; 3] = [3, 6, 0];
+const DEGREE: usize = 44;
+
+/// Эквалайзер на дисплее Миди (яркость сегментов 0..100). Только горизонтальные полоски:
+/// шесть столбиков по три полоски — четыре цифры и две средние, бас слева, верха справа.
+/// Столбик взлетает сразу, а падает с ускорением, как под тяжестью; «шапка» пика висит
+/// и потом тоже падает. Точка справа сверху (градус) — только на удар баса.
+#[derive(Default)]
+pub struct Equalizer {
+    height: [f64; 6],
+    speed: [f64; 6],
+    peak: [f64; 6],
+    peak_speed: [f64; 6],
+    hold: [f64; 6],
+    /// Сколько секунд все столбики хотят быть в нуле (пауза, тишина между треками).
+    idle: f64,
+}
+
+/// Ускорение падения столбика и шапки, шкала/с².
+const GRAVITY: f64 = 4.5;
+const PEAK_GRAVITY: f64 = 2.2;
+
+impl Equalizer {
+    pub fn frame(&mut self, style: MusicDisplayStyle, sound: &Sound) -> Frame {
+        let mut frame = [0u8; SEGMENTS.len()];
+        if style == MusicDisplayStyle::Off {
+            return frame;
+        }
+        let dt = sound.dt.clamp(0.001, 0.1);
+        if sound.bands.iter().all(|&b| b < 0.02) {
+            self.idle += dt;
+        } else {
+            self.idle = 0.0;
+        }
+        for k in 0..6 {
+            let (a, b) = (sound.bands[2 * k], sound.bands[2 * k + 1]);
+            // Все столбики равноправны: бас не подкачиваем ударом (для него есть точка-градус),
+            // каждая полоса уже меряется своим средним, поэтому верха играют наравне с басом.
+            let target = 0.6 * a.max(b) + 0.2 * (a + b);
+            if target >= self.height[k] {
+                self.height[k] += (target - self.height[k]) * (1.0 - (-dt / 0.02).exp());
+                self.speed[k] = 0.0;
+            } else {
+                self.speed[k] = (self.speed[k] + GRAVITY * dt).min(3.0);
+                self.height[k] = (self.height[k] - self.speed[k] * dt).max(target);
+            }
+            let h = self.height[k];
+            if h >= self.peak[k] {
+                self.peak[k] = h;
+                self.peak_speed[k] = 0.0;
+                self.hold[k] = 0.3;
+            } else if self.hold[k] > 0.0 {
+                self.hold[k] -= dt;
+            } else {
+                self.peak_speed[k] = (self.peak_speed[k] + PEAK_GRAVITY * dt).min(2.0);
+                self.peak[k] = (self.peak[k] - self.peak_speed[k] * dt).max(h);
+            }
+        }
+        let rows = 3.0;
+        let levels = apart(self.height.map(|h| h * rows), rows);
+        let columns = DIGIT_COLUMNS.map(|(k, d)| (k, DIGIT_ROWS.map(|row| d * 7 + row)))
+            .into_iter().chain(CENTRE_COLUMNS);
+        for (k, [low, middle, high]) in columns {
+            let level = levels[k];
+            let peak = self.peak[k] * 3.0;
+            for (row, s) in [low, middle, high].into_iter().enumerate() {
+                let mut v = soft(level - row as f64);
+                // шапка висит над столбиком тусклой полоской и плавно сползает вниз
+                let cap = 1.0 - (peak - row as f64 - 0.5).abs() * 1.6;
+                if peak - level > 0.35 && cap > 0.0 && self.peak[k] > 0.1 {
+                    v = v.max(0.3 * cap.min(1.0));
+                }
+                frame[s] = pct(v);
+            }
+        }
+        frame[DEGREE] = pct(gate(sound.kick, 0.08));
+        frame
+    }
+}
+
+impl Equalizer {
+    /// Ещё есть что показывать: столбики или шапки не упали до конца.
+    pub fn active(&self) -> bool {
+        self.height.iter().chain(&self.peak).any(|&v| v > 0.01)
+    }
+
+    /// Сколько секунд музыка молчит.
+    pub fn quiet_for(&self) -> f64 {
+        self.idle
+    }
+}
+
+/// Положение сегмента по горизонтали, 0..100 (как в редакторе панели).
+pub(crate) fn seg_x(i: usize) -> f64 {
+    const DIGIT_X: [f64; 4] = [12.5, 30.0, 65.0, 82.5];
+    const OFFSET: [f64; 7] = [0.0, 6.1, 6.1, 0.0, -6.1, -6.1, 0.0];
+    const DOT_X: [f64; 5] = [12.5, 30.0, 47.5, 65.0, 82.5];
+    match i {
+        0..=27 => DIGIT_X[i / 7] + OFFSET[i % 7],
+        28 | 30 | 32 => 41.3,
+        29 | 31 | 33 => 53.7,
+        34..=38 => DOT_X[i - 34],
+        39..=43 => DOT_X[i - 39],
+        _ => 94.2,
+    }
+}
+
+pub(crate) const DIGIT_SHAPES: [&str; 10] = ["abcdef", "bc", "abdeg", "abcdg", "bcfg", "acdfg", "acdefg", "abc", "abcdefg", "abcdfg"];
+
+/// Приписки вроде «(Remastered 2011)» или «[Official Video]» только удлиняют бегущую
+/// строку на четырёх знакоместах: убираем их, если без них что-то остаётся.
+fn readable_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut depth = 0usize;
+    for c in title.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.chars().any(char::is_alphanumeric) { out } else { title.to_string() }
+}
+
+/// Начертание буквы на семисегментных знакоместах. Широкие буквы (М, Ш, Ы, Ю)
+/// занимают два знакоместа: в одно они не читаются.
+fn title_glyph(c: char) -> &'static [&'static str] {
+    const DIGITS: [[&str; 1]; 10] = [["abcdef"], ["bc"], ["abdeg"], ["abcdg"], ["bcfg"], ["acdfg"], ["acdefg"], ["abc"], ["abcdefg"], ["abcdfg"]];
+    match c {
+        '0'..='9' => &DIGITS[c as usize - '0' as usize],
+        'a' | 'а' => &["abcefg"], 'b' | 'в' => &["cdefg"], 'б' => &["acdefg"],
+        'c' | 'с' => &["adef"], 'd' | 'д' => &["bcdeg"], 'e' | 'е' | 'ё' | 'э' => &["adefg"],
+        'f' | 'ф' => &["aefg"], 'g' => &["acdef"], 'г' => &["aef"], 'h' | 'н' => &["bcefg"],
+        'i' | 'і' => &["ef"], 'j' => &["bcde"], 'k' | 'к' | 'х' | 'x' => &["bcefg"],
+        'l' => &["def"], 'л' | 'п' => &["abcef"], 'm' | 'м' => &["aef", "abc"],
+        'n' => &["ceg"], 'o' | 'о' => &["abcdef"], 'p' | 'р' => &["abefg"],
+        'q' | 'я' => &["abcfg"], 'r' => &["eg"], 's' => &["acdfg"], 't' | 'т' => &["defg"],
+        'u' | 'и' | 'й' | 'ц' => &["bcdef"], 'v' => &["cde"], 'w' | 'ш' | 'щ' => &["cdef", "bcd"],
+        'y' | 'у' | 'ч' => &["bcdfg"], 'z' => &["abdeg"], 'з' => &["abcdg"],
+        'ж' => &["bcefg"], 'ю' => &["ef", "abcdef"], 'ы' => &["cdefg", "bc"], 'ь' | 'ъ' => &["cdefg"],
+        '-' | '—' | '–' => &["g"], '\'' | '’' => &["b"],
+        _ => &[""],
+    }
+}
+
+/// Четыре разряда. Для букв без точного начертания используем похожие
+/// символы или транслитерацию. Пустое название оставляет на дисплее часы.
+pub struct TrackTitle {
+    glyphs: Vec<&'static str>,
+    start: Instant,
+}
+
+impl TrackTitle {
+    pub fn new(title: &str, start: Instant) -> Option<Self> {
+        let mut glyphs = Vec::new();
+        for c in readable_title(title).chars().take(96).flat_map(char::to_lowercase) {
+            for &glyph in title_glyph(c) {
+                if !glyph.is_empty() || glyphs.last().is_some_and(|s| *s != "") { glyphs.push(glyph); }
+            }
+        }
+        if glyphs.last() == Some(&"") { glyphs.pop(); }
+        (!glyphs.is_empty()).then_some(Self { glyphs, start })
+    }
+
+    pub fn frame(&self, now: Instant, level: u8) -> Frame {
+        let mut frame = [0; SEGMENTS.len()];
+        // Строка как лента: название, три пустых знакоместа, снова название. Начало
+        // держим ~1,3 с, чтобы его успели прочитать, дальше 450 мс на знакоместо.
+        const GAP: usize = 3;
+        const HOLD: usize = 3;
+        let n = self.glyphs.len();
+        let tape = n + GAP;
+        let offset = if n <= 4 { 0 } else {
+            let step = (now.saturating_duration_since(self.start).as_millis() / 450) as usize;
+            (step % (tape + HOLD)).saturating_sub(HOLD)
+        };
+        for i in 0..4 {
+            let Some(glyph) = self.glyphs.get((offset + i) % tape) else { continue };
+            for b in glyph.bytes() { frame[7 * i + (b - b'a') as usize] = level; }
+        }
+        frame
+    }
+}
+
+#[test]
+fn track_title_drops_brackets_and_widens_letters() {
+    assert_eq!(readable_title("Yesterday (Remastered 2009) [Official Video]"), "Yesterday");
+    assert_eq!(readable_title("(1999)"), "(1999)");
+    let now = Instant::now();
+    // «М» и «Ы» по два знакоместа, «Ж» больше не превращается в восьмёрку.
+    assert_eq!(TrackTitle::new("мы", now).unwrap().glyphs.len(), 4);
+    assert_ne!(title_glyph('ж'), &["abcdefg"]);
+}
+
+#[test]
+fn track_title_scrolls_without_lighting_clock_or_alarm_indicators() {
+    let now = Instant::now();
+    assert!(TrackTitle::new(" 🎧 ", now).is_none());
+    let short = TrackTitle::new("Кино", now).unwrap();
+    let later = now + Duration::from_secs(2);
+    assert_eq!(short.frame(now, 60), short.frame(later, 60));
+    let long = TrackTitle::new("Кино — Группа крови", now).unwrap();
+    let frame = long.frame(later, 30);
+    assert_ne!(frame, long.frame(now, 30));
+    assert!(frame[28..].iter().all(|v| *v == 0));
+    assert_eq!(frame.iter().max(), Some(&30));
+    // Между концом и новым началом пустой промежуток, без склейки «...ровиКино».
+    let n = long.glyphs.len() as u64;
+    let gap = long.frame(now + Duration::from_millis(450 * (3 + n) + 10), 30);
+    assert!(gap[..21].iter().all(|v| *v == 0));
+    assert!(gap[21..28].iter().any(|v| *v > 0));
+}
+
+/// Число на дисплее (громкость в процентах): справа или слева, яркость 0..100.
+pub fn number_frame(value: u32, right: bool, level: u8) -> Frame {
+    let mut frame = [0u8; SEGMENTS.len()];
+    let text = value.min(100).to_string();
+    let start = if right { 4 - text.len() } else { 0 };
+    for (i, ch) in text.chars().enumerate() {
+        let digit = ch.to_digit(10).unwrap_or(0) as usize;
+        for letter in DIGIT_SHAPES[digit].chars() {
+            frame[(start + i) * 7 + (letter as u8 - b'a') as usize] = level;
+        }
+    }
+    frame
+}
+
+/// Соседние столбики не бывают одинаковыми: если два рядом почти равны, тот, что тише,
+/// опускаем (или громкий поднимаем, если тише уже некуда) — разница минимум `MIN_GAP` полоски.
+const MIN_GAP: f64 = 0.4;
+
+fn apart(mut levels: [f64; 6], rows: f64) -> [f64; 6] {
+    for k in 1..levels.len() {
+        let (left, right) = (levels[k - 1], levels[k]);
+        if left.max(right) < 0.12 || (left - right).abs() >= MIN_GAP {
+            continue;
+        }
+        let up = right >= left;
+        let moved = if up { left + MIN_GAP } else { left - MIN_GAP };
+        levels[k] = if (0.0..=rows).contains(&moved) {
+            moved
+        } else if up {
+            left - MIN_GAP
+        } else {
+            left + MIN_GAP
+        };
+        levels[k] = levels[k].clamp(0.0, rows);
+    }
+    levels
+}
+
+/// Доля полоски 0..1 → яркость сегмента. Сегмент светит ШИМ-ом, а глаз видит яркость
+/// примерно как квадратный корень, поэтому долю возводим в квадрат: край столбика тает
+/// равномерно на вид. Совсем низкое — тьма.
+fn soft(v: f64) -> f64 {
+    let v = v.clamp(0.0, 1.0);
+    if v < 0.06 { 0.0 } else { v * v }
+}
+
+fn pct(v: f64) -> u8 {
+    ((v.clamp(0.0, 1.0) * 50.0).round() * 2.0) as u8
+}
+
+// Linux fb_var_screeninfo uses u32 fields, including the three RGB bitfields.
+#[cfg(target_os = "linux")]
+fn framebuffer_channels(file: &File, pixels: u32) -> Option<[usize; 3]> {
+    use std::os::fd::AsRawFd;
+    const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
+    let mut info = [0u32; 40];
+    if unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_VSCREENINFO, info.as_mut_ptr()) } != 0
+        || info[..7] != [pixels, 1, pixels, 1, 0, 0, 24]
+    {
+        return None;
+    }
+    let fields = [8, 11, 14].map(|i| (info[i], info[i + 1], info[i + 2]));
+    let mut offsets = fields.map(|(offset, _, _)| offset);
+    offsets.sort_unstable();
+    if offsets != [0, 8, 16] || fields.iter().any(|&(_, len, msb)| len != 8 || msb != 0) {
+        return None;
+    }
+    Some(fields.map(|(offset, _, _)| (offset / 8) as usize))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn framebuffer_channels(_: &File, _: u32) -> Option<[usize; 3]> {
+    None
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pattern {
+    Wave,
+    Scanner,
+    Ripple,
+    Orbit,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub struct Animation {
+    pub pattern: Pattern,
+    pub period_ms: u64,
+    pub width: u8,
+    pub brightness: u8,
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+impl Animation {
+    pub fn valid(self) -> bool {
+        (500..=6000).contains(&self.period_ms)
+            && (15..=100).contains(&self.width)
+            && (5..=100).contains(&self.brightness)
+    }
+
+    fn intensity(self, digit: usize, segment: usize, seconds: f64) -> f64 {
+        let phase = (seconds * 1000.0 / self.period_ms as f64).rem_euclid(1.0);
+        let phase = if self.reverse { 1.0 - phase } else { phase };
+        let x = (digit as f64 + [0.5, 0.85, 0.85, 0.5, 0.15, 0.15, 0.5][segment]) / 4.0;
+        let width = self.width as f64 / 100.0;
+        let triangle = 1.0 - (phase * 2.0 - 1.0).abs();
+        let distance = match self.pattern {
+            Pattern::Wave => {
+                let delta = (x - phase).abs();
+                delta.min(1.0 - delta)
+            }
+            Pattern::Scanner => (x - triangle).abs(),
+            Pattern::Ripple => ((x - 0.5).abs() * 2.0 - phase).abs() / 2.0,
+            Pattern::Orbit => {
+                let pos = if segment == 6 { 0.5 } else { segment as f64 / 6.0 };
+                let delta = (pos - (phase - digit as f64 / 8.0).rem_euclid(1.0)).abs();
+                delta.min(1.0 - delta)
+            }
+        };
+        (1.0 - distance / (0.06 + width * 0.43)).clamp(0.0, 1.0).powi(2)
+            * self.brightness as f64 / 100.0
+    }
+
+    pub fn clip(self, duration: Duration) -> Clip {
+        let count = (duration.as_secs_f64() * FPS as f64).ceil() as usize;
+        let frames = (0..count.clamp(1, MAX_FRAMES)).map(|i| {
+            std::array::from_fn(|segment| {
+                if segment >= 28 { return 0; }
+                (self.intensity(segment / 7, segment % 7, i as f64 / FPS as f64) * 100.0)
+                    .round() as u8
+            })
+        }).collect();
+        Clip { frames, rate: FPS }
+    }
+}
+
+pub struct Clip {
+    frames: Vec<Frame>,
+    rate: u32,
+}
+
+impl Clip {
+    pub fn from_frames(frames: Vec<Vec<u8>>) -> Option<Self> {
+        if frames.is_empty() || frames.len() > MAX_FRAMES {
+            return None;
+        }
+        let frames: Vec<Frame> = frames.into_iter().map(|frame| {
+            if frame.iter().any(|&value| value > 100) {
+                return None;
+            }
+            frame.try_into().ok()
+        }).collect::<Option<_>>()?;
+        Some(Self { frames, rate: FPS })
+    }
+
+    pub fn interpolate(self, repeat: bool) -> Self {
+        if self.frames.len() < 2 {
+            return self;
+        }
+        let mut frames = Vec::with_capacity(self.frames.len() * 2);
+        for (i, &current) in self.frames.iter().enumerate() {
+            let next = self.frames.get(i + 1)
+                .unwrap_or(if repeat { &self.frames[0] } else { &current });
+            frames.push(current);
+            frames.push(std::array::from_fn(|j| current[j].midpoint(next[j])));
+        }
+        Self { frames, rate: self.rate * 2 }
+    }
+
+    fn frame_index(&self, elapsed: Duration) -> usize {
+        ((elapsed.as_nanos() * u128::from(self.rate) / 1_000_000_000) as usize) % self.frames.len()
+    }
+
+    pub fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.frames.len() as f64 / self.rate as f64)
+    }
+}
+
+/// События, под которые можно сохранить анимацию дисплея.
+pub const EVENTS: &[(&str, &str)] = &[
+    ("boot", "Джарвис загрузился"),
+    ("listening", "Слушает"),
+    ("thinking", "Думает"),
+    ("speaking", "Говорит"),
+    ("music", "Включилась музыка"),
+    ("home_on", "Включение света и устройств"),
+    ("home_off", "Выключение света и устройств"),
+    ("alarm", "Будильник и таймер"),
+    ("error", "Ошибка"),
+];
+
+pub fn event_known(id: &str) -> bool {
+    EVENTS.iter().any(|(known, _)| *known == id)
+}
+
+/// Анимация события на диске (`<data>/display-animations/<событие>.json`).
+#[derive(Clone, Deserialize, serde::Serialize)]
+pub struct SavedClip {
+    pub frames: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub repeat: bool,
+    #[serde(default = "yes")]
+    pub smooth: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone)]
+pub struct EventClip {
+    pub clip: Arc<Clip>,
+    pub repeat: bool,
+}
+
+impl SavedClip {
+    pub fn compile(&self) -> Option<EventClip> {
+        let clip = Clip::from_frames(self.frames.clone())?;
+        let clip = if self.smooth { clip.interpolate(self.repeat) } else { clip };
+        Some(EventClip { clip: Arc::new(clip), repeat: self.repeat })
+    }
+}
+
+pub fn events_dir(data: &Path) -> PathBuf {
+    data.join("display-animations")
+}
+
+pub fn load_events(dir: &Path) -> std::collections::HashMap<String, EventClip> {
+    EVENTS.iter().filter_map(|(id, _)| {
+        let raw = fs::read(dir.join(format!("{id}.json"))).ok()?;
+        let saved: SavedClip = serde_json::from_slice(&raw).ok()?;
+        Some((id.to_string(), saved.compile()?))
+    }).collect()
+}
+
+/// Кто сейчас показывает клип на дисплее. Превью из редактора главнее анимаций событий.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Preview,
+    Mode(crate::led::Mode),
+    Event,
+}
+
+struct Playing {
+    clip: Arc<Clip>,
+    start: Instant,
+    end: Instant,
+    owner: Owner,
+}
+
+struct Live {
+    frame: Frame,
+    written: Instant,
+    refreshed: Instant,
+}
+
+const REFRESH: Duration = Duration::from_millis(100);
+const LIVE_FRAME: Duration = Duration::from_millis(33);
+
+pub struct Display {
+    sync: [PathBuf; 2],
+    channels: [PathBuf; SEGMENTS.len()],
+    current: Option<Playing>,
+    saved: Option<[Option<u8>; SEGMENTS.len()]>,
+    last_frame: Option<(usize, Instant)>,
+    live: Option<Live>,
+    /// Приглушение по освещённости комнаты (1 — как есть).
+    dim: f64,
+}
+
+impl Display {
+    pub fn discover() -> Option<Self> {
+        let base = Path::new("/sys/class/leds");
+        let sync = [0, 1].map(|i| base.join(format!("cucumber:sync:clock-{i}/brightness")));
+        let channels = SEGMENTS.map(|segment| base.join(format!("cucumber:white:clock-{segment}/brightness")));
+        sync.iter().chain(&channels).all(|p| p.is_file()).then_some(Self {
+            sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0,
+        })
+    }
+
+    /// Превью из панели: всегда поверх событий; None — остановить и вернуть дисплей.
+    pub fn schedule(&mut self, clip: Option<Clip>, duration: Duration) {
+        match clip {
+            Some(clip) => {
+                self.play(Arc::new(clip), duration, Owner::Preview);
+            }
+            None => {
+                self.current = None;
+                self.last_frame = None;
+                self.restore();
+            }
+        }
+    }
+
+    /// Запустить клип. Анимация события не перебивает превью из редактора.
+    pub fn play(&mut self, clip: Arc<Clip>, duration: Duration, owner: Owner) -> bool {
+        if owner != Owner::Preview && self.owner() == Some(Owner::Preview) {
+            return false;
+        }
+        let now = Instant::now();
+        self.current = Some(Playing { clip, start: now, end: now + duration, owner });
+        self.last_frame = None;
+        true
+    }
+
+    /// Остановить клип, если его запустил этот владелец.
+    pub fn stop(&mut self, owner: Owner) {
+        if self.owner() == Some(owner) {
+            self.current = None;
+            self.last_frame = None;
+            self.restore();
+        }
+    }
+
+    /// Приглушить сегменты (освещённость), 0..1. Изменение заметное — перерисовать всё.
+    pub fn set_dim(&mut self, k: f64) {
+        let k = k.clamp(crate::led_scene::DARK_FACTOR, 1.0);
+        if (k * 255.0).round() != (self.dim * 255.0).round() {
+            self.dim = k;
+            self.last_frame = None;
+            if let Some(live) = &mut self.live {
+                live.refreshed = live.refreshed.checked_sub(REFRESH).unwrap_or(live.refreshed);
+            }
+        }
+    }
+
+    // Idle time uses the same two-controller commit as animations. Do not
+    // register a live animation or take an old snapshot of the time.
+    pub fn clock(&self, frame: Frame) -> io::Result<()> {
+        self.write_batch(self.channels.iter().zip(frame.map(|v| self.raw(v))))
+    }
+
+    fn raw(&self, pct: u8) -> u8 {
+        if pct == 0 {
+            return 0;
+        }
+        ((f64::from(pct) * 2.55 * self.dim).round() as u8).max(1)
+    }
+
+    pub fn owner(&self) -> Option<Owner> {
+        self.current.as_ref().map(|p| p.owner)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.current.is_some() || self.saved.is_some()
+    }
+
+    pub fn until_next_frame(&self, now: Instant) -> Option<Duration> {
+        let Playing { clip, start, end, .. } = self.current.as_ref()?;
+        let elapsed_ns = now.saturating_duration_since(*start).as_nanos();
+        let rate = u128::from(clip.rate);
+        let index = elapsed_ns * rate / 1_000_000_000;
+        let next_ns = ((index + 1) * 1_000_000_000).div_ceil(rate);
+        let next = *start + Duration::from_nanos(next_ns as u64);
+        Some((*end).min(next).saturating_duration_since(now))
+    }
+
+    fn save(&mut self) {
+        self.saved.get_or_insert_with(|| std::array::from_fn(|i| {
+            fs::read_to_string(&self.channels[i]).ok()?.trim().parse().ok()
+        }));
+    }
+
+    pub fn render(&mut self, now: Instant) -> bool {
+        let Some(Playing { end, .. }) = &self.current else { return false };
+        if now >= *end {
+            self.current = None;
+            self.restore();
+            return false;
+        }
+        self.live = None;
+        let Some(Playing { clip, start, .. }) = &self.current else { return false };
+        let clip = clip.clone();
+        let index = clip.frame_index(now.saturating_duration_since(*start));
+        if self.last_frame.is_some_and(|(previous, at)| previous == index && now.duration_since(at) < REFRESH) {
+            return true;
+        }
+        self.save();
+        let refresh_interval = (clip.rate / 10).max(1) as usize;
+        let reload = self.last_frame.is_none_or(|(last, at)| {
+            index / refresh_interval != last / refresh_interval || now.duration_since(at) >= REFRESH
+        });
+        let previous = self.last_frame.map(|(i, _)| &clip.frames[i]);
+        let updated = clip.frames[index].iter().enumerate()
+            .filter(|&(i, &value)| reload || previous.is_none_or(|frame| frame[i] != value))
+            .map(|(i, &value)| (&self.channels[i], self.raw(value)));
+        if let Err(error) = self.write_batch(updated) {
+            log::warn!("дисплей Миди: не удалось записать кадр: {error}");
+            self.current = None;
+            self.restore();
+            return false;
+        }
+        self.last_frame = Some((index, now));
+        true
+    }
+
+    /// Живой кадр (эквалайзер): пишем не чаще 30 раз в секунду и только изменившиеся сегменты,
+    /// раз в 100 мс — все, если штатные часы успели что-то дорисовать. Клип главнее.
+    pub fn live(&mut self, frame: Frame, now: Instant) -> bool {
+        if self.current.is_some() {
+            return false;
+        }
+        if self.live.as_ref().is_some_and(|l| now.duration_since(l.written) < LIVE_FRAME) {
+            return true;
+        }
+        self.save();
+        let reload = self.live.as_ref().is_none_or(|l| now.duration_since(l.refreshed) >= REFRESH);
+        let previous = self.live.as_ref().map(|l| l.frame);
+        let updated = frame.iter().enumerate()
+            .filter(|&(i, &value)| reload || previous.is_none_or(|old| old[i] != value))
+            .map(|(i, &value)| (&self.channels[i], self.raw(value)));
+        if let Err(error) = self.write_batch(updated) {
+            log::warn!("дисплей Миди: не удалось записать эквалайзер: {error}");
+            self.restore();
+            return false;
+        }
+        let refreshed = if reload { now } else { self.live.as_ref().map_or(now, |l| l.refreshed) };
+        self.live = Some(Live { frame, written: now, refreshed });
+        true
+    }
+
+    pub fn restore(&mut self) {
+        self.live = None;
+        if let Some(saved) = self.saved.take() {
+            let values = self.channels.iter().zip(saved)
+                .filter_map(|(path, value)| value.map(|value| (path, value)));
+            if let Err(error) = self.write_batch(values) {
+                log::warn!("дисплей Миди: не удалось восстановить сегменты: {error}");
+            }
+        }
+        self.last_frame = None;
+    }
+
+    fn write_batch<'a>(&self, values: impl Iterator<Item = (&'a PathBuf, u8)>) -> io::Result<()> {
+        // Both controller drivers queue a hardware update on the 1 → 0 transition.
+        let mut result = (|| {
+            for path in &self.sync {
+                fs::write(path, "1")?;
+            }
+            for (path, value) in values {
+                fs::write(path, value.to_string())?;
+            }
+            Ok(())
+        })();
+        for path in &self.sync {
+            let commit = fs::write(path, "0");
+            result = result.and(commit);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_clock_rewrites_missing_segments_and_releases_both_controllers() {
+        let dir = std::env::temp_dir().join(format!("midi-clock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut d = Display {
+            channels: SEGMENTS.map(|name| dir.join(name)),
+            sync: [dir.join("sync-a"), dir.join("sync-b")],
+            current: None, saved: None, live: None, last_frame: None, dim: 1.0,
+        };
+        let mut f = [0; SEGMENTS.len()];
+        f[..28].fill(100);
+        f[36] = 100;
+        f[41] = 100;
+        f[44] = 100;
+        for level in [1.0, crate::led_scene::DARK_FACTOR] {
+            d.set_dim(level);
+            d.clock(f).unwrap();
+            fs::write(&d.channels[18], "0").unwrap();
+            d.clock(f).unwrap();
+            for (p, value) in d.channels.iter().zip(f) {
+                let expected = if value == 0 { 0 } else if level == 1.0 { 255 } else { 1 };
+                assert_eq!(fs::read_to_string(p).unwrap(), expected.to_string());
+            }
+            for p in &d.sync { assert_eq!(fs::read_to_string(p).unwrap(), "0"); }
+            assert!(!d.pending());
+        }
+        let path = d.channels[8].clone();
+        d.channels[8] = dir.join("missing").join("segment");
+        assert!(d.clock(f).is_err());
+        for p in &d.sync { assert_eq!(fs::read_to_string(p).unwrap(), "0"); }
+        d.channels[8] = path;
+        for p in d.channels.iter().chain(&d.sync) { fs::remove_file(p).unwrap(); }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    fn bass_only() -> Sound {
+        let mut s = Sound { dt: 1.0 / 60.0, kick: 0.9, loud: 0.8, beat: true, ..Sound::default() };
+        s.bands[0] = 1.0;
+        s.bands[1] = 0.8;
+        s.peaks = s.bands;
+        s
+    }
+
+    fn red(_: f64, _: f64) -> Rgb {
+        vivid(0.0)
+    }
+
+    #[test]
+    fn colours_are_saturated_and_never_white() {
+        for hue in (0..360).step_by(15) {
+            let c = vivid(f64::from(hue));
+            assert!(c.iter().cloned().fold(1.0, f64::min) < 0.05, "{hue}: {c:?}");
+            assert!(c.iter().cloned().fold(0.0, f64::max) > 0.95, "{hue}: {c:?}");
+            assert!(hue_gap(hue_of(c).unwrap(), f64::from(hue)) < 3.0);
+        }
+        assert_eq!(hue_of([1.0, 1.0, 1.0]), None);
+        assert_eq!(hue_of([0.5, 0.48, 0.5]), None);
+        // ни кольцо, ни кнопка не подмешивают белый даже на сильном ударе
+        let mut lights = Lights::default();
+        let sound = Sound { hats: 1.0, ..bass_only() };
+        for _ in 0..30 {
+            for p in lights.ring(&sound, &red) {
+                assert!(p[1] == 0.0 && p[2] == 0.0, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn drops_light_up_and_keep_dark_gaps() {
+        let mut sound = bass_only();
+        // как в музыке: бас громкий, середина потише, верхов почти нет
+        sound.bands = std::array::from_fn(|b| (0.95 - 0.12 * b as f64).max(0.0));
+        sound.loud = 0.6;
+        let mut lights = Lights::default();
+        let mut lit = 0;
+        let mut dark = 0;
+        for frame in 0..60 {
+            sound.beat = frame % 20 == 0;
+            sound.kick = if sound.beat { 1.0 } else { sound.kick * 0.8 };
+            for p in lights.ring(&sound, &red) {
+                if p[0] > 0.05 { lit += 1 }
+                if p[0] == 0.0 { dark += 1 }
+            }
+        }
+        assert!(lit > 60, "кольцо почти не горит ({lit})");
+        assert!(dark >= 40, "нет тёмных промежутков ({dark})");
+        let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        let mut last = [[1.0; 3]; RING];
+        for _ in 0..120 {
+            last = lights.ring(&silent, &red);
+        }
+        assert!(last.iter().all(|p| p[0] < 0.02), "в тишине кольцо гаснет");
+    }
+
+    #[test]
+    fn rgb_tone_follows_the_loudest_frequencies() {
+        let mut tone = Tone::default();
+        let mut hue = 0.0;
+        const RGB_HUES: [f64; 3] = [0.0, 120.0, 240.0];
+        for _ in 0..60 {
+            hue = tone.follow(&RGB_HUES, &bass_only());
+        }
+        assert!(hue_gap(hue, 0.0) < 15.0, "бас — красный: {hue}");
+        let mut treble = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        treble.bands[10] = 1.0;
+        treble.bands[11] = 1.0;
+        for _ in 0..60 {
+            hue = tone.follow(&RGB_HUES, &treble);
+        }
+        assert!(hue_gap(hue, 240.0) < 15.0, "верха — синий: {hue}");
+    }
+
+    #[test]
+    fn rgb_circle_turns_faster_on_beats() {
+        let mut quiet = Rhythm::default();
+        let mut loud = Rhythm::default();
+        let mut sound = bass_only();
+        sound.kick = 0.0;
+        quiet.advance(&sound);
+        sound.kick = 1.0;
+        loud.advance(&sound);
+        assert!(loud.phase > quiet.phase && quiet.phase > 0.0);
+    }
+
+    fn settle(style: MusicDisplayStyle, sound: &Sound) -> Frame {
+        let mut eq = Equalizer::default();
+        let mut frame = [0; SEGMENTS.len()];
+        for _ in 0..30 {
+            frame = eq.frame(style, sound);
+        }
+        frame
+    }
+
+    #[test]
+    fn equalizer_uses_only_horizontal_lines_and_degree_for_bass() {
+        let horizontal: Vec<usize> = (0..4).flat_map(|d| [d * 7, d * 7 + 3, d * 7 + 6]).chain(28..34).collect();
+        for style in [MusicDisplayStyle::Bars] {
+            let mut sound = bass_only();
+            sound.bands = [1.0; BANDS];
+            sound.hats = 1.0;
+            let frame = settle(style, &sound);
+            for (i, &v) in frame.iter().enumerate() {
+                if !horizontal.contains(&i) && i != DEGREE {
+                    assert_eq!(v, 0, "{style:?}: сегмент {} не горизонтальный", SEGMENTS[i]);
+                }
+            }
+            assert!(horizontal.iter().all(|&i| frame[i] > 0));
+            assert!(frame[DEGREE] > 80);
+            sound.kick = 0.0;
+            assert_eq!(settle(style, &sound)[DEGREE], 0, "градус — только бас");
+        }
+        let frame = settle(MusicDisplayStyle::Bars, &bass_only());
+        assert!([0, 3, 6].iter().all(|&s| frame[s] > 0), "первая цифра — бас, полный столбик");
+        assert!([21, 24, 27].iter().all(|&s| frame[s] == 0), "верхов нет — там темно");
+        let mut treble = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        treble.bands[10] = 1.0;
+        treble.bands[11] = 0.8;
+        let frame = settle(MusicDisplayStyle::Bars, &treble);
+        assert!([21, 24, 27].iter().all(|&s| frame[s] > 0), "правая цифра — верха, тоже полный столбик");
+        let mut low = bass_only();
+        low.kick = 0.0;
+        low.bands[0] = 0.3;
+        low.bands[1] = 0.3;
+        let frame = settle(MusicDisplayStyle::Bars, &low);
+        assert!(frame[3] > 0 && frame[0] == 0, "низкий столбик: нижняя полоса есть, верхней нет");
+        assert!(settle(MusicDisplayStyle::Off, &bass_only()).iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn volume_number_sits_right_when_louder_and_left_when_quieter() {
+        let right = number_frame(35, true, 100);
+        // «3» на третьей цифре, «5» на четвёртой
+        assert!(right[14] == 100 && right[14 + 6] == 100 && right[14 + 4] == 0, "3 справа");
+        assert!(right[21] == 100 && right[21 + 1] == 0 && right[21 + 5] == 100, "5 справа");
+        assert!(right[..14].iter().all(|&v| v == 0));
+        let left = number_frame(35, false, 100);
+        assert!(left[0] == 100 && left[7] == 100 && left[14..].iter().all(|&v| v == 0));
+        let hundred = number_frame(100, true, 100);
+        assert!(hundred[7 + 1] == 100 && hundred[..7].iter().all(|&v| v == 0), "100 — три цифры справа");
+    }
+
+    #[test]
+    fn neighbouring_columns_are_never_the_same() {
+        let mut eq = Equalizer::default();
+        let mut sound = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        sound.bands = [0.6; BANDS];
+        for _ in 0..30 {
+            let frame = eq.frame(MusicDisplayStyle::Bars, &sound);
+            let columns: Vec<[u8; 3]> = [0usize, 1, 2, 3, 4, 5].iter().map(|&k| {
+                let rows = match k {
+                    0 => [3, 6, 0],
+                    1 => [10, 13, 7],
+                    2 => [30, 32, 28],
+                    3 => [31, 33, 29],
+                    4 => [17, 20, 14],
+                    _ => [24, 27, 21],
+                };
+                rows.map(|i| frame[i])
+            }).collect();
+            for pair in columns.windows(2) {
+                assert_ne!(pair[0], pair[1], "соседние столбики одинаковые: {columns:?}");
+            }
+        }
+        // в тишине все тёмные — это можно
+        let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        let mut eq = Equalizer::default();
+        assert!(eq.frame(MusicDisplayStyle::Bars, &silent).iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn equalizer_bars_fall_smoothly_with_gravity_and_leave_a_cap() {
+        let mut eq = Equalizer::default();
+        let mut loud = bass_only();
+        loud.kick = 0.0;
+        loud.bands = [1.0; BANDS];
+        for _ in 0..30 {
+            eq.frame(MusicDisplayStyle::Bars, &loud);
+        }
+        let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
+        let mut heights = vec![];
+        let mut capped = false;
+        for _ in 0..90 {
+            let frame = eq.frame(MusicDisplayStyle::Bars, &silent);
+            heights.push(eq.height[2]);
+            capped |= frame[14] > 0 && frame[14 + 3] == 0;
+        }
+        // падает не скачком: первые кадры медленно, потом быстрее
+        let steps: Vec<f64> = heights.windows(2).map(|w| w[0] - w[1]).collect();
+        assert!(steps[0] < 0.01 && steps[10] > steps[1], "{:?}", &steps[..12]);
+        assert!(heights[3] > 0.95, "в первые кадры столбик ещё наверху");
+        assert!(capped, "шапка пика висит над упавшим столбиком");
+        assert!(heights[89] < 0.01, "в тишине всё гаснет");
+    }
+
+    #[test]
+    fn saved_event_clips_compile_and_reject_bad_frames() {
+        let ok = SavedClip { frames: vec![vec![0; 45], vec![100; 45]], repeat: true, smooth: true };
+        let event = ok.compile().unwrap();
+        assert!(event.repeat);
+        assert_eq!(event.clip.duration(), Duration::from_secs_f64(2.0 / 30.0));
+        assert!(SavedClip { frames: vec![vec![0; 44]], repeat: false, smooth: false }.compile().is_none());
+        assert!(event_known("home_on") && !event_known("../settings"));
+    }
+
+    #[test]
+    fn wave_lights_each_digit_in_order() {
+        let animation = Animation { pattern: Pattern::Wave, period_ms: 1000, width: 15, brightness: 100, reverse: false };
+        for digit in 0..4 {
+            let time = (digit as f64 + 0.5) / 4.0;
+            assert!((animation.intensity(digit, 0, time) - 1.0).abs() < 1e-8);
+            assert_eq!(animation.intensity((digit + 1) % 4, 0, time), 0.0);
+        }
+    }
+
+    #[test]
+    fn clip_validates_all_segments_and_uses_thirty_frames_per_second() {
+        assert!(Clip::from_frames(vec![vec![0; 44]]).is_none());
+        assert!(Clip::from_frames(vec![vec![101; 45]]).is_none());
+        let clip = Clip::from_frames(vec![vec![0; 45]; 30]).unwrap();
+        assert_eq!(clip.duration(), Duration::from_secs(1));
+        assert_eq!(clip.frame_index(Duration::from_millis(33)), 0);
+        assert_eq!(clip.frame_index(Duration::from_millis(34)), 1);
+        assert_eq!(clip.frame_index(Duration::from_millis(1000)), 0);
+    }
+
+    #[test]
+    fn interpolates_in_place_in_time_and_only_blends_across_a_loop_when_repeating() {
+        for repeat in [false, true] {
+            let clip = Clip::from_frames(vec![vec![0; 45], vec![100; 45]]).unwrap();
+            let duration = clip.duration();
+            let clip = clip.interpolate(repeat);
+            assert_eq!(clip.duration(), duration);
+            for (ms, expected) in [(0, 0), (17, 50), (34, 100), (51, if repeat { 50 } else { 100 })] {
+                assert_eq!(clip.frames[clip.frame_index(Duration::from_millis(ms))], [expected; 45]);
+            }
+        }
+    }
+}

@@ -344,7 +344,8 @@ fn load_first(dirs: &[&Path], names: &[&str]) -> Option<LedPattern> {
 impl LedCatalog {
     pub fn discover_default() -> Self {
         Self::discover_from_dirs(
-            &[Path::new(OVERRIDE_PATTERNS_DIR), Path::new(VENDOR_PATTERNS_DIR)],
+            &[&Path::new(OVERRIDE_PATTERNS_DIR).join("ring"), Path::new(OVERRIDE_PATTERNS_DIR),
+              &Path::new(VENDOR_PATTERNS_DIR).join("ring"), Path::new(VENDOR_PATTERNS_DIR)],
             Path::new(CLOCK_BINSCLED_DIR),
         )
     }

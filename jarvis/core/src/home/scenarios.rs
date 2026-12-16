@@ -1,0 +1,407 @@
+//! Сценарии Джарвиса: «когда» (фраза, время, кнопка, состояние устройства) → «если» → «сделать».
+
+use super::{Home, Signal};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak, mpsc},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Trigger {
+    Phrase { phrases: Vec<String> },
+    /// «07:30», дни недели 1–7 (пн–вс); пусто — каждый день.
+    Time {
+        at: String,
+        #[serde(default)]
+        days: Vec<u8>,
+    },
+    Device {
+        device: String,
+        property: String,
+        #[serde(default = "eq")]
+        op: String,
+        #[serde(default)]
+        value: Value,
+    },
+    Button {
+        device: String,
+        #[serde(default)]
+        action: String,
+    },
+}
+
+fn eq() -> String {
+    "eq".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Condition {
+    /// Время между «22:00» и «06:00» (через полночь — тоже).
+    Time { from: String, to: String },
+    Days { days: Vec<u8> },
+    Device {
+        device: String,
+        property: String,
+        #[serde(default = "eq")]
+        op: String,
+        #[serde(default)]
+        value: Value,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    /// {on, brightness, color, temperature_k, toggle}
+    Device { devices: Vec<String>, command: Value },
+    Say { text: String },
+    Music { query: String },
+    MusicControl { command: String },
+    Delay { seconds: f64 },
+    /// Команда другим источникам умного дома так, как её сказали бы голосом.
+    Command { text: String },
+    Scenario { id: String },
+    Volume { level: i64 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Scenario {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub triggers: Vec<Trigger>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub actions: Vec<Action>,
+    /// Что сказать после запуска голосом («Спокойной ночи!»). Пусто — короткий звук.
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<i64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn parse_hm(s: &str) -> Option<(u8, u8)> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m) = (h.trim().parse::<u8>().ok()?, m.trim().parse::<u8>().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
+impl Scenario {
+    pub fn normalize(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().chars().take(80).collect();
+        if self.name.is_empty() {
+            return Err("Назовите сценарий.".into());
+        }
+        if self.actions.is_empty() {
+            return Err("Добавьте хотя бы одно действие.".into());
+        }
+        for t in &mut self.triggers {
+            match t {
+                Trigger::Phrase { phrases } => {
+                    phrases.iter_mut().for_each(|p| *p = p.trim().to_string());
+                    phrases.retain(|p| !p.is_empty());
+                    if phrases.is_empty() {
+                        return Err("Впишите фразу для запуска голосом.".into());
+                    }
+                }
+                Trigger::Time { at, days } => {
+                    let (h, m) = parse_hm(at).ok_or("Время запуска — в формате ЧЧ:ММ.")?;
+                    *at = format!("{h:02}:{m:02}");
+                    days.retain(|d| (1..=7).contains(d));
+                    days.sort();
+                    days.dedup();
+                }
+                Trigger::Device { device, property, .. } if device.is_empty() || property.is_empty() => return Err("Выберите устройство и что отслеживать.".into()),
+                Trigger::Button { device, .. } if device.is_empty() => return Err("Выберите кнопку.".into()),
+                _ => {}
+            }
+        }
+        for c in &self.conditions {
+            if let Condition::Time { from, to } = c
+                && (parse_hm(from).is_none() || parse_hm(to).is_none())
+            {
+                return Err("Время в условии — в формате ЧЧ:ММ.".into());
+            }
+        }
+        for a in &mut self.actions {
+            if let Action::Delay { seconds } = a {
+                *seconds = seconds.clamp(0.0, 3600.0);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn compare(actual: Option<&Value>, op: &str, want: &Value) -> bool {
+    let Some(a) = actual else { return false };
+    match op {
+        "changed" => true,
+        "gt" | "lt" | "ge" | "le" => match (a.as_f64(), want.as_f64()) {
+            (Some(x), Some(y)) => match op {
+                "gt" => x > y,
+                "lt" => x < y,
+                "ge" => x >= y,
+                _ => x <= y,
+            },
+            _ => false,
+        },
+        "ne" => a != want,
+        _ => a == want || a.as_f64().zip(want.as_f64()).is_some_and(|(x, y)| (x - y).abs() < 1e-9),
+    }
+}
+
+fn minutes(h: u8, m: u8) -> u32 {
+    h as u32 * 60 + m as u32
+}
+
+pub fn conditions_hold(home: &Home, s: &Scenario, now: &jiff::Zoned) -> bool {
+    let cur = minutes(now.hour() as u8, now.minute() as u8);
+    let wd = now.weekday().to_monday_one_offset() as u8;
+    s.conditions.iter().all(|c| match c {
+        Condition::Time { from, to } => {
+            let (Some((fh, fm)), Some((th, tm))) = (parse_hm(from), parse_hm(to)) else { return true };
+            let (f, t) = (minutes(fh, fm), minutes(th, tm));
+            if f <= t { cur >= f && cur < t } else { cur >= f || cur < t }
+        }
+        Condition::Days { days } => days.is_empty() || days.contains(&wd),
+        Condition::Device { device, property, op, value } => home.device(device).is_some_and(|d| compare(d.state.get(property), op, value)),
+    })
+}
+
+/// Фраза сценария, если текст — это она (без «Джарвис», «пожалуйста» и т. п.).
+pub fn phrase_match<'a>(list: &'a [Scenario], text: &str) -> Option<&'a Scenario> {
+    let said = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(text));
+    let said = said.trim();
+    if said.is_empty() {
+        return None;
+    }
+    list.iter().filter(|s| s.enabled).find(|s| {
+        s.triggers.iter().any(|t| match t {
+            Trigger::Phrase { phrases } => phrases.iter().any(|p| {
+                let p = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(p));
+                !p.is_empty() && p.trim() == said
+            }),
+            _ => false,
+        })
+    })
+}
+
+pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
+    let _ = std::thread::Builder::new().name("home-scenarios".into()).stack_size(256 * 1024).spawn(move || {
+        let mut last_minute: Option<(i16, i8, i8, i8, i8)> = None;
+        // защита от дребезга: один и тот же сценарий не чаще раза в 2 с от событий устройств
+        let mut recent: HashMap<String, std::time::Instant> = HashMap::new();
+        loop {
+            let sig = rx.recv_timeout(Duration::from_secs(5));
+            let Some(h) = home.upgrade() else { return };
+            let Some(hooks) = h.hooks.get() else { continue };
+            let now = (hooks.now)();
+            let stamp = (now.year(), now.month(), now.day(), now.hour(), now.minute());
+            let list = h.scenarios();
+            let mut fire: Vec<(Scenario, String)> = vec![];
+            if last_minute != Some(stamp) {
+                last_minute = Some(stamp);
+                let wd = now.weekday().to_monday_one_offset() as u8;
+                for s in list.iter().filter(|s| s.enabled) {
+                    let hit = s.triggers.iter().any(|t| match t {
+                        Trigger::Time { at, days } => {
+                            parse_hm(at) == Some((now.hour() as u8, now.minute() as u8)) && (days.is_empty() || days.contains(&wd))
+                        }
+                        _ => false,
+                    });
+                    if hit {
+                        fire.push((s.clone(), "по времени".into()));
+                    }
+                }
+            }
+            match sig {
+                Ok(Signal::Changed { device, property, value }) => {
+                    for s in list.iter().filter(|s| s.enabled) {
+                        let hit = s.triggers.iter().any(|t| match t {
+                            Trigger::Device { device: d, property: p, op, value: want } => {
+                                *d == device && *p == property && compare(Some(&value), op, want)
+                            }
+                            _ => false,
+                        });
+                        if hit {
+                            fire.push((s.clone(), "по датчику".into()));
+                        }
+                    }
+                }
+                Ok(Signal::Button { device, action }) => {
+                    for s in list.iter().filter(|s| s.enabled) {
+                        let hit = s.triggers.iter().any(|t| match t {
+                            Trigger::Button { device: d, action: a } => *d == device && (a.is_empty() || *a == action),
+                            _ => false,
+                        });
+                        if hit {
+                            fire.push((s.clone(), "кнопкой".into()));
+                        }
+                    }
+                }
+                Ok(Signal::Run { id, reason }) => {
+                    if let Some(s) = list.iter().find(|s| s.id == id) {
+                        // ручной запуск и голос — без условий
+                        run(&h, s.clone(), reason, false);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            for (s, reason) in fire {
+                if recent.get(&s.id).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    continue;
+                }
+                recent.insert(s.id.clone(), std::time::Instant::now());
+                run(&h, s, reason, true);
+            }
+            recent.retain(|_, t| t.elapsed() < Duration::from_secs(10));
+        }
+    });
+}
+
+fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
+    let Some(hooks) = h.hooks.get() else { return };
+    if check && !conditions_hold(h, &s, &(hooks.now)()) {
+        log::info!("сценарий «{}»: условия не выполнены", s.name);
+        return;
+    }
+    {
+        let mut l = h.scenarios.lock().unwrap();
+        if let Some(x) = l.iter_mut().find(|x| x.id == s.id) {
+            x.last_run = Some(jiff::Timestamp::now().as_second());
+        }
+    }
+    h.save_scenarios();
+    h.push_log(&format!("Сценарий «{}» запущен {reason}", s.name));
+    log::info!("сценарий «{}» запущен {reason}", s.name);
+    let w = Arc::downgrade(h);
+    let _ = std::thread::Builder::new().name("home-scenario".into()).stack_size(256 * 1024).spawn(move || {
+        for a in &s.actions {
+            let Some(h) = w.upgrade() else { return };
+            if let Err(e) = act(&h, a, 0) {
+                log::warn!("сценарий «{}»: {e}", s.name);
+                h.push_log(&format!("«{}»: {e}", s.name));
+            }
+        }
+    });
+}
+
+fn act(h: &Arc<Home>, a: &Action, depth: u8) -> Result<(), String> {
+    let hooks = h.hooks.get().ok_or("дом ещё не готов")?;
+    match a {
+        Action::Device { devices, command } => {
+            let mut errs = vec![];
+            for d in devices {
+                if let Err(e) = h.control(d, command) {
+                    errs.push(format!("{}: {e}", h.device(d).map(|x| x.name).unwrap_or_else(|| d.clone())));
+                }
+            }
+            if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+        }
+        Action::Say { text } => {
+            (hooks.say)(text.clone());
+            Ok(())
+        }
+        Action::Music { query } => {
+            let r = hooks.rt.block_on((hooks.music)(query.clone()));
+            log::info!("сценарий: музыка «{query}»: {r}");
+            Ok(())
+        }
+        Action::MusicControl { command } => {
+            hooks.rt.block_on((hooks.music_ctl)(command.clone()));
+            Ok(())
+        }
+        Action::Delay { seconds } => {
+            std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0)));
+            Ok(())
+        }
+        Action::Command { text } => {
+            if phrase_match(&h.scenarios(), text).is_some() {
+                return Err(format!("команда «{text}» запускает сценарий — так нельзя, будет петля"));
+            }
+            let r = hooks.rt.block_on((hooks.command)(text.clone()));
+            log::info!("сценарий: команда «{text}»: {r}");
+            Ok(())
+        }
+        Action::Scenario { id } => {
+            if depth > 3 {
+                return Err("слишком глубокая вложенность сценариев".into());
+            }
+            let s = h.scenarios().into_iter().find(|s| s.id == *id).ok_or("вложенный сценарий не найден")?;
+            for a in &s.actions {
+                act(h, a, depth + 1)?;
+            }
+            Ok(())
+        }
+        Action::Volume { level } => {
+            (hooks.volume)((*level).clamp(0, 10));
+            Ok(())
+        }
+    }
+}
+
+/// Готовые заготовки для пустого списка.
+pub fn templates() -> Value {
+    json!([
+        {"name": "Спокойной ночи", "triggers": [{"type": "phrase", "phrases": ["спокойной ночи"]}],
+         "actions": [{"type": "device", "devices": [], "command": {"on": false}}, {"type": "music_control", "command": "стоп"}], "reply": "Спокойной ночи!"},
+        {"name": "Доброе утро", "triggers": [{"type": "time", "at": "07:30", "days": [1, 2, 3, 4, 5]}],
+         "actions": [{"type": "device", "devices": [], "command": {"on": true, "brightness": 60, "temperature_k": 4000}}]},
+        {"name": "Я дома", "triggers": [{"type": "phrase", "phrases": ["я дома"]}],
+         "actions": [{"type": "device", "devices": [], "command": {"on": true}}], "reply": "С возвращением!"}
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_validates() {
+        let mut s: Scenario = serde_json::from_value(json!({
+            "name": " Ночь ", "triggers": [{"type": "time", "at": "7:5", "days": [1, 9, 1]}],
+            "actions": [{"type": "say", "text": "пора"}]
+        }))
+        .unwrap();
+        s.normalize().unwrap();
+        assert_eq!(s.name, "Ночь");
+        assert_eq!(s.triggers[0], Trigger::Time { at: "07:05".into(), days: vec![1] });
+        let mut bad = s.clone();
+        bad.actions.clear();
+        assert!(bad.normalize().is_err());
+    }
+
+    #[test]
+    fn compares_values() {
+        assert!(compare(Some(&json!(25.5)), "gt", &json!(25)));
+        assert!(!compare(Some(&json!(true)), "eq", &json!(false)));
+        assert!(compare(Some(&json!(1)), "eq", &json!(1.0)));
+        assert!(!compare(None, "changed", &json!(null)));
+    }
+
+    #[test]
+    fn phrase_ignores_name_and_case() {
+        let s: Scenario = serde_json::from_value(json!({
+            "id": "a", "name": "Ночь", "triggers": [{"type": "phrase", "phrases": ["Спокойной ночи"]}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        let list = vec![s];
+        assert!(phrase_match(&list, "Джарвис, спокойной ночи!").is_some());
+        assert!(phrase_match(&list, "спокойной ночи всем").is_none());
+    }
+}

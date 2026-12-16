@@ -23,6 +23,7 @@
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import { api, icon, tip, toast, toastProgress } from "#helpers/core.js";
@@ -30,7 +31,7 @@
   import styles from "./ProfileVoice.module.css";
   import { ageRanges, paces, searchVoices, voiceAge } from "./voiceSearch.js";
 
-  let { initial, onedit, previewModels, profileId = "" } = $props();
+  let { initial, onedit, previewModels, dirty = false, profileId = "" } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   const initialProfile = untrack(() => initial);
@@ -71,12 +72,12 @@
   let likeBusy = $state(false);
   let catalogAge = $state("");
   let catalogLangTouched = false;
-  let filtersOpen = $state(false);
   let catalogLimit = $state(60);
   let catalogRequest;
   let wake = $state.raw(null);
   let wakeBusy = $state(false);
   let wakeTimer;
+  let replyRequest = 0;
   let name = $state("");
   let prompt = $state("");
   let savingVoice = $state(false);
@@ -121,7 +122,7 @@
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
   onMount(() => {
-    if (profileId) void loadWake();
+    if (profileId) void refreshReplies();
     return () => {
     clearTimeout(wakeTimer);
     catalogRequest?.abort();
@@ -378,27 +379,35 @@
     return "?profile=" + encodeURIComponent(profileId);
   }
 
-  async function loadWake() {
+  export async function refreshReplies() {
+    if (!profileId || signal.aborted) return;
+    const seq = ++replyRequest;
     clearTimeout(wakeTimer);
+    const path = "/api/wake-replies" + wakeQuery();
     try {
-      wake = await api("GET", "/api/wake-replies" + wakeQuery(), undefined, { signal });
-      if (wake?.running) wakeTimer = setTimeout(() => void loadWake(), 1200);
+      const a = await api("GET", path, undefined, { signal });
+      if (seq !== replyRequest || signal.aborted) return;
+      wake = a;
+      if (wake.running || wake.busy) wakeTimer = setTimeout(refreshReplies, 1200);
     } catch {
-      if (!signal.aborted) wakeTimer = setTimeout(() => void loadWake(), 3000);
+      if (!signal.aborted && seq === replyRequest) wakeTimer = setTimeout(refreshReplies, 3000);
     }
   }
 
   async function wakeAction(method, path, message) {
     if (wakeBusy) return;
     wakeBusy = true;
+    ++replyRequest;
+    clearTimeout(wakeTimer);
     try {
-      wake = await api(method, path + wakeQuery(), undefined, { signal });
-      if (message) toast(typeof message === "function" ? message(wake) : message);
-      if (wake?.running) wakeTimer = setTimeout(() => void loadWake(), 1000);
+      const status = await api(method, path + wakeQuery(), undefined, { signal });
+      wake = status;
+      if (message) toast(typeof message === "function" ? message(status) : message);
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
       wakeBusy = false;
+      void refreshReplies();
     }
   }
 
@@ -429,12 +438,15 @@
 
 {#snippet options(items, more = false)}
   <div class="voices">
-    {#each items as item (item.id)}
-      <div class="voice {styles.voice}" class:on={selected === item.id} data-v={item.id}>
-        <button class="vn {styles.choice}" type="button" aria-label={"Выбрать голос " + item.name}
-          aria-pressed={selected === item.id} onclick={() => choose(item.id)}>
-          <b>{item.name}</b><small>{item.note || ""}</small>
-        </button>
+    <select aria-label="Голос" value={items.some(item => item.id === selected) ? selected : ""}
+      onchange={ev => choose(ev.currentTarget.value)}>
+      {#if !items.some(item => item.id === selected)}<option value="" disabled>Выберите голос</option>{/if}
+      {#each items as item (item.id)}
+        <option value={item.id}>{item.name}{item.note ? " · " + item.note : ""}</option>
+      {/each}
+    </select>
+    {#each items.filter(item => item.id === selected) as item (item.id)}
+      <div class="row">
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
@@ -516,26 +528,26 @@
       {/if}
     </div>
     {#if ready && gemini}
-      <div class="row">
-        <div class="f half">
-          <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+      <div class="f">
+        <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+        <span class="ctl">
           <select id="p-voice-fallback" value={draft.voiceFallback || ""} onchange={(event) => chooseFallback(event.currentTarget.value)}>
             <option value="">{isCatalogVoice(draft.voice) ? `Похожий на основной (${fallbackVoice})` : "Тот же, что основной"}</option>
             {#each fallbackVoices as item (item.ID)}
               <option value={item.ID}>{item.name || item.ID}{item.Note ? " — " + item.Note : ""}</option>
             {/each}
           </select>
-        </div>
-        <button class="btn" type="button" aria-busy={previewVoice === fallbackPreview}
-          disabled={previewVoice === fallbackPreview}
-          onclick={() => preview(fallbackVoice, fallbackPreview, fallbackVoice, { live_model: "gemini-3.8-live" })}>
-          {#if previewVoice === fallbackPreview && previewPhase === "playing"}
-            <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
-          {:else if previewVoice === fallbackPreview}
-            <span class={styles.spinner} aria-hidden="true"></span>
-          {/if}
-          Послушать
-        </button>
+          <button class="btn" type="button" aria-busy={previewVoice === fallbackPreview}
+            disabled={previewVoice === fallbackPreview}
+            onclick={() => preview(fallbackVoice, fallbackPreview, fallbackVoice, { live_model: "gemini-3.8-live" })}>
+            {#if previewVoice === fallbackPreview && previewPhase === "playing"}
+              <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
+            {:else if previewVoice === fallbackPreview}
+              <span class={styles.spinner} aria-hidden="true"></span>
+            {/if}
+            Послушать
+          </button>
+        </span>
       </div>
     {/if}
     {#if profileId && ready && !noneTts && wake}
@@ -556,47 +568,44 @@
               onclick={() => void wakeAction("POST", "/api/wake-replies/cancel", "Останавливаю генерацию")}>Остановить</button>
           {:else if wake.can_generate}
             {#if missingWake > 0}
-              <button class="btn sm" type="button" disabled={wakeBusy} onclick={generateWake}>
+              <button class="btn sm" type="button" disabled={wakeBusy || dirty || wake.busy} onclick={generateWake}>
                 {wake.ready > 0 ? `Догенерировать (${missingWake})` : `Сгенерировать (${missingWake})`}
               </button>
             {/if}
             {#if wake.ready > 0}
-              <button class="btn sm ghost" type="button" disabled={wakeBusy} onclick={clearWake}>Очистить</button>
+              <button class="btn sm ghost" type="button" disabled={wakeBusy || wake.busy || dirty} onclick={clearWake}>Очистить</button>
             {/if}
           {/if}
         </div>
         {#if wake.error}<p class="err" role="alert">{wake.error}</p>{/if}
         {#if !wake.can_generate && wake.missing}<p class="note">{wake.missing}</p>{/if}
-        {#if (classic || eleven ? draft.ttsVoice : draft.voice) !== (classic || eleven ? initialProfile.ttsVoice : initialProfile.voice)}
-          <p class="note">Отклики делаются сохранённым голосом: сначала сохраните профиль.</p>
-        {/if}
         {#if S.settings?.wake_reply_enabled === false}
           <p class="note">Быстрый отклик выключен на странице «Колонка».</p>
         {/if}
       </div>
     {/if}
     {#if ready && pluginTts}
-      <div id="p-tts-voice-box" class="row">
-        <div class="f half">
-          <label for="p-tts-voice-custom">ID голоса (или оставьте пустым по умолчанию)</label>
+      <div id="p-tts-voice-box" class="f">
+        <label for="p-tts-voice-custom">ID голоса (или оставьте пустым по умолчанию)</label>
+        <span class="ctl">
           <input id="p-tts-voice-custom" type="text" maxlength="128" value={draft.ttsVoice}
             placeholder="Например, голос из плагина" autocomplete="off"
             oninput={(event) => choose(event.currentTarget.value.trim())}>
-        </div>
-        <button class="btn" id="p-tts-voice-test" type="button" aria-busy={previewVoice === manualPreview}
-          disabled={previewVoice === manualPreview}
-          onclick={() => preview(draft.ttsVoice, manualPreview, draft.ttsVoice)}>
-          {#if previewVoice === manualPreview && previewPhase === "playing"}
-            <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
-          {:else if previewVoice === manualPreview}
-            <span class={styles.spinner} aria-hidden="true"></span>
-          {/if}
-          Послушать
-        </button>
+          <button class="btn" id="p-tts-voice-test" type="button" aria-busy={previewVoice === manualPreview}
+            disabled={previewVoice === manualPreview}
+            onclick={() => preview(draft.ttsVoice, manualPreview, draft.ttsVoice)}>
+            {#if previewVoice === manualPreview && previewPhase === "playing"}
+              <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
+            {:else if previewVoice === manualPreview}
+              <span class={styles.spinner} aria-hidden="true"></span>
+            {/if}
+            Послушать
+          </button>
+        </span>
       </div>
     {/if}
-    <details id="v-custom" class:hidden={!ready || engine !== "openai"}>
-      <summary>Создать свой голос по описанию</summary>
+    <section id="v-custom" class:hidden={!ready || engine !== "openai"}>
+      <h3 class="pref-title">Создать свой голос по описанию</h3>
       <form class="inner" onsubmit={createVoice}>
         <div class="f">
           <label for="v-name">Название</label>
@@ -608,36 +617,34 @@
         </div>
         <div><button class="btn" id="v-create" type="submit" disabled={savingVoice}>Создать голос</button></div>
       </form>
-    </details>
+    </section>
     <div class="f">
-      <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}<b id="p-vol-v" class="val">{draft.volume}%</b></label>
-      <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
-      {#if initial.elevenOutput}
-        <label class="sw">
-          <input type="checkbox" checked={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}
-            onchange={(event) => {
-              draft.elevenVolumeBoost = event.currentTarget.checked;
-              onedit({ eleven_volume_boost: draft.elevenVolumeBoost });
-            }}>
-          <span class="tr"></span>Усиление ElevenLabs ×2
-        </label>
+      <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}</label>
+      <span class="ctl">
+        <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
+        <b id="p-vol-v" class="val">{draft.volume}%</b>
+      </span>
+    </div>
+    {#if initial.elevenOutput}
+      <div class="f">
+        <label for="p-eleven-boost">Усиление ElevenLabs ×2</label>
+        <SettingSelect id="p-eleven-boost" label="Усиление ElevenLabs ×2" value={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}
+          onchange={(next) => {
+            draft.elevenVolumeBoost = next;
+            onedit({ eleven_volume_boost: draft.elevenVolumeBoost });
+          }} />
         {#if draft.elevenVolumeBoost ?? initial.elevenVolumeBoost}
           <small>Громкость с усилением: {draft.volume * 2}% до ночного ограничения.</small>
         {/if}
-      {/if}
-    </div>
+      </div>
+    {/if}
   </div>
 </section>
 
 {#snippet filterChips(title, items, value, set)}
   <div class={styles.filterGroup} role="group" aria-label={title}>
     <span class="lbl">{title}</span>
-    <div class={styles.chips}>
-      {#each items as [id, label] (id)}
-        <button type="button" class={[styles.opt, value === id && styles.optOn]} aria-pressed={value === id}
-          onclick={() => { set(id); catalogLimit = 60; }}>{label}</button>
-      {/each}
-    </div>
+    <SettingSelect label={title} {value} options={items} onchange={(id) => { set(id); catalogLimit = 60; }} />
   </div>
 {/snippet}
 
@@ -654,12 +661,7 @@
       <input type="text" placeholder="Опишите голос: жизнерадостный мужской…" bind:value={catalogQuery}
         aria-label="Поиск голоса по описанию"
         oninput={() => { catalogLimit = 60; if (!catalogLangTouched && catalogLang === "ru-RU") catalogLang = ""; }} autocomplete="off">
-      <button class="btn" type="button" aria-expanded={filtersOpen} aria-controls="gemini-catalog-filters"
-        onclick={() => { filtersOpen = !filtersOpen; }}>
-        {@html icon("tune")}Фильтры{#if activeFilters}<span class={styles.badge}>{activeFilters}</span>{/if}
-      </button>
     </div>
-    {#if filtersOpen}
       <div class={styles.filterPanel} id="gemini-catalog-filters">
         <div class={styles.filterGroup}>
           <label class="lbl" for="gemini-catalog-lang">Язык</label>
@@ -678,7 +680,6 @@
           <div><button class="btn sm ghost" type="button" onclick={resetFilters}>Сбросить фильтры</button></div>
         {/if}
       </div>
-    {/if}
     {/if}
     {#if catalogLoading}
       <p class="note" role="status">Спрашиваю у Gemini список голосов…</p>

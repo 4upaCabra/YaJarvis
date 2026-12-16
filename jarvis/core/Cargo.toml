@@ -31,6 +31,7 @@ log.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 bcrypt = { version = "0.17", default-features = false, features = ["std"] }
 hmac = "0.12"
+ring = "0.17"
 sha2 = { version = "0.10", default-features = false }
 hex = "0.4"
 getrandom = "0.3"
@@ -41,9 +42,11 @@ base64 = "0.22"
 regex-lite = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "socks", "stream", "http2"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 libopus_sys = { version = "0.4", features = ["bundled", "static"] }
 nanomp3 = { version = "0.2", default-features = false, features = ["alloc"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

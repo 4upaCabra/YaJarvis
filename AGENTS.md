@@ -83,7 +83,8 @@ tail -n 120 /data/quasar/daemons_logs/mediad.log 2>/dev/null
 ## 4. Правила для Pull Requests и разработки кода
 
 1. **Где активный код:**
-   - Ядро ассистента и веб-панель (API): Rust-воркспейс [`jarvis/Cargo.toml`](jarvis/Cargo.toml) (`jarvis/core`, `jarvis/dsp`, `jarvis/station-runtime`, `jarvis/official-plugin`, `jarvis/modules/*`).
+   - Ядро ассистента и веб-панель (API): Rust-воркспейс [`jarvis/Cargo.toml`](jarvis/Cargo.toml) (`jarvis/core`, `jarvis/dsp`, `jarvis/station-runtime`, `jarvis/plugin-sdk`, `jarvis/modules/*`).
+   - Официальные плагины — каждый в своём репозитории `newfpv/yajarvis-plugin-<id>` (погода, курсы, кубик, Яндекс Дом, Яндекс Музыка, Telegram, Home Assistant, Vosk, Smart Life, Xiaomi, VPN, YouTube, обучение слову). Каталог и версии — [`plugins/index.json`](plugins/index.json); плагины берут из ядра `jarvis-plugin-sdk`, `jarvis-home-common`, `jarvis-dsp` и `jarvis-vpn` по git.
    - Веб-интерфейс панели: SvelteKit в `jarvisd/ui`.
    - **НЕ правь** legacy Go-код в корне `jarvisd/` (кроме `jarvisd/ui`), если задача явно не касается старого установщика/миграций.
    - Для разработки отдельных плагинов строго следуй спецификации [`docs/PLUGIN-AGENT.md`](docs/PLUGIN-AGENT.md).
@@ -95,6 +96,5 @@ tail -n 120 /data/quasar/daemons_logs/mediad.log 2>/dev/null
    - Прогони тесты ядра и плагина:
      ```sh
      cargo test --manifest-path jarvis/Cargo.toml -p jarvis
-     cargo test --manifest-path jarvis/Cargo.toml -p jarvis-official-plugin --features training
      ```
    - Делай изменения минимальными и по делу; не коммить `settings.json`, логи, записи голоса и временные артефакты.

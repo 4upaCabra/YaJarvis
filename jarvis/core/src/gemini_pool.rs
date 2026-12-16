@@ -483,6 +483,7 @@ impl GeminiPool {
             | FailureKind::VpnBlocked
             | FailureKind::RegionBlocked
             | FailureKind::RtcConnect
+            | FailureKind::ProviderBusy
             | FailureKind::NetworkError
             | FailureKind::StreamDropped
             | FailureKind::AudioError => return None,

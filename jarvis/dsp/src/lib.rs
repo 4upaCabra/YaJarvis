@@ -5,6 +5,29 @@ pub mod audio;
 pub mod kws;
 pub mod oww;
 
+#[derive(Clone, Copy)]
+pub struct WakeTuning {
+    pub sensitivity: i64,
+    pub min_prob: f32,
+}
+
+/// Пик в пределах 20% от порога, пока детектор готов принять слово.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearWake {
+    pub prob: f32,
+    pub threshold: f32,
+}
+
+impl NearWake {
+    pub(crate) fn observe(peak: &mut Option<Self>, prob: f32, threshold: f32) {
+        if prob >= threshold * 0.8 && prob < threshold
+            && peak.is_none_or(|previous| prob > previous.prob)
+        {
+            *peak = Some(Self { prob, threshold });
+        }
+    }
+}
+
 /// Детектор слова активации: звук 16 кГц моно кусками любой длины.
 pub trait Wake: Send {
     /// true — только что прозвучало «Джарвис».

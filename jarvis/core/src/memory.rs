@@ -119,6 +119,7 @@ struct St {
 
 pub struct Memory {
     path: PathBuf,
+    profiles: Mutex<std::collections::HashMap<String, Arc<Memory>>>,
     st: Mutex<St>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
     clock: Box<dyn Fn() -> Zoned + Send + Sync>,
@@ -550,7 +551,7 @@ fn stream_archive<F: FnMut(ChatTurn) -> bool>(path: &std::path::Path, mut f: F) 
 impl Memory {
     pub fn load(path: PathBuf, enabled: Box<dyn Fn() -> bool + Send + Sync>, clock: Box<dyn Fn() -> Zoned + Send + Sync>) -> Arc<Memory> {
         let mut st = St { d: std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), ..Default::default() };
-        let m = Memory { path, st: Mutex::default(), enabled, clock, summarize: Mutex::default(), rt: tokio::runtime::Handle::try_current().ok() };
+        let m = Memory { path, profiles: Mutex::default(), st: Mutex::default(), enabled, clock, summarize: Mutex::default(), rt: tokio::runtime::Handle::try_current().ok() };
         let mut dirty = false;
         st.d.next = st.d.next.max(1);
         st.d.from = st.d.from.max(1);
@@ -634,6 +635,24 @@ impl Memory {
 
     fn now(&self) -> Zoned {
         (self.clock)()
+    }
+
+    /// Keep the shared chat untouched when the user opts in. Personal
+    /// archives use stable internal ids, never an assistant's display name.
+    pub fn scoped(self: &Arc<Self>, id: Option<&str>) -> Arc<Self> {
+        let Some(id) = id else { return self.clone() };
+        let mut profiles = self.profiles.lock().unwrap();
+        profiles.entry(id.to_owned()).or_insert_with(|| {
+            use sha2::{Digest, Sha256};
+            let dir = self.path.with_file_name("profile-memory");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
+            let (enabled, clock) = (Arc::downgrade(self), Arc::downgrade(self));
+            let m = Self::load(path, Box::new(move || enabled.upgrade().is_some_and(|m| m.enabled())),
+                Box::new(move || clock.upgrade().map_or_else(Zoned::now, |m| (m.clock)())));
+            m.set_summarizer(self.summarize.lock().unwrap().clone());
+            m
+        }).clone()
     }
 
     /// Галочка «Запоминать разговоры».
@@ -1552,6 +1571,30 @@ mod tests {
     fn mem(dir: &std::path::Path) -> Arc<Memory> {
         let tz = jiff::tz::TimeZone::get("Europe/Moscow").unwrap();
         Memory::load(dir.join("chatgpt-chat.json"), Box::new(|| true), Box::new(move || Timestamp::now().to_zoned(tz.clone())))
+    }
+
+    #[test]
+    fn profile_scopes_keep_shared_chat_and_separate_history_after_restart() {
+        let dir = std::env::temp_dir().join(format!("jmem-profiles-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.add("Общее", "общий разговор");
+        let a = m.scoped(Some("profile/a"));
+        a.add("Динозавры", "Трицератопс");
+        let b = m.scoped(Some("profile/b"));
+        b.add("Завтрак", "Оладьи");
+        assert_ne!(a.thread(), b.thread());
+        assert!(!b.context(KEEP_CHARS).contains("Трицератопс"));
+        assert!(!a.transcript(4000).contains("Оладьи"));
+        assert!(!a.context(KEEP_CHARS).contains("общий разговор"));
+        let thread = a.thread();
+        drop((a, b, m));
+        let m = mem(&dir);
+        let a = m.scoped(Some("profile/a"));
+        assert_eq!(thread, a.thread());
+        assert!(a.search("Динозавры", "").contains("Трицератопс"));
+        assert!(m.scoped(None).context(KEEP_CHARS).contains("общий разговор"));
+        assert!(!m.scoped(None).context(KEEP_CHARS).contains("Оладьи"));
     }
 
     #[test]

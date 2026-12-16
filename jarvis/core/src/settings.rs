@@ -30,6 +30,23 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bt_mode() -> String {
+    "sink".into()
+}
+
+fn default_bt_codec_quality() -> String {
+    "auto".into()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtSavedDevice {
+    pub mac: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+}
+
 pub const LED_STYLES: &[&str] = &["builtin", "system", "native"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -38,6 +55,59 @@ pub struct LikedVoice {
     pub id: String,
     pub name: String,
     pub note: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicLedMode {
+    CoverOne,
+    #[default]
+    CoverTwo,
+    CoverThree,
+    Custom,
+    Rgb,
+    /// Анимации спектра штатной Алисы (пресет — `LedSettings::alice_preset`).
+    Alice,
+}
+
+/// Пресет кольца «Как у Алисы» (`spectrogramAnimation` из прошивки).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AliceSpectrum {
+    #[default]
+    Ball,
+    Disco,
+    Polar,
+    Blink,
+}
+
+impl MusicLedMode {
+    pub fn cover_count(self) -> Option<usize> {
+        match self {
+            Self::CoverOne => Some(1),
+            Self::CoverTwo => Some(2),
+            Self::CoverThree => Some(3),
+            Self::Custom | Self::Rgb | Self::Alice => None,
+        }
+    }
+}
+
+fn default_music_color() -> String { "#8d5cff".into() }
+
+fn default_music_brightness() -> i64 { 100 }
+
+/// Эквалайзер на дисплее часов Миди, пока играет музыка.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicDisplayStyle {
+    /// Столбики снизу вверх с падающими пиками («от центра» убран — читается как столбики).
+    #[default]
+    #[serde(alias = "mirror")]
+    Bars,
+    /// Бегущая строка из названия текущего трека.
+    Title,
+    /// Выключен — дисплей показывает часы.
+    Off,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -50,6 +120,29 @@ pub struct LedSettings {
     pub speaking: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub style: String,
+    #[serde(default = "default_true")]
+    pub music: bool,
+    pub music_mode: MusicLedMode,
+    #[serde(default = "default_music_color")]
+    pub music_color: String,
+    /// Яркость подсветки музыки 5..100, отдельно от яркости ассистента.
+    #[serde(default = "default_music_brightness")]
+    pub music_brightness: i64,
+    pub music_display: MusicDisplayStyle,
+    #[serde(default)]
+    pub alice_preset: AliceSpectrum,
+    /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
+    #[serde(default = "default_true")]
+    pub eyes: bool,
+    /// Какие глаза: "small" — маленький человечек с ручками, "big" — большие глаза в крайних цифрах.
+    #[serde(default = "default_eye_style")]
+    pub eye_style: String,
+    /// Джарвис может показывать настроение подсветкой (злой, добрый, похуист…).
+    #[serde(default = "default_true")]
+    pub moods: bool,
+    /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
+    #[serde(default = "default_true")]
+    pub auto_brightness: bool,
 }
 
 impl LedSettings {
@@ -70,10 +163,54 @@ pub fn default_led() -> LedSettings {
         thinking: "#00b4ff".into(),
         speaking: "#5a2dff".into(),
         style: String::new(),
+        music: true,
+        music_mode: MusicLedMode::default(),
+        music_color: default_music_color(),
+        music_brightness: default_music_brightness(),
+        music_display: MusicDisplayStyle::default(),
+        alice_preset: AliceSpectrum::default(),
+        eyes: true,
+        eye_style: default_eye_style(),
+        moods: true,
+        auto_brightness: true,
     }
 }
 
+pub fn default_eye_style() -> String {
+    "small".into()
+}
+
 /// Ночной режим: по расписанию голос тише, кольцо тусклее, музыка не громче.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StationModes {
+    pub clock: bool,
+    pub brightness: u8,
+    pub dnd: bool,
+    pub from: String,
+    pub to: String,
+    pub clock_in_dnd: bool,
+    pub lock_buttons: bool,
+    pub offline_speech: bool,
+    pub alice_confirmations: bool,
+}
+
+impl Default for StationModes {
+    fn default() -> Self {
+        Self { clock:true, brightness:60, dnd:false, from:"23:00".into(),
+            to:"08:00".into(), clock_in_dnd:true, lock_buttons:false, offline_speech:false, alice_confirmations:false }
+    }
+}
+
+impl StationModes {
+    pub fn quiet(&self, now: &jiff::Zoned) -> bool {
+        if !self.dnd { return false; }
+        let (Some(a),Some(b)) = (hhmm(&self.from),hhmm(&self.to)) else { return false; };
+        let mins = i64::from(now.hour())*60 + i64::from(now.minute());
+        if a < b { (a..b).contains(&mins) } else { mins >= a || mins < b }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NightSettings {
@@ -121,6 +258,11 @@ pub struct Profile {
     pub color: i64,
     pub mode: String,
     pub engine: String,
+    /// Пустое значение сохраняет обычный GPT-Live у существующих профилей.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub chatgpt_dot_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gemini_agent_id: String,
     pub live_model: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,
@@ -367,6 +509,8 @@ fn is_zero(v: &i64) -> bool {
 #[serde(default)]
 pub struct MemorySettings {
     #[serde(skip_serializing_if = "is_false")]
+    pub separate: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub off: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
@@ -531,9 +675,20 @@ pub struct Settings {
     pub wake_profile: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
+    /// Ноль означает общую чувствительность.
+    pub wake_sensitivity_music: i64,
+    pub wake_sensitivity_reply: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
     pub smart_volume: bool,
+    /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
+    #[serde(default)]
+    pub smart_speaker_volume: bool,
+    /// Эквалайзер музыки: бас, середина, верха, дБ −12..12.
+    #[serde(default)]
+    pub music_eq: [i64; 3],
+    #[serde(default)]
+    pub room_eq: [i64; 5],
     pub follow_up_s: f64,
     pub memory: MemorySettings,
     pub city: String,
@@ -561,6 +716,24 @@ pub struct Settings {
     /// Имя колонки в Bluetooth. BlueZ на колонке его не хранит, Джарвис выставляет после загрузки.
     /// Пусто — не трогаем.
     pub bt_name: String,
+    #[serde(default = "default_bt_mode")]
+    pub bt_mode: String,
+    #[serde(default = "default_bt_codec_quality")]
+    pub bt_codec_quality: String,
+    #[serde(default = "default_true")]
+    pub bt_auto_connect: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bt_active_mac: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bt_devices: Vec<BtSavedDevice>,
+    #[serde(default)]
+    pub bt_route_mic: bool,
+    #[serde(default = "default_true")]
+    pub bt_route_voice: bool,
+    #[serde(default = "default_true")]
+    pub bt_route_music: bool,
+    #[serde(default = "default_true")]
+    pub bt_route_sounds: bool,
     /// Локальный mDNS-домен `<имя>.local` (пусто — `yajarvis`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_domain: String,
@@ -568,10 +741,12 @@ pub struct Settings {
     pub native_timers: bool,
     #[serde(default)]
     pub alarm_button_only: bool,
+    /// Основной источник музыки: id музыкального плагина. Пусто — выбрать подключённый сам.
+    #[serde(default)]
+    pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
-    pub standalone_clock: bool,
     pub bio_enabled: bool,
     pub counteractivation_enabled: bool,
     /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
@@ -585,6 +760,7 @@ pub struct Settings {
     pub language: String,
     pub radio_off: bool,
     pub night: NightSettings,
+    pub modes: StationModes,
 
     pub train_mode: bool,
     #[serde(default)]
@@ -593,7 +769,13 @@ pub struct Settings {
 
     pub update_repo: String,
     pub update_check: bool,
+    /// Автообновление ядра.
     pub update_auto: bool,
+    /// Автообновление официальных плагинов и плагинов сообщества; None — как у ядра (старые настройки).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_auto_official: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_auto_community: Option<bool>,
     pub no_stats: bool,
     pub auto_once: i64,
 
@@ -663,9 +845,14 @@ impl Default for Settings {
             wake_profile: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
-            mic_boost_db: 0,
+            wake_sensitivity_music: 0,
+            wake_sensitivity_reply: 0,
+            mic_boost_db: MIC_BOOST_DB.0,
             mic_gain_db: 0,
             smart_volume: true,
+            smart_speaker_volume: false,
+            music_eq: [0; 3],
+            room_eq: [0; 5],
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
             city: String::new(),
@@ -683,12 +870,21 @@ impl Default for Settings {
             standalone_wake: String::new(),
             wake_words_migrated: true,
             bt_name: String::new(),
+            bt_mode: default_bt_mode(),
+            bt_codec_quality: default_bt_codec_quality(),
+            bt_auto_connect: true,
+            bt_active_mac: String::new(),
+            bt_devices: Vec::new(),
+            bt_route_mic: false,
+            bt_route_voice: true,
+            bt_route_music: true,
+            bt_route_sounds: true,
             local_domain: String::new(),
             native_timers: true,
             alarm_button_only: false,
+            music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
-            standalone_clock: false,
             bio_enabled: false,
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
@@ -699,12 +895,15 @@ impl Default for Settings {
             language: "ru".into(),
             radio_off: false,
             night: NightSettings::default(),
+            modes: StationModes::default(),
             train_mode: false,
             train_voice_review: false,
             train_limit_mb: 2,
             update_repo: String::new(),
             update_check: true,
             update_auto: true,
+            update_auto_official: None,
+            update_auto_community: None,
             no_stats: false,
             auto_once: 1,
             extra,
@@ -724,6 +923,18 @@ pub const HOME_CHANNELS: &[&str] = &["alice", "yandexmusic", "yandex", "smartlif
 /// Все перечисленные поля заданы (вход в Xiaomi, Tuya, ChatGPT — правила те же, что в Go).
 pub fn has_all(v: &Value, keys: &[&str]) -> bool {
     keys.iter().all(|k| v.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+}
+
+impl Settings {
+    /// Ночью ставить новые версии официальных плагинов.
+    pub fn auto_official_plugins(&self) -> bool {
+        self.update_auto_official.unwrap_or(self.update_auto)
+    }
+
+    /// Ночью ставить новые версии плагинов сообщества.
+    pub fn auto_community_plugins(&self) -> bool {
+        self.update_auto_community.unwrap_or(self.update_auto)
+    }
 }
 
 impl Settings {
@@ -779,6 +990,8 @@ impl Settings {
         jiff::Timestamp::now().to_zoned(tz)
     }
 
+    pub fn dnd(&self) -> bool { self.modes.dnd && self.modes.quiet(&self.now()) }
+
     pub fn is_night_in(&self, tz: &jiff::tz::TimeZone) -> bool {
         if !self.night.enabled {
             return false;
@@ -822,11 +1035,11 @@ impl Settings {
     pub fn led_for_profile_in(&self, p: Option<&Profile>, tz: &jiff::tz::TimeZone) -> LedSettings {
         let mut l = self.led.clone();
         if let Some(p) = p.and_then(|p| p.led.as_ref()) {
-            l.brightness = p.brightness;
+            // Яркость кольца общая для колонки, у ассистента — только цвет.
             l.listening = p.listening.clone();
             l.thinking = p.thinking.clone();
             l.speaking = p.speaking.clone();
-            if !p.style.is_empty() {
+            if l.style.is_empty() && !p.style.is_empty() {
                 l.style = p.style.clone();
             }
         }
@@ -835,6 +1048,7 @@ impl Settings {
         }
         if self.is_night_in(tz) {
             l.brightness = l.brightness.min(self.night.bright);
+            l.music_brightness = l.music_brightness.min(self.night.bright);
         }
         l
     }
@@ -900,6 +1114,23 @@ impl Settings {
 
     pub fn normalize(&mut self) {
         self.migrate_wake_words();
+        self.migrate_gemini_agent();
+    }
+
+    fn migrate_gemini_agent(&mut self) -> bool {
+        let mut changed = false;
+        for p in &mut self.profiles {
+            let trimmed = p.gemini_agent_id.trim();
+            if let Some(rest) = trimmed.strip_prefix("agent:") {
+                p.gemini_agent_id = rest.trim().to_string();
+                changed = true;
+            }
+            if p.gemini_agent_id.trim() == "deep-research-pro-preview-12-2025" {
+                p.gemini_agent_id = "gemini-3.8-flash".into();
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn migrate_wake_words(&mut self) -> bool {
@@ -976,6 +1207,8 @@ struct Hot {
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
+    wake_sensitivity_music: AtomicI64,
+    wake_sensitivity_reply: AtomicI64,
     train_mode: AtomicBool,
     train_voice_review: AtomicBool,
     train_limit_mb: AtomicI64,
@@ -996,6 +1229,8 @@ impl Hot {
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
+            wake_sensitivity_music: AtomicI64::new(s.wake_sensitivity_music),
+            wake_sensitivity_reply: AtomicI64::new(s.wake_sensitivity_reply),
             train_mode: AtomicBool::new(s.train_mode),
             train_voice_review: AtomicBool::new(s.train_voice_review),
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
@@ -1011,6 +1246,8 @@ impl Hot {
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
+        self.wake_sensitivity_music.store(s.wake_sensitivity_music, Ordering::Relaxed);
+        self.wake_sensitivity_reply.store(s.wake_sensitivity_reply, Ordering::Relaxed);
         self.train_mode.store(s.train_mode, Ordering::Relaxed);
         self.train_voice_review.store(s.train_voice_review, Ordering::Relaxed);
         self.train_limit_mb.store(s.train_limit_mb, Ordering::Relaxed);
@@ -1066,6 +1303,8 @@ impl Store {
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }
+    pub fn wake_sensitivity_music(&self) -> i64 { self.hot.wake_sensitivity_music.load(Ordering::Relaxed) }
+    pub fn wake_sensitivity_reply(&self) -> i64 { self.hot.wake_sensitivity_reply.load(Ordering::Relaxed) }
     pub fn train_mode(&self) -> bool { self.hot.train_mode.load(Ordering::Relaxed) }
     pub fn train_voice_review(&self) -> bool { self.hot.train_voice_review.load(Ordering::Relaxed) }
     pub fn train_limit_mb(&self) -> i64 { self.hot.train_limit_mb.load(Ordering::Relaxed) }
@@ -1218,8 +1457,18 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Переносы старых форматов. true — файл надо переписать.
+/// Пределы усиления микрофона в дБ: для ИИ тихую речь без +5 дБ распознаёт хуже,
+/// общее усиление выше +42 дБ уже только шумит.
+pub const MIC_BOOST_DB: (i64, i64) = (5, 24);
+pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
+
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
+    if boost != s.mic_boost_db {
+        s.mic_boost_db = boost;
+        dirty = true;
+    }
     if s.session_key.is_empty() {
         s.session_key = rand_hex(32);
     }
@@ -1266,6 +1515,9 @@ fn migrate(s: &mut Settings) -> bool {
         dirty = true;
     }
     if s.migrate_wake_words() {
+        dirty = true;
+    }
+    if s.migrate_gemini_agent() {
         dirty = true;
     }
     dirty
@@ -1394,6 +1646,14 @@ mod tests {
     }
 
     #[test]
+    fn raises_ai_mic_boost_to_minimum() {
+        let mut s: Settings = serde_json::from_str(r#"{"mic_boost_db":0}"#).unwrap();
+        assert!(migrate(&mut s));
+        assert_eq!(s.mic_boost_db, 5);
+        assert_eq!(Settings::default().mic_boost_db, 5);
+    }
+
+    #[test]
     fn night_window() {
         assert_eq!(hhmm("23:05"), Some(23 * 60 + 5));
         assert_eq!(hhmm("24:00"), None);
@@ -1511,6 +1771,8 @@ mod tests {
                 thinking: "#222222".into(),
                 speaking: "#333333".into(),
                 style: String::new(),
+                music: true,
+                ..default_led()
             });
             s.profiles[0].wake_words = vec!["jarvis".into()];
             s.profiles.push(Profile {
@@ -1525,6 +1787,8 @@ mod tests {
                     thinking: "#bbbbbb".into(),
                     speaking: "#cccccc".into(),
                     style: String::new(),
+                    music: true,
+                    ..default_led()
                 }),
                 ..Default::default()
             });
@@ -1544,7 +1808,7 @@ mod tests {
         assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
         assert_eq!(store.voice_volume(), 65);
         assert_eq!(store.led_for().listening, "#aaaaaa");
-        assert_eq!(store.led_for().brightness, 90);
+        assert_eq!(store.led_for().brightness, store.get().led.brightness, "яркость кольца общая, не из ассистента");
 
         store.set_dialog_profile(None);
         assert_eq!(store.voice_volume(), 35);
@@ -1579,6 +1843,14 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini_agent_legacy_id_migrates() {
+        let mut s = Settings::default();
+        s.profiles[0].gemini_agent_id = "deep-research-pro-preview-12-2025".into();
+        s.normalize();
+        assert_eq!(s.profiles[0].gemini_agent_id, "gemini-3.8-flash");
     }
 }
 

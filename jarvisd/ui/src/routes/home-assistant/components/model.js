@@ -74,6 +74,23 @@ const BINARY = {
   connectivity: ["На связи", "Нет связи"], plug: ["Вставлено", "Свободно"], problem: ["Проблема", "Норма"],
 };
 
+export function isNumericSensor(e) {
+  if (!e || domain(e) !== "sensor") return false;
+  if (!String(e.state ?? "").trim()) return false;
+  return Number.isFinite(Number(e.state));
+}
+
+export function formatNumber(raw, round = false) {
+  if (!String(raw ?? "").trim()) return "—";
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  if (round) {
+    const r = Math.sign(n) * Math.round(Math.abs(n));
+    return String(r === 0 ? 0 : r);
+  }
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
 export function stateText(e) {
   const a = e.attributes || {};
   const d = domain(e);
@@ -82,10 +99,13 @@ export function stateText(e) {
     if (e.state === "on") return yes;
     if (e.state === "off") return no;
   }
+  if (d === "sensor" && !String(e.state ?? "").trim()) return "—";
   if (a.unit_of_measurement && !["unavailable", "unknown"].includes(e.state)) {
-    const n = Number(e.state);
-    const v = Number.isFinite(n) && !Number.isInteger(n) ? n.toFixed(1).replace(/\.0$/, "") : e.state;
+    const v = formatNumber(e.state, Boolean(e.round));
     return `${v} ${a.unit_of_measurement}`;
+  }
+  if (d === "sensor" && e.round && isNumericSensor(e)) {
+    return formatNumber(e.state, true);
   }
   return STATES[e.state] || e.state;
 }
@@ -267,7 +287,7 @@ export function iconOf(e) {
 const CONTROL = ["light", "switch", "fan", "input_boolean", "humidifier", "media_player", "climate", "water_heater",
   "cover", "valve", "vacuum", "lawn_mower", "lock", "siren"];
 /** Больше стольких выходов — это шлюз или хаб: показываем выходы отдельными карточками. */
-const HUB_CONTROLS = 4;
+export const HUB_CONTROLS = 4;
 
 export const isControl = (e) => CONTROL.includes(domain(e)) && !e.sub;
 
@@ -278,7 +298,7 @@ const byImportance = (a, b) =>
 export function shortName(e, deviceName) {
   const n = e.name || e.entity_id;
   if (deviceName && n.toLowerCase().startsWith(deviceName.toLowerCase())) {
-    const rest = n.slice(deviceName.length).trim();
+    const rest = n.slice(deviceName.length).replace(/^[\s_\-–—:·]+/, "").trim();
     if (rest) return rest;
   }
   return n;
@@ -302,8 +322,8 @@ function unit(key, members, dev) {
   };
 }
 
-/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel. */
-export function buildUnits(list, devices = {}) {
+/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel, splitDevices — Set<device_id> для разделения. */
+export function buildUnits(list, devices = {}, splitDevices = null) {
   const groups = new Map();
   for (const e of list) {
     const k = e.device_id || "e:" + e.entity_id;
@@ -314,13 +334,28 @@ export function buildUnits(list, devices = {}) {
   const out = [];
   for (const [key, members] of groups) {
     const dev = devices[key];
-    if (!key.startsWith("e:") && members.filter(isControl).length > HUB_CONTROLS) {
-      for (const m of members) out.push(unit("e:" + m.entity_id, [m], null));
+    const forceSplit = !key.startsWith("e:") && (
+      members.filter(isControl).length > HUB_CONTROLS
+      || Boolean(splitDevices?.has(key))
+    );
+    if (forceSplit) {
+      for (const m of members) out.push(unit("e:" + m.entity_id, [m], dev));
       continue;
     }
     out.push(unit(key, members, dev));
   }
   return out;
+}
+
+/** Управляемые каналы одного прибора (например, клавиши выключателя) для переключения в шторке. */
+export function deviceControls(allEntities, entity) {
+  if (!entity?.device_id) return [];
+  const list = allEntities
+    .filter((x) => x.device_id === entity.device_id && isControl(x) && !isService(x))
+    .sort(byImportance);
+  if (list.length < 2 || list.length > HUB_CONTROLS) return [];
+  if (!list.some((x) => x.entity_id === entity.entity_id)) return [];
+  return list;
 }
 
 // ——— Конструктор «ЕСЛИ → ТО» и человекопонятные подписи ———

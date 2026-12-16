@@ -20,11 +20,20 @@ pub const GEMINI_TEXT_FALLBACK: &str = "gemini-3.5-flash-lite";
 const GEMINI_TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Перегрузка или таймаут модели, а не ключа: стоит сразу спросить другую модель.
-fn gemini_overloaded(err: &str) -> bool {
+pub(crate) fn gemini_overloaded(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    ["ответил 503", "ответил 500", "ответил 502", "ответил 504", "unavailable", "high demand", "overloaded"]
-        .iter()
-        .any(|m| e.contains(m))
+    [
+        "ответил 503",
+        "ответил 500",
+        "ответил 502",
+        "ответил 504",
+        "unavailable",
+        "high demand",
+        "overloaded",
+        "timed out",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
         || err.contains("не ответил вовремя")
 }
 
@@ -150,6 +159,10 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         }
         id
     };
+    if id == "gemini" && !p.gemini_agent_id.trim().is_empty() && tools.is_some() {
+        let answer = crate::gemini_agent::ask(host, s, p, instructions, text, gemini_pool).await?;
+        return Ok(AskReply { text: answer, close_dialog: false });
+    }
     let provider=host.provider(id)?;let key=configured(s,id);
     let requested = p.effective_llm_model();
     // Gemini: явная текстовая модель профиля или текстовые пары к отмеченным живым моделям
