@@ -1,6 +1,6 @@
 use crate::{
     led::{Leds, parse_hex},
-    led_midi::{MusicLook, Rgb, hue_gap, hue_of, vivid},
+    led_midi::{MusicLook, Rgb, hue_of, vivid},
     music::{Music, PlayingCover},
     plugins::Host,
     settings::{LedSettings, MusicLedMode, Store},
@@ -15,30 +15,25 @@ pub const WHITE: Rgb = [1.0, 1.0, 1.0];
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 type Palette = Vec<Rgb>;
 
-/// Нужное число контрастных цветов: каждый следующий — далеко по кругу оттенков от уже взятых.
-/// Не хватает на обложке — добираем противоположный оттенок (для трёх — треугольник).
-fn expand(palette: &[Rgb], count: usize) -> [Rgb; 3] {
+/// Берёт топ 1–3 реальных цвета с обложки по убыванию заметности.
+/// Без синтеза и придумывания контрастных оттенков: цвета могут быть похожими,
+/// а если на обложке нашлось меньше цветов, чем запрошено — используются только они.
+fn expand(palette: &[Rgb], count: usize) -> ([Rgb; 3], usize) {
     if palette.first() == Some(&WHITE) {
-        return [WHITE; 3];
+        return ([WHITE; 3], 1);
     }
-    let mut hues: Vec<f64> = palette.iter().filter_map(|&c| hue_of(c)).collect();
-    if hues.is_empty() {
-        hues.push(hue_of(FALLBACK).unwrap_or(215.0));
+    let limit = count.clamp(1, 3);
+    let mut colors: Vec<Rgb> = palette
+        .iter()
+        .copied()
+        .filter(|&c| hue_of(c).is_some())
+        .take(limit)
+        .collect();
+    if colors.is_empty() {
+        colors.push(vivid(hue_of(FALLBACK).unwrap_or(215.0)));
     }
-    let mut chosen = vec![hues[0]];
-    let count = count.clamp(1, 3);
-    while chosen.len() < count {
-        let need = if count == 2 { 90.0 } else { 75.0 };
-        let next = hues.iter().copied()
-            .find(|&h| chosen.iter().all(|&c| hue_gap(h, c) >= need))
-            .unwrap_or_else(|| {
-                let first = chosen[0];
-                if count == 2 { first + 180.0 } else { first + 120.0 * chosen.len() as f64 }
-            });
-        chosen.push(next.rem_euclid(360.0));
-    }
-    let colors: Vec<Rgb> = chosen.iter().map(|&h| vivid(h)).collect();
-    std::array::from_fn(|i| colors[i.min(colors.len() - 1)])
+    let used = colors.len();
+    (std::array::from_fn(|i| colors[i.min(used - 1)]), used)
 }
 
 fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize, rainbow: bool) -> MusicLook {
@@ -123,7 +118,8 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             let visible = palette.as_deref().or_else(|| {
                 previous.as_ref().filter(|(_, deadline)| now < *deadline).map(|(last, _)| last.as_slice())
             });
-            leds.set_music(Some(look(&settings, expand(visible.unwrap_or_default(), count), count, false)));
+            let (colors, used) = expand(visible.unwrap_or_default(), count);
+            leds.set_music(Some(look(&settings, colors, used, false)));
         } else {
             if let Some(old) = pending.take() {
                 old.abort();
@@ -306,6 +302,7 @@ fn cover_palette(pixels: impl Iterator<Item = [u8; 4]>) -> Option<Palette> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::led_midi::hue_gap;
 
     #[test]
     fn cover_colours_are_vivid_and_never_white_grey_or_black() {
@@ -329,25 +326,46 @@ mod tests {
             .chain(std::iter::repeat_n([120, 100, 90, 255], 100));
         let palette = cover_palette(pixels).unwrap();
         assert_eq!(palette, vec![WHITE]);
-        assert_eq!(expand(&palette, 2), [WHITE; 3]);
+        assert_eq!(expand(&palette, 2), ([WHITE; 3], 1));
     }
 
     #[test]
-    fn picks_contrasting_cover_colours_and_adds_opposites_when_missing() {
+    fn takes_top_cover_colours_without_synthesizing() {
         let pixels = std::iter::repeat_n([255, 0, 0, 255], 30)
             .chain(std::iter::repeat_n([255, 60, 0, 255], 25))
             .chain(std::iter::repeat_n([0, 80, 255, 255], 15));
         let palette = cover_palette(pixels).unwrap();
-        let two = expand(&palette, 2);
+
+        let (one, used_one) = expand(&palette, 1);
+        assert_eq!(used_one, 1);
+        assert!(hue_of(one[0]).unwrap() < 10.0);
+
+        // Похожие цвета (красный и оранжевый) берутся как есть, без отбрасывания.
+        let (two, used_two) = expand(&palette, 2);
+        assert_eq!(used_two, 2);
         let gap = hue_gap(hue_of(two[0]).unwrap(), hue_of(two[1]).unwrap());
-        assert!(gap >= 90.0, "красный и оранжевый — не пара, нужен синий: {gap}");
-        let mono = vec![vivid(210.0)];
-        let three = expand(&mono, 3);
-        let hues = three.map(|c| hue_of(c).unwrap());
-        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
-            assert!(hue_gap(hues[a], hues[b]) >= 75.0, "{hues:?}");
+        assert!(gap < 30.0, "ожидаются два самых заметных близких цвета: {gap}");
+
+        let (three, used_three) = expand(&palette, 3);
+        assert_eq!(used_three, 3);
+        assert!(hue_gap(hue_of(three[2]).unwrap(), 220.0) < 25.0);
+
+        // Однотонная обложка — никаких синтетических противоположных цветов/треугольников.
+        let mono = vec![vivid(25.0)];
+        for count in [1, 2, 3] {
+            let (colors, used) = expand(&mono, count);
+            assert_eq!(used, 1, "нельзя выдумывать цвета для однотонной обложки");
+            for c in colors {
+                assert!(hue_gap(hue_of(c).unwrap(), 25.0) < 2.0, "{colors:?}");
+            }
         }
-        assert!(three.iter().all(|c| c.iter().cloned().fold(1.0, f64::min) < 0.05), "без белого: {three:?}");
+
+        // Два близких оттенка при запросе 3 — берёт ровно 2, третий не придумывает.
+        let pair = vec![vivid(25.0), vivid(40.0)];
+        let (actual, used_pair) = expand(&pair, 3);
+        assert_eq!(used_pair, 2);
+        assert!(hue_gap(hue_of(actual[0]).unwrap(), 25.0) < 2.0);
+        assert!(hue_gap(hue_of(actual[1]).unwrap(), 40.0) < 2.0);
     }
 
     #[test]
