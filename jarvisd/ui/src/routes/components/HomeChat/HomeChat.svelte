@@ -1,9 +1,9 @@
 <script>
   import { getContext } from "svelte";
   const choose=getContext("openAssistantPicker");
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { api, icon, ring, toast } from "#helpers/core.js";
-  import { avatar, journal, S, speaker, speakerState } from "#state/panelState.js";
+  import { avatar, journal, journalHasMore, S, speaker, speakerState } from "#state/panelState.js";
   import { profilePath } from "#helpers/paths.js";
   import { chatMessages } from "./messages.js";
   import Message from "./Message/Message.svelte";
@@ -30,6 +30,8 @@
   let animate = $state(false);
   let receivedHistory = journal.length > 0;
   let stickToBottom = true;
+  let loadingOlder = false;
+  let hasMore = journalHasMore;
   let pollTimer;
 
   let rows = $derived(chatMessages(snapshot.turns, snapshot.phase, answeredBy));
@@ -62,7 +64,16 @@
   export function refresh() {
     // Do not play the word animation for the entire history on the initial poll.
     animate = receivedHistory;
-    snapshot = readChat();
+    const next = readChat();
+    const tail = journal.at(-1);
+    // Keep previously fetched pages across live polls, but drop them on a restart.
+    const index = tail ? snapshot.turns.findIndex(t => t.id === tail.id && t.ts === tail.ts) : -1;
+    if (journalHasMore && index >= 0 && index < snapshot.turns.length - 1) {
+      next.turns = journal.concat(snapshot.turns.slice(index + 1)).slice(0, 200);
+    } else {
+      hasMore = journalHasMore;
+    }
+    snapshot = next;
     receivedHistory = true;
   }
 
@@ -79,7 +90,30 @@
 
   function onScroll(event) {
     const node = event.currentTarget;
-    stickToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+    stickToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
+    if (!stickToBottom && node.scrollTop < 120) void loadOlder();
+  }
+
+  async function loadOlder() {
+    const tail = snapshot.turns.at(-1);
+    if (loadingOlder || !hasMore || !tail?.id || snapshot.turns.length >= 200) return;
+    loadingOlder = true;
+    try {
+      const data = await api("GET", "/api/journal?before=" + tail.id, undefined, { signal });
+      if (signal.aborted || snapshot.turns.at(-1)?.id !== tail.id) return;
+      const older = (data.items || []).filter(t => t.id < tail.id);
+      hasMore = !!data.has_more && older.length > 0;
+      if (!older.length) return;
+      const height = feed.scrollHeight;
+      animate = false;
+      snapshot = { ...snapshot, turns: snapshot.turns.concat(older).slice(0, 200) };
+      await tick();
+      if (!stickToBottom && feed?.isConnected) feed.scrollTop += feed.scrollHeight - height;
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   function followFeed() {

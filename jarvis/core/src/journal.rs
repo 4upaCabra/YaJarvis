@@ -41,6 +41,8 @@ pub fn now_s() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64 / 1000.0).unwrap_or(0.0)
 }
 
+const JOURNAL_LIMIT: usize = 200;
+
 #[derive(Default)]
 struct St {
     items: VecDeque<Turn>, // новые — в начале
@@ -66,7 +68,7 @@ impl Journal {
         st.next += 1;
         let id = st.next;
         st.items.push_front(Turn { id, memory_scope, profile, ts: now_s(), route: route.into(), model: model.into(), ..Default::default() });
-        st.items.truncate(100);
+        st.items.truncate(JOURNAL_LIMIT);
         id
     }
 
@@ -112,6 +114,15 @@ impl Journal {
         self.st.lock().unwrap().items.iter().take(limit).cloned().collect()
     }
 
+    /// Page older turns by ID so a new reply cannot shift the next page.
+    pub fn page(&self, before: Option<i64>) -> (Vec<Turn>, bool) {
+        const PAGE: usize = 50;
+        let st = self.st.lock().unwrap();
+        let mut turns = st.items.iter().filter(|turn| before.is_none_or(|id| turn.id < id));
+        let page = turns.by_ref().take(PAGE).cloned().collect();
+        (page, turns.next().is_some())
+    }
+
     /// Реплика, выполненная без разговора с моделью (стоп, команда Алисе, умный дом).
     pub fn note(&self, route: &str, text: &str, answer: &str) {
         let id = self.new_turn(route, "");
@@ -127,5 +138,28 @@ impl Journal {
         let id = self.new_turn("Джарвис", "");
         self.update(id, |t| t.error = msg.into());
         log::info!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_pages_do_not_shift_when_new_turns_arrive() {
+        let journal = Journal::default();
+        for _ in 0..JOURNAL_LIMIT + 10 { journal.new_turn("", ""); }
+        let (first, more) = journal.page(None);
+        assert!(more);
+        assert_eq!(first.len(), 50);
+        let cursor = first.last().unwrap().id;
+        journal.new_turn("", "");
+        let (second, more) = journal.page(Some(cursor));
+        assert!(more);
+        assert_eq!(second[0].id, cursor - 1);
+        let (last, more) = journal.page(Some(20));
+        assert!(!more);
+        assert_eq!(last.last().unwrap().id, 12);
+        assert!(journal.page(Some(12)).0.is_empty());
     }
 }

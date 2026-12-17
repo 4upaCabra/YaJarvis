@@ -84,7 +84,7 @@
 
   function saveFacts(list, message, afterSave) {
     const profile = list.map((fact) => fact.trim()).filter(Boolean).map((fact) => "- " + fact).join("\n");
-    save("/api/memory", { profile }, message, afterSave);
+    save("/api/memory", { profile, base_profile: memory.profile || "" }, message, afterSave);
   }
 
   function addFact(event) {

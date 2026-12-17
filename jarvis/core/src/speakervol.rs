@@ -17,11 +17,14 @@ use std::{
 
 // Cucumber output levels in dB relative to step 10. Level zero is always mute.
 const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
+const MINI1_MASTER_PCT: [i64; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 fn volume_table() -> &'static [i64;11] {
     static TABLE: std::sync::OnceLock<[i64;11]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         if std::path::Path::new("/sys/class/leds/cucumber:white:clock-a1").exists() {
             std::array::from_fn(|i| if i==0 {0} else {softvol_pct(MIDI_DB[i]-MIDI_DB[10])})
+        } else if crate::mini1::supported() {
+            MINI1_MASTER_PCT
         } else { DIRECT_MASTER_PCT }
     })
 }
@@ -514,11 +517,81 @@ pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
     (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
+fn parse_mini1_arg(arg: &str) -> Result<String, String> {
+    if matches!(arg, "mute" | "unmute") {
+        Ok(arg.to_owned())
+    } else if let Some(pct) = arg.strip_suffix('%').and_then(|n| n.trim().parse::<i64>().ok()) {
+        Ok(crate::mini1::step(pct).to_string())
+    } else {
+        Err("неизвестная команда громкости Мини 1".into())
+    }
+}
+
+fn mini1_set_arg(arg: &str) -> Result<i64, String> {
+    let cmd = parse_mini1_arg(arg)?;
+    crate::mini1::master(Some(&cmd))
+}
+
+fn amixer_bin() -> &'static str {
+    static BIN: OnceLock<&'static str> = OnceLock::new();
+    BIN.get_or_init(|| {
+        ["/system/workdir/bin/amixer", "/usr/bin/amixer", "/bin/amixer"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("amixer")
+    })
+}
+
+fn amixer_cmd(args: &[&str]) -> Command {
+    let mut cmd = Command::new(amixer_bin());
+    cmd.args(args);
+    if Path::new("/system/vendor/quasar/libs").is_dir() || Path::new("/system/vendor/quasar/lib").is_dir() {
+        cmd.env(
+            "LD_LIBRARY_PATH",
+            "/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib",
+        );
+    }
+    cmd
+}
+
+fn run_amixer(tail: &[&str]) -> Result<std::process::Output, String> {
+    let mut card0 = Vec::with_capacity(2 + tail.len());
+    card0.extend_from_slice(&["-c", "0"]);
+    card0.extend_from_slice(tail);
+    let first = amixer_cmd(&card0).output();
+    if let Ok(out) = &first
+        && out.status.success()
+    {
+        return first.map_err(|e| e.to_string());
+    }
+    let second = amixer_cmd(tail).output();
+    match second {
+        Ok(out) if out.status.success() => Ok(out),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let txt = err.trim();
+            let detail: String = if txt.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().chars().take(120).collect()
+            } else {
+                txt.chars().take(120).collect()
+            };
+            Err(if detail.is_empty() {
+                format!("amixer ({}): завершился с {}", amixer_bin(), out.status)
+            } else {
+                format!("amixer ({}, {}): {detail}", amixer_bin(), out.status)
+            })
+        }
+        Err(e) => Err(format!("amixer ({}): {e}", amixer_bin())),
+    }
+}
+
 /// Регулятор Master в процентах.
 fn master_percent() -> Option<i64> {
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(crate::mini1::pct);
+    }
     // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let i = s.find('[')?;
     let rest = &s[i + 1..];
@@ -528,8 +601,10 @@ fn master_percent() -> Option<i64> {
 
 /// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
 fn master_state() -> Option<(i64, Option<f64>)> {
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
+    }
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     parse_master(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -685,28 +760,22 @@ pub fn duck_end() {
 /// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
 /// (amixer печатает новое состояние; округление до шага регулятора видно только там).
 fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
-    let out = Command::new("amixer").args(["-c", "0", "sset", "Master", value]).output().ok().filter(|o| o.status.success())
-        .or_else(|| Command::new("amixer").args(["sset", "Master", value]).output().ok().filter(|o| o.status.success()))
-        .ok_or_else(|| "amixer не смог изменить Master".to_string())?;
+    if crate::mini1::has_master() {
+        return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
+    }
+    let out = run_amixer(&["sset", "Master", value])?;
     Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
 }
 
 fn amixer_set(args: &[&str]) -> Result<(), String> {
-    let ok = Command::new("amixer")
-        .args(["-c", "0", "sset", "Master"])
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
-        || Command::new("amixer")
-            .args(["sset", "Master"])
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("amixer не смог изменить Master".into())
+    if crate::mini1::has_master() {
+        let arg = args.first().copied().ok_or("пустая команда громкости")?;
+        return mini1_set_arg(arg).map(|_| ());
     }
+    let mut full = Vec::with_capacity(2 + args.len());
+    full.extend_from_slice(&["sset", "Master"]);
+    full.extend_from_slice(args);
+    run_amixer(&full).map(|_| ())
 }
 
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
@@ -815,13 +884,35 @@ pub fn set_mute(mute: bool) -> Result<(), String> {
 }
 
 fn apply_mute(mute: bool) -> Result<(), String> {
+    // This is the speaker switch. The microphone has its own hardware latch and VQE control.
+    amixer_set(&[if mute { "mute" } else { "unmute" }])?;
     MUTED.store(mute, Ordering::Release);
-    crate::vqe_ctl::set_mute(mute);
-    amixer_set(&[if mute { "mute" } else { "unmute" }])
+    Ok(())
 }
 
 pub fn is_muted() -> bool {
     MUTED.load(Ordering::Acquire)
+}
+
+pub fn hardware_status() -> serde_json::Value {
+    let mini1 = crate::mini1::has_master();
+    let mini1_step = mini1.then(|| crate::mini1::master(None).ok()).flatten();
+    let master_pct = if mini1 {
+        mini1_step.map(crate::mini1::pct)
+    } else {
+        master_percent()
+    };
+    serde_json::json!({
+        "backend": if mini1 { "mini1-pcm" } else { "amixer" },
+        "mini1_supported": crate::mini1::supported(),
+        "mini1_step": mini1_step,
+        "master_pct": master_pct,
+        "level": speaker_volume(),
+        "percent": speaker_percent(),
+        "muted": is_muted(),
+        "alice": is_alice_available(),
+        "ducked": is_ducked(),
+    })
 }
 
 struct AlarmVol {
@@ -1494,6 +1585,18 @@ pcm.dmix_spk {
         assert_eq!(alarm_ramp_master_pct(30.0, 30, 10), 100);
         assert_eq!(alarm_ramp_master_pct(30.0, 30, 7), 75);
         assert_eq!(alarm_ramp_master_pct(0.0, 0, 8), 85);
+    }
+
+    #[test]
+    fn mini1_arg_parser_and_hardware_status_work() {
+        assert_eq!(parse_mini1_arg("mute").as_deref(), Ok("mute"));
+        assert_eq!(parse_mini1_arg("unmute").as_deref(), Ok("unmute"));
+        assert_eq!(parse_mini1_arg("20%").as_deref(), Ok("6"));
+        assert_eq!(parse_mini1_arg("100%").as_deref(), Ok("32"));
+        assert!(parse_mini1_arg("bad").is_err());
+        let st = hardware_status();
+        assert!(st["backend"].is_string());
+        assert!(st["muted"].is_boolean());
     }
 }
 

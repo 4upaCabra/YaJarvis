@@ -12,7 +12,7 @@ use std::{io::{self, Cursor}, net::IpAddr, sync::Arc, time::{Duration, Instant}}
 const FALLBACK: Rgb = [0.08, 0.46, 1.0];
 /// Чёрно-белая обложка: тогда и подсветка белая.
 pub const WHITE: Rgb = [1.0, 1.0, 1.0];
-const MAX_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
 type Palette = Vec<Rgb>;
 
 /// Нужное число контрастных цветов: каждый следующий — далеко по кругу оттенков от уже взятых.
@@ -46,6 +46,7 @@ fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize, rainbow: bool) -
         colors,
         count,
         brightness: settings.music_brightness.clamp(5, 100),
+        ring_enabled: settings.music,
         rainbow,
         display: settings.music_display,
         alice: (settings.music_mode == MusicLedMode::Alice).then_some(settings.alice_preset),
@@ -64,8 +65,10 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     loop {
         tick.tick().await;
         let settings = store.led_for();
-        let active = settings.music && music.playing();
-        let title = if active && settings.music_display == crate::settings::MusicDisplayStyle::Title {
+        let playing_now = music.playing();
+        let ring_active = settings.music && playing_now;
+        let display_active = playing_now && settings.music_display != crate::settings::MusicDisplayStyle::Off;
+        let title = if display_active && settings.music_display == crate::settings::MusicDisplayStyle::Title {
             music.playing_title()
         } else {
             String::new()
@@ -74,17 +77,22 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             leds.set_track_title(&title);
             last_title = title;
         }
-        let Some(count) = settings.music_mode.cover_count().filter(|_| active) else {
+        let Some(count) = settings.music_mode.cover_count().filter(|_| ring_active) else {
             if let Some(old) = pending.take() {
                 old.abort();
                 retry_at = Instant::now();
             }
-            if !active {
+            if !ring_active && !display_active {
                 leds.set_music(None);
                 continue;
             }
             let (r, g, b) = parse_hex(&settings.music_color);
-            leds.set_music(Some(look(&settings, [[r, g, b]; 3], 0, settings.music_mode == MusicLedMode::Rgb)));
+            leds.set_music(Some(look(
+                &settings,
+                [[r, g, b]; 3],
+                0,
+                ring_active && settings.music_mode == MusicLedMode::Rgb,
+            )));
             continue;
         };
         let playing = music.playing_cover();
@@ -251,9 +259,9 @@ async fn load_cover(route: &Route, raw: &str) -> Option<Palette> {
 fn decode_palette(bytes: &[u8]) -> Option<Palette> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits.max_image_width = Some(2400);
+    limits.max_image_height = Some(2400);
+    limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().ok()?.thumbnail(48, 48).to_rgba8();
     cover_palette(image.pixels().map(|p| p.0))

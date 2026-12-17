@@ -296,6 +296,47 @@ impl Host {
             };
             return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
         }
+        if source == "file" && !official {
+            if let Ok(mut zr) = zip::ZipArchive::new(std::io::Cursor::new(raw))
+                && let Ok(plan) = inspect_archive(&mut zr)
+                && plan.manifest.kind != "module"
+                && !super::modules::is_embedded(&plan.manifest.id)
+                && super::modules::built_in(&plan.manifest.id)
+            {
+                use sha2::{Digest, Sha256};
+                let id = plan.manifest.id.clone();
+                let ver = plan.manifest.version.clone();
+                let asset = if plan.manifest.kind == "rust" {
+                    format!("jarvis-plugin-{}.zip", super::arch())
+                } else {
+                    "jarvis-plugin.zip".to_owned()
+                };
+                let actual = hex::encode(Sha256::digest(raw));
+                let base = official_release(&id, Some(&ver));
+                let verified = match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
+                    Ok(sums) => std::str::from_utf8(&sums)
+                        .ok()
+                        .and_then(|s| jarvis_station::checksum(s, &asset))
+                        .is_some_and(|expected| expected == actual),
+                    Err(_) => false,
+                };
+                if verified {
+                    let request = InstallRequest {
+                        id,
+                        repo: crate::DEFAULT_REPO.into(),
+                        expected_version: ver,
+                        update: false,
+                    };
+                    return self
+                        .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                        .await;
+                }
+                return Err(format!(
+                    "Плагин «{}» — официальный: устанавливайте и обновляйте его через «Плагины → Каталог». Загрузка из файла принимается только для оригинального архива официального релиза.",
+                    plan.manifest.name
+                ));
+            }
+        }
         self.install_reader(std::io::Cursor::new(raw), source, official, None, || true).await
     }
 

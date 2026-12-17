@@ -58,16 +58,14 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .dashboard .kpis {grid-area:metrics;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space);margin:0}
 .dashboard .kpi {position:relative;min-width:0;padding:14px 18px 15px;min-height:112px;gap:6px}
 .dashboard .kpi .label {font-size:13px;font-weight:600;line-height:17px}
-.dashboard .kpi .value {gap:5px;line-height:1.2}
+.dashboard .kpi .value {gap:5px;line-height:1.2;flex-wrap:nowrap}
 .dashboard .kpi .value b {font-weight:750;font-size:27px;line-height:32px}
 .dashboard .kpi .value span {font-size:13px}
-.dashboard .kpi .meta {font-size:12px;color:var(--fg2);line-height:1.35;max-width:90%}
-.dashboard .kpi .kbar {height:3px;max-width:55%;background:var(--raise2)}
-.dashboard .spark {height:42px;width:64%;left:auto;right:0;bottom:2px;opacity:.85}
-.dashboard .kpi .spark .l {stroke-width:1.6}
+.dashboard .spark {height:42%;bottom:1px;opacity:.85}
+.dashboard .kpi .spark .l {stroke-width:1.2;vector-effect:non-scaling-stroke}
 .dashboard .tg {grid-area:chat;min-width:0;height:auto;position:static;min-height:0;overflow:hidden}
 .dashboard .tg-h {height:60px;padding:0 16px;flex:none}
-.dashboard .tg-body {flex:1 1 0;height:0;padding:15px 18px;background:radial-gradient(#ffffff09 1px,transparent 1px) center/18px 18px,#15151b}
+.dashboard .tg-body {flex:1 1 0;height:0;padding:15px 18px;scrollbar-width:none;background:radial-gradient(#ffffff09 1px,transparent 1px) center/18px 18px,#15151b}
 .tg-body:has(.tg-empty)::before {display:none}
 .dashboard .tg-f {padding:10px 12px;min-height:66px}
 .dashboard .tg-f .rb {flex:none}
@@ -80,8 +78,10 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .dashboard .music-panel {grid-area:player;min-width:0;display:grid;grid-template-columns:minmax(0,1fr)}
 .dashboard .home-logs {grid-area:logs;padding:16px 0 0;display:flex;flex-direction:column;min-height:208px;contain:size;overflow:hidden}
 .dashboard .home-logs .card-head {padding:0 18px 10px}
+.dashboard :is(.tg-body,.home-logs,.logbox,.agenda,.events)::-webkit-scrollbar,
+dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .dashboard .home-logs .ll {padding:1px 18px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:19px}
-.dashboard .home-logs .logbox {padding:0 0 12px;mask-image:none;scrollbar-width:thin}
+.dashboard .home-logs .logbox {padding:0 0 12px;mask-image:none;scrollbar-width:none}
 .app .nav {gap:2px}
 .app .side .nav-group {margin:13px 15px 6px}
 .app .side .nav a,.app .side .navbtn {min-height:40px;padding-inline:14px}
@@ -118,7 +118,6 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .dashboard .kpi {padding:10px 12px;gap:3px;min-height:0;border-radius:13px}
   .dashboard .kpi .value b {font-size:22px;line-height:28px}
   .dashboard .kpi .value span,.dashboard .kpi .label {font-size:12px}
-  .dashboard .kpi .kbar {margin-top:3px;max-width:52%}
   .dashboard .spark {height:30px}
   .dashboard .home-logs {height:235px}
   .view[data-route=speaker] .vol-card {padding:10px 14px;gap:1px}
@@ -130,11 +129,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .overview-heading .sub {grid-column:1/-1;grid-row:2;font-size:12px;margin:0}
   .device-status {padding-inline:10px;gap:8px;font-size:12px;background:none;border:0}
   .dashboard .kpis {grid-template-columns:repeat(2,minmax(0,1fr))}
-  .dashboard #k-disk {grid-column:1/-1;display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px;padding-block:10px}
-  .dashboard #k-disk .kbar {grid-column:1/-1;max-width:none;width:100%}
-  .dashboard #k-disk .value b {font-size:17px}
-  .dashboard #k-disk .spark {display:none}
-  .dashboard .kpi .meta {display:none}
+  .dashboard .kpis .kpi:last-child:nth-child(odd) {grid-column:1/-1}
   .dashboard .kpi .value span {font-size:11px}
 }
 @media(max-width:365px) {
@@ -218,9 +213,9 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   }
   .dashboard > *,.dashboard .np {min-height:0}
   .dashboard .tg {min-height:0;align-self:stretch}
-  .dashboard .kpi {min-height:0;justify-content:center;align-content:center;padding-block:clamp(6px,1dvh,16px);gap:clamp(2px,.55dvh,8px)}
+  .dashboard .kpi {min-height:0;justify-content:flex-start;align-content:start;padding-block:clamp(6px,1dvh,16px);gap:clamp(2px,.55dvh,8px)}
   .dashboard .kpi .value b {line-height:1.08}
-  .dashboard .home-logs {min-height:0;padding-block:clamp(8px,1.2dvh,16px);overflow:auto;scrollbar-width:thin}
+  .dashboard .home-logs {min-height:0;padding-block:clamp(8px,1.2dvh,16px);overflow:auto;scrollbar-width:none}
   .dashboard .home-logs .card-head {padding-bottom:5px}
   .dashboard .home-logs .logbox {padding-bottom:0}
 }
@@ -231,7 +226,6 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .app .view[data-route=home] {--radius:17px}
   .overview-heading > div {display:flex;align-items:baseline;gap:15px;flex-wrap:wrap}
   .overview-heading .sub {margin:0;font-size:12px}
-  .dashboard .kpi .meta {font-size:11px}
   .dashboard .kpi .value b {font-size:22px;line-height:24px}
   .dashboard .home-logs {padding-block:7px}
   .dashboard .logbox .ll {font-size:11px;line-height:17px}
@@ -239,7 +233,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .dashboard .tg-f {padding-block:6px;min-height:54px}
 }
 @media(min-width:861px) and (max-height:700px) {
-  .dashboard .kpi .meta {display:none}
+  .dashboard .kpis .kpi .spark {height:28%}
   .dashboard .kpis {overflow:hidden}
 }
 @media(min-width:861px) and (min-height:1050px) {
@@ -251,13 +245,11 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .dashboard .kpi .label {font-size:clamp(10px,1.12vw,13px)}
   .dashboard .kpi .value b {font-size:clamp(17px,1.9vw,22px)}
   .dashboard .kpi .value span {font-size:10px}
-  .dashboard .kpi .meta {font-size:10px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .dashboard .kpi .value {gap:3px}
   .dashboard .kpi {padding-inline:9px}
 }
 @media(min-width:861px) and (max-width:1450px) {
-  .dashboard .kpi .spark {width:42%;height:28px;opacity:.65}
-  .dashboard .kpi .meta {font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%}
+  .dashboard .kpi .spark {height:34%;opacity:.8}
 }
 /* One slim volume control on the dashboard, speaker and player pages. */
 #np-vol .jelly {min-width:0;touch-action:pan-y;height:32px}
@@ -352,7 +344,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .app .settings-frame:not(.overlay) .view:not([data-route=home]){max-height:min(1060px,100dvh);overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
   .app .view[data-route=player]>.ph{min-height:clamp(40px,6dvh,64px);display:flex;align-items:flex-start;flex:none}
   .app .settings-frame:not(.overlay) .view[data-route=player]{height:min(1060px,100dvh);align-self:start;display:flex;flex-direction:column;overflow-y:auto;padding-bottom:16px}
-  @media(min-height:620px){.app .settings-frame:not(.overlay) .view[data-route=player]{overflow:hidden}}
+  @media(min-height:620px){.app .settings-frame:not(.overlay) .view[data-route=player]:not(:has(#plh[data-video="open"])){overflow:hidden}}
   .app .settings-frame:not(.overlay) .view:not([data-route=home]) > :is(.ph,.player-workspace){animation:page-enter .2s ease-out}
   @keyframes page-enter{from{opacity:.55;transform:translateY(4px)}to{opacity:1;transform:none}}
   @media(prefers-reduced-motion:reduce){.app .settings-frame:not(.overlay) .view:not([data-route=home]) > :is(.ph,.player-workspace){animation:none}}
@@ -360,6 +352,8 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   .app .view:is(.pinned-page,[data-route^="p:"])>*{max-width:1060px}
   .app .settings-frame:not(.overlay) .view.pinned-page > :not(dialog,style,script){width:100%;margin-inline:auto}
   .app .view.pinned-page:is([data-route=plugins],[data-route=charts],[data-route=logs],[data-route=connections],[data-route=characters])>*{max-width:1280px}
+  .app .settings-frame .view[data-route=console]{display:flex;flex-direction:column;padding-bottom:24px}
+  .app .settings-frame:not(.overlay) .view.pinned-page[data-route=console]{height:min(1060px,100dvh);padding-bottom:24px}
   .app .view.pinned-page[data-route=logs]{display:flex;flex-direction:column;height:min(1060px,100dvh);overflow:hidden;padding-bottom:24px}
   .app .view.pinned-page[data-route=logs]>section.card{flex:1 1 auto;height:auto;min-height:380px}
   .app .view.pinned-page :is(.grid,.colors,.actions,.seg){max-width:100%;flex-wrap:wrap}
@@ -375,6 +369,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   body:has(.settings-frame.overlay){overflow:hidden}
   .settings-frame.overlay{position:fixed;inset:0;z-index:102;margin:auto;display:grid;grid-template-columns:clamp(195px,19vw,234px) minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);width:min(1140px,94vw);height:min(820px,90dvh);background:#17171b;border:1px solid #ffffff14;box-shadow:0 28px 100px #0009;border-radius:16px;overflow:hidden;--radius:9px;--pad:18px;--card:#1f1f24;--line:#34343b;--raise:#28282e;--bg:#18181c;--fg2:#aaaab4;--space:14px}
   .app .overlay .view{min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:20px clamp(24px,3vw,44px) 48px;container-type:inline-size}
+  .app .overlay .view[data-route=console]{padding-bottom:20px}
   .app .overlay .view .savebar{bottom:0}
   /* Логи: окно не прокручивается, прокручивается только сам журнал. */
   .app .overlay .view[data-route=logs]{display:flex;flex-direction:column;overflow:hidden;padding-bottom:24px}
@@ -386,13 +381,18 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 }
 @media(min-width:861px) and (max-width:1090px){
   .app .view[data-route=home] .dashboard{grid-template-columns:minmax(0,1fr) minmax(302px,.85fr)}
+  .app .dashboard .kpis{gap:6px}
+  .app .dashboard .kpi{padding-inline:7px}
+  .app .dashboard .kpi .label{font-size:clamp(10px,1.1vw,12px)}
+  .app .dashboard .kpi .value b{font-size:clamp(17px,1.9vw,20px)}
+  .app .dashboard .kpi .value span{font-size:10px}
 }
 @media(min-width:861px) and (min-height:945px){
   .app{--heading-y:clamp(25px,3dvh,40px)}
   .app .view[data-route=home],.app .view[data-route=player]{--space:clamp(16px,1.85dvh,22px);--pad:21px;padding-block:var(--heading-y)}
   .app .dashboard{grid-template-rows:105px auto minmax(240px,1.8fr) minmax(116px,1fr)}
   .app .dashboard .kpi{gap:4px;padding-block:11px}
-  .app .dashboard .kpi .value b{font-size:26px}
+  .app .dashboard .kpi .value b{font-size:clamp(17px,1.9vw,26px)}
   .app .dashboard .music-panel .np{padding-block:16px 7px;gap:3px}
   .app .dashboard h2{font-size:16px}
 }
@@ -402,20 +402,15 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 @media(max-width:860px){
   .dashboard .tg{height:clamp(430px,68dvh,720px)}
   .dashboard .home-logs{height:185px;min-height:0}
-  /* Состояние колонки на телефоне: плитки с крупным числом, полоской и бледным графиком. */
+  /* Состояние колонки на телефоне: плитки с крупным числом и графиком. */
   .dashboard .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .dashboard .kpis .kpi:last-child:nth-child(odd){grid-column:1/-1}
   .dashboard .kpis .kpi{display:grid;grid-template-rows:auto auto 1fr;align-content:start;gap:4px;min-height:96px;padding:13px 14px 14px;border-radius:18px;overflow:hidden;background:var(--card);border:1px solid var(--soft-line)}
-  .dashboard .kpis .kpi :is(.meta,.tip){display:none}
   .dashboard .kpis .kpi .label{font-size:12px;line-height:16px;color:var(--fg2)}
   .dashboard .kpis .kpi .value{flex-wrap:nowrap;gap:4px;min-width:0}
   .dashboard .kpis .kpi .value b{font-size:25px;line-height:30px;font-weight:750}
   .dashboard .kpis .kpi .value span{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .dashboard .kpis .kpi .kbar{align-self:end;max-width:none;width:100%;height:4px;margin-top:6px;background:#ffffff12}
-  .dashboard .kpis .kpi .spark{height:44px;opacity:.5;-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 70%);mask-image:linear-gradient(90deg,transparent 0%,#000 70%)}
-  .dashboard .kpis #k-disk{grid-column:1/-1;min-height:0;grid-template-columns:auto 1fr;grid-template-rows:auto auto;column-gap:16px;align-items:center}
-  .dashboard .kpis #k-disk .label{grid-column:1}
-  .dashboard .kpis #k-disk .value{grid-column:1;grid-row:2}
-  .dashboard .kpis #k-disk .kbar{grid-column:2;grid-row:1/3;align-self:center;margin:0}
+  .dashboard .kpis .kpi .spark{height:35px;opacity:.75}
   .music-panel #np-vol .j-track{height:3px;background:#ffffff35;border-radius:3px}
   .music-panel #np-vol .j-thumb{width:10px;height:10px;margin:6px}
   .music-panel #np-vol .meter{grid-template-columns:25px minmax(0,1fr) 33px;gap:7px}
@@ -458,13 +453,19 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
   html:has(#view[data-route=player])::-webkit-scrollbar {display:none}
 }
 .app .settings-frame:not(.overlay) .view:is(.pinned-page,[data-route=player]):not([data-route=home]),
-.app .side,.app .overlay .view .section-pills {scrollbar-width:none}
+.app .side,.app .overlay .view .section-pills,.app [data-route=player] * {scrollbar-width:none}
 .app :is(.side,.preferences,.pinned-page,.overlay .view,[data-route=player],.section-pills)::-webkit-scrollbar,
 .app [data-route=player] ::-webkit-scrollbar {display:none}
-.scroll-thumb {position:fixed;top:0;left:0;width:12px;z-index:103;opacity:0;pointer-events:none;touch-action:none;transition:opacity .2s}
-.scroll-thumb::before,.scroll-thumb::after {content:"";position:absolute;left:2px;right:2px;pointer-events:none;background:repeating-linear-gradient(to bottom,currentColor 0 2px,transparent 2px 7px)}
-.scroll-thumb::before {top:calc(var(--ruler-top) + 6px);height:calc(var(--ruler-length) - 12px);color:rgb(171 172 183 / .18)}
-.scroll-thumb::after {top:6px;bottom:6px;color:rgb(194 195 204 / .56);transition:color .15s}
-.scroll-thumb.shown {opacity:1;pointer-events:auto;transition-duration:.1s}
-.scroll-thumb:is(:hover,:active)::after {color:rgb(225 226 232 / .92)}
-@media(prefers-reduced-motion:reduce){.scroll-thumb,.scroll-thumb.shown {transition:none}}
+.pinned-page[data-scroll-fade] {
+  --edge-mask:linear-gradient(to bottom,transparent,#000 var(--fade-top),#000 calc(100% - var(--fade-bottom)),transparent);
+  -webkit-mask-image:var(--edge-mask);mask-image:var(--edge-mask)
+}
+.scroll-thumb {position:fixed;top:0;left:0;width:24px;z-index:99;opacity:0;pointer-events:none;touch-action:none;transition:opacity 240ms ease-in-out;cursor:pointer;user-select:none}
+.scroll-thumb.shown {opacity:1;pointer-events:auto;transition:opacity 140ms ease-out}
+.scroll-thumb i {display:flex;align-items:center;height:8px;color:rgb(171 172 183 / .25)}
+.scroll-thumb i::after {content:"";height:2px;width:100%;border-radius:1px;background:currentColor;transform:scaleX(.3333);transform-origin:left;transition:transform .15s,background .15s}
+.scroll-thumb i.current {color:rgb(218 219 228 / .64)}
+.scroll-thumb i:is(:has(+ i + i:hover),i:hover + i + i)::after {transform:scaleX(.4167)}
+.scroll-thumb i:is(:has(+ i:hover),i:hover + i)::after {transform:scaleX(.6667)}
+.scroll-thumb i:hover::after {transform:scaleX(1);background:rgb(231 232 237 / .92)}
+@media(prefers-reduced-motion:reduce){.scroll-thumb,.scroll-thumb.shown,.scroll-thumb i::after {transition:none}}

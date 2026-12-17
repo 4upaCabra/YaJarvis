@@ -81,6 +81,7 @@ export function encodeKeyEvent(event, appCursor = false) {
   }
 
   if (ctrl && !alt && !shift && k.length === 1) {
+    if (event.code === "KeyC") return "\x03";
     const u = k.toUpperCase().charCodeAt(0);
     if (u >= 64 && u <= 95) return String.fromCharCode(u - 64);
     if (k === " ") return "\x00";
@@ -168,7 +169,8 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
     if (c === cols && r === rows) return;
 
     if (!altActive && r < rows) {
-      const drop = Math.min(curRow, rows - r);
+      // When the toolbar wraps after connecting, discard spare rows below the cursor first.
+      const drop = Math.max(0, curRow + 1 - r);
       for (let i = 0; i < drop; i++) {
         scrollback.push(lines.shift());
         if (scrollback.length > MAX_SCROLLBACK) scrollback.shift();
@@ -671,8 +673,8 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
 
   function normalizedSelection() {
     if (!selection) return null;
-    const { sr, sc, er, ec } = selection;
-    if (sr === er && sc === ec) return null;
+    const { sr, sc, er, ec, singleCell } = selection;
+    if (sr === er && sc === ec && !singleCell) return null;
     if (sr < er || (sr === er && sc <= ec)) return { r0: sr, c0: sc, r1: er, c1: ec };
     return { r0: er, c0: ec, r1: sr, c1: sc };
   }
@@ -775,9 +777,35 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
 
   function onPointerDown(e) {
     if (e.button !== 0) return;
+    e.preventDefault();
     const p = pointToCell(e.clientX, e.clientY);
-    selection = { sr: p.absRow, sc: p.col, er: p.absRow, ec: p.col };
+    selection = { sr: p.absRow, sc: p.col, er: p.absRow, ec: p.col, singleCell: false };
     dragging = true;
+    scheduleDraw();
+  }
+
+  function onDblClick(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const p = pointToCell(e.clientX, e.clientY);
+    const row = combinedLines()[p.absRow];
+    let c0 = p.col;
+    let c1 = p.col;
+    if (row?.[p.col] && !/\s/.test(row[p.col].ch || " ")) {
+      while (c0 > 0 && row[c0 - 1] && !/\s/.test(row[c0 - 1].ch || " ")) c0--;
+      while (c1 < cols - 1 && row[c1 + 1] && !/\s/.test(row[c1 + 1].ch || " ")) c1++;
+    }
+    selection = { sr: p.absRow, sc: c0, er: p.absRow, ec: c1, singleCell: true };
+    dragging = false;
+    scheduleDraw();
+  }
+
+  function onCanvasClick(e) {
+    if (e.button !== 0 || e.detail < 3) return;
+    e.preventDefault();
+    const p = pointToCell(e.clientX, e.clientY);
+    selection = { sr: p.absRow, sc: 0, er: p.absRow, ec: cols - 1, singleCell: true };
+    dragging = false;
     scheduleDraw();
   }
 
@@ -812,8 +840,11 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
 
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("pointerdown", onPointerDown);
+  canvas.addEventListener("dblclick", onDblClick);
+  canvas.addEventListener("click", onCanvasClick);
   addEventListener("pointermove", onPointerMove);
   addEventListener("pointerup", onPointerUp);
+  addEventListener("pointercancel", onPointerUp);
   canvas.addEventListener("touchstart", onTouchStart, { passive: true });
   canvas.addEventListener("touchmove", onTouchMove, { passive: true });
   canvas.addEventListener("touchend", onTouchEnd, { passive: true });
@@ -856,6 +887,12 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
     getSize: () => ({ cols, rows }),
     fit: () => measureAndFit(true),
     isAppCursor: () => appCursor,
+    hasSelection: () => normalizedSelection() !== null,
+    clearSelection() {
+      if (!selection) return;
+      selection = null;
+      scheduleDraw();
+    },
     setFocused(v) {
       focused = Boolean(v);
       blinkOn = true;
@@ -887,8 +924,11 @@ export function createTerminal(canvas, { onReply, onResize, onTitle } = {}) {
       ro.disconnect();
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("dblclick", onDblClick);
+      canvas.removeEventListener("click", onCanvasClick);
       removeEventListener("pointermove", onPointerMove);
       removeEventListener("pointerup", onPointerUp);
+      removeEventListener("pointercancel", onPointerUp);
       canvas.removeEventListener("touchstart", onTouchStart);
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);

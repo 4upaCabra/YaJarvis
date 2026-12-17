@@ -31,6 +31,8 @@ const PROFILE_MAX: usize = 4000;
 const SUMMARY_MAX: usize = 2500;
 const CHRONICLE_MAX: usize = 1500;
 const COMPACT_IDLE: Duration = Duration::from_secs(45);
+// Both attempts must finish before the panel's three-minute request deadline.
+const COMPACT_BUDGET: Duration = Duration::from_secs(165);
 const RECALL_MAX: usize = 4000;
 const ARCHIVE_HARD: usize = 8000;
 const ARCHIVE_MAX: usize = 5000;
@@ -154,6 +156,21 @@ fn tail(turns: &[ChatTurn], chars: usize) -> &[ChatTurn] {
 
 fn size(turns: &[ChatTurn]) -> usize {
     turns.iter().map(ChatTurn::size).sum()
+}
+
+fn summary_timeout(error: &str) -> bool {
+    let message = error.to_lowercase();
+    ["не ответил вовремя", "не ответила за 2 минуты", "таймаут", "timed out", "timeout"]
+        .iter().any(|part| message.contains(part))
+}
+
+fn summary_input(saved: &Saved, old: &[ChatTurn], now: &Zoned) -> String {
+    format!(
+        "Досье на хозяина (прежнее):\n{}\n\nПрежний конспект:\n{}\n\nНовые реплики (добавь их в досье и конспект):\n{}",
+        or(&saved.profile, "пока пусто"),
+        or(&saved.summary, "пока пусто"),
+        transcript(old, now, false)
+    )
 }
 
 const MONTHS_GEN: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
@@ -880,7 +897,7 @@ impl Memory {
 
     fn schedule(self: &Arc<Self>, st: &mut St) {
         let has = self.summarize.lock().unwrap().is_some();
-        if !has || st.compacting || self.now().timestamp().as_second() < st.fail_until || !self.enabled() {
+        if !has || st.compacting || !self.enabled() {
             return;
         }
         if st.archive_len > ARCHIVE_MAX + 200 {
@@ -894,9 +911,10 @@ impl Memory {
         st.timer += 1;
         let (g, me) = (st.timer, self.clone());
         if let Some(rt) = &self.rt {
+            let cooldown = (st.fail_until - self.now().timestamp().as_second()).max(0) as u64;
             rt.spawn(async move {
-                tokio::time::sleep(COMPACT_IDLE).await;
-                if me.st.lock().unwrap().timer == g {
+                tokio::time::sleep(COMPACT_IDLE.max(Duration::from_secs(cooldown))).await;
+                if me.enabled() && me.st.lock().unwrap().timer == g {
                     me.maintain().await;
                 }
             });
@@ -958,7 +976,7 @@ impl Memory {
     /// Дописать старые реплики (кроме последних keep букв) в досье и конспект.
     async fn compact(self: &Arc<Self>, keep: usize, at_size: usize) -> Result<usize, String> {
         let now = self.now();
-        let (old, id, epoch, rev, text) = {
+        let (mut old, id, epoch, rev, text) = {
             let mut st = self.st.lock().unwrap();
             if self.summarize.lock().unwrap().is_none() || st.compacting {
                 return Ok(0);
@@ -977,18 +995,35 @@ impl Memory {
                 return Ok(0);
             }
             let old = old.to_vec();
-            let text = format!(
-                "Досье на хозяина (прежнее):\n{}\n\nПрежний конспект:\n{}\n\nНовые реплики (добавь их в досье и конспект):\n{}",
-                or(&st.d.profile, "пока пусто"),
-                or(&st.d.summary, "пока пусто"),
-                transcript(&old, &now, false)
-            );
+            let text = summary_input(&st.d, &old, &now);
             st.compacting = true;
             (old, st.d.id.clone(), st.epoch, st.profile_rev, text)
         };
-        let out = self.ask(&COMPACT_INSTRUCTIONS, text).await.and_then(|o| if o.trim().is_empty() { Err("модель вернула пустой ответ".into()) } else { Ok(o) });
+        let deadline = tokio::time::Instant::now() + COMPACT_BUDGET;
+        let mut out = self.ask(&COMPACT_INSTRUCTIONS, text).await;
+        if out.as_ref().is_err_and(|e| summary_timeout(e)) {
+            // Only retry a prefix of complete turns. Never resubmit a deleted conversation.
+            let retry = {
+                let st = self.st.lock().unwrap();
+                if st.d.id == id && st.epoch == epoch && self.enabled() {
+                    old.truncate(old.len().div_ceil(2));
+                    Some(summary_input(&st.d, &old, &now))
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = retry {
+                log::info!("память: таймаут конспекта, повторяю для {} реплик", old.len());
+                out = tokio::time::timeout_at(deadline, self.ask(&COMPACT_INSTRUCTIONS, text))
+                    .await.unwrap_or_else(|_| Err("истекло время повторного запроса конспекта".into()));
+            }
+        }
         let mut st = self.st.lock().unwrap();
         st.compacting = false;
+        if st.d.id != id || st.epoch != epoch || !self.enabled() {
+            return Ok(0);
+        }
+        let out = out.and_then(|o| if o.trim().is_empty() { Err("модель вернула пустой ответ".into()) } else { Ok(o) });
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -996,9 +1031,7 @@ impl Memory {
                 return Err(e);
             }
         };
-        if st.d.id != id || st.epoch != epoch {
-            return Ok(0); // пока сжимали, начали новый чат или стёрли память
-        }
+        st.fail_until = 0;
         self.backup();
         let (profile, summary, ok) = sections(&out);
         if ok && st.profile_rev == rev {
@@ -1397,10 +1430,30 @@ impl Memory {
     }
 
     pub fn set_profile(&self, text: &str) -> Result<(), String> {
+        self.set_profile_if_current(None, text)
+    }
+
+    /// Just the facts visible in the editor. Do not fetch the conversation for a home exchange.
+    pub(crate) fn facts(&self) -> String {
+        profile_lines(&self.st.lock().unwrap().d.profile)
+    }
+
+    /// Editing a stale copy would silently undo a change received from another speaker.
+    pub(crate) fn set_profile_if_current(&self, expected: Option<&str>, text: &str) -> Result<(), String> {
         let text = memory_text(text)?;
         let mut st = self.st.lock().unwrap();
-        st.d.profile = text;
-        self.edited(&mut st);
+        if expected.is_some_and(|base| profile_lines(&st.d.profile) != base) {
+            return Err("Досье изменилось. Обновите страницу перед правкой.".into());
+        }
+        let previous = std::mem::replace(&mut st.d.profile, text);
+        let result = serde_json::to_vec(&st.d).map_err(std::io::Error::other)
+            .and_then(|b| crate::settings::write_atomic(&self.path, &b, 0o600));
+        if result.is_err() {
+            st.d.profile = previous;
+            return Err("Не удалось сохранить досье".into());
+        }
+        st.epoch += 1;
+        st.profile_rev += 1;
         Ok(())
     }
 
@@ -1667,6 +1720,73 @@ mod tests {
         assert!(prof.contains("Собирает модели самолётов"), "{prof}");
         assert!(dir.join("chatgpt-chat.bak.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_retries_timeout_and_only_advances_past_summarized_turns() {
+        let dir = std::env::temp_dir().join(format!("jmem-retry-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.set_profile("- Живёт в Минске").unwrap();
+        for word in ["первый", "второй", "третий", "четвёртый", "последний"] {
+            m.add(word, "Ответ");
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        m.set_summarizer(Some(Arc::new(move |_, text| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(text);
+            let first = seen.len() == 1;
+            Box::pin(async move {
+                if first { Err("Провайдер не ответил вовремя".into()) }
+                else { Ok("ДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- разговор".into()) }
+            })
+        })));
+        assert_eq!(m.compact_now().await.unwrap(), 2);
+        {
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].contains("четвёртый") && !sent[0].contains("последний"));
+            assert!(sent[1].contains("Живёт в Минске") && sent[1].contains("второй") && !sent[1].contains("третий"));
+            let st = m.st.lock().unwrap();
+            assert_eq!(st.pending()[0].user, "третий");
+            assert_eq!(st.fail_until, 0);
+        }
+        assert_eq!(m.compact_now().await.unwrap(), 2);
+        assert_eq!(m.st.lock().unwrap().pending()[0].user, "последний");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_bounds_retries_preserves_queue_and_respects_reset() {
+        let dir = std::env::temp_dir().join(format!("jmem-fail-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.add("Вопрос", "Ответ");
+        m.add("Ещё", "Да");
+        for (error, expected) in [("Провайдер не ответил вовремя", 2), ("Нужна авторизация", 1)] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = calls.clone();
+            m.set_summarizer(Some(Arc::new(move |_, _| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { Err(error.into()) })
+            })));
+            assert_eq!(m.compact_now().await.unwrap_err(), error);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
+            let st = m.st.lock().unwrap();
+            assert!(!st.compacting);
+            assert_eq!(st.pending().len(), 2);
+        }
+        let weak = Arc::downgrade(&m);
+        m.set_summarizer(Some(Arc::new(move |_, _| {
+            let memory = weak.upgrade().unwrap();
+            assert_eq!(memory.st.lock().unwrap().pending().len(), 2);
+            memory.reset();
+            Box::pin(async { Err("Провайдер не ответил вовремя".into()) })
+        })));
+        assert_eq!(m.compact_now().await.unwrap(), 0);
+        assert!(m.st.lock().unwrap().pending().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

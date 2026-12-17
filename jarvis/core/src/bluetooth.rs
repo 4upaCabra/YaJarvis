@@ -47,6 +47,8 @@ pub struct DeviceInfo {
     pub connected: bool,
     pub rssi: Option<i64>,
     pub icon: String,
+    #[serde(default)]
+    pub a2dp_sink: bool,
     pub auto_connect: bool,
 }
 
@@ -84,8 +86,6 @@ struct BtRuntime {
     route_music: bool,
     route_sounds: bool,
     connected_mac: Option<String>,
-    active_codec: String,
-    active_profile: String,
     has_a2dp_pcm: bool,
     has_sco_pcm: bool,
     mic_active: bool,
@@ -107,8 +107,6 @@ impl Default for BtRuntime {
             route_music: true,
             route_sounds: true,
             connected_mac: None,
-            active_codec: String::new(),
-            active_profile: String::new(),
             has_a2dp_pcm: false,
             has_sco_pcm: false,
             mic_active: false,
@@ -122,6 +120,8 @@ impl Default for BtRuntime {
 static RUNTIME: LazyLock<RwLock<BtRuntime>> = LazyLock::new(|| RwLock::new(BtRuntime::default()));
 static SCAN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static MODE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+#[cfg(unix)]
+static CONNECT_LOCK: Mutex<()> = Mutex::new(());
 static SCANNING: AtomicBool = AtomicBool::new(false);
 
 fn is_mac_like(raw: &str, mac: &str) -> bool {
@@ -242,6 +242,7 @@ pub fn parse_bluetoothctl_scan(raw: &str) -> Vec<DeviceInfo> {
             }
         } else if let Some(v) = tail.strip_prefix("UUIDs:").map(str::trim) {
             if is_audio_uuid(v) {
+                entry.info.a2dp_sink |= v.to_ascii_lowercase().starts_with("0000110b");
                 entry.audio = true;
                 if entry.info.icon.is_empty() {
                     entry.info.icon = "audio-headset".into();
@@ -312,6 +313,7 @@ fn merge_device_lists(base: &mut Vec<DeviceInfo>, extra: Vec<DeviceInfo>, from_c
             if is_mac_like(&existing.name, &mac) && !is_mac_like(&item.name, &mac) && !item.name.trim().is_empty() {
                 existing.name = item.name;
             }
+            existing.a2dp_sink |= item.a2dp_sink;
             if existing.icon.is_empty() && !item.icon.is_empty() {
                 existing.icon = item.icon;
             }
@@ -406,8 +408,12 @@ pub fn bluealsa_args(kind: BlueAlsaKind, mode: &str, quality: &str, with_mic: bo
 pub fn sync_settings(s: &Settings) {
     let kind = detect_bluealsa_kind();
     let mut rt = RUNTIME.write().unwrap();
+    let quality = if s.bt_codec_quality.is_empty() { "auto" } else { &s.bt_codec_quality };
+    if s.bt_mode != "source" || s.bt_route_mic != rt.route_mic || quality != rt.codec_quality {
+        rt.set_output(None);
+    }
     rt.mode = if s.bt_mode == "source" { "source".into() } else { "sink".into() };
-    rt.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
+    rt.codec_quality = quality.to_owned();
     rt.auto_connect = s.bt_auto_connect;
     rt.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
     rt.saved = s.bt_devices.clone();
@@ -422,7 +428,7 @@ fn output_pcm_from(rt: &BtRuntime, role: AudioRole) -> Option<String> {
     if rt.mode != "source" {
         return None;
     }
-    let mac = rt.connected_mac.as_deref().and_then(normalize_mac)?;
+    let mac = rt.connected_mac.as_deref()?;
     let enabled = match role {
         AudioRole::Voice => rt.route_voice,
         AudioRole::SystemSound => rt.route_sounds,
@@ -436,16 +442,26 @@ fn output_pcm_from(rt: &BtRuntime, role: AudioRole) -> Option<String> {
         && (rt.mic_active || !rt.has_a2dp_pcm)
     {
         "sco"
-    } else {
+    } else if rt.has_a2dp_pcm {
         "a2dp"
+    } else {
+        return None;
     };
     Some(format!("bluealsa:DEV={mac},PROFILE={profile}"))
 }
 
 /// Имя ALSA-устройства Bluetooth для заданной роли звука (если режим гарнитуры активен и переключатель включён).
 pub fn output_pcm_for(role: AudioRole) -> Option<String> {
-    let rt = RUNTIME.read().unwrap();
-    output_pcm_from(&rt, role)
+    // Voice and cues open a new playback process. Check again in case the
+    // headset vanished since the supervisor poll. Music calls us per packet.
+    if role != AudioRole::Music && is_source_mode() {
+        let pcms = audio_pcms();
+        let mut rt = RUNTIME.write().unwrap();
+        let selected = select_output(&pcms, &rt.active_mac);
+        rt.set_output(selected);
+        return output_pcm_from(&rt, role);
+    }
+    output_pcm_from(&RUNTIME.read().unwrap(), role)
 }
 
 pub fn is_source_mode() -> bool {
@@ -462,61 +478,90 @@ pub fn current_routes() -> BtRoutes {
     }
 }
 
-pub fn parse_bluealsa_pcms(raw: &str) -> (bool, bool, String, String) {
-    let mut has_a2dp = false;
-    let mut has_sco = false;
-    let mut codec = String::new();
-    let mut profile = String::new();
-    for line in raw.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("a2dpsrc") || lower.contains("a2dp/source") {
-            has_a2dp = true;
-            if profile.is_empty() {
-                profile = "A2DP".into();
-            }
-        }
-        if lower.contains("hfpag") || lower.contains("hspag") || lower.contains("/sco") {
-            has_sco = true;
-            if profile.is_empty() {
-                profile = "HFP".into();
-            }
-        }
-        if let Some(c) = parse_codec_token(line) {
-            if codec.is_empty() || lower.contains("a2dp") {
-                codec = c;
-            }
-        }
-    }
-    if has_a2dp && has_sco {
-        profile = "A2DP + HFP".into();
-    }
-    (has_a2dp, has_sco, codec, profile)
+#[derive(Clone, Debug, Default)]
+struct AudioPcms {
+    mac: String,
+    a2dp: bool,
+    sco: bool,
+    mic: bool,
+    codec: String,
 }
 
-fn parse_codec_token(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    for (needle, label) in [
-        ("SBC-XQ+", "SBC-XQ+"),
-        ("SBC_XQ+", "SBC-XQ+"),
-        ("SBC XQ+", "SBC-XQ+"),
-        ("XQ+", "SBC-XQ+"),
-        ("SBC-XQ", "SBC-XQ"),
-        ("SBC_XQ", "SBC-XQ"),
-        ("SBC XQ", "SBC-XQ"),
-        ("MSBC", "mSBC"),
-        ("LC3PLUS", "LC3plus"),
-        ("APTX-HD", "aptX HD"),
-        ("APTX", "aptX"),
-        ("LDAC", "LDAC"),
-        ("CVSD", "CVSD"),
-        ("AAC", "AAC"),
-        ("SBC", "SBC"),
-    ] {
-        if upper.contains(needle) {
-            return Some(label.into());
+impl AudioPcms {
+    fn profile(&self) -> &'static str {
+        match (self.a2dp, self.sco) {
+            (true, true) => "A2DP + HFP",
+            (true, false) => "A2DP",
+            (false, true) => "HFP",
+            _ => "",
         }
     }
-    None
+
+    fn ready(&self, need_music: bool) -> bool {
+        self.a2dp || (!need_music && self.sco)
+    }
+}
+
+impl BtRuntime {
+    fn set_output(&mut self, pcm: Option<&AudioPcms>) {
+        let mac = pcm.map(|p| p.mac.clone());
+        if mac != self.connected_mac || !pcm.is_some_and(|p| p.mic) {
+            self.mic_active = false;
+        }
+        self.connected_mac = mac;
+        self.has_a2dp_pcm = pcm.is_some_and(|p| p.a2dp);
+        self.has_sco_pcm = pcm.is_some_and(|p| p.sco);
+    }
+}
+
+// BlueZ Connected can mean a BLE control link. Only a BlueALSA playback
+// endpoint (local PCM sink) on the same device can be passed to aplay.
+fn parse_bluealsa_pcms(raw: &str) -> Vec<AudioPcms> {
+    let mut devices: Vec<AudioPcms> = Vec::new();
+    let mut current: Option<(usize, bool)> = None;
+    let mut codec = false;
+    for line in raw.lines().map(str::trim) {
+        if line.starts_with("object path ") || line.starts_with("/org/bluealsa/") {
+            current = None;
+            codec = false;
+            let path = line.strip_prefix("object path ").unwrap_or(line).trim_matches('"');
+            let Some(tail) = path.strip_prefix("/org/bluealsa/hci0/dev_") else { continue };
+            let Some((address, endpoint)) = tail.split_once('/') else { continue };
+            let Some(mac) = normalize_mac(address) else { continue };
+            let (a2dp, sco, mic) = match endpoint {
+                "a2dpsrc/sink" => (true, false, false),
+                "hfpag/sink" | "hspag/sink" => (false, true, false),
+                "hfpag/source" | "hspag/source" => (false, false, true),
+                _ => continue,
+            };
+            let i = devices.iter().position(|p| p.mac == mac).unwrap_or_else(|| {
+                devices.push(AudioPcms { mac, ..Default::default() });
+                devices.len() - 1
+            });
+            let pcm = &mut devices[i];
+            pcm.a2dp |= a2dp;
+            pcm.sco |= sco;
+            pcm.mic |= mic;
+            if !mic { current = Some((i, a2dp)); }
+        } else if codec {
+            if let Some((i, a2dp)) = current
+                && (a2dp || !devices[i].a2dp)
+                && let Some((_, name)) = line.split_once("string \"")
+            {
+                devices[i].codec = name.trim_end_matches('"').to_owned();
+            }
+            codec = false;
+        } else {
+            codec = line == "string \"Codec\"";
+        }
+    }
+    devices.retain(|p| p.a2dp || p.sco);
+    devices
+}
+
+fn select_output<'a>(pcms: &'a [AudioPcms], preferred: &str) -> Option<&'a AudioPcms> {
+    let preferred = normalize_mac(preferred);
+    pcms.iter().max_by_key(|p| (p.a2dp, Some(&p.mac) == preferred.as_ref()))
 }
 
 pub fn parse_managed_devices(raw: &str) -> Vec<DeviceInfo> {
@@ -599,6 +644,7 @@ pub fn parse_managed_devices(raw: &str) -> Vec<DeviceInfo> {
                 && is_audio_uuid(uuid)
             {
                 *is_audio = true;
+                dev.a2dp_sink |= uuid.to_ascii_lowercase().starts_with("0000110b");
             }
             continue;
         }
@@ -1044,38 +1090,21 @@ fn spawn_detached(bin: &str, args: &[String]) -> std::io::Result<std::process::C
 }
 
 #[cfg(unix)]
-fn active_codec_info() -> (bool, bool, String, String) {
-    let mut combined = String::new();
-    for sub in ["list-pcms", "status"] {
-        if let Ok(out) = Command::new("bluealsactl").arg(sub).output()
-            && out.status.success()
-        {
-            combined.push_str(&String::from_utf8_lossy(&out.stdout));
-            combined.push('\n');
-        }
+fn audio_pcms() -> Vec<AudioPcms> {
+    // Both daemon versions provide ObjectManager. Lite does not ship bluealsactl.
+    if let Ok(out) = Command::new("dbus-send").args([
+        "--system", "--print-reply", "--reply-timeout=1500", "--dest=org.bluealsa",
+        "/org/bluealsa", "org.freedesktop.DBus.ObjectManager.GetManagedObjects",
+    ]).output() && out.status.success() {
+        return parse_bluealsa_pcms(&String::from_utf8_lossy(&out.stdout));
     }
-    let (has_a2dp, has_sco, mut codec, mut profile) = parse_bluealsa_pcms(&combined);
-    if codec.is_empty()
-        && let Some((_, args)) = running_bluealsa_args()
-        && let Some(q) = args.iter().find_map(|a| a.strip_prefix("--sbc-quality="))
-    {
-        codec = match q {
-            "xq+" => "SBC-XQ+".into(),
-            "xq" => "SBC-XQ".into(),
-            "high" => "SBC High".into(),
-            other => other.into(),
-        };
-    }
-    if profile.is_empty() && has_a2dp {
-        profile = "A2DP".into();
-    }
-    (has_a2dp, has_sco, codec, profile)
+    Command::new("bluealsactl").arg("list-pcms").output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_bluealsa_pcms(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
 }
 
 #[cfg(not(unix))]
-fn active_codec_info() -> (bool, bool, String, String) {
-    (false, false, String::new(), String::new())
-}
+fn audio_pcms() -> Vec<AudioPcms> { Vec::new() }
 
 /// Переключить демоны BlueALSA в режим колонки (`sink`) или гарнитуры/модема (`source`).
 pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result<String, String> {
@@ -1215,8 +1244,8 @@ pub fn list_devices(saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
                 trusted: true,
                 connected: false,
                 rssi: None,
-                icon: String::new(),
                 auto_connect: entry.auto_connect,
+                ..Default::default()
             });
         }
     }
@@ -1224,6 +1253,7 @@ pub fn list_devices(saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
     devices.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
+            .then_with(|| b.a2dp_sink.cmp(&a.a2dp_sink))
             .then_with(|| b.paired.cmp(&a.paired))
             .then_with(|| b.icon.starts_with("audio").cmp(&a.icon.starts_with("audio")))
             .then_with(|| b.rssi.unwrap_or(i64::MIN).cmp(&a.rssi.unwrap_or(i64::MIN)))
@@ -1441,17 +1471,48 @@ fn pair_with_agent(mac: &str) -> bool {
     paired
 }
 
-pub fn connect_device(mac: &str) -> Result<String, String> {
+#[cfg(unix)]
+fn wait_for_audio(mac: &str, need_music: bool, tries: usize) -> Option<AudioPcms> {
+    for attempt in 0..tries {
+        if attempt != 0 { std::thread::sleep(Duration::from_millis(200)); }
+        if let Some(pcm) = audio_pcms().into_iter().find(|p| p.mac == mac && p.ready(need_music)) {
+            return Some(pcm);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn connect_audio(mac: &str, linked: bool, need_music: bool) -> Option<AudioPcms> {
+    let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+    if !linked {
+        let _ = dbus_timeout(&[&path, "org.bluez.Device1.Connect"], 8);
+    }
+    if let Some(pcm) = wait_for_audio(mac, need_music, if linked { 1 } else { 6 }) {
+        return Some(pcm);
+    }
+    // A control connection or a previous daemon can leave BlueZ connected
+    // without an audio transport. Explicitly request the remote Audio Sink.
+    let _ = dbus_timeout(&[
+        &path, "org.bluez.Device1.ConnectProfile",
+        "string:0000110b-0000-1000-8000-00805f9b34fb",
+    ], 6);
+    wait_for_audio(mac, need_music, 14)
+}
+
+pub fn connect_device(mac: &str, need_music: bool) -> Result<String, String> {
     let Some(mac) = normalize_mac(mac) else {
         return Err("Неверный MAC-адрес Bluetooth".into());
     };
     #[cfg(unix)]
     {
         use std::process::Stdio;
+        let _guard = CONNECT_LOCK.lock().unwrap();
         let _ = dbus_prop_set("Powered", "boolean", "true");
         let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
         let mut dev = live_managed_devices().into_iter().find(|d| d.mac == mac);
-        if dev.is_none() {
+        // A cached LE advertisement may precede the Classic discovery for the same address.
+        if dev.as_ref().is_none_or(|d| !d.paired && !d.a2dp_sink) {
             for (mode_arg, t_sec, polls) in [("bredr", "8", 14usize), ("on", "6", 10usize)] {
                 if let Ok(mut scan_proc) = Command::new("bluetoothctl")
                     .args(["--timeout", t_sec, "scan", mode_arg])
@@ -1462,7 +1523,7 @@ pub fn connect_device(mac: &str) -> Result<String, String> {
                 {
                     for _ in 0..polls {
                         std::thread::sleep(Duration::from_millis(500));
-                        if let Some(found) = live_managed_devices().into_iter().find(|d| d.mac == mac) {
+                        if let Some(found) = live_managed_devices().into_iter().find(|d| d.mac == mac && (mode_arg != "bredr" || d.a2dp_sink || d.icon.starts_with("audio"))) {
                             dev = Some(found);
                             break;
                         }
@@ -1491,44 +1552,21 @@ pub fn connect_device(mac: &str) -> Result<String, String> {
                 return Err(format!("Не удалось выполнить сопряжение с {}", dev.name));
             }
         }
+        let pcm = connect_audio(&mac, dev.connected, need_music).ok_or_else(|| {
+            format!("У {} нет аудиовыхода. Включите режим сопряжения, повторите поиск и выберите устройство с A2DP.", dev.name)
+        })?;
         let _ = Command::new("dbus-send")
             .args([
                 "--system", "--print-reply", "--dest=org.bluez", &path,
                 "org.freedesktop.DBus.Properties.Set", "string:org.bluez.Device1", "string:Trusted", "variant:boolean:true",
             ])
             .output();
-        if !dev.connected {
-            let connected = dbus_timeout(&[&path, "org.bluez.Device1.Connect"], 12).is_some()
-                || Command::new("bluetoothctl").args(["--timeout", "12", "connect", &mac]).output().is_ok_and(|o| o.status.success());
-            if !connected {
-                return Err(format!("Не удалось подключиться к {}", dev.name));
-            }
-        }
-        let (mut has_a2dp, mut has_sco, mut codec, mut profile) = (false, false, String::new(), String::new());
-        for _ in 0..8 {
-            std::thread::sleep(Duration::from_millis(200));
-            let info = active_codec_info();
-            has_a2dp = info.0;
-            has_sco = info.1;
-            codec = info.2;
-            profile = info.3;
-            if has_a2dp || has_sco {
-                break;
-            }
-        }
-        {
-            let mut rt = RUNTIME.write().unwrap();
-            rt.connected_mac = Some(mac.clone());
-            rt.has_a2dp_pcm = has_a2dp;
-            rt.has_sco_pcm = has_sco;
-            if !codec.is_empty() { rt.active_codec = codec; }
-            if !profile.is_empty() { rt.active_profile = profile; }
-        }
+        RUNTIME.write().unwrap().set_output(Some(&pcm));
         Ok(format!("Подключено: {}", dev.name))
     }
     #[cfg(not(unix))]
     {
-        let _ = mac;
+        let _ = (mac, need_music);
         Err("Bluetooth управляется только на колонке.".into())
     }
 }
@@ -1545,12 +1583,7 @@ pub fn disconnect_device(mac: &str) -> Result<String, String> {
         if let Ok(mut rt) = RUNTIME.write() {
             rt.last_scan.retain(|d| d.mac != mac);
             if rt.connected_mac.as_deref() == Some(mac.as_str()) {
-                rt.connected_mac = None;
-                rt.active_codec.clear();
-                rt.active_profile.clear();
-                rt.has_a2dp_pcm = false;
-                rt.has_sco_pcm = false;
-                rt.mic_active = false;
+                rt.set_output(None);
             }
         }
         if ok {
@@ -1580,12 +1613,7 @@ pub fn forget_device(mac: &str) -> Result<String, String> {
         if let Ok(mut rt) = RUNTIME.write() {
             rt.last_scan.retain(|d| d.mac != mac);
             if rt.connected_mac.as_deref() == Some(mac.as_str()) {
-                rt.connected_mac = None;
-                rt.active_codec.clear();
-                rt.active_profile.clear();
-                rt.has_a2dp_pcm = false;
-                rt.has_sco_pcm = false;
-                rt.mic_active = false;
+                rt.set_output(None);
             }
         }
         if ok {
@@ -1727,63 +1755,45 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
                         br.stop_and_join(&mic);
                     }
                     if let Ok(mut rt) = RUNTIME.write() {
-                        rt.connected_mac = None;
-                        rt.active_codec.clear();
-                        rt.active_profile.clear();
-                        rt.has_a2dp_pcm = false;
-                        rt.has_sco_pcm = false;
-                        rt.mic_active = false;
+                        rt.set_output(None);
                     }
                     continue;
                 }
 
-                let devices = list_devices(&s.bt_devices);
-                let mut connected_mac = devices.iter().find(|d| d.connected).map(|d| d.mac.clone());
-
-                if connected_mac.is_none() && s.bt_auto_connect {
-                    let mut targets: Vec<String> = Vec::new();
-                    if let Some(active) = normalize_mac(&s.bt_active_mac)
-                        && s.bt_devices.iter().any(|d| normalize_mac(&d.mac).as_deref() == Some(active.as_str()) && d.auto_connect)
-                    {
-                        targets.push(active);
-                    }
-                    for d in &s.bt_devices {
-                        if d.auto_connect
-                            && let Some(mac) = normalize_mac(&d.mac)
-                            && !targets.contains(&mac)
-                        {
-                            targets.push(mac);
-                        }
-                    }
+                let Ok(_guard) = CONNECT_LOCK.try_lock() else { continue };
+                let pcms = audio_pcms();
+                let mut output = select_output(&pcms, &s.bt_active_mac).cloned();
+                // Invalidate a vanished endpoint before a potentially slow reconnect.
+                RUNTIME.write().unwrap().set_output(output.as_ref());
+                let need_music = s.bt_route_music || !s.bt_route_mic;
+                if !output.as_ref().is_some_and(|p| p.ready(need_music)) && s.bt_auto_connect {
+                    let mut targets: Vec<_> = s.bt_devices.iter().filter(|d| d.auto_connect)
+                        .filter_map(|d| normalize_mac(&d.mac)).collect();
+                    let preferred = normalize_mac(&s.bt_active_mac);
+                    targets.sort_by_key(|mac| Some(mac) != preferred.as_ref());
+                    let devices = live_managed_devices();
                     for mac in targets {
                         if last_attempt.get(&mac).is_some_and(|at| at.elapsed() < Duration::from_secs(20)) {
                             continue;
                         }
+                        // Never initiate pairing from the background, especially for LE advertisements.
+                        let Some(dev) = devices.iter().find(|d| d.mac == mac && d.paired) else { continue };
                         last_attempt.insert(mac.clone(), Instant::now());
-                        let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
-                        if dbus_timeout(&[&path, "org.bluez.Device1.Connect"], 6).is_some() {
-                            log::info!("bluetooth: автоподключение к {mac} успешно");
-                            connected_mac = Some(mac);
+                        if let Some(pcm) = connect_audio(&mac, dev.connected, need_music) {
+                            log::info!("bluetooth: автоподключение, аудиовыход {} готов", pcm.profile());
+                            output = Some(pcm);
                             break;
                         }
                     }
                 }
-
-                let (has_a2dp, has_sco, codec, profile) = if connected_mac.is_some() {
-                    active_codec_info()
-                } else {
-                    (false, false, String::new(), String::new())
-                };
-                {
-                    let mut rt = RUNTIME.write().unwrap();
-                    rt.connected_mac = connected_mac.clone();
-                    rt.has_a2dp_pcm = has_a2dp;
-                    rt.has_sco_pcm = has_sco;
-                    rt.active_codec = codec;
-                    rt.active_profile = profile;
+                if store.with(|current| current.bt_mode != "source" || current.bt_active_mac != s.bt_active_mac
+                    || current.bt_route_mic != s.bt_route_mic || current.bt_codec_quality != s.bt_codec_quality) {
+                    continue;
                 }
-
-                let want_mic = s.bt_route_mic && connected_mac.is_some() && !mic.is_muted();
+                RUNTIME.write().unwrap().set_output(output.as_ref());
+                drop(_guard);
+                let want_mic = s.bt_route_mic && !mic.is_muted();
+                let connected_mac = output.filter(|p| p.mic).map(|p| p.mac);
                 match (want_mic, connected_mac) {
                     (true, Some(mac)) => {
                         let same = sco.as_ref().is_some_and(|br| br.mac == mac);
@@ -1819,20 +1829,27 @@ pub fn status_for(s: &Settings) -> BtStatus {
         sounds: s.bt_route_sounds,
     };
     st.devices = list_devices(&s.bt_devices);
-    let connected_dev = st.devices.iter().find(|d| d.connected);
-    if let Some(dev) = connected_dev {
+    st.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
+    if st.mode == "source" {
+        st.connected.clear();
+        let pcms = audio_pcms();
+        if let Some(pcm) = select_output(&pcms, &st.active_mac) {
+            st.active_mac = pcm.mac.clone();
+            st.active_profile = pcm.profile().into();
+            st.active_codec = pcm.codec.clone();
+            if let Some(dev) = st.devices.iter_mut().find(|d| d.mac == pcm.mac) {
+                dev.connected = true;
+                st.connected.push(dev.name.clone());
+            }
+            let rt = RUNTIME.read().unwrap();
+            st.mic_active = pcm.mic && rt.mic_active && rt.connected_mac.as_ref() == Some(&pcm.mac);
+        }
+    } else if let Some(dev) = st.devices.iter().find(|d| d.connected) {
         st.active_mac = dev.mac.clone();
         if st.connected.is_empty() {
             st.connected = st.devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
         }
-    } else if !s.bt_active_mac.is_empty() {
-        st.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
     }
-    let (_, _, codec, profile) = active_codec_info();
-    let rt = RUNTIME.read().unwrap();
-    st.active_codec = if !rt.active_codec.is_empty() { rt.active_codec.clone() } else { codec };
-    st.active_profile = if !rt.active_profile.is_empty() { rt.active_profile.clone() } else { profile };
-    st.mic_active = rt.mic_active;
     st.scanning = SCANNING.load(Ordering::Acquire);
     st
 }
@@ -2067,12 +2084,55 @@ mod tests {
     }
 
     #[test]
+    fn bluealsa_matches_address_and_direction_instead_of_control_links() {
+        let listing = r#"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_01/a2dpsnk/source"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_02/hfpag/source"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_03/a2dpsrc/sink"
+            string "org.bluealsa.PCM1"
+            string "Device"
+            variant object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_03"
+            string "Codec"
+            variant              string "SBC"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_03/hfpag/sink"
+            string "Codec"
+            variant              string "mSBC"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_03/hfpag/source"
+          object path "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_04/hspag/sink"
+          object path "/org/bluealsa/hci0/dev_BAD_ADDRESS/a2dpsrc/sink"
+        "#;
+        let pcms = parse_bluealsa_pcms(listing);
+        assert_eq!(pcms.len(), 2);
+        let music = select_output(&pcms, "AA:BB:CC:DD:EE:04").unwrap();
+        assert_eq!(music.mac, "AA:BB:CC:DD:EE:03");
+        assert_eq!(music.codec, "SBC");
+        assert!(music.a2dp && music.sco && music.mic);
+        let phone = pcms.iter().find(|p| p.mac.ends_with(":04")).unwrap();
+        assert!(phone.ready(false) && !phone.ready(true) && !phone.mic);
+        assert!(parse_bluealsa_pcms("Profiles: A2DP-source : SBC").is_empty());
+    }
+
+    #[test]
+    fn bluealsa_prefers_selected_headphones_and_clears_stale_routes() {
+        let pcms = parse_bluealsa_pcms("/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink\n/org/bluealsa/hci0/dev_00_11_22_33_44_66/a2dpsrc/sink");
+        let mut rt = BtRuntime {mode:"source".into(), ..Default::default()};
+        rt.set_output(select_output(&pcms, "00:11:22:33:44:55"));
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music).as_deref(), Some("bluealsa:DEV=00:11:22:33:44:55,PROFILE=a2dp"));
+        rt.set_output(None);
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
+        assert_eq!(output_pcm_from(&rt, AudioRole::Voice), None);
+    }
+
+    #[test]
     fn routing_matrix_respects_mode_and_switches() {
         let mut rt = BtRuntime::default();
         rt.connected_mac = Some("AA:BB:CC:DD:EE:FF".into());
         assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
 
         rt.mode = "source".into();
+        assert_eq!(output_pcm_from(&rt, AudioRole::Voice), None);
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
+        rt.has_a2dp_pcm = true;
         assert_eq!(
             output_pcm_from(&rt, AudioRole::Voice).as_deref(),
             Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
@@ -2088,10 +2148,7 @@ mod tests {
             output_pcm_from(&rt, AudioRole::Voice).as_deref(),
             Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco")
         );
-        assert_eq!(
-            output_pcm_from(&rt, AudioRole::Music).as_deref(),
-            Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
-        );
+        assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
 
         rt.has_a2dp_pcm = true;
         assert_eq!(
@@ -2198,6 +2255,7 @@ mod tests {
         assert_eq!(list[0].mac, "F4:4E:FC:3F:34:72");
         assert_eq!(list[0].name, "F4:4E:FC:3F:34:72");
         assert_eq!(list[0].icon, "audio-headset");
+        assert!(list[0].a2dp_sink);
     }
 
     #[test]

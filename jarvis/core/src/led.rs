@@ -65,6 +65,7 @@ type Rgbw = [f64; 4];
 
 pub struct ClockReading {
     pub hh:u8, pub mm:u8, pub brightness:u8, pub dot:Option<usize>, pub timer:bool, pub preview:bool,
+    pub auto_ceiling: u8,
     pub timer_elapsed: Option<Duration>,
 }
 type ClockSource = Box<dyn Fn() -> Option<ClockReading> + Send + Sync>;
@@ -166,6 +167,7 @@ struct St {
     off: bool,
     stopped: bool,
     chans: Vec<Chan>,
+    mini1: Option<crate::mini1::Ring>,
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
@@ -240,7 +242,6 @@ struct Midi {
     expression: Option<(crate::led_face::Expression, Instant)>,
     tick: Option<Instant>,
     /// Эквалайзер доигрывает падение и после музыки — с последним стилем и яркостью.
-    eq_style: crate::settings::MusicDisplayStyle,
     eq_k: f64,
     /// Плавная смена картинки дисплея: громкость ↔ глазки ↔ эквалайзер ↔ часы.
     xfade: Xfade,
@@ -310,6 +311,24 @@ impl Xfade {
 }
 
 impl Midi {
+    /// Only feed the analyzer when bars were requested. A switch to clock
+    /// or title discards the old peaks; a real pause lets them decay.
+    fn eq_frame(&mut self, sound: Option<&crate::music_meter::Sound>) -> Option<crate::led_midi::Frame> {
+        use crate::settings::MusicDisplayStyle::Bars;
+        if let Some(look) = self.music {
+            if look.display != Bars {
+                self.equalizer = Default::default();
+                return None;
+            }
+            self.eq_k = look.brightness.clamp(5, 100) as f64 / 100.0;
+        } else if !self.equalizer.active() {
+            return None;
+        }
+        let frame = self.equalizer.frame(Bars, sound?);
+        let playing = self.music.is_some() && self.equalizer.quiet_for() < 2.0;
+        (playing || self.equalizer.active()).then(|| frame.map(|v| (f64::from(v) * self.eq_k).round() as u8))
+    }
+
     /// Кольцо или кнопка ещё плавно меняют картинку.
     fn fading(&self) -> bool {
         self.ring.as_ref().is_some_and(|s| s.fading()) || self.logo.as_ref().is_some_and(|s| s.fading())
@@ -369,6 +388,14 @@ impl Default for ColorMatrix {
 }
 
 impl ColorMatrix {
+    fn is_identity(&self) -> bool {
+        const ID: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        self.0
+            .iter()
+            .zip(ID)
+            .all(|(row, id_row)| row.iter().zip(id_row).all(|(a, b)| (a - b).abs() < 1e-9))
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(raw).ok()?;
         let rows = v.get("matrix")?.as_array()?;
@@ -393,29 +420,57 @@ impl ColorMatrix {
     }
 
     fn apply(&self, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+        const GAMMA: f64 = 2.2;
+        let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+        if self.is_identity() {
+            return (r, g, b);
+        }
+        let (lr, lg, lb) = (r.powf(GAMMA), g.powf(GAMMA), b.powf(GAMMA));
         let m = &self.0;
-        (
-            (m[0][0] * r + m[0][1] * g + m[0][2] * b).clamp(0.0, 1.0),
-            (m[1][0] * r + m[1][1] * g + m[1][2] * b).clamp(0.0, 1.0),
-            (m[2][0] * r + m[2][1] * g + m[2][2] * b).clamp(0.0, 1.0),
-        )
+        let mut or = (m[0][0] * lr + m[0][1] * lg + m[0][2] * lb).max(0.0);
+        let mut og = (m[1][0] * lr + m[1][1] * lg + m[1][2] * lb).max(0.0);
+        let mut ob = (m[2][0] * lr + m[2][1] * lg + m[2][2] * lb).max(0.0);
+        let peak = or.max(og).max(ob);
+        if peak > 1.0 {
+            or /= peak;
+            og /= peak;
+            ob /= peak;
+        }
+        (or.powf(1.0 / GAMMA), og.powf(1.0 / GAMMA), ob.powf(1.0 / GAMMA))
     }
 }
 
 fn shell_color_from_serial(serial: &str) -> Option<&'static str> {
     let b = serial.trim().as_bytes();
-    if b.len() < 2 || b[0] != b'L' {
-        return None;
+    if b.len() == 14 {
+        return match b[13] {
+            b'G' => Some("gray"),
+            b'T' => Some("cyan"),
+            b'R' => Some("red"),
+            b'B' => Some("blue"),
+            b'E' => Some("beige"),
+            b'Y' => Some("yellow"),
+            b'N' => Some("pink"),
+            b'K' => Some("black"),
+            b'W' => Some("white"),
+            b'C' => Some("copper"),
+            b'Z' => Some("green"),
+            b'V' => Some("violet"),
+            _ => None,
+        };
     }
-    match b[1] {
-        b'B' => Some("beige"),
-        b'G' => Some("green"),
-        b'K' => Some("pink"),
-        b'P' => Some("purple"),
-        b'R' => Some("red"),
-        b'Y' => Some("yellow"),
-        _ => None,
+    if b.len() >= 2 && b[0] == b'L' {
+        return match b[1] {
+            b'B' => Some("beige"),
+            b'G' => Some("green"),
+            b'K' => Some("pink"),
+            b'P' => Some("purple"),
+            b'R' => Some("red"),
+            b'Y' => Some("yellow"),
+            _ => None,
+        };
     }
+    None
 }
 
 fn extract_serial_from_cmdline(cmdline: &str) -> Option<&str> {
@@ -425,21 +480,48 @@ fn extract_serial_from_cmdline(cmdline: &str) -> Option<&str> {
     })
 }
 
-fn load_color_matrix() -> ColorMatrix {
-    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
-        return ColorMatrix::default();
-    };
-    let Some(serial) = extract_serial_from_cmdline(&cmdline) else {
+fn load_color_matrix_from(
+    cmdline: &str,
+    dt_model: Option<&str>,
+    quasar_cfg: Option<&str>,
+    ledconfigs_dir: &Path,
+) -> ColorMatrix {
+    let Some(serial) = extract_serial_from_cmdline(cmdline) else {
         return ColorMatrix::default();
     };
     let Some(color_name) = shell_color_from_serial(serial) else {
         return ColorMatrix::default();
     };
-    let path = format!("/system/vendor/quasar/ledconfigs/{color_name}.json");
+    let b = serial.trim().as_bytes();
+    let is_cucumber = dt_model
+        .is_some_and(|m| m.trim_matches(['\0', ' ', '\n', '\r']).starts_with("Yandex Cucumber"));
+    let is_legacy_lite_serial = b.len() != 14 && b.len() >= 2 && b[0] == b'L';
+    if is_cucumber || !is_legacy_lite_serial {
+        let cfg_enabled = quasar_cfg
+            .is_some_and(|cfg| cfg.contains("colorCorrection") || cfg.contains("ledconfigs"));
+        if !cfg_enabled {
+            return ColorMatrix::default();
+        }
+    }
+    let path = ledconfigs_dir.join(format!("{color_name}.json"));
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| ColorMatrix::parse(&s))
         .unwrap_or_default()
+}
+
+fn load_color_matrix() -> ColorMatrix {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return ColorMatrix::default();
+    };
+    let dt_model = std::fs::read_to_string("/proc/device-tree/model").ok();
+    let quasar_cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg").ok();
+    load_color_matrix_from(
+        &cmdline,
+        dt_model.as_deref(),
+        quasar_cfg.as_deref(),
+        Path::new("/system/vendor/quasar/ledconfigs"),
+    )
 }
 
 pub fn gamma_brightness(v: f64, max: i64) -> i64 {
@@ -520,6 +602,21 @@ fn clock_seg_lit(seg: &str, one_based: bool, mask: &[[bool; 7]; 4]) -> Option<bo
     Some(mask[pos][idx])
 }
 
+/// Mini 2 exposes the IS31FL3236's logical segment names directly. The
+/// observed Mini 2 PLUS3/4 positions are unknown, so do not repurpose them.
+fn mini2_index(seg: &str) -> Option<usize> {
+    match seg {
+        "plus1" => Some(36),
+        "plus2" => Some(41),
+        "degree" => Some(44),
+        "minus" => Some(28), // off for time and unsigned percentages
+        _ => match seg.as_bytes() {
+            [part @ b'a'..=b'g', digit @ b'1'..=b'4'] => Some(usize::from(digit - b'1') * 7 + usize::from(part - b'a')),
+            _ => None,
+        },
+    }
+}
+
 struct Inner {
     st: Mutex<St>,
     wake: Condvar,
@@ -598,14 +695,92 @@ fn write(p: &Path, v: i64) {
     }
 }
 
-/// Без Алисы никто не гасит кольцо после загрузки: на Лайт 2 оно остаётся фиолетовым (issue #94).
-/// Кольцо там — крошечный фреймбуфер («YNDX LED ring», 3x1), запись нулей его гасит.
+/// Без Алисы никто не гасит кольцо после загрузки: на Лайт 2 оно остаётся фиолетовым (issue #94),
+/// а на Мини 2 синий индикатор на /sys/class/leds/* может оставаться включённым и попасть в st.saved.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn clear_boot_ring() {
     let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"));
-    if n > 0 {
-        log::info!("подсветка: погасил кольцо после загрузки ({n})");
+    let sys = clear_sysfs_boot_leds(Path::new("/sys/class/leds"));
+    if let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) {
+        let mut st = inner.st.lock().unwrap();
+        st.saved.clear();
+        for c in &mut st.chans {
+            c.last = -1;
+        }
     }
+    if n > 0 || sys > 0 {
+        log::info!("подсветка: погасил индикатор загрузки (fb={n}, led={sys})");
+    }
+}
+
+fn clear_sysfs_boot_leds(sys: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut done = 0;
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.contains("clock") || name.contains("mute") {
+            continue;
+        }
+        if !["red", "green", "blue", "white"].iter().any(|c| name.contains(c)) {
+            continue;
+        }
+        let base = e.path();
+        let bright = base.join("brightness");
+        if !bright.is_file() {
+            continue;
+        }
+        let trig_path = base.join("trigger");
+        if let Ok(raw) = std::fs::read_to_string(&trig_path) {
+            let cur = current_trigger(&raw);
+            if cur.starts_with("ledfb")
+                || cur == "led_ring_fb"
+                || raw.contains("ledfb")
+                || raw.contains("led_ring_fb")
+            {
+                continue;
+            }
+            if !matches!(cur, "" | "none") {
+                let _ = std::fs::write(&trig_path, "none");
+            }
+        }
+        if std::fs::write(&bright, "0").is_ok() {
+            done += 1;
+        }
+    }
+    done
+}
+
+fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    if !lower.starts_with("cucumber:") {
+        return None;
+    }
+    let expected = if lower.contains(":ring") {
+        "ledfb-ring"
+    } else if lower.contains(":logo") {
+        "ledfb-logo"
+    } else {
+        return None;
+    };
+    (current_trigger(trigger_raw) == "none"
+        && trigger_raw.split_whitespace().any(|t| t == expected))
+        .then_some(expected)
+}
+
+fn ensure_midi_fb_triggers(sys: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut restored = 0;
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let trig_path = e.path().join("trigger");
+        if let Ok(raw) = std::fs::read_to_string(&trig_path)
+            && let Some(expected) = midi_fb_trigger_fix(&name, &raw)
+            && std::fs::write(&trig_path, expected).is_ok()
+        {
+            restored += 1;
+        }
+    }
+    restored
 }
 
 fn clear_led_framebuffers(sys: &Path, dev: &Path) -> usize {
@@ -645,7 +820,15 @@ fn current_trigger(raw: &str) -> &str {
 
 impl St {
     fn available(&self) -> bool {
-        !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some()
+        !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.mini1.is_some()
+    }
+
+    fn read_clock(&self) -> Option<ClockReading> {
+        let mut time = self.clock_fn.as_ref()?()?;
+        if self.auto_dim && self.ambient.has_sample() {
+            time.brightness = time.auto_ceiling;
+        }
+        Some(time)
     }
 
     fn take_triggers(&mut self) {
@@ -800,7 +983,11 @@ impl St {
             return;
         }
         let look = self.midi.music;
-        let target = look.map_or(0.0, |look| look.brightness.clamp(0, 100) as f64 / 100.0);
+        let target = if look.is_some_and(|l| l.ring_enabled) {
+            look.map_or(0.0, |look| look.brightness.clamp(0, 100) as f64 / 100.0)
+        } else {
+            0.0
+        };
         let dt = sound.dt;
         // появляется и гаснет плавно — без вспышки на старте и без обрыва на паузе
         let tau = if target > self.midi.brightness { 0.4 } else { 0.35 };
@@ -914,11 +1101,11 @@ impl St {
         volume: Option<crate::led_midi::Frame>,
     ) -> bool {
         use crate::settings::MusicDisplayStyle;
-        let mut reading = self.clock_fn.as_ref().and_then(|cb| cb());
-        if self.auto_dim && self.ambient.available() && let Some(r) = &mut reading && r.brightness != 0 {
-            r.brightness = 100;
-        }
+        if self.midi.display.is_none() { return false; }
+        let reading = self.read_clock();
         let clock = reading.as_ref().map(Self::clock_frame);
+        let eq = self.midi.eq_frame(sound);
+        let title_mode = self.midi.music.is_some_and(|look| look.display == MusicDisplayStyle::Title);
         let now = Instant::now();
         // погода: температура, пока на кольце идёт её анимация
         if self.weather.is_some_and(|(_, until)| now >= until) {
@@ -992,7 +1179,7 @@ impl St {
             self.midi.expression = None;
         }
         // Эквалайзер: пока играет музыка, и ещё немного после — столбики и шапки падают до нуля.
-        if let Some(look) = self.midi.music.filter(|look| look.display == MusicDisplayStyle::Title)
+        if let Some(look) = self.midi.music.filter(|_| title_mode)
             && let Some(title) = &self.midi.title
         {
             let frame = title.frame(now, look.brightness.min(100) as u8);
@@ -1000,19 +1187,7 @@ impl St {
                 return true;
             }
         }
-        let look = self.midi.music.filter(|look| look.display == MusicDisplayStyle::Bars);
-        if let Some(look) = look {
-            self.midi.eq_style = look.display;
-            self.midi.eq_k = look.brightness.clamp(5, 100) as f64 / 100.0;
-        }
-        let eq = sound.filter(|_| self.midi.eq_style != MusicDisplayStyle::Off).map(|sound| {
-            let k = self.midi.eq_k;
-            self.midi.equalizer.frame(self.midi.eq_style, sound).map(|v| (f64::from(v) * k).round() as u8)
-        });
-        let playing = look.is_some() && self.midi.equalizer.quiet_for() < 2.0;
-        if reading.is_some_and(|r| r.timer) && let Some(frame) = clock
-            && display.live(xfade.blend(Shown::Clock,frame,None,now),now) { return true; }
-        if let Some(frame) = eq.filter(|_| playing || self.midi.equalizer.active())
+        if let Some(frame) = eq
             && display.live(xfade.blend(Shown::Equalizer, frame, clock, now), now)
         {
             return true;
@@ -1028,9 +1203,13 @@ impl St {
         }
         xfade.forget();
         if display.pending() {
-            display.restore();
+            if clock.is_some() {
+                display.discard();
+            } else {
+                display.restore();
+            }
         }
-        if had {
+        if had || clock.is_some() {
             for c in &mut self.clock {
                 c.last = -1;
             }
@@ -1067,8 +1246,10 @@ impl St {
         let urgent = matches!(self.mode, Mode::Alarm | Mode::Error);
         let mood = self.mood.filter(|_| !urgent && !self.muted);
         // Пока Джарвис говорит, подсветка музыки на кольце не прерывается: ни речью, ни настроением.
+        let ring_music_on = self.midi.music.is_some_and(|l| l.ring_enabled) || self.midi.brightness > 0.004;
         let music_allowed = self.mode.keeps_music_lights() && self.vol_flash.is_none() && !self.muted;
         let sound = (music_allowed && self.midi.music_active()).then(|| self.midi.meter.frame(now));
+        let ring_sound = sound.as_ref().filter(|_| ring_music_on);
 
         let k = 1.0 - (-dt / 0.04).exp();
         self.level += (self.target - self.level) * k;
@@ -1131,7 +1312,7 @@ impl St {
                 2
             } else if let Some(lamp) = lamp {
                 30 + lamp.lamp as u8
-            } else if sound.is_some() {
+            } else if ring_sound.is_some() {
                 5
             } else if mood.is_some() {
                 3
@@ -1178,7 +1359,7 @@ impl St {
                 let (ring, logo) = (self.calibrate(ring), self.calibrate(logo));
                 self.midi_paint(&ring, &logo, 1.0);
                 true
-            } else if let Some(sound) = &sound {
+            } else if let Some(sound) = ring_sound {
                 self.midi_music_frame(sound);
                 true
             } else if let Some(show) = mood {
@@ -1215,7 +1396,7 @@ impl St {
         }
 
         if !display_busy && !self.clock.is_empty() {
-            if self.mode == Mode::Off {
+            if self.mode == Mode::Off || self.midi.display.is_some() {
                 self.draw_clock_time();
             } else {
                 self.draw_clock_mode(t);
@@ -1335,10 +1516,10 @@ impl St {
 
     /// Часы на дисплее, пока его не занимают глазки, клип или эквалайзер.
     fn draw_clock_time(&mut self) {
-        let Some(cb) = &self.clock_fn else { return };
-        let Some(mut time) = cb() else { return };
-        if self.auto_dim && self.ambient.available() && time.brightness > 0 {
-            time.brightness = 100;
+        let Some(time) = self.read_clock() else { return };
+        if self.mini2_display() {
+            self.draw_mini2_frame(&Self::clock_frame(&time));
+            return;
         }
         if let Some(display) = &self.midi.display {
             if display.clock(Self::clock_frame(&time)).is_ok() { return; }
@@ -1366,6 +1547,32 @@ impl St {
         }
     }
 
+    fn mini2_display(&self) -> bool {
+        self.clock_one_based && self.clock.iter().any(|c| {
+            c.path.parent().and_then(Path::file_name)
+                .is_some_and(|name| name.to_string_lossy().starts_with("mini2:white:clock"))
+        })
+    }
+
+    fn draw_mini2_frame(&mut self, frame: &crate::led_midi::Frame) {
+        self.frames += 1;
+        for c in &mut self.clock {
+            let v = match mini2_index(&c.color) {
+                Some(i) => {
+                    let pct = frame[i];
+                    if pct == 0 { 0 } else {
+                        ((f64::from(pct) / 100.0 * c.max as f64 * self.dim).round() as i64).clamp(1, c.max)
+                    }
+                }
+                None => 0,
+            };
+            if v != c.last || self.frames % 60 == 0 {
+                write(&c.path, v);
+                c.last = v;
+            }
+        }
+    }
+
     /// Старая анимация состояний на часах — когда глазки выключены.
     fn draw_clock_mode(&mut self, t: f64) {
         let pal = self.palette.get(self.mode);
@@ -1386,6 +1593,25 @@ impl St {
         }
     }
 
+    fn mini1_mode_pixels(
+        pal: &Rgbw,
+        mode: Mode,
+        lvl_elapsed: Duration,
+        level: f64,
+        doa: Option<(f64, Instant)>,
+        t: f64,
+        dim: f64,
+    ) -> [[u8; 3]; crate::mini1::PIXELS] {
+        std::array::from_fn(|i| {
+            let s = Self::shape_at(mode, crate::mini1::PIXELS, lvl_elapsed, level, doa, i, t);
+            [
+                gamma_brightness(pal[0] * s * dim, 255) as u8,
+                gamma_brightness(pal[1] * s * dim, 255) as u8,
+                gamma_brightness(pal[2] * s * dim, 255) as u8,
+            ]
+        })
+    }
+
     fn frame(&mut self) {
         self.dim = if self.auto_dim { self.ambient.factor(Instant::now()) } else { 1.0 };
         if let Some(display) = &mut self.midi.display {
@@ -1398,6 +1624,9 @@ impl St {
         let now = Instant::now();
         if self.alice_owns_ring(now) {
             self.yield_midi_lights();
+            if let Some(mini1) = &mut self.mini1 {
+                mini1.release();
+            }
             return;
         }
         let music_allowed = self.mode == Mode::Off && self.vol_flash.is_none() && !self.muted;
@@ -1409,6 +1638,11 @@ impl St {
         if self.vol_flash.is_some() || self.muted { self.begin_idle_overlay(); }
         if let Some(flash) = self.vol_flash {
             if let Some((level, opacity)) = flash.sample(Instant::now()) {
+                if self.mini2_display() && let Some(reading) = self.read_clock() {
+                    let pct = (f64::from(reading.brightness.max(60)) * opacity).round().clamp(0.0, 100.0) as u8;
+                    let frame = crate::led_midi::number_frame((flash.to * 10.0).round() as u32, self.vol_dir >= 0, pct);
+                    self.draw_mini2_frame(&frame);
+                }
                 let groups = self.groups.max(1);
                 let pattern = (self.effective_style() != "builtin")
                     .then(|| self.catalog.volume.as_ref())
@@ -1420,6 +1654,26 @@ impl St {
                 let (r, g, b) = self.matrix.apply(red, green, 0.0);
                 let fill = level * groups as f64 / 10.0;
                 let brightness = opacity * self.bright_k.clamp(0.15, 0.85);
+                if let Some(mini1) = &mut self.mini1 {
+                    let dim = self.dim;
+                    let pixels = std::array::from_fn(|i| {
+                        let intensity = if level <= 0.0 {
+                            0.0
+                        } else if let Some(frames) = &pattern {
+                            let [a, b, d] = frames[i % frames.len()];
+                            a.max(b).max(d)
+                        } else {
+                            (fill - i as f64).clamp(0.0, 1.0)
+                        };
+                        let k = intensity * brightness * dim;
+                        [
+                            gamma_brightness(r * k, 255) as u8,
+                            gamma_brightness(g * k, 255) as u8,
+                            gamma_brightness(b * k, 255) as u8,
+                        ]
+                    });
+                    mini1.paint(pixels);
+                }
                 for c in &mut self.chans {
                     let intensity = if level <= 0.0 {
                         0.0
@@ -1447,19 +1701,30 @@ impl St {
             for c in &mut self.chans {
                 c.last = -1;
             }
+            for c in &mut self.clock {
+                c.last = -1;
+            }
         }
         if self.mode == Mode::Off {
-            if self.muted && !self.chans.is_empty() {
-                for c in &mut self.chans {
-                    let v = if c.color == "red" { gamma_brightness(0.35 * self.dim, c.max) } else { 0 };
-                    if v != c.last {
-                        write(&c.path, v);
-                        c.last = v;
+            if self.muted {
+                if let Some(mini1) = &mut self.mini1 {
+                    let v = gamma_brightness(0.35 * self.dim, 255) as u8;
+                    mini1.paint([[v, 0, 0]; crate::mini1::PIXELS]);
+                }
+                if !self.chans.is_empty() {
+                    for c in &mut self.chans {
+                        let v = if c.color == "red" { gamma_brightness(0.35 * self.dim, c.max) } else { 0 };
+                        if v != c.last {
+                            write(&c.path, v);
+                            c.last = v;
+                        }
                     }
                 }
-            }
-            if !self.muted {
+            } else {
                 self.finish_idle_overlay();
+                if let Some(mini1) = &mut self.mini1 {
+                    mini1.release();
+                }
                 if let Some(sound) = &sound {
                     self.midi_music_frame(sound);
                 }
@@ -1487,6 +1752,9 @@ impl St {
             match sampled {
                 None => {
                     self.until = Some(Instant::now());
+                    if let Some(mini1) = &mut self.mini1 {
+                        mini1.paint([[0; 3]; crate::mini1::PIXELS]);
+                    }
                     for c in self.chans.iter_mut() {
                         if c.last != 0 {
                             write(&c.path, 0);
@@ -1497,6 +1765,29 @@ impl St {
                 Some(rgb_groups) => {
                     let max_luma = pat.max_luma.max(0.05);
                     let bright_k = self.bright_k.clamp(0.0, 1.0);
+                    if let Some(mini1) = &mut self.mini1 {
+                        let dim = self.dim;
+                        let matrix = self.matrix;
+                        let pixels = std::array::from_fn(|group| {
+                            let rgb = rgb_groups[group % rgb_groups.len()];
+                            let doa_k = if mode == Mode::Listening {
+                                Self::doa_multiplier(doa, crate::mini1::PIXELS, group)
+                            } else {
+                                1.0
+                            };
+                            let chans = if style == "native" {
+                                let (mr, mg, mb) = matrix.apply(rgb[0], rgb[1], rgb[2]);
+                                [mr * bright_k * doa_k, mg * bright_k * doa_k, mb * bright_k * doa_k]
+                            } else {
+                                let luma = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+                                    .max(rgb[0].max(rgb[1]).max(rgb[2]));
+                                let wave = (luma / max_luma).clamp(0.0, 1.0);
+                                [pal[0] * wave * doa_k, pal[1] * wave * doa_k, pal[2] * wave * doa_k]
+                            };
+                            chans.map(|v| gamma_brightness(v * dim, 255) as u8)
+                        });
+                        mini1.paint(pixels);
+                    }
                     for c in self.chans.iter_mut() {
                         let rgb = rgb_groups[c.group % rgb_groups.len()];
                         let doa_k = if mode == Mode::Listening {
@@ -1528,6 +1819,10 @@ impl St {
                 }
             }
             return;
+        }
+        if let Some(mini1) = &mut self.mini1 {
+            let pixels = Self::mini1_mode_pixels(&pal, mode, lvl_elapsed, level, doa, t, self.dim);
+            mini1.paint(pixels);
         }
         for c in self.chans.iter_mut() {
             let s = Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t);
@@ -1586,10 +1881,11 @@ impl Leds {
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
         let mut ring = crate::led_midi::Strip::discover("fb0", "ring");
         let mut logo = crate::led_midi::Strip::discover("fb1", "logo");
-        // Кольцо могло остаться гореть от прошлого запуска (перезапуск посреди музыки) — гасим.
-        if let Some(strip) = &mut ring { strip.clear(); }
-        if let Some(strip) = &mut logo { strip.clear(); }
         if ring.is_some() && logo.is_some() {
+            let restored = ensure_midi_fb_triggers(Path::new("/sys/class/leds"));
+            if restored > 0 {
+                log::info!("подсветка: восстановил триггеры ledfb ({restored})");
+            }
             // Миди: кольцом и кнопкой управляем через фреймбуферы, их sysfs-каналы не трогаем вовсе —
             // иначе пришлось бы снимать штатные триггеры ядра, а порядок групп в sysfs перепутан.
             chans.retain(|c| {
@@ -1597,27 +1893,33 @@ impl Leds {
                 !name.contains(":ring") && !name.contains(":logo")
             });
         }
+        // Кольцо могло остаться гореть от прошлого запуска (перезапуск посреди музыки) — гасим.
+        if let Some(strip) = &mut ring { strip.clear(); }
+        if let Some(strip) = &mut logo { strip.clear(); }
+        let mini1 = crate::mini1::Ring::discover();
         let matrix = load_color_matrix();
+        let initial = source();
         let catalog = crate::led_pattern::LedCatalog::discover_default();
         let now = Instant::now();
         let inner = Arc::new(Inner {
             st: Mutex::new(St {
-                palette: default_palette(),
+                palette: palette_of(&initial, &matrix),
                 matrix,
-                style: "builtin".into(),
+                style: initial.effective_style().into(),
                 preview_style: None,
-                bright_k: 0.45,
+                bright_k: initial.brightness.clamp(0, 100) as f64 / 100.0,
                 catalog,
-                off: false,
+                off: !initial.enabled,
                 stopped: false,
                 chans,
+                mini1,
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
                 idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
-                groups: groups.len(),
+                groups: if crate::mini1::supported() { crate::mini1::PIXELS } else { groups.len() },
                 since: now,
                 level: 0.0,
                 target: 0.0,
@@ -1631,10 +1933,10 @@ impl Leds {
                 vol_flash: None,
                 vol_dir: 0,
                 clock_fn: None,
-                eyes: true,
+                eyes: initial.eyes,
                 mood: None,
                 ambient: crate::led_scene::Ambient::discover(),
-                auto_dim: source().auto_brightness,
+                auto_dim: initial.auto_brightness,
                 lamp: None,
                 ring_clip: None,
                 weather: None,
@@ -1662,6 +1964,7 @@ impl Leds {
                     loop {
                         if st.stopped {
                             st.restore_midi();
+                            if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(display) = &mut st.midi.display { display.restore(); }
                             break;
                         }
@@ -1722,12 +2025,37 @@ impl Leds {
         self.inner.st.lock().unwrap().available()
     }
 
+    pub fn hardware_status(&self) -> serde_json::Value {
+        let st = self.inner.st.lock().unwrap();
+        serde_json::json!({
+            "available": st.available(),
+            "chans": st.chans.len(),
+            "clock": st.clock.len(),
+            "clock_one_based": st.clock_one_based,
+            "mini2_display": st.mini2_display(),
+            "midi_ring": st.midi.ring.is_some(),
+            "midi_display": st.midi.display.is_some(),
+            "color_matrix": !st.matrix.is_identity(),
+            "mini1_ring": st.mini1.is_some(),
+            "mini1_errors": st.mini1.as_ref().map_or(0, |r| r.errors),
+            "light_sensor": st.ambient.available(),
+            "lux": st.ambient.lux(),
+            "dim": st.dim,
+            "alice_owns_clock": crate::alice::alice_owns_clock(),
+            "mode": st.mode.name(),
+        })
+    }
+
     pub fn music_available(&self) -> bool {
         self.inner.st.lock().unwrap().midi.ring.is_some()
     }
 
     pub fn display_available(&self) -> bool {
         self.inner.st.lock().unwrap().midi.display.is_some()
+    }
+
+    pub fn has_mini2_display(&self) -> bool {
+        self.inner.st.lock().unwrap().mini2_display()
     }
 
     pub fn set_track_title(&self, title: &str) {
@@ -1737,13 +2065,17 @@ impl Leds {
 
     pub fn set_music(&self, effect: Option<crate::led_midi::MusicLook>) {
         let mut st = self.inner.st.lock().unwrap();
-        let effect = effect.filter(|look| look.brightness > 0);
+        let effect = effect.filter(|look| look.brightness > 0 && (look.ring_enabled || look.display != crate::settings::MusicDisplayStyle::Off));
         if st.midi.music == effect {
             return;
         }
         let started = st.midi.music.is_none() && effect.is_some();
         st.midi.music = effect;
-        if started && !st.off && st.mode == Mode::Off {
+        if started
+            && !st.off
+            && st.mode == Mode::Off
+            && effect.is_some_and(|l| l.display != crate::settings::MusicDisplayStyle::Off)
+        {
             st.midi.play_event("music", crate::led_midi::Owner::Event);
         }
         self.inner.wake.notify_one();
@@ -1894,6 +2226,29 @@ impl Leds {
             st.eyes = s.eyes;
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            if let Some(look) = &mut st.midi.music {
+                look.display = s.music_display;
+                look.ring_enabled = s.music;
+                look.brightness = s.music_brightness.clamp(5, 100);
+            }
+            if s.music_display != crate::settings::MusicDisplayStyle::Bars {
+                st.midi.equalizer = Default::default();
+            }
+            if s.music_display == crate::settings::MusicDisplayStyle::Off {
+                let owns_clock = st.clock_fn.as_ref().and_then(|f| f()).is_some();
+                if let Some(display) = &mut st.midi.display {
+                    display.stop(crate::led_midi::Owner::Event);
+                    if owns_clock {
+                        display.discard();
+                    } else {
+                        display.restore();
+                    }
+                }
+                st.midi.xfade.forget();
+                for c in &mut st.clock {
+                    c.last = -1;
+                }
+            }
             if !s.enabled {
                 st.mood = None;
             }
@@ -2257,6 +2612,9 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
+            if let Some(mini1) = &mut st.mini1 {
+                mini1.release();
+            }
             if st.midi.ring.is_some() {
                 // кольцо гаснет плавно: кадр начинает переход, дальше его доводит цикл подсветки
                 st.frame();
@@ -2317,7 +2675,7 @@ mod tests {
     #[test]
     fn clock_and_fallback_animations_share_the_ambient_limit() {
         let dim = crate::led_scene::DARK_FACTOR;
-        assert_eq!(clock_brightness(1.0, 255, dim), 1);
+        assert_eq!(clock_brightness(1.0, 255, dim), 2);
         assert_eq!(clock_brightness(1.0, 255, 1.0), 255);
         assert_eq!(clock_brightness(0.1, 255, dim), 1);
         assert_eq!(clock_brightness(0.0, 255, dim), 0);
@@ -2365,6 +2723,7 @@ mod tests {
 
     #[test]
     fn color_matrix_parses_and_applies_calibration() {
+        assert!(ColorMatrix::default().is_identity());
         let json = r#"{
             "type": "matrix",
             "matrix": [
@@ -2374,12 +2733,62 @@ mod tests {
             ]
         }"#;
         let m = ColorMatrix::parse(json).unwrap();
+        assert!(!m.is_identity());
         let (r, g, b) = m.apply(0.5, 0.5, 0.0);
-        assert!((r - 0.830773885).abs() < 1e-6);
-        assert!((g - 0.445164815).abs() < 1e-6);
-        assert!((b - 0.01523575).abs() < 1e-6);
-        assert_eq!(m.apply(1.0, 0.0, 0.0).0, 1.0); // clamp top
+        let lr = 0.5f64.powf(2.2);
+        let expected = [
+            ((1.70072241 - 0.03917464) * lr).powf(1.0 / 2.2),
+            ((-0.02220283 + 0.91253246) * lr).powf(1.0 / 2.2),
+            ((0.00005992 + 0.03041158) * lr).powf(1.0 / 2.2),
+        ];
+        assert!((r - expected[0]).abs() < 1e-6);
+        assert!((g - expected[1]).abs() < 1e-6);
+        assert!((b - expected[2]).abs() < 1e-6);
+        assert_eq!(m.apply(1.0, 0.0, 0.0).0, 1.0); // proportional scale keeps dominant primary at 1.0
         assert_eq!(m.apply(0.0, 1.0, 0.0).0, 0.0); // clamp negative off-diagonal
+
+        // Red shell matrix (high green gain) must keep orange (#FF6B00, #FF9800) and white neutral
+        // in linear light rather than saturating green into yellow-green.
+        let red_json = r#"{
+            "type": "matrix",
+            "matrix": [
+                [ 0.229906108, -0.0894722889, -0.0280530642],
+                [ 0.0275730587, 5.49507443,    0.407274652],
+                [-0.000074085751, 0.0153779975, 1.00720711]
+            ]
+        }"#;
+        let red_m = ColorMatrix::parse(red_json).unwrap();
+        let inv_red = [
+            [4.3412, 0.0704, 0.0924],
+            [-0.0218, 0.1818, -0.0741],
+            [0.0007, -0.0028, 0.9940],
+        ];
+        for (rgb, min_r_over_g) in [
+            ([1.0, 0x6B as f64 / 255.0, 0.0], 4.5), // #FF6B00: Chillout with Mozart
+            ([1.0, 0x98 as f64 / 255.0, 0.0], 2.5), // #FF9800: 10 капель
+        ] {
+            let (ar, ag, ab) = red_m.apply(rgb[0], rgb[1], rgb[2]);
+            let pwm = [
+                gamma_brightness(ar, 255) as f64 / 255.0,
+                gamma_brightness(ag, 255) as f64 / 255.0,
+                gamma_brightness(ab, 255) as f64 / 255.0,
+            ];
+            let seen_r = inv_red[0][0] * pwm[0] + inv_red[0][1] * pwm[1] + inv_red[0][2] * pwm[2];
+            let seen_g = inv_red[1][0] * pwm[0] + inv_red[1][1] * pwm[1] + inv_red[1][2] * pwm[2];
+            assert!(seen_r > seen_g * min_r_over_g, "expected orange, got seen_r={seen_r} seen_g={seen_g}");
+        }
+        let (wr, wg, wb) = red_m.apply(1.0, 1.0, 1.0);
+        let wpwm = [
+            gamma_brightness(wr, 255) as f64 / 255.0,
+            gamma_brightness(wg, 255) as f64 / 255.0,
+            gamma_brightness(wb, 255) as f64 / 255.0,
+        ];
+        let wseen = [
+            inv_red[0][0] * wpwm[0] + inv_red[0][1] * wpwm[1] + inv_red[0][2] * wpwm[2],
+            inv_red[1][0] * wpwm[0] + inv_red[1][1] * wpwm[1] + inv_red[1][2] * wpwm[2],
+            inv_red[2][0] * wpwm[0] + inv_red[2][1] * wpwm[1] + inv_red[2][2] * wpwm[2],
+        ];
+        assert!((wseen[0] - wseen[1]).abs() < 0.05 && (wseen[1] - wseen[2]).abs() < 0.05, "expected white, got {wseen:?}");
     }
 
     #[test]
@@ -2394,17 +2803,58 @@ mod tests {
         assert_eq!(shell_color_from_serial("LP123"), Some("purple"));
         assert_eq!(shell_color_from_serial("LY123"), Some("yellow"));
         assert_eq!(shell_color_from_serial("LG123"), Some("green"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4R"), Some("red"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4B"), Some("blue"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4K"), Some("black"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4G"), Some("gray"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4Z"), Some("green"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4N"), Some("pink"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4T"), Some("cyan"));
+        assert_eq!(shell_color_from_serial("R104WGC005FD4X"), None);
 
         assert_eq!(gamma_brightness(0.0, 255), 0);
         assert_eq!(gamma_brightness(1.0, 255), 255);
         assert_eq!(gamma_brightness(0.01, 255), 1); // мягкий пол, не тухнет на минимальном дыхании
         assert!(gamma_brightness(0.5, 255) < 64); // 0.5^2.2 ≈ 0.217 -> 55
+
+        let dir = std::env::temp_dir().join(format!("jarvis-ledcfg-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("red.json"),
+            r#"{"type":"matrix","matrix":[[0.23,-0.08,0.0],[0.02,5.49,0.40],[0.0,0.01,1.0]]}"#,
+        )
+        .unwrap();
+        // Midi firmware without colorCorrection in quasar.cfg must keep identity even with red.json present.
+        let midi_mat = load_color_matrix_from(
+            "androidboot.serialno=R104WGC005FD4R",
+            Some("Yandex Cucumber\0"),
+            Some(r#"{"leds":{"clock":{}}}"#),
+            &dir,
+        );
+        assert!(midi_mat.is_identity());
+        // If quasar.cfg enables colorCorrection/ledconfigs, calibration loads.
+        let enabled_mat = load_color_matrix_from(
+            "androidboot.serialno=R104WGC005FD4R",
+            Some("Yandex Cucumber\0"),
+            Some(r#"{"colorCorrection":{"path":"ledconfigs"}}"#),
+            &dir,
+        );
+        assert!(!enabled_mat.is_identity());
+        // Legacy Lite serial (32 chars L*) keeps loading red.json directly.
+        let lite_mat = load_color_matrix_from(
+            "androidboot.serialno=LR000000000000000000000000000000",
+            Some("Yandex Mini\0"),
+            None,
+            &dir,
+        );
+        assert!(!lite_mat.is_identity());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn finished_timer_pulses_four_zeros_and_colon_together() {
         let frame = |ms: u64, brightness| St::clock_frame(&ClockReading {
-            hh: 0, mm: 0, brightness, dot: None, timer: true, preview: false,
+            hh: 0, mm: 0, brightness, auto_ceiling: brightness, dot: None, timer: true, preview: false,
             timer_elapsed: Some(Duration::from_millis(ms)),
         });
         let peak = frame(0, 100);
@@ -2510,6 +2960,7 @@ mod tests {
                     },
                 ],
                 clock: vec![],
+                mini1: None,
                 clock_one_based: false,
                 saved: HashMap::new(),
                 idle_overlay: None,
@@ -2598,6 +3049,7 @@ mod tests {
                         trig: String::new(),
                     }],
                     clock: vec![],
+                    mini1: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                 idle_overlay: None,
@@ -2705,6 +3157,7 @@ mod tests {
                 make_chan(led1_blue.join("brightness"), "blue", 2, 1),
             ],
             clock: vec![],
+            mini1: None,
             clock_one_based: false,
             saved: HashMap::new(),
                 idle_overlay: None,
@@ -2803,6 +3256,7 @@ mod tests {
                         trig: "ledfb-ring".into(),
                     }],
                     clock: vec![],
+                    mini1: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                     idle_overlay: None,
@@ -2859,5 +3313,211 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(ring_led.join("trigger")).unwrap(), "none");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mini1_dialogue_pixels_render_and_hardware_status_reports_fields() {
+        let palette = palette_of(&crate::settings::LedSettings {
+            enabled: true,
+            brightness: 100,
+            listening: "#ffffff".into(),
+            thinking: "#00b4ff".into(),
+            speaking: "#5a2dff".into(),
+            ..crate::settings::default_led()
+        }, &ColorMatrix::default());
+        let elapsed = Duration::from_millis(50);
+        let listen = St::mini1_mode_pixels(&palette.listening, Mode::Listening, elapsed, 0.0, None, 0.1, 1.0);
+        let think = St::mini1_mode_pixels(&palette.thinking, Mode::Thinking, elapsed, 0.0, None, 0.2, 1.0);
+        let speak = St::mini1_mode_pixels(&palette.speaking, Mode::Speaking, elapsed, 0.8, None, 0.1, 1.0);
+        let error = St::mini1_mode_pixels(&palette.error, Mode::Error, elapsed, 0.0, None, 0.1, 1.0);
+        assert!(listen.iter().flatten().any(|&v| v > 0));
+        assert!(think.iter().flatten().any(|&v| v > 0));
+        assert!(speak.iter().flatten().any(|&v| v > 0));
+        assert!(error.iter().any(|&[r, g, b]| r > g && r > b));
+        assert_ne!(listen, think);
+
+        let now = Instant::now();
+        let leds = Leds {
+            inner: Arc::new(Inner {
+                st: Mutex::new(St {
+                    palette,
+                    matrix: ColorMatrix::default(),
+                    style: "builtin".into(),
+                    preview_style: None,
+                    bright_k: 1.0,
+                    catalog: Default::default(),
+                    off: false,
+                    stopped: false,
+                    chans: vec![],
+                    mini1: None,
+                    clock: vec![],
+                    clock_one_based: false,
+                    saved: HashMap::new(),
+                    idle_overlay: None,
+                    mode: Mode::Off,
+                    until: None,
+                    groups: crate::mini1::PIXELS,
+                    since: now,
+                    level: 0.0,
+                    target: 0.0,
+                    hear: 0.0,
+                    hear_t: 0.0,
+                    frames: 0,
+                    lvl_at: now,
+                    phase: Mode::Off,
+                    doa: None,
+                    muted: false,
+                    vol_flash: None,
+                    vol_dir: 0,
+                    clock_fn: None,
+                    eyes: true,
+                    mood: None,
+                    ambient: crate::led_scene::Ambient::none(),
+                    auto_dim: false,
+                    lamp: None,
+                    ring_clip: None,
+                    weather: None,
+                    countdown_fn: None,
+                    countdown_at: None,
+                    dim: 1.0,
+                    alice_active_until: None,
+                    midi: Midi::default(),
+                }),
+                wake: Condvar::new(),
+                source: Box::new(crate::settings::default_led),
+            }),
+        };
+        let status = leds.hardware_status();
+        assert_eq!(status["mini1_ring"], false);
+        assert_eq!(status["mode"], "");
+    }
+
+    #[test]
+    fn clear_sysfs_boot_leds_turns_off_ring_while_preserving_clock_mute_and_fb() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sys-leds-{}", crate::settings::rand_hex(6)));
+        for (name, trig, val) in [
+            ("mini2_blue_ring0", "[default-on] none", "255"),
+            ("mini2_white_clock-a1", "[none]", "180"),
+            ("mini2_red_mute", "[none]", "128"),
+            ("cucumber_red_ring0", "none [ledfb-ring] ledfb-logo", "120"),
+            ("cucumber_blue_logo0", "none [ledfb-logo]", "90"),
+            ("lite2_red_ring0", "none [led_ring_fb]", "75"),
+        ] {
+            let p = dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("trigger"), trig).unwrap();
+            std::fs::write(p.join("brightness"), val).unwrap();
+        }
+        assert_eq!(super::clear_sysfs_boot_leds(&dir), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("trigger")).unwrap(), "none");
+        assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("brightness")).unwrap(), "0");
+        assert_eq!(std::fs::read_to_string(dir.join("mini2_white_clock-a1").join("brightness")).unwrap(), "180");
+        assert_eq!(std::fs::read_to_string(dir.join("mini2_red_mute").join("brightness")).unwrap(), "128");
+        assert_eq!(std::fs::read_to_string(dir.join("cucumber_red_ring0").join("trigger")).unwrap(), "none [ledfb-ring] ledfb-logo");
+        assert_eq!(std::fs::read_to_string(dir.join("cucumber_red_ring0").join("brightness")).unwrap(), "120");
+        assert_eq!(std::fs::read_to_string(dir.join("cucumber_blue_logo0").join("trigger")).unwrap(), "none [ledfb-logo]");
+        assert_eq!(std::fs::read_to_string(dir.join("cucumber_blue_logo0").join("brightness")).unwrap(), "90");
+        assert_eq!(std::fs::read_to_string(dir.join("lite2_red_ring0").join("trigger")).unwrap(), "none [led_ring_fb]");
+        assert_eq!(std::fs::read_to_string(dir.join("lite2_red_ring0").join("brightness")).unwrap(), "75");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_midi_fb_triggers_reattaches_detached_ring_and_logo() {
+        assert_eq!(
+            midi_fb_trigger_fix("cucumber:red:ring0", "[none] rfkill-any ledfb-ring ledfb-logo"),
+            Some("ledfb-ring")
+        );
+        assert_eq!(
+            midi_fb_trigger_fix("cucumber:blue:logo0", "[none] rfkill-any ledfb-ring ledfb-logo"),
+            Some("ledfb-logo")
+        );
+        assert_eq!(midi_fb_trigger_fix("cucumber:green:ring1", "none [ledfb-ring]"), None);
+        assert_eq!(midi_fb_trigger_fix("other:red:ring0", "[none] ledfb-ring"), None);
+        assert_eq!(midi_fb_trigger_fix("cucumber:white:clock-a1", "[none] ledfb-ring"), None);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-midi-trig-{}", crate::settings::rand_hex(6)));
+        for (name, trig) in [
+            ("cucumber:red:ring0", "[none] rfkill-any ledfb-ring ledfb-logo"),
+            ("cucumber:blue:logo0", "[none] rfkill-any ledfb-ring ledfb-logo"),
+            ("cucumber:green:ring1", "none [ledfb-ring]"),
+            ("other:red:ring0", "[none] ledfb-ring"),
+        ] {
+            let p = dir.join(name);
+            if std::fs::create_dir_all(&p).is_ok() {
+                std::fs::write(p.join("trigger"), trig).unwrap();
+            }
+        }
+        // Windows NTFS forbids ':' in filenames; Linux exercises the full sysfs write path too.
+        if dir.join("cucumber:red:ring0").exists() {
+            assert_eq!(super::ensure_midi_fb_triggers(&dir), 2);
+            assert_eq!(std::fs::read_to_string(dir.join("cucumber:red:ring0").join("trigger")).unwrap(), "ledfb-ring");
+            assert_eq!(std::fs::read_to_string(dir.join("cucumber:blue:logo0").join("trigger")).unwrap(), "ledfb-logo");
+            assert_eq!(std::fs::read_to_string(dir.join("cucumber:green:ring1").join("trigger")).unwrap(), "none [ledfb-ring]");
+            assert_eq!(std::fs::read_to_string(dir.join("other:red:ring0").join("trigger")).unwrap(), "[none] ledfb-ring");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mini2_display_detects_segment_regardless_of_sort_order() {
+        let now = Instant::now();
+        let make_clock = |dir_name: &str, seg: &str| Chan {
+            path: PathBuf::from(format!("/sys/class/leds/{dir_name}/brightness")),
+            color: seg.into(),
+            color_idx: 3,
+            max: 255,
+            group: 0,
+            last: -1,
+            trig: String::new(),
+        };
+        let st = St {
+            palette: default_palette(),
+            matrix: ColorMatrix::default(),
+            style: "builtin".into(),
+            preview_style: None,
+            bright_k: 1.0,
+            catalog: Default::default(),
+            off: false,
+            stopped: false,
+            chans: vec![],
+            mini1: None,
+            clock: vec![
+                make_clock("aux:white:clock-a1", "a1"),
+                make_clock("mini2:white:clock-plus1", "plus1"),
+            ],
+            clock_one_based: true,
+            saved: HashMap::new(),
+            idle_overlay: None,
+            mode: Mode::Off,
+            until: None,
+            groups: 0,
+            since: now,
+            level: 0.0,
+            target: 0.0,
+            hear: 0.0,
+            hear_t: 0.0,
+            frames: 0,
+            lvl_at: now,
+            phase: Mode::Off,
+            doa: None,
+            muted: false,
+            vol_flash: None,
+            vol_dir: 0,
+            clock_fn: None,
+            eyes: true,
+            mood: None,
+            ambient: crate::led_scene::Ambient::none(),
+            auto_dim: false,
+            lamp: None,
+            ring_clip: None,
+            weather: None,
+            countdown_fn: None,
+            countdown_at: None,
+            dim: 1.0,
+            alice_active_until: None,
+            midi: Midi::default(),
+        };
+        assert!(st.mini2_display());
     }
 }

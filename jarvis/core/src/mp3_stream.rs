@@ -366,7 +366,10 @@ fn downmix(stereo_pcm: &[u8], out: &mut Vec<u8>) {
 }
 
 pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
-    let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+    output_for_device(helper, crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).as_deref())
+}
+
+fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {
     match (bt_pcm, helper) {
         (Some(dev), _) => {
             let aplay = if Path::new("/usr/bin/aplay").exists() {
@@ -376,7 +379,7 @@ pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
             };
             let mut command = tokio::process::Command::new(aplay);
             command.args([
-                "-q", "-D", &dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
+                "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
             ]);
             command
         }
@@ -799,8 +802,7 @@ async fn stream_mp3(
     let mut mono_bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut resampler = Resampler::default();
 
-    let mono = helper.is_some()
-        && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
+    let mut device = None;
     let mut player_guard: Option<Aplay> = None;
     let mut stdin: Option<tokio::process::ChildStdin> = None;
     let mut gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
@@ -963,8 +965,16 @@ async fn stream_mp3(
             out_bytes.extend_from_slice(&rs.to_le_bytes());
         }
 
+        // Follow a newly connected headset without restarting the track.
+        let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        if route != device {
+            stdin = None;
+            drop(player_guard.take());
+            device = route;
+        }
+        let mono = helper.is_some() && device.is_none();
         if stdin.is_none() {
-            let mut c = output_command(helper)
+            let mut c = output_for_device(helper, device.as_deref())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -994,6 +1004,9 @@ async fn stream_mp3(
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
         } else {
+            if device.is_none() {
+                crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
+            }
             write_audio(writer, &out_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;

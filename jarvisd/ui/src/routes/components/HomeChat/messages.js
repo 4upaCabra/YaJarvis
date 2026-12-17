@@ -23,7 +23,7 @@ function serviceText(turn, label) {
 
 // who(turn) — имя ассистента, если ответил не тот, что выбран по умолчанию.
 export function chatMessages(journal, phase, who = () => "") {
-  const turns = journal.filter((turn) => turn.route !== "ложное срабатывание" || turn.text).slice(0, 40);
+  const turns = journal.filter((turn) => turn.route !== "ложное срабатывание" || turn.text);
   const rows = [];
   const today = localDay(new Date());
   const timestamps = new Map();

@@ -1,6 +1,7 @@
 //! Trusted home speakers. Discovery carries an authenticated identity, never an
 //! invite. Each request uses a fresh connection with independent directional keys.
 use super::*;
+mod library;
 mod voice;
 use crate::fastcmd::norm_text;
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ const HOME_FILE: &str = "speaker-home.json";
 const LOST: &str = "Нет связи с колонкой. Проверьте домашнюю сеть.";
 const BUSY: &str = "Колонка занята или включён режим «Не беспокоить».";
 type ResultMsg<T> = Result<T, String>;
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
 struct Identity {
     id: String,
     name: String,
@@ -25,6 +26,8 @@ enum NoteVoice {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Home {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share: Option<library::Share>,
     #[serde(default)]
     note_voice: NoteVoice,
     #[serde(flatten)]
@@ -49,6 +52,7 @@ struct Network {
     home: Home,
     app: Weak<crate::web::Web>,
     peers: BTreeMap<String, Peer>,
+    last_sync: Option<library::Status>,
 }
 static NET: Mutex<Option<Network>> = Mutex::new(None);
 fn home() -> Option<Home> {
@@ -94,6 +98,7 @@ pub fn start(app: &App) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let Ok(id) = random() else { return };
             let h = Home {
+                share: None,
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
@@ -115,7 +120,9 @@ pub fn start(app: &App) {
         home: h,
         app: Arc::downgrade(app),
         peers: Default::default(),
+        last_sync: None,
     });
+    tokio::spawn(library::run());
     tokio::spawn(async {
         loop {
             if home().is_some_and(|h| h.key.is_some()) {
@@ -142,6 +149,9 @@ fn password_key(password: &str) -> [u8; 16] {
 
 /// Сменить ключ дома: старые связи, звонок и общая музыка больше не действуют.
 fn rekey(app: &App, n: &mut Network, h: Home) {
+    if n.home.key != h.key || n.home.share != h.share {
+        n.last_sync = None;
+    }
     if n.home.key != h.key {
         n.peers.clear();
         if let Some(c) = call() {
@@ -166,6 +176,9 @@ pub async fn adopt_password(app: &App, password: String, force: bool) -> bool {
         return true;
     }
     let mut h = n.home.clone();
+    if h.key != Some(key) {
+        h.share = None;
+    }
     h.key = Some(key);
     h.auto = true;
     h.left = false;
@@ -339,6 +352,7 @@ impl Destination {
 #[serde(rename_all = "snake_case")]
 enum Request {
     Ping,
+    SyncV1(library::Flags),
     AudioStatus,
     Schedule(String),
     MoveOutput { to_listener: bool },
@@ -379,6 +393,9 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
     };
     let res = match req {
         Request::Ping => Ok(NOTE_CAPABILITY.into()),
+        Request::SyncV1(offer) => {
+            return timeout(Duration::from_secs(10), library::receive(&app, h, ip, link, offer)).await?;
+        }
         Request::AudioStatus => {
             if receiving() && current().is_some_and(|g| g.cfg.partner.as_ref() == Some(&link.peer.id)) {
                 Ok("playing".into())
@@ -1357,12 +1374,13 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
 
 fn snapshot() -> Value {
     let Some(h) = home() else { return json!({}) };
+    let share = app().map(|app| library::status(&app, &h));
     let list = peers()
         .into_iter()
         .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
-    json!({"name":h.me.name,"note_voice":h.note_voice,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),
+    json!({"name":h.me.name,"note_voice":h.note_voice,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
         "moved":current().is_some_and(|g|*g.output.lock().unwrap()==Output::Remote)})
 }
 pub async fn status() -> Response {
@@ -1382,14 +1400,19 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad("Не удалось объединить колонки");
             }
         }
-        "note_voice" | "name" | "create" | "join" | "unlink" => {
+        "sync_facts" | "sync_characters" | "note_voice" | "name" | "create" | "join" | "unlink" => {
             let _guard = EDIT.lock().await;
             let mut net = NET.lock().unwrap();
             let Some(n) = net.as_mut() else {
                 return bad("Сеть недоступна");
             };
             let mut h = n.home.clone();
-            if op == "note_voice" {
+            if matches!(op, "sync_facts" | "sync_characters") {
+                match library::configure(&app.store, n, &v, op, text) {
+                    Ok(share) => h.share = share,
+                    Err(error) => return bad(error),
+                }
+            } else if op == "note_voice" {
                 h.note_voice = match text {
                     "auto" => NoteVoice::Auto,
                     "sender" => NoteVoice::Sender,
@@ -1419,6 +1442,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 }
                 h.auto = false;
                 h.left = op == "unlink";
+                h.share = None;
             }
             if save(&app, &h).is_err() {
                 return bad("Ошибка записи");
@@ -2105,6 +2129,7 @@ mod tests {
 
     fn test_home(name: &str, key: u8, id: u8) -> Home {
         Home {
+            share: None,
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
@@ -2229,6 +2254,7 @@ mod tests {
             home: test_home("Миди", 1, 1),
             app: Weak::new(),
             peers: BTreeMap::new(),
+            last_sync: None,
         };
         network.peers.insert(lite.who.id.clone(), lite.clone());
         assert!(NET.lock().unwrap().replace(network).is_none());

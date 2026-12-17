@@ -235,7 +235,7 @@
     position:fixed;inset:0;margin:auto;padding:0;width:min(430px,calc(100vw - 24px));
     max-width:none;max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;
     color:var(--fg);background:var(--card);border:1px solid #ffffff1a;border-radius:24px;
-    box-shadow:0 20px 85px #0008;scrollbar-width:thin;
+    box-shadow:0 20px 85px #0008;scrollbar-width:none;
   }
   dialog::backdrop {background:#08080d99;backdrop-filter:blur(8px)}
   form {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;padding:clamp(16px,5vw,24px);margin:0}

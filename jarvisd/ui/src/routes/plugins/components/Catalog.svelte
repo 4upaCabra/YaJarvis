@@ -3,6 +3,7 @@
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { plIcon, plSize } from "#state/plugins.js";
+  import PluginName from "./PluginName.svelte";
 
   const categories = [
     ["", "Все категории"], ["assistant", "Ассистенты и голоса"], ["home", "Умный дом"], ["media", "Музыка и видео"],
@@ -10,7 +11,7 @@
     ["fun", "Игры и развлечения"], ["system", "Колонка и система"], ["other", "Другое"],
   ];
   const sources = [["all", "Все"], ["official", "Официальные"], ["community", "От сообщества"], ["installed", "Установленные"]];
-  const sorts = [["popular", "Сначала популярные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
+  const sorts = [["popular", "Сначала популярные"], ["installed", "Сначала установленные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
 
   let { catalog } = $props();
   let query = $state("");
@@ -33,7 +34,8 @@
       return words.every((word) => text.includes(word));
     });
     const by = {
-      popular: (a, b) => (b.x.stars || 0) - (a.x.stars || 0),
+      popular: (a, b) => (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
+      installed: (a, b) => Number(Boolean(b.x.inst)) - Number(Boolean(a.x.inst)) || (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
       fresh: (a, b) => String(b.x.updated || "").localeCompare(String(a.x.updated || "")),
       name: (a, b) => a.name.localeCompare(b.name, "ru"),
     }[sort];
@@ -95,7 +97,7 @@
       <div class="cat-row">
         <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon)}</span>
         <div class="cat-t">
-          <b>{plugin.name}<span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span></b>
+          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span></b>
           <small>{plugin.about || "Без описания"}</small>
           <small class="cat-meta">{[x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
         </div>

@@ -17,7 +17,9 @@
   let savedMacs = $derived(new Set((bt?.saved || []).map((d) => String(d.mac || "").toUpperCase())));
   let savedDevices = $derived(devices.filter((d) => savedMacs.has(d.mac) || d.connected || d.paired));
   let nearbyDevices = $derived(devices.filter((d) => !savedMacs.has(d.mac) && !d.connected && !d.paired));
-  let activeDevice = $derived(devices.find((d) => d.connected));
+  let activeDevice = $derived(devices.find(d => d.connected && d.mac === bt?.active_mac && bt?.active_profile));
+  let linked = $derived(devices.find(d => d.connected && d.mac === bt?.active_mac) || devices.find(d => d.connected));
+  let musicReady = $derived(!!bt?.active_profile?.includes("A2DP"));
   let routes = $derived(bt?.routes || { mic: false, voice: true, music: true, sounds: true });
   let qualityOptions = $derived(
     bt?.supports_xq
@@ -37,8 +39,8 @@
       : !bt.supported ? "На этой колонке Bluetooth недоступен"
       : mode === "source"
         ? activeDevice
-          ? `Подключено: ${activeDevice.name}`
-          : "Устройство не подключено"
+          ? musicReady ? "Подключено: " + activeDevice.name : activeDevice.name + " · доступна только гарнитура"
+          : linked ? linked.name + " · нет аудиовыхода" : "Устройство не подключено"
       : connected.length ? `Подключено: ${connected.join(", ")}`
       : bt.discoverable ? `Выберите «${bt.alias || "колонку"}» в настройках Bluetooth`
       : bt.powered ? "Нет подключённых устройств"
@@ -69,6 +71,7 @@
       toast(reply.message || "Готово");
     } catch (error) {
       toast(error.message, true);
+      if (action === "connect") await refresh();
     } finally {
       busy = false;
     }
@@ -118,9 +121,6 @@
 <section class="sec" aria-labelledby="bt-title">
   <div class="sec-h">
     <h2 id="bt-title">Bluetooth</h2>
-    {#if bt?.supported && mode === "source" && (bt.active_codec || bt.active_profile)}
-      <span class="bt-badge">{[bt.active_profile, bt.active_codec].filter(Boolean).join(" · ")}</span>
-    {/if}
   </div>
   <div class="sec-b">
     {#if bt?.supported}
@@ -255,10 +255,11 @@
         <div class="bt-subhead">Сохранённые устройства</div>
         <div class="bt-list">
           {#each savedDevices as dev (dev.mac)}
-            <div class={["bt-dev", { on: dev.connected }]}>
+            {@const active = activeDevice?.mac === dev.mac}
+            <div class={["bt-dev", { on: active }]}>
               <div class="bt-dev-info">
                 <b>{dev.name || dev.mac}</b>
-                <small>{dev.mac}{dev.connected ? " · подключено" : dev.paired ? " · сопряжено" : ""}</small>
+                <small>{dev.mac}{active ? musicReady ? " · подключено" : " · гарнитура" : dev.connected ? " · без аудиовыхода" : dev.paired ? " · сопряжено" : ""}</small>
               </div>
               <div class="bt-dev-acts">
                 <label class="sw bt-auto" title="Автоподключение для этого устройства">
@@ -271,10 +272,11 @@
                     }}>
                   <span class="tr"></span>
                 </label>
+                {#if !active || (routes.music && !musicReady)}
+                  <button type="button" class="btn sm primary" disabled={busy} onclick={() => act("connect", { mac: dev.mac, name: dev.name })}>{dev.connected ? "Подключить звук" : "Подключить"}</button>
+                {/if}
                 {#if dev.connected}
                   <button type="button" class="btn sm" disabled={busy} onclick={() => act("disconnect", { mac: dev.mac })}>Отключить</button>
-                {:else}
-                  <button type="button" class="btn sm primary" disabled={busy} onclick={() => act("connect", { mac: dev.mac, name: dev.name })}>Подключить</button>
                 {/if}
                 <button type="button" class="btn sm ghost" disabled={busy} onclick={() => act("forget", { mac: dev.mac })}>Забыть</button>
               </div>
@@ -290,7 +292,7 @@
             <div class="bt-dev">
               <div class="bt-dev-info">
                 <b>{dev.name || dev.mac}</b>
-                <small>{dev.mac}{typeof dev.rssi === "number" ? ` · ${dev.rssi} дБм` : ""}</small>
+                <small>{dev.mac}{dev.a2dp_sink ? " · A2DP" : ""}{typeof dev.rssi === "number" ? ` · ${dev.rssi} дБм` : ""}</small>
               </div>
               <div class="bt-dev-acts">
                 <button type="button" class="btn sm primary" disabled={busy} onclick={() => act("connect", { mac: dev.mac, name: dev.name })}>Подключить</button>
@@ -304,7 +306,6 @@
 </section>
 
 <style>
-  .bt-badge {font-size:12px;font-weight:600;color:var(--acc-ink);background:var(--acc-soft);padding:3px 10px;border-radius:999px}
   .bt-stat {display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px}
   .bt-dot {width:8px;height:8px;border-radius:50%;background:var(--fg3)}
   .bt-dot.on {background:#62d697;box-shadow:0 0 0 4px #62d69722}

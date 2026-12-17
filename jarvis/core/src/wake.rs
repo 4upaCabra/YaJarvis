@@ -74,6 +74,15 @@ impl Detector {
         self.feed_in(pcm, None)
     }
 
+    pub fn feed_secondary(&mut self, pcm: &[i16], tuning: Option<WakeTuning>, raw_alsa: bool) -> Option<WakeHit> {
+        for (kws, slot) in &mut self.extra_kws {
+            if slot.is_default {
+                kws.set_noise_reduction(raw_alsa);
+            }
+        }
+        self.feed_in(pcm, tuning)
+    }
+
     pub fn near_wake(&self) -> Option<NearWake> {
         self.near_wake
     }

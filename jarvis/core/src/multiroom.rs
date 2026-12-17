@@ -559,8 +559,12 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             eq = MusicEq::new();
         }
         last_at = at;
-        let pcm = convert(&pkt[9..], side, &mut eq, helper.is_some() && last_bt_pcm.is_none());
+        let mono = helper.is_some() && last_bt_pcm.is_none();
+        let pcm = convert(&pkt[9..], side, &mut eq, mono);
         wait_until(at).await;
+        if !mono && last_bt_pcm.is_none() {
+            crate::audio::send_vqe_ref_stereo_48k(&pcm);
+        }
         let stdin = child
             .as_mut()
             .and_then(|guard| guard.0.as_mut())
@@ -591,7 +595,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
 pub struct Lead {
     group: Arc<Group>,
     next: i64,
-    queue: std::collections::VecDeque<(i64, Vec<u8>)>,
+    queue: std::collections::VecDeque<(i64, Vec<u8>, bool)>,
 }
 impl Group {
     fn config(&self) -> Config {
@@ -677,6 +681,9 @@ impl Lead {
         }
         let side = if sent { local_side } else { Side::Both };
         let deadline = at + g.cfg.delay * 1000;
+        let send_ref = !mono
+            && output != Output::Remote
+            && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
         self.queue.push_back((
             deadline,
             if output == Output::Remote {
@@ -684,21 +691,27 @@ impl Lead {
             } else {
                 convert(bytes, side, eq, mono)
             },
+            send_ref,
         ));
         while self
             .queue
             .front()
-            .is_some_and(|(t, _)| *t <= self.next - BUFFER)
+            .is_some_and(|(t, _, _)| *t <= self.next - BUFFER)
         {
             self.output(writer).await?;
         }
         Ok(())
     }
     async fn output(&mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin)) -> io::Result<()> {
-        if let Some((at, mut data)) = self.queue.pop_front() {
+        if let Some((at, mut data, send_ref)) = self.queue.pop_front() {
             wait_until(at).await;
             // A transfer can happen while older frames are still buffered.
-            if frame_output(*self.group.output.lock().unwrap()) == Output::Remote { data.fill(0); }
+            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote;
+            if remote {
+                data.fill(0);
+            } else if send_ref {
+                crate::audio::send_vqe_ref_stereo_48k(&data);
+            }
             timeout(Duration::from_secs(2), writer.write_all(&data)).await??;
         }
         Ok(())
@@ -855,15 +868,15 @@ mod tests {
         let mut lead = Lead { group, next: 0, queue: Default::default() };
         let mut speaker = Vec::new();
         // Both blocks were decoded before the destination changed.
-        lead.queue.push_back((0, vec![1, 2, 3, 4]));
-        lead.queue.push_back((0, vec![5, 6, 7, 8]));
+        lead.queue.push_back((0, vec![1, 2, 3, 4], false));
+        lead.queue.push_back((0, vec![5, 6, 7, 8], false));
         lead.output(&mut speaker).await.unwrap();
         *lead.group.output.lock().unwrap() = Output::Remote;
         lead.finish(&mut speaker).await.unwrap();
         assert_eq!(speaker, [1, 2, 3, 4, 0, 0, 0, 0]);
 
         *lead.group.output.lock().unwrap() = Output::Shared(Side::Both);
-        lead.queue.push_back((0, vec![9, 10, 11, 12]));
+        lead.queue.push_back((0, vec![9, 10, 11, 12], false));
         lead.finish(&mut speaker).await.unwrap();
         assert_eq!(&speaker[8..], &[9, 10, 11, 12]);
     }

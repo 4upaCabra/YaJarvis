@@ -58,7 +58,7 @@
   :global(body:has(dialog.schedule-sheet[open])) {overflow:hidden}
   dialog.schedule-sheet {
     position:fixed;inset:0;margin:auto;padding:0;width:min(640px,calc(100vw - 24px));max-width:none;
-    max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
+    max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;scrollbar-width:none;
     color:var(--fg);background:var(--bg);border:1px solid #ffffff1a;border-radius:22px;box-shadow:0 20px 85px #0008;
   }
   dialog.schedule-sheet::backdrop {background:#08080d99;backdrop-filter:blur(8px)}

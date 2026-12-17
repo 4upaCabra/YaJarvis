@@ -83,11 +83,15 @@
       return;
     }
     query = "";
-    let chosen = (state?.preferred || "").trim();
+    const configured = ($speaker?.settings?.music_source || "").trim();
+    const sources = state?.sources || [];
+    let chosen = configured && (!sources.length || sources.some((s) => s.id === configured))
+      ? configured
+      : (state?.preferred || "").trim();
     if (!chosen) {
       try {
         const saved = localStorage.getItem("yajarvis-media-library-source") || "";
-        if ((state?.sources || []).some((s) => s.id === saved)) chosen = saved;
+        if (sources.some((s) => s.id === saved)) chosen = saved;
       } catch {}
     }
     void playMusicQuery(value, chosen);

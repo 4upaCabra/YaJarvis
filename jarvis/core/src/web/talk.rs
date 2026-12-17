@@ -109,7 +109,16 @@ pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response
     }
 }
 
-pub async fn journal(State(app): State<App>) -> Response {
+#[derive(serde::Deserialize)]
+pub struct JournalQuery {
+    before: Option<i64>,
+}
+
+pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::extract::Query<JournalQuery>) -> Response {
+    let (items, has_more) = app.engine.journal.page(query.before);
+    if query.before.is_some() {
+        return reply(StatusCode::OK, json!({"items":items, "has_more":has_more}));
+    }
     let ((vol, pct), sys) = tokio::join!(
         async { tokio::task::spawn_blocking(super::vol_pair).await.unwrap_or((-1, -1)) },
         app.telemetry.live_system(),
@@ -119,7 +128,7 @@ pub async fn journal(State(app): State<App>) -> Response {
     let phase = if talking { e.leds.phase().name() } else { "" };
     reply(
         StatusCode::OK,
-        json!({"items": e.journal.items(50), "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
+        json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
                "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version()}),
     )

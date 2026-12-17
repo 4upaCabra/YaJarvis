@@ -374,10 +374,6 @@
   .actions {
     grid-area: actions;
     justify-self: end;
-    padding: 3px;
-    border-radius: 11px;
-    background: rgb(255 255 255 / .04);
-    border: 1px solid rgb(255 255 255 / .07);
     gap: 2px;
   }
 

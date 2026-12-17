@@ -25,6 +25,7 @@ mod acoustics;
 mod engine;
 mod fastcmd;
 mod hardware;
+mod mini1;
 mod home;
 mod jlog;
 mod journal;
@@ -498,6 +499,7 @@ async fn run(f: Flags, store: settings::Store) {
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
+    mini1::setup(&f.data);
     let player = {
         let st = store.clone();
         let sg = engine_cell.clone();
@@ -534,7 +536,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
         let (t, st_clock) = (timers.clone(), store.clone());
-        let own_display = leds.display_available();
+        let own_display = leds.display_available() || leds.has_mini2_display();
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
             if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
@@ -553,12 +555,13 @@ async fn run(f: Flags, store: settings::Store) {
                 let now = s.now();
                 let m = &s.modes;
                 let visible = timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
-                let brightness = if !visible { 0 } else if s.is_night() {
-                    m.brightness.min(s.night.bright.clamp(1,100) as u8)
-                } else { m.brightness };
+                let auto_ceiling = if !visible { 0 } else if s.is_night() {
+                    s.night.bright.clamp(1, 100) as u8
+                } else { 100 };
+                let brightness = m.brightness.min(auto_ceiling);
                 if timer_elapsed.is_some() {
                     return Some(led::ClockReading {
-                        hh: 0, mm: 0, brightness, dot: None, timer: true, preview: false, timer_elapsed,
+                        hh: 0, mm: 0, brightness, auto_ceiling, dot: None, timer: true, preview: false, timer_elapsed,
                     });
                 }
                 let dot = items.iter().any(|i| i.kind == timers::Kind::Alarm && i.active())
@@ -569,7 +572,7 @@ async fn run(f: Flags, store: settings::Store) {
                 });
                 let digits = digits.or_else(||clock_requested.then_some((now.hour() as u8,now.minute() as u8)));
                 let (hh,mm) = digits.or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
-                Some(led::ClockReading {hh,mm,brightness,dot,timer:left.is_some() && digits.is_none(),preview:digits.is_some(),timer_elapsed})
+                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:left.is_some() && digits.is_none(),preview:digits.is_some(),timer_elapsed})
             })
         }));
     }
@@ -591,7 +594,7 @@ async fn run(f: Flags, store: settings::Store) {
         log::warn!("Не удалось обновить копию модели для экспорта: {e}");
     }
     vqe_ctl::ensure_station_helpers(&f.data);
-    vqe_ctl::spawn_watchdog(store.clone(), f.data.clone());
+    vqe_ctl::spawn_watchdog(store.clone(), f.data.clone(), mic.clone());
     let bio = Arc::new(bio::BioStore::open(&f.data));
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
@@ -628,10 +631,20 @@ async fn run(f: Flags, store: settings::Store) {
     tools.memory = Some(memory.clone());
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
-        let (music, host) = (music.clone(), host.clone());
+        let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
         *target = Some(Arc::new(move |q, source| {
-            let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.play_with_source(&host, &q, source.as_deref(), queue).await })
+            let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
+            Box::pin(async move {
+                if !queue {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        player_music.finish(std::time::Duration::from_millis(800));
+                        player_music.stop(true);
+                        player_music.wait_released(std::time::Duration::from_millis(1200));
+                    })
+                    .await;
+                }
+                music.play_with_source(&host, &q, source.as_deref(), queue).await
+            })
         }));
     }
     tools.music_ctl = Some({

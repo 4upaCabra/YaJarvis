@@ -102,10 +102,18 @@ function connItems() {
   return [...svc, ...pls];
 }
 
-export function bindConnections(modal, render, renderDialog, setPhase, openKey) {
+export function bindConnections(modal, render, renderDialog, setPhase, openKey, options = {}) {
   const controller = new AbortController();
   const { signal } = controller;
-  const view = { modal, render, renderDialog, setPhase, phase: "hidden" };
+  const view = {
+    modal,
+    render,
+    renderDialog,
+    setPhase,
+    phase: "hidden",
+    warningOnly: Boolean(options.warningOnly),
+    onUploaded: options.onUploaded,
+  };
   connectionView = view;
   CONN.open = "";
 
@@ -235,7 +243,7 @@ function modalShow(view) {
 // connOpen открывает окно по ключу «svc:youtube» / «pl:weather» или id сервиса из /connections/youtube.
 export function connOpen(key) {
   const view = connectionView;
-  if (!view || !key || view.finishWarning) return false;
+  if (!view || !key || view.finishWarning || view.warningOnly) return false;
   if (key === "plugins" || key === "services") {
     selectConnectionTab(key === "plugins" ? "pl" : "svc");
     return true;
@@ -293,8 +301,10 @@ function connClose() {
   CONN.open = "";
   if (!view || view.phase !== "in") return;
   clearTimeout(view.focus);
+  clearTimeout(view.hide);
   view.setPhase(view.phase = "out");
   view.hide = setTimeout(() => {
+    if (connectionView !== view || view.phase !== "out") return;
     view.setPhase(view.phase = "hidden");
     view.renderDialog(null);
   }, 260);
@@ -394,7 +404,10 @@ export async function uploadConnectionPlugin(file) {
   if (!view || !(await connWarn(view, file.name)) || connectionView !== view) return;
   await plUpload(file, async (plugin) => {
     await refreshConnectionState(view);
-    if (connectionView === view && plugin?.id) connOpen(plKey({ ...plugin, repo: plugin.source }));
+    if (connectionView === view && plugin?.id) {
+      if (view.onUploaded) void view.onUploaded(plugin);
+      else if (!view.warningOnly) connOpen(plKey({ ...plugin, repo: plugin.source }));
+    }
   });
 }
 

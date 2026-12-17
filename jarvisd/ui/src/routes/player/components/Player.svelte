@@ -1,5 +1,4 @@
 <script>
-  import { scrollThumb } from "#helpers/scrollThumb.js";
   import { onMount, tick } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -24,6 +23,8 @@
   let treeFilter = $state("");
   let sources = $state.raw([]);
   let picked = $state("");
+  let userPicked = false;
+  let lastConfigured = "";
   let musicState = $state.raw(null);
   let libraries = $state({});
   let libTabs = $state({});
@@ -42,8 +43,11 @@
   let qbarBusy = $state(false);
   const preloaded = new Set();
 
+  let configuredSource = $derived(($speaker?.settings?.music_source || "").trim());
   let current = $derived(
-    sources.find((s) => s.id === picked)
+    (!userPicked && configuredSource && sources.find((s) => s.id === configuredSource))
+      || (!userPicked && musicState?.preferred && sources.find((s) => s.id === musicState.preferred))
+      || sources.find((s) => s.id === picked)
       || (musicState?.preferred && sources.find((s) => s.id === musicState.preferred))
       || sources.find((s) => s.id === "yandex-music")
       || sources[0],
@@ -96,16 +100,12 @@
             })
             .catch(() => {});
         }
-      } else if ((src.id === "yandex-music" || src.id === "soundcloud") && !preloaded.has(src.id)) {
+      } else if (!preloaded.has(src.id)) {
         preloaded.add(src.id);
         void musicLibrary(src.id, false)
           .then((data) => {
             if (data && !data.error) {
-              recordLibrary(src.id, {
-                playlists: (data.playlists || data.items || []).filter((pl) => !pl.Liked),
-                albums: data.albums || [],
-                artists: data.artists || [],
-              });
+              recordLibrary(src.id, normalizeLibrary(data));
             }
           })
           .catch(() => {});
@@ -113,7 +113,50 @@
     }
   });
 
+  function normalizeLibrary(data) {
+    const rawPlaylists = data?.playlists || data?.items || [];
+    const likedCount = Array.isArray(data?.liked)
+      ? data.liked.length
+      : typeof data?.liked_count === "number"
+        ? data.liked_count
+        : 0;
+    const hasLiked = Boolean(
+      data?.liked === true
+        || (Array.isArray(data?.liked) && data.liked.length > 0)
+        || typeof data?.liked_count === "number"
+        || rawPlaylists.some((pl) => pl.Liked),
+    );
+    const sections = (data?.sections || data?.mixes || [])
+      .map((s) => ({
+        id: String(s?.id ?? s?.ID ?? "").trim(),
+        label: String(s?.label ?? s?.title ?? s?.Title ?? s?.id ?? "").trim(),
+        icon: s?.icon || "",
+        kind: s?.kind || (s?.query ? "mix" : "playlist"),
+        count: s?.count ?? s?.Count ?? null,
+        query: s?.query || "",
+      }))
+      .filter((s) => s.id && s.label);
+    return {
+      playlists: rawPlaylists.filter((pl) => !pl.Liked),
+      hasLiked,
+      likedCount,
+      albums: data?.albums || [],
+      artists: data?.artists || [],
+      sections,
+    };
+  }
+
+  $effect(() => {
+    const configured = configuredSource;
+    if (configured !== lastConfigured) {
+      lastConfigured = configured;
+      userPicked = false;
+      picked = configured;
+    }
+  });
+
   function pick(id) {
+    userPicked = true;
     picked = id;
     try {
       localStorage.setItem(storageKey, id);
@@ -153,7 +196,8 @@
     const defaultTab = sourceId === "yandex-music" ? "wave" : sourceId === "youtube" ? "liked" : "playlists";
     const activeTab = libTabs[sourceId] || defaultTab;
     const pl = libPlaylists[sourceId]?.playlist;
-    return activeTab === tab && (!pl || (tab === "liked" && pl.ID === "liked"));
+    return activeTab === tab
+      && (!pl || (tab === "liked" && pl.ID === "liked") || (tab.startsWith("section:") && pl.ID === tab.slice(8)));
   }
 
   function isPlaylistActive(sourceId, playlistId) {
@@ -216,7 +260,7 @@
   </nav>
 
   <div class="dj-split">
-    <aside use:scrollThumb={"right"} class={["dj-tree", { "mobile-hide": mode !== "library" }]} aria-label="Источники и медиатека">
+    <aside class={["dj-tree", { "mobile-hide": mode !== "library" }]} aria-label="Источники и медиатека">
       <label class="dj-filter">
         <span class="dj-filter-ic" aria-hidden="true">{@html icon("search")}</span>
         <input type="search" bind:value={treeFilter} placeholder="Быстрый фильтр...">
@@ -336,8 +380,24 @@
               {/each}
             {/if}
           {:else}
+            {#if lib?.hasLiked && matchesTree("Мне нравится")}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "liked") }]} data-tree-item="liked"
+                onclick={() => openLibrary(src.id, "liked", { ID: "liked", Title: "Мне нравится" })}>
+                <span class="dj-ico" aria-hidden="true">{@html icon("heart")}</span>
+                <span class="dj-name">Мне нравится</span>
+                {#if lib?.likedCount}<small>{lib.likedCount}</small>{/if}
+              </button>
+            {/if}
+            {#each (lib?.sections || []).filter((sec) => matchesTree(sec.label)) as sec (sec.id)}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "section:" + sec.id) }]} data-tree-item={"sec-" + sec.id}
+                onclick={() => openLibrary(src.id, "section:" + sec.id, { ID: sec.id, Title: sec.label, kind: sec.kind, query: sec.query })}>
+                <span class="dj-ico" aria-hidden="true">{@html icon(sec.icon || (sec.kind === "mix" || sec.kind === "wave" ? "radio" : "music"))}</span>
+                <span class="dj-name">{sec.label}</span>
+                {#if sec.count}<small>{sec.count}</small>{/if}
+              </button>
+            {/each}
             {#if matchesTree("Плейлисты") || playlists.length}
-              <button type="button" class={["dj-item", { on: isLibActive(src.id, "playlists") }]}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "playlists") }]} data-tree-item="playlists"
                 onclick={() => openLibrary(src.id, "playlists")}>
                 <span class="dj-ico" aria-hidden="true">{@html icon("music")}</span>
                 <span class="dj-name">Плейлисты</span>
@@ -354,12 +414,28 @@
                 </button>
               {/each}
             {/if}
+            {#if lib?.albums?.length && matchesTree("Альбомы")}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "albums") }]} data-tree-item="albums"
+                onclick={() => openLibrary(src.id, "albums")}>
+                <span class="dj-ico" aria-hidden="true">{@html icon("music")}</span>
+                <span class="dj-name">Альбомы</span>
+                <small>{lib.albums.length}</small>
+              </button>
+            {/if}
+            {#if lib?.artists?.length && matchesTree("Исполнители")}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "artists") }]} data-tree-item="artists"
+                onclick={() => openLibrary(src.id, "artists")}>
+                <span class="dj-ico" aria-hidden="true">{@html icon("mic")}</span>
+                <span class="dj-name">Исполнители</span>
+                <small>{lib.artists.length}</small>
+              </button>
+            {/if}
           {/if}
         </div>
       {/each}
     </aside>
 
-    <div use:scrollThumb={"right"} bind:this={detail} class={["dj-detail", { "is-queue": mode === "queue" }]}>
+    <div bind:this={detail} class={["dj-detail", { "is-queue": mode === "queue" }]}>
       <div class="dj-pane" hidden={mode !== "search"}>
         {#if sources.length > 1}
           <div class="sources" role="group" aria-label="Музыкальный сервис">

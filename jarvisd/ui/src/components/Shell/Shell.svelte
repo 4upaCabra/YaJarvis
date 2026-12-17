@@ -9,6 +9,7 @@
   import { act, api, icon, observePills, tip, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import { subscribeMusic } from "#state/player.js";
+  import { closeWizard, wizardRequest } from "#state/wizard.js";
   import { profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
 
@@ -65,7 +66,7 @@
     const view=document.getElementById("view");
     if(view && backdrop){
       const copy=document.createElement("div");
-      copy.className="view";
+      copy.className=view.className;
       copy.dataset.route=view.dataset.route;
       for(const node of view.children)copy.append(node.cloneNode(true));
       copy.querySelectorAll("input,textarea,select,dialog,script,iframe").forEach(el=>el.remove());
@@ -77,8 +78,8 @@
   $effect(()=>{
     if(!modal) backdrop?.replaceChildren();
     if(!current) filter="";
+    if(selected && (modal || pinnedView) && panel) panel.scrollTop=0;
     if(selected && modal && panel){
-      panel.scrollTop=0;
       panel.focus({preventScroll:true});
       document.querySelector(".preferences .chosen")?.scrollIntoView({block:"nearest"});
     }
@@ -86,6 +87,7 @@
   function closeSettings(){void goto(previous,{replaceState:true,keepFocus:false})}
   function keydown(event){
     if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
+    if($wizardRequest){event.preventDefault();closeWizard();return;}
     if(modal)closeSettings();else closeMenu();
   }
   let menuOpen = $state(false);
@@ -290,7 +292,8 @@
       </header>
     {/if}
     <main class:settings-list={!!current || page.startsWith("p:")} class:pinned-page={pinnedView && !!current} data-route={page} id="view" tabindex="-1" class="view"
-      use:scrollThumb={pinnedHere ? "left" : page === "player" ? (desktop ? "right" : "viewport") : null}
+      aria-label={pinnedHere ? current[1] : undefined}
+      use:scrollThumb={pinnedHere}
       use:observePills bind:this={panel}>
       {#if index}
         <header class="ph"><h1>Настройки</h1></header>

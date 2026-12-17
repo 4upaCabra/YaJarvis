@@ -23,7 +23,7 @@ const RULES: &[(&str, &str, &[&str])] = &[
     ("station1", "Яндекс Станция первого поколения", &["tulip", "yandexstation"]),
     ("hub", "Умный хаб Яндекса", &["saturn"]),
     ("lite", "Яндекс Станция Лайт", &["station-micro", "station micro", "yandexmicro", "station lite", "станция лайт"]),
-    ("mini1", "Яндекс Станция Мини", &["station-mini", "yandexmini", "station mini"]),
+    ("mini1", "Яндекс Станция Мини", &["station-mini", "yandexmini", "station mini", "axg_s420_v03"]),
     ("jbl", "JBL Link", &["jbl", "mediatek,mt8167"]),
 ];
 
@@ -50,6 +50,7 @@ mod tests {
         // так установщик видит Станцию 2: «deviceType» из quasar.cfg и модель из дерева устройств
         assert_eq!(detect("", "", r#""deviceType": "yandexmidi""#, "Yandex Station Midi").name, "Яндекс Станция 2");
         assert_eq!(detect("amlogic,cucumber", "", "", "").id, "midi");
+        assert_eq!(detect("amlogic,axg", "axg_s420_v03", "", "").id, "mini1");
         assert_eq!(detect("yandex,mango", "", "", "").id, "street");
         assert_eq!(detect("", "", "", "Yandex-Station-Street-DMPV").id, "street");
         assert_eq!(detect("", "", "", "").id, "unknown");

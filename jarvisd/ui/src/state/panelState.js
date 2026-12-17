@@ -3,6 +3,7 @@ import { api, esc } from "#helpers/core.js";
 
 export let S = null;
 export let journal = [];
+export let journalHasMore = false;
 
 export const speaker = writable(null);
 export const access = writable({ status: "loading" });
@@ -41,6 +42,7 @@ export async function readJournal(signal) {
   }
 
   journal = data.items || [];
+  journalHasMore = !!data.has_more;
   S.speaker.mic = data.mic;
   if (typeof data.muted === "boolean") S.speaker.muted = data.muted;
   S.speaker.mic_why = data.mic_why || "";

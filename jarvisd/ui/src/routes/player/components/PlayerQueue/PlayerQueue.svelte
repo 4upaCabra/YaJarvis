@@ -1,5 +1,4 @@
 <script>
-  import { scrollThumb } from "#helpers/scrollThumb.js";
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -264,7 +263,7 @@
     <h2 id="player-queue-title">Дальше</h2>
   </div>
   {#if next.length}
-    <ul use:scrollThumb={"right"} class={[styles.list, { [styles.sorting]: drag }]}
+    <ul class={[styles.list, { [styles.sorting]: drag }]}
         style:--slot={drag ? drag.to * drag.step + "px" : null} aria-label="Дальше">
       {#each next as track, index}
         {@render row(track, index < queued ? "" : state.wave ? "Моя волна" : state.radio ? "похожее" : "дальше", editable || index < queued ? index : null)}
@@ -281,7 +280,7 @@
 <section class={embed ? styles.embedSec : "card"} aria-labelledby="player-history-title">
   <div class={embed ? styles.embedHead : "card-head"}><h2 id="player-history-title">Недавно слушали</h2></div>
   {#if history.length}
-    <ul use:scrollThumb={"right"} class={styles.list}>
+    <ul class={styles.list}>
       {#each history as track}
         {@render row(track, track.source_name || sourceLabel(track.source))}
       {/each}

@@ -7,6 +7,9 @@
 .screen {
   position: relative;
   width: 100%;
+  max-height: min(46vh, 420px);
+  max-width: calc(min(46vh, 420px) * 16 / 9);
+  margin-inline: auto;
   aspect-ratio: 16 / 9;
   overflow: hidden;
   border-radius: 18px;
@@ -15,6 +18,8 @@
 }
 
 .screen:fullscreen {
+  max-height: none;
+  max-width: none;
   border-radius: 0;
   aspect-ratio: auto;
 }

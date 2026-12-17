@@ -76,6 +76,7 @@ pub struct Kws {
     fft: crate::Rfft,
     frame_buf: Vec<f32>,
     power: Vec<f32>,
+    noise: Option<NoiseFloor>,
     smooth: [f32; 3],
     si: usize,
     sensitivity: Box<dyn Fn() -> i64 + Send>,
@@ -83,6 +84,27 @@ pub struct Kws {
     last_wake_prob: f32,
     pub cooldown: u32,
     pub last_prob: f32,
+}
+
+// Estimate the stationary background independently in each mel band. Direct ALSA
+// has no firmware noise suppression. Leave features of the primary detector intact.
+struct NoiseFloor {
+    bands: Vec<f32>,
+    frames: u32,
+}
+
+impl NoiseFloor {
+    fn subtract(&mut self, band: usize, power: f32) -> f32 {
+        let floor = &mut self.bands[band];
+        if self.frames < 30 {
+            *floor += (power - *floor) / (self.frames + 1) as f32;
+        } else {
+            // Track falling noise faster. Limit rises so a spoken word cannot set the floor.
+            let rate = if power < *floor { 0.04 } else { 0.005 };
+            *floor += (power.min(*floor * 4.0 + 1e-6) - *floor) * rate;
+        }
+        (power - *floor * 3.0).max(0.0)
+    }
 }
 
 fn hz_to_mel(f: f64) -> f64 {
@@ -212,6 +234,7 @@ impl Kws {
             fft: crate::Rfft::new(h.n_fft),
             frame_buf: vec![0.0; h.n_fft],
             power: vec![0.0; bins],
+            noise: None,
             smooth: [0.0; 3],
             si: 0,
             sensitivity,
@@ -221,6 +244,12 @@ impl Kws {
             last_prob: 0.0,
             h,
         })
+    }
+
+    pub fn set_noise_reduction(&mut self, enabled: bool) {
+        if enabled != self.noise.is_some() {
+            self.noise = enabled.then(|| NoiseFloor { bands: vec![0.0; self.h.n_mels], frames: 0 });
+        }
     }
 
     /// Один кадр (окно win): обновить сеть; вернуть сглаженную вероятность.
@@ -235,7 +264,11 @@ impl Kws {
         self.fft.power(&self.frame_buf, &mut self.power);
         for (m, (start, weights)) in self.mel_sparse.iter().enumerate() {
             let acc = crate::dot(weights, &self.power[*start..*start + weights.len()]);
+            let acc = self.noise.as_mut().map_or(acc, |noise| noise.subtract(m, acc));
             self.feat[m] = (((acc as f64) + 1e-6).ln() as f32 - self.mean[m]) / self.std[m];
+        }
+        if let Some(noise) = &mut self.noise {
+            noise.frames = noise.frames.saturating_add(1);
         }
         self.proj.step(&self.feat, &mut self.a);
         self.a.iter_mut().for_each(|v| *v = v.max(0.0));
@@ -328,6 +361,26 @@ impl crate::Wake for Kws {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn noise_reduction_tracks_each_band_and_can_be_switched_off() {
+        let mut kws = Kws::load(include_bytes!("../../../models/wake.bin"), Box::new(|| 5)).unwrap();
+        assert!(kws.noise.is_none());
+        kws.set_noise_reduction(true);
+        for i in 0..40 {
+            kws.set_noise_reduction(true);
+            let noise = kws.noise.as_mut().unwrap();
+            assert_eq!(noise.frames, i);
+            assert_eq!(noise.subtract(0, 0.01), 0.0);
+            assert_eq!(noise.subtract(1, 0.001), 0.0);
+            noise.frames += 1;
+        }
+        let noise = kws.noise.as_mut().unwrap();
+        assert_eq!(noise.subtract(0, 0.02), 0.0);
+        assert!(noise.subtract(1, 0.02) > 0.015);
+        kws.set_noise_reduction(false);
+        assert!(kws.noise.is_none());
+    }
+
     #[test]fn rejects_invalid_geometry_before_allocating_or_running(){
         let original=include_bytes!("../../../models/wake.bin");let n=u32::from_le_bytes(original[5..9].try_into().unwrap()) as usize;
         for (field,value) in [("hop",serde_json::json!(0)),("n_fft",serde_json::json!(513)),("channels",serde_json::json!(usize::MAX)),("dilations",serde_json::json!([0]))]{

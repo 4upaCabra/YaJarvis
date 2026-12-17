@@ -60,7 +60,11 @@ impl Ambient {
     pub const PERIOD: Duration = Duration::from_millis(500);
 
     pub fn discover() -> Self {
-        let path = std::fs::read_dir("/sys/bus/iio/devices").ok().and_then(|dir| {
+        Self::discover_in(Path::new("/sys/bus/iio/devices"))
+    }
+
+    pub(crate) fn discover_in(root: &Path) -> Self {
+        let path = std::fs::read_dir(root).ok().and_then(|dir| {
             let mut found: Vec<PathBuf> = dir
                 .flatten()
                 .flat_map(|e| ["in_illuminance_input", "in_intensity_input"].map(|f| e.path().join(f)))
@@ -70,6 +74,12 @@ impl Ambient {
             found.sort_by_key(|p| (!p.ends_with("in_illuminance_input"), p.clone()));
             found.into_iter().next()
         });
+        if let Some(dir) = path.as_deref().and_then(Path::parent) {
+            let en = dir.join("in_intensity_en");
+            if std::fs::read_to_string(&en).is_ok_and(|s| s.trim() == "0") {
+                let _ = std::fs::write(&en, "1");
+            }
+        }
         Self { path, read_at: None, k: None, lux: None, fade: None }
     }
 
@@ -81,6 +91,10 @@ impl Ambient {
 
     pub fn available(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub fn has_sample(&self) -> bool {
+        self.k.is_some()
     }
 
     pub fn lux(&self) -> Option<f64> {
@@ -136,7 +150,7 @@ impl Ambient {
     }
 }
 
-pub const DARK_FACTOR: f64 = 1.0 / 255.0;
+pub const DARK_FACTOR: f64 = 2.0 / 255.0;
 
 /// Минимальный видимый сегмент при 0 лк, чуть ярче в полумраке, максимум от 150 лк.
 pub fn lux_factor(lux: f64) -> f64 {
@@ -673,6 +687,27 @@ mod tests {
         assert!((0.5..0.51).contains(&sensor.k.unwrap()));
         sensor.advance(next + Duration::from_secs(3));
         assert_eq!(sensor.k, Some(1.0));
+    }
+
+    #[test]
+    fn ambient_has_sample_only_after_reading() {
+        let mut sensor = Ambient::none();
+        assert!(!sensor.has_sample());
+        sensor.adjust(Instant::now(), 120.0);
+        assert!(sensor.has_sample());
+    }
+
+    #[test]
+    fn discover_enables_disabled_intensity_sensor() {
+        let dir = std::env::temp_dir().join(format!("jarvis-iio-{}", crate::settings::rand_hex(6)));
+        let dev = dir.join("device1");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("in_intensity_input"), "12.0\n").unwrap();
+        std::fs::write(dev.join("in_intensity_en"), "0\n").unwrap();
+        let sensor = Ambient::discover_in(&dir);
+        assert!(sensor.available());
+        assert_eq!(std::fs::read_to_string(dev.join("in_intensity_en")).unwrap().trim(), "1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

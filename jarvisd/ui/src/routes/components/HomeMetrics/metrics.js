@@ -1,40 +1,37 @@
-export function readMetrics(system = {}, points) {
-  const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm, disk_total_mb, disk_free_mb } = system;
-  const used = (mem_total_mb || 0) - (mem_avail_mb || 0);
-  const last = points.at(-1) || {};
-  const cpu = points.length > 1 ? Math.round(last.cpu) : null;
-  const jarvisCpu = points.length > 1 ? Math.round(last.me || 0) : null;
-  const wifi = wifi_dbm || null;
-  const signal = wifi == null ? "" : wifi >= -60 ? "сигнал отличный" : wifi >= -70 ? "сигнал нормальный" : "сигнал слабый — ответы могут задерживаться";
+// CPU is already normalized across all cores. Give CPU and resident RAM equal weight.
+function jarvisLoad(point) {
+  if (!Number.isFinite(point.me) || !Number.isFinite(point.me_mem_pct)) return null;
+  return Math.min(100, Math.max(0, (point.me + point.me_mem_pct) / 2));
+}
+
+export function readMetrics(system = {}, points = []) {
+  const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm } = system;
+  const used = mem_total_mb && mem_avail_mb != null ? mem_total_mb - mem_avail_mb : null;
+  // The very first sample after boot has no CPU delta.
+  const deltas = points.slice(1);
+  const cpu = deltas.at(-1)?.cpu;
+  const loads = deltas.map(jarvisLoad);
+  const load = loads.at(-1);
   return [
     {
       id: "temp", label: "Температура", value: temp_c ? Math.round(temp_c) : null, unit: "°C",
-      fraction: (temp_c || 0) / 85, description: "процессор", series: points.map((p) => p.temp || null),
-      level: temp_c > 75 ? "bad" : temp_c > 65 ? "warn" : "",
+      series: points.map((p) => p.temp || null),
     },
     {
-      id: "mem", label: "Память", value: mem_total_mb ? used : null, unit: `из ${mem_total_mb} МБ`,
-      fraction: used / (mem_total_mb || 1), description: mem_total_mb ? `свободно ${mem_avail_mb} МБ` : "",
+      id: "mem", label: "Память", value: used, unit: "МБ", total: mem_total_mb,
       series: points.map((p) => p.mem),
-      tip: "Сколько оперативной памяти колонки занято. Джарвис занимает около 25 МБ.",
     },
     {
-      id: "cpu", label: "Процессор", value: cpu, unit: "%",
-      fraction: (cpu || 0) / 100, description: jarvisCpu != null ? `из них Джарвис — ${jarvisCpu}%` : "все ядра колонки",
-      series: points.slice(1).map((p) => p.cpu), level: cpu > 85 ? "warn" : "",
+      id: "cpu", label: "Процессор", value: cpu == null ? null : Math.round(cpu), unit: "%",
+      series: deltas.map((p) => p.cpu),
     },
     {
-      id: "wifi", label: "Wi-Fi", value: wifi, unit: "дБм", description: signal,
-      fraction: wifi == null ? 0 : (wifi + 90) / 60, series: points.map((p) => p.wifi || null),
-      level: wifi < -70 ? "warn" : "",
-      tip: "Уровень сигнала: от −30 до −60 дБм — отлично, до −70 — нормально, ниже — связь может рваться, и Джарвис будет отвечать с задержкой.",
+      id: "jarvis", label: "Джарвис", value: load == null ? null : Math.round(load), unit: "%",
+      series: loads,
     },
     {
-      id: "disk", label: "Свободно на диске",
-      value: disk_total_mb && disk_free_mb != null ? disk_free_mb : null, unit: "МБ",
-      fraction: (disk_free_mb || 0) / (disk_total_mb || 1),
-      description: disk_total_mb ? 'всего ' + disk_total_mb + ' МБ' : "",
-      series: [], level: disk_free_mb < 5 ? "bad" : disk_free_mb < 50 ? "warn" : "",
+      id: "wifi", label: "Wi-Fi", value: wifi_dbm || null, unit: "дБм",
+      series: points.map((p) => p.wifi || null),
     },
   ];
 }

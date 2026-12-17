@@ -178,6 +178,10 @@ impl AliceMusic {
         self.playing() || self.paused_since().is_some()
     }
 
+    pub fn title(&self) -> &str {
+        &self.track.title
+    }
+
     pub(crate) fn cover(&self) -> String {
         let cover = self.track.cover_uri.trim_start_matches("https://");
         if cover.is_empty() {

@@ -17,6 +17,8 @@ CTL_SOCK=$RUN/vqe.ctl
 EMPTY_LAUNCH=$RUN/empty-launch.json
 LOG=$RUN/jarvisd.log
 INIT=/etc/init.d/S98jarvisd
+CLOCK_DAT=/data/quasar/data/clock_display_settings.dat
+CLOCK_BAK=$D/clock_display_settings.dat.bak
 
 mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -28,13 +30,56 @@ no_alice_on() {
         printf '{}\n' > "$EMPTY_LAUNCH"
         mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
     fi
-    if ! running "$VQE_PID" && [ -x "$D/jarvis-vqe" ]; then
-        rm -f "$VQE_PID"
-        LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
-            --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" \
-            >>"$LOG" 2>&1
+    start_vqe
+}
+
+start_vqe() {
+    [ -x "$D/jarvis-vqe" ] || return 1
+    running "$VQE_PID" && return 0
+    rm -f "$VQE_PID" "$CTL_SOCK" "$RUN/mic.sock.seen"
+    LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
+        --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" "$@" \
+        >>"$LOG" 2>&1
+}
+
+# Не посылаем сигнал по одному только pid-файлу: PID мог достаться другой программе.
+vqe_owned() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    vqe_exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    [ "$vqe_exe" = "$vqe_path" ] || [ "$vqe_exe" = "$vqe_path (deleted)" ]
+}
+
+vqe_allowed() {
+    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && [ ! -f "$D/disabled" ] &&
+        [ ! -f "$D/no-mic" ] && ! pidof maind >/dev/null 2>&1
+}
+
+ensure_vqe() {
+    vqe_allowed || return 0
+    vqe_path=$(readlink -f "$D/jarvis-vqe") || return 1
+    vqe_pid=$(cat "$VQE_PID" 2>/dev/null)
+    if vqe_owned "$vqe_pid"; then
+        case "$1" in
+            refresh) [ "$vqe_exe" != "$vqe_path" ] || return 0 ;;
+            restart|raw) ;;
+            *) return 0 ;;
+        esac
+        echo "$(date) jarvis-vqe: перезапуск ($1)" >>"$LOG"
+        kill "$vqe_pid" 2>/dev/null
+        i=0
+        while vqe_owned "$vqe_pid" && [ "$i" -lt 10 ]; do sleep 0.2; i=$((i + 1)); done
+        if vqe_owned "$vqe_pid"; then
+            kill -9 "$vqe_pid" 2>/dev/null
+            sleep 0.2
+            vqe_owned "$vqe_pid" && return 1
+        fi
     fi
+    vqe_allowed || return 0
+    # Не дублируем захват, если служба успела запуститься во время переключения.
+    pidof jarvis-vqe >/dev/null 2>&1 && return 0
+    rm -f "$VQE_PID"
+    if [ "$1" = raw ]; then start_vqe --raw-only; else start_vqe; fi
 }
 
 # Остановить quasar. quasar_launcher / quasar_launcher2 держат профиль запуска открытым:
@@ -92,6 +137,17 @@ apply_mode() {
     start
 }
 
+# Отдать дисплей часов Джарвису до запуска Алисы на Миди, сохранив бэкап настроек.
+midi_clock_handover() {
+    [ -f /sys/class/leds/cucumber:sync:clock-0/brightness ] || return 0
+    [ -f "$CLOCK_DAT" ] || return 0
+    pidof maind >/dev/null 2>&1 && return 0
+    grep -qE '"(isClockOn|clockEnabled)"[[:space:]]*:[[:space:]]*true' "$CLOCK_DAT" 2>/dev/null || return 0
+    [ -f "$CLOCK_BAK" ] || cp "$CLOCK_DAT" "$CLOCK_BAK" 2>/dev/null
+    printf '{"brightness":0.6,"clockEnabled":false,"isClockOn":false,"showClockDuringDnd":false}\n' > "$CLOCK_DAT.tmp" &&
+        mv "$CLOCK_DAT.tmp" "$CLOCK_DAT"
+}
+
 mic_on() {
     # В автономном режиме (no-alice) микрофон ведёт jarvis-vqe без Алисы.
     # Без jarvis-vqe Алису не выключаем: иначе колонка остаётся совсем без микрофона.
@@ -102,6 +158,7 @@ mic_on() {
         fi
         echo "no-alice: нет jarvis-vqe, оставляю микрофон через Алису" >>"$LOG"
     fi
+    midi_clock_handover
     # профиль запуска Алисы с нашим vqe_tap.so; если не получилось — Джарвис работает без микрофона
     [ -f "$D/no-mic" ] && return 0
     mounted "$LAUNCH" && return 0
@@ -297,12 +354,11 @@ status)
     ;;
 ensure-vqe)
     mkdir -p "$RUN"
-    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1; then
-        no_alice_on
-    fi
+    ensure_vqe "$2"
     ;;
 uninstall)
     stop
+    [ -f "$CLOCK_BAK" ] && mv "$CLOCK_BAK" "$CLOCK_DAT" 2>/dev/null
     touch "$D/disabled"
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null

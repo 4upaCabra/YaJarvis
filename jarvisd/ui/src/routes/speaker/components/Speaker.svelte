@@ -75,6 +75,7 @@
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
   import { api, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
+  import { musicData } from "#state/player.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
 
@@ -265,7 +266,7 @@
   </div>
 {/snippet}
 
-<header class="ph" class:audio-title={section === "audio"}><h1>{current?.[1]}</h1></header>
+<header class="ph"><h1>{current?.[1]}</h1></header>
 
 
 
@@ -323,7 +324,7 @@
 {#snippet standaloneFields()}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
-    "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Без перезагрузки.")}
+    "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
   {#if state.standalone?.reboot_required}
     <div class="f">
       <label for="speaker-reboot">{settings.standalone_no_alice ? "Алиса ещё работает" : "Алиса ещё не вернулась"}</label>
@@ -333,7 +334,9 @@
       <small>Если через минуту ничего не изменилось, перезагрузите колонку.</small>
     </div>
   {/if}
-  {#if state.standalone?.vqe_fallback_raw}
+  {#if settings.standalone_no_alice && state.standalone?.alice_running === false && !state.speaker?.mic && !state.speaker?.muted}
+    <p class="muted">Алиса выключена. Микрофон пока не передаёт звук. Джарвис пробует восстановить захват. Подробности в разделе «Логи».</p>
+  {:else if state.standalone?.vqe_fallback_raw}
     <p class="muted">Микрофон работает в резервном режиме без штатного VQE/шумоподавления — на громкой музыке распознавание может ухудшаться.</p>
   {/if}
 
@@ -492,7 +495,7 @@
   <div class="f">
     <label for="music-source">Основной источник музыки</label>
     <select id="music-source" value={settings.music_source || ""} disabled={pending.has("music_source")}
-      onchange={e=>{const v=e.currentTarget.value; void save("music_source",()=>({music_source:v}),"Источник музыки сохранён")}}>
+      onchange={e=>{const v=e.currentTarget.value; void save("music_source",()=>({music_source:v}),"Источник музыки сохранён").then(()=>musicData())}}>
       <option value="">Автоматически</option>
       {#each state.music_providers as p (p.id)}<option value={p.id}>{p.name}{p.ready ? "" : " (не подключено)"}</option>{/each}
     </select>
@@ -591,6 +594,5 @@
 </div>
 
 <style>
-  :global(.pinned-page) > .audio-title {display:none}
   .device-body > :global(.schedule-section) {display:flex;flex-direction:column;gap:16px}
 </style>

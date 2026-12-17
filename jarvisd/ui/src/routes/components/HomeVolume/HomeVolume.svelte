@@ -18,7 +18,7 @@
 <section aria-label="Громкость колонки" class={embedded ? "inline-volume" : "card vol-card"} class:hidden={level === null} id="np-vol">
   {#if !embedded}<h2>Громкость колонки</h2>{/if}
   <div class="meter">
-    {@html icon(level ? "speaker" : "mute")}
+    {#if embedded}<span aria-hidden="true">0%</span>{:else}{@html icon(level ? "speaker" : "mute")}{/if}
     <div id="vol" bind:this={slider}></div>
     <output id="vol-big">{level ?? "–"}%</output>
     {#if !embedded}
@@ -32,8 +32,7 @@
 <style>
   .inline-volume {min-width:0;width:100%}
   .inline-volume .meter {grid-template-columns:37px minmax(0,1fr) 37px;gap:9px;color:#ffffffc9}
-  .inline-volume .meter :global(.ic) {width:16px;height:16px}
-  .inline-volume output {font-size:12px;font-weight:550}
+  .inline-volume :is(.meter > span,output) {font-size:12px;font-weight:550;line-height:1;font-variant-numeric:tabular-nums}
   .meter {display:grid;grid-template-columns:18px minmax(0,1fr) 4ch auto;align-items:center;gap:12px;min-width:0;color:var(--fg)}
   .meter :global(.ic) {width:18px;height:18px}
   .meter > :global(.ic) {opacity:.78}

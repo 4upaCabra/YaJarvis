@@ -20,6 +20,7 @@ pub const DEFAULT_LIVE_MODEL: &str = "gemini-4-live";
 const SUSPECTED_COOLDOWN_S: i64 = 90;
 const SUSPECTED_ESCALATION_WINDOW_S: i64 = 15 * 60;
 const MODEL_UNAVAILABLE_COOLDOWN_S: i64 = 10 * 60;
+const ACCESS_DENIED_COOLDOWN_S: i64 = 5 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,7 @@ pub enum LimitKind {
     Minute,
     Daily,
     Suspected,
+    AccessDenied,
     KeyInvalid,
     QuotaZero,
     ModelUnavailable,
@@ -212,20 +214,23 @@ impl GeminiPool {
             path,
             data: Mutex::new(StoreData::default()),
         };
-        if Self::purge_region_errors_in(&mut data) {
+        if Self::purge_region_errors_in(&mut data, false) {
             pool.save_locked(&data);
         }
         *pool.data.lock().unwrap() = data;
         Arc::new(pool)
     }
 
-    fn purge_region_errors_in(data: &mut StoreData) -> bool {
+    fn purge_region_errors_in(data: &mut StoreData, route_changed: bool) -> bool {
         let mut changed = false;
         data.keys.retain(|_, kq| {
             if kq
                 .key_error
                 .as_ref()
-                .is_some_and(|e| e.kind == LimitKind::KeyInvalid && e.why.contains("регион"))
+                .is_some_and(|e| {
+                    (e.kind == LimitKind::KeyInvalid && e.why.contains("регион"))
+                        || (route_changed && e.kind == LimitKind::AccessDenied)
+                })
             {
                 kq.key_error = None;
                 changed = true;
@@ -249,6 +254,11 @@ impl GeminiPool {
             return Some(err);
         }
         kq.models.get(model).filter(|c| c.active_at(now))
+    }
+
+    pub fn available(&self, key: &str, model: &str, now: i64) -> bool {
+        self.data.lock().unwrap().keys.get(&key_id(key))
+            .and_then(|q| Self::active_cooldown(q, model, now)).is_none()
     }
 
     /// Порядок попыток: сначала все свободные ключи на 1-й отмеченной модели (начиная с активного),
@@ -353,15 +363,20 @@ impl GeminiPool {
                 (true, cd, msg)
             }
             FailureKind::AccessDenied => {
+                // A bodyless WebSocket 403 cannot establish that the credential is invalid.
+                // A concurrent request may already have diagnosed an actual revoked key.
+                if kq.key_error.as_ref().is_some_and(|e| e.kind == LimitKind::KeyInvalid) {
+                    return None;
+                }
                 let cd = Cooldown {
-                    kind: LimitKind::KeyInvalid,
-                    until: 0,
-                    why: "доступ запрещён (регион или права ключа)".into(),
+                    kind: LimitKind::AccessDenied,
+                    until: now + ACCESS_DENIED_COOLDOWN_S,
+                    why: "временный отказ в доступе (403)".into(),
                     hits: 1,
                     updated_at: now,
                 };
                 let msg = format!(
-                    "ключ #{} ({tail}) получил отказ в доступе (403): {}",
+                    "ключ #{} ({tail}) получил отказ в доступе (403), пауза 5 мин: {}",
                     key_index + 1,
                     failure.detail
                 );
@@ -522,7 +537,7 @@ impl GeminiPool {
     /// Снять устаревшие или ошибочные блокировки ключей из-за геоблокировки региона (например, после включения VPN).
     pub fn clear_region_errors(&self) {
         let mut data = self.data.lock().unwrap();
-        if Self::purge_region_errors_in(&mut data) {
+        if Self::purge_region_errors_in(&mut data, true) {
             self.save_locked(&data);
         }
     }
@@ -550,7 +565,7 @@ impl GeminiPool {
                     LimitKind::KeyInvalid => any_invalid = true,
                     LimitKind::QuotaZero => any_zero = true,
                     LimitKind::ModelUnavailable => any_model_unavail = true,
-                    LimitKind::Minute | LimitKind::Suspected | LimitKind::Daily => {
+                    LimitKind::Minute | LimitKind::Suspected | LimitKind::Daily | LimitKind::AccessDenied => {
                         if earliest_timed
                             .as_ref()
                             .is_none_or(|(_, _, _, best)| cd.until < best.until)
@@ -569,6 +584,11 @@ impl GeminiPool {
             let rem_s = (cd.until - now).max(1) as u64;
             let rem_label = format_remaining(cd.until, now, tz);
             let (kind, detail, action) = match cd.kind {
+                LimitKind::AccessDenied => (
+                    FailureKind::AccessDenied,
+                    format!("Gemini временно отказал в доступе (403). Ключ #{} будет доступен через {rem_label}", idx + 1),
+                    "Повторите запрос после паузы. Если отказ повторяется, проверьте маршрут и права ключа.".into(),
+                ),
                 LimitKind::Minute => (
                     FailureKind::QuotaMinute,
                     format!(
@@ -733,6 +753,8 @@ impl GeminiPool {
                     let rem = format_remaining(cd.until, now, tz);
                     let (st, kind_lbl) = match cd.kind {
                         LimitKind::Minute => ("minute", "минутный"),
+                        LimitKind::AccessDenied => ("access_denied", "пауза после 403"),
+                        LimitKind::ModelUnavailable => ("unavailable", "модель недоступна"),
                         LimitKind::Suspected => ("suspected", "лимит"),
                         _ => ("daily", "дневной"),
                     };
@@ -786,6 +808,14 @@ impl GeminiPool {
                 let kq = data.keys.get(&id);
 
                 if let Some(err) = kq.and_then(|q| q.key_error.as_ref()).filter(|c| c.active_at(now)) {
+                    if err.kind == LimitKind::AccessDenied {
+                        return json!({
+                            "tail": tail, "active": active, "status": "access_denied",
+                            "label": format!("пауза после 403 · {}", format_remaining(err.until, now, tz)),
+                            "detail": "Ключ вернётся в работу автоматически. При повторном отказе проверьте маршрут и права ключа.",
+                            "until": err.until, "spent": 0, "models": total_models, "model_states": [],
+                        });
+                    }
                     let status = if err.kind == LimitKind::QuotaZero { "quota_zero" } else { "invalid" };
                     return json!({
                         "tail": tail,
@@ -831,6 +861,7 @@ impl GeminiPool {
                             LimitKind::Daily => ("daily", format!("дневной · {rem}")),
                             LimitKind::QuotaZero => ("quota_zero", "квота 0 / биллинг".into()),
                             LimitKind::ModelUnavailable => ("invalid", format!("недоступна · {rem}")),
+                            LimitKind::AccessDenied => ("access_denied", format!("пауза после 403 · {rem}")),
                             LimitKind::KeyInvalid => ("invalid", "ошибка ключа".into()),
                         };
                         model_states.push(json!({
@@ -989,6 +1020,47 @@ mod tests {
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live"]);
         p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.1-flash-live-preview".into()];
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn websocket_403_is_timed_and_does_not_replace_revocation_or_model_limits() {
+        let dir = std::env::temp_dir().join(format!("jarvis-gpool-403-{}", crate::settings::rand_hex(6)));
+        let path = dir.join("quota.json");
+        let pool = GeminiPool::load(path.clone());
+        let tz = TimeZone::UTC;
+        let keys = ["test-key-first".to_string(), "test-key-second".to_string()];
+        let models = ["gemini-4-live".to_string(), "gemini-3.8-live".to_string()];
+        let now = now_unix();
+        let denied = classify("gemini", Stage::Connect, "gemini: голосовой WebSocket отклонён (HTTP 403)", None, false);
+        assert_eq!(denied.kind, FailureKind::AccessDenied);
+        for (i, key) in keys.iter().enumerate() {
+            let event = pool.record_failure(key, i, &models[0], &denied, now, &tz).unwrap();
+            assert_eq!(event.kind, LimitKind::AccessDenied);
+            assert_eq!(event.until, now + 300);
+            assert_eq!(pool.candidates(&keys, &keys[0], &models, now).len(), 2 * (1 - i));
+        }
+        let status = pool.all_exhausted_failure(&keys, &models, now + 20, &tz);
+        assert_eq!(status.kind, FailureKind::AccessDenied);
+        assert_eq!(status.retry_after_s, Some(280));
+        assert!(status.retryable);
+        assert_eq!(pool.snapshot(&keys, &keys[0], &models, &[], &tz)[0]["status"], "access_denied");
+        assert_eq!(pool.pool_summary(&keys, &keys[0], &models, &[], &tz)["models"][0]["next_until"], now + 300);
+        assert!(pool.candidates(&keys, &keys[0], &models, now + 299).is_empty());
+        assert_eq!(pool.candidates(&keys, &keys[0], &models, now + 300).len(), 4);
+        let pool = GeminiPool::load(path);
+        assert!(pool.candidates(&keys, &keys[0], &models, now + 299).is_empty());
+        let invalid = classify("gemini", Stage::Auth, "HTTP 403 API_KEY_INVALID", None, false);
+        assert_eq!(invalid.kind, FailureKind::AuthInvalid);
+        pool.record_failure(&keys[0], 0, &models[0], &invalid, now, &tz);
+        pool.record_failure(&keys[0], 0, &models[0], &denied, now + 1, &tz);
+        let minute = classify("gemini", Stage::Connect, "429 Too Many Requests", None, false);
+        pool.record_failure(&keys[1], 1, &models[1], &minute, now, &tz);
+        pool.clear_region_errors();
+        assert_eq!(pool.candidates(&keys, &keys[0], &models, now).len(), 1);
+        let recovered = pool.candidates(&keys, &keys[0], &models, now + 86400);
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|c| c.key_index == 1));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

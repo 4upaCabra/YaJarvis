@@ -147,9 +147,9 @@ impl Engine {
             if let Some(va) = crate::speakervol::parse_volume_command(command) {
                 return Ok(match va {
                     crate::speakervol::VolumeAction::Mute(m) => {
-                        let _ = crate::speakervol::set_mute(m);
-                        self.leds.set_muted(m);
-                        if m { "Микрофон выключен.".into() } else { "Микрофон включён.".into() }
+                        if crate::speakervol::set_mute(m).is_err() {
+                            "Не удалось переключить звук.".into()
+                        } else if m { "Звук выключен.".into() } else { "Звук включён.".into() }
                     }
                     crate::speakervol::VolumeAction::Set(lvl) => {
                         let _ = crate::speakervol::set_alice_volume(lvl);

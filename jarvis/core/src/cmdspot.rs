@@ -189,6 +189,32 @@ mod tests {
     }
 
     #[test]
+    fn activation_models_accept_numbered_variants_but_not_auxiliary_networks() {
+        let root = std::env::temp_dir().join(format!("jarvis-activation-{}", crate::settings::rand_hex(6)));
+        let alisa = root.join("activation/alisa");
+        let yandex = root.join("activation/yandex");
+        let add = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("flags.txt"), "ok").unwrap();
+        };
+        add(&alisa.join("verifier-model"));
+        add(&yandex.join("counteractivation-features"));
+        assert!(activation_model_dir_in("alisa", &[], &[&root]).is_none());
+        assert!(activation_model_dir_in("yandex", &[], &[&root]).is_none());
+        add(&alisa.join("1"));
+        add(&alisa.join("0"));
+        add(&yandex.join("1"));
+        assert_eq!(activation_model_dir_in("alice", &[], &[&root]), Some(alisa.join("0")));
+        assert_eq!(activation_model_dir_in("yandex", &[], &[&root]), Some(yandex.join("1")));
+        let cfg = root.join("spotter.json");
+        std::fs::write(&cfg, serde_json::json!({"type":"activation/alisa","path":alisa.join("1")}).to_string()).unwrap();
+        assert_eq!(activation_model_dir_in("alisa", &[&cfg], &[&root]), Some(alisa.join("1")));
+        add(&alisa);
+        assert_eq!(activation_model_dir_in("alisa", &[], &[&root]), Some(alisa));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detects_userland_arch_across_quasar_fallbacks() {
         let dir = std::env::temp_dir().join(format!("jarvis-spot-arch-{}", crate::settings::rand_hex(6)));
         let libs = dir.join("libs");
@@ -593,14 +619,21 @@ fn model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {
     }
 }
 
-fn valid_model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {
+// Some firmware stores the actual models under activation/{alisa,yandex}/{0,1}.
+// Do not accept verifier-model or counteractivation-features as wake detectors.
+fn activation_variant(dir: &Path) -> Option<PathBuf> {
+    [dir.to_path_buf(), dir.join("0"), dir.join("1")]
+        .into_iter().find(|candidate| candidate.join("flags.txt").is_file())
+}
+
+fn valid_model_by_type(v: &serde_json::Value, kind: &str) -> Option<PathBuf> {
     match v {
         serde_json::Value::Object(o) => {
             if o.get("type").and_then(|v| v.as_str()) == Some(kind)
                 && let Some(path) = o.get("path").and_then(|v| v.as_str()).map(Path::new)
-                && path.join("flags.txt").is_file()
+                && let Some(model) = activation_variant(path)
             {
-                return Some(path);
+                return Some(model);
             }
             o.values().find_map(|child| valid_model_by_type(child, kind))
         }
@@ -633,8 +666,8 @@ fn find_activation_dir_bfs(root: &Path, aliases: &[&str], depth: u8) -> Option<P
         if name.contains("verifier") || name.contains("command") || name == "vad" || name.starts_with("intonation") || name.starts_with("counter") {
             continue;
         }
-        if aliases.iter().any(|a| name == *a) && path.join("flags.txt").is_file() {
-            return Some(path);
+        if aliases.iter().any(|a| name == *a) && let Some(model) = activation_variant(&path) {
+            return Some(model);
         }
         subdirs.push(path);
     }
@@ -656,7 +689,7 @@ fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Op
         for alias in aliases {
             for model_type in [format!("activation/{alias}"), (*alias).to_string()] {
                 if let Some(dir) = valid_model_by_type(&v, &model_type) {
-                    return Some(dir.to_path_buf());
+                    return Some(dir);
                 }
             }
         }
@@ -664,8 +697,8 @@ fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Op
     for root in roots {
         for alias in aliases {
             for cand in [root.join("activation").join(alias), root.join(alias)] {
-                if cand.join("flags.txt").is_file() {
-                    return Some(cand);
+                if let Some(model) = activation_variant(&cand) {
+                    return Some(model);
                 }
             }
         }

@@ -83,6 +83,14 @@ pub fn valid_tool_name(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') && !CORE_TOOLS.contains(&n)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingColumn {
+    pub key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setting {
@@ -92,12 +100,188 @@ pub struct Setting {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<SettingColumn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Setting>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub add_label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub item_label: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reorder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+}
+
+const MAX_SETTING_DEPTH: usize = 3;
+const MAX_COLLECTION_ITEMS: usize = 200;
+const MAX_COLLECTION_BYTES: usize = 256 * 1024;
+const MAX_TEXT_SETTING_BYTES: usize = 64 * 1024;
+
+fn valid_setting_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn is_collection_kind(kind: &str) -> bool {
+    matches!(kind, "table" | "repeater" | "sequence")
+}
+
+fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
+    if depth > MAX_SETTING_DEPTH {
+        return Err(format!(
+            "settings: глубина вложенности полей не должна превышать {MAX_SETTING_DEPTH}"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for s in fields {
+        if !valid_setting_key(&s.key) {
+            return Err(format!("settings: некорректный ключ поля «{}»", s.key));
+        }
+        if !seen.insert(s.key.as_str()) {
+            return Err(format!("settings: повторяющийся ключ «{}»", s.key));
+        }
+        match s.kind.as_str() {
+            "" | "text" | "bool" | "number" | "textarea" => {}
+            "password" => {
+                if depth > 0 {
+                    return Err(format!(
+                        "settings: «{}»: поле password внутри списка не поддерживается",
+                        s.key
+                    ));
+                }
+            }
+            "select" => {}
+            kind if is_collection_kind(kind) => {
+                if depth >= MAX_SETTING_DEPTH {
+                    return Err(format!(
+                        "settings: «{}»: глубина вложенности полей не должна превышать {MAX_SETTING_DEPTH}",
+                        s.key
+                    ));
+                }
+                if s.fields.is_empty() {
+                    return Err(format!("settings: «{}» должен объявлять fields", s.key));
+                }
+                if s.max_items == Some(0) {
+                    return Err(format!("settings: «{}»: max_items должен быть > 0", s.key));
+                }
+                for col in &s.columns {
+                    if !s.fields.iter().any(|f| f.key == col.key) {
+                        return Err(format!(
+                            "settings: «{}»: колонка «{}» не найдена в fields",
+                            s.key, col.key
+                        ));
+                    }
+                }
+                validate_settings(&s.fields, depth + 1)?;
+            }
+            other => {
+                return Err(format!("settings: «{}»: неизвестный тип «{other}»", s.key));
+            }
+        }
+        if let Some(default) = &s.default
+            && is_collection_kind(&s.kind)
+        {
+            validate_setting_value(s, default, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn setting_title(s: &Setting) -> &str {
+    if s.label.trim().is_empty() { &s.key } else { &s.label }
+}
+
+fn validate_setting_value(s: &Setting, v: &Value, depth: usize) -> Result<Value, String> {
+    if depth > MAX_SETTING_DEPTH {
+        return Err(format!(
+            "«{}»: превышена глубина вложенности",
+            setting_title(s)
+        ));
+    }
+    match s.kind.as_str() {
+        "select" => {
+            if !s.options.is_empty()
+                && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str())
+            {
+                return Err(format!("«{}»: нет такого варианта", setting_title(s)));
+            }
+            Ok(v.clone())
+        }
+        "bool" => v
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| format!("«{}»: ожидается логическое значение", setting_title(s))),
+        "number" => {
+            if v.is_null() || v.as_f64().is_some_and(f64::is_finite) {
+                Ok(v.clone())
+            } else {
+                Err(format!("«{}»: ожидается число", setting_title(s)))
+            }
+        }
+        kind if is_collection_kind(kind) => {
+            let Some(arr) = v.as_array() else {
+                return Err(format!("«{}»: ожидается массив записей", setting_title(s)));
+            };
+            let cap = s.max_items.unwrap_or(MAX_COLLECTION_ITEMS).min(MAX_COLLECTION_ITEMS);
+            if arr.len() > cap {
+                return Err(format!(
+                    "«{}»: слишком много записей (максимум {cap})",
+                    setting_title(s)
+                ));
+            }
+            let mut rows = Vec::with_capacity(arr.len());
+            for row in arr {
+                let Some(map) = row.as_object() else {
+                    return Err(format!(
+                        "«{}»: каждая запись должна быть объектом",
+                        setting_title(s)
+                    ));
+                };
+                let mut out = map.clone();
+                for sub in &s.fields {
+                    if let Some(sub_val) = map.get(&sub.key) {
+                        out.insert(sub.key.clone(), validate_setting_value(sub, sub_val, depth + 1)?);
+                    }
+                }
+                rows.push(Value::Object(out));
+            }
+            let normalized = Value::Array(rows);
+            if serde_json::to_vec(&normalized)
+                .map_or(true, |b| b.len() > MAX_COLLECTION_BYTES)
+            {
+                return Err(format!(
+                    "«{}»: превышен предельный размер списка настроек",
+                    setting_title(s)
+                ));
+            }
+            Ok(normalized)
+        }
+        "" | "text" | "textarea" => {
+            if v.is_null() {
+                return Ok(Value::String(String::new()));
+            }
+            let Some(text) = v.as_str() else {
+                return Err(format!("«{}»: ожидается строка", setting_title(s)));
+            };
+            if text.len() > MAX_TEXT_SETTING_BYTES {
+                return Err(format!("«{}»: слишком длинный текст", setting_title(s)));
+            }
+            Ok(Value::String(text.to_owned()))
+        }
+        _ => Ok(v.clone()),
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -264,6 +448,7 @@ impl Manifest {
             return Err("id плагина: латиница в нижнем регистре, цифры и дефис, 2–32 символа".into());
         }
         card::validate(&self.actions)?;
+        validate_settings(&self.settings, 0)?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }
@@ -1326,28 +1511,37 @@ impl Host {
             let mut g = self.inner.lock().unwrap();
             let Some(p) = g.plugins.get(id) else { return Err("нет такого плагина".into()) };
             let defs = p.manifest.settings.clone();
-            let st = g.state_mut(id);
+            let mut updates = Vec::new();
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
                 if s.kind == "password" {
                     if v.is_null() {
-                        st.settings.remove(&s.key);
+                        updates.push((s.key.clone(), None));
                         continue;
                     }
                     if let Some(text) = v.as_str() {
                         let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                        if !trimmed.is_empty() {
+                            updates.push((s.key.clone(), Some(Value::String(trimmed.to_string()))));
                         }
-                        st.settings.insert(s.key.clone(), Value::String(trimmed.to_string()));
-                        continue;
                     }
+                    continue;
+                }
+                if is_collection_kind(&s.kind) {
+                    updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
                 }
                 if s.kind == "select" && !s.options.is_empty() && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str()) {
                     return Err(format!("«{}»: нет такого варианта", s.label));
                 }
-                st.settings.insert(s.key.clone(), v.clone());
+                updates.push((s.key.clone(), Some(v.clone())));
+            }
+            let st = g.state_mut(id);
+            for (k, val) in updates {
+                match val {
+                    Some(v) => { st.settings.insert(k, v); }
+                    None => { st.settings.remove(&k); }
+                }
             }
             self.save(&g);
             let rt = g.plugins.get(id).and_then(|p| p.rt.clone());
@@ -1744,6 +1938,175 @@ mod tests {
         assert_eq!(saved["custom"].source, "other/repo");
 
         host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn table_repeater_and_sequence_manifest_validation() {
+        let mut m = Manifest {
+            id: "android-tv".into(),
+            name: "Android TV".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "home".into(),
+            settings: serde_json::from_value(json!([{
+                "key": "commands",
+                "label": "Команды",
+                "type": "table",
+                "reorder": true,
+                "max_items": 50,
+                "columns": [
+                    {"key": "phrase", "label": "Фраза"},
+                    {"key": "reply", "label": "Ответ"}
+                ],
+                "fields": [
+                    {"key": "phrase", "label": "Голосовая команда", "type": "text", "section": "Распознавание"},
+                    {"key": "reply", "label": "Ответ", "type": "text", "section": "Ответ"},
+                    {
+                        "key": "steps",
+                        "label": "Последовательность шагов",
+                        "type": "sequence",
+                        "section": "Действия",
+                        "reorder": true,
+                        "fields": [
+                            {"key": "kind", "label": "Тип", "type": "select", "options": ["key", "launch", "sleep"]},
+                            {"key": "arg", "label": "Параметр", "type": "text"}
+                        ]
+                    }
+                ]
+            }])).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(m.validate(), Ok(()));
+
+        // Missing fields on table is rejected.
+        let mut bad = m.clone();
+        bad.settings[0].fields.clear();
+        assert!(bad.validate().unwrap_err().contains("fields"));
+
+        // Password inside collection is rejected.
+        let mut bad_pw = m.clone();
+        bad_pw.settings[0].fields.push(Setting {
+            key: "secret".into(),
+            label: "Secret".into(),
+            kind: "password".into(),
+            ..Default::default()
+        });
+        assert!(bad_pw.validate().unwrap_err().contains("password"));
+
+        // Unknown column key is rejected.
+        let mut bad_col = m.clone();
+        bad_col.settings[0].columns.push(SettingColumn { key: "missing".into(), label: "X".into() });
+        assert!(bad_col.validate().unwrap_err().contains("колонка"));
+
+        // Exceeding nesting depth (4 levels of collections) is rejected.
+        m.settings[0].fields[2].fields.push(serde_json::from_value(json!({
+            "key": "deep1",
+            "type": "repeater",
+            "fields": [{
+                "key": "deep2",
+                "type": "repeater",
+                "fields": [{"key": "x", "type": "text"}]
+            }]
+        })).unwrap());
+        assert!(m.validate().unwrap_err().contains("глубина"));
+    }
+
+    #[tokio::test]
+    async fn table_and_sequence_settings_persist_edit_reorder_delete_with_20_rows() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sdk-table-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("android-tv");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({
+                "id": "android-tv",
+                "name": "Android TV",
+                "version": "1.0.0",
+                "kind": "lua",
+                "main": "main.lua",
+                "category": "home",
+                "settings": [{
+                    "key": "commands",
+                    "label": "Команды",
+                    "type": "table",
+                    "reorder": true,
+                    "columns": [
+                        {"key": "phrase", "label": "Команда"},
+                        {"key": "reply", "label": "Ответ"}
+                    ],
+                    "fields": [
+                        {"key": "phrase", "label": "Фраза", "type": "text", "section": "Распознавание"},
+                        {"key": "reply", "label": "Ответ", "type": "text", "section": "Ответ"},
+                        {
+                            "key": "steps",
+                            "label": "Шаги",
+                            "type": "sequence",
+                            "section": "Действия",
+                            "reorder": true,
+                            "fields": [
+                                {"key": "kind", "label": "Тип", "type": "select", "options": ["key", "launch", "sleep"]},
+                                {"key": "arg", "label": "Аргумент", "type": "text"}
+                            ]
+                        }
+                    ]
+                }]
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(pdir.join("main.lua"), "return {}").unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let mut rows: Vec<Value> = (1..=20)
+            .map(|i| json!({
+                "id": format!("cmd-{i}"),
+                "phrase": format!("Команда {i}"),
+                "reply": format!("Готово {i}"),
+                "steps": [
+                    {"kind": "key", "arg": "HOME"},
+                    {"kind": "launch", "arg": "youtube"}
+                ]
+            }))
+            .collect();
+
+        let mut input = Map::new();
+        input.insert("commands".into(), Value::Array(rows.clone()));
+        host.set_settings("android-tv", &input).unwrap();
+
+        // Edit one section of row 5, reorder its sequence steps, delete 2 rows.
+        rows[4]["reply"] = json!("Включаю YouTube");
+        rows[4]["steps"] = json!([
+            {"kind": "launch", "arg": "youtube"},
+            {"kind": "key", "arg": "HOME"}
+        ]);
+        rows.remove(18);
+        rows.remove(0);
+
+        let mut updated = Map::new();
+        updated.insert("commands".into(), Value::Array(rows));
+        host.set_settings("android-tv", &updated).unwrap();
+
+        // Invalid select option inside sequence is rejected without corrupting saved state.
+        let mut invalid = Map::new();
+        invalid.insert("commands".into(), json!([{"phrase": "x", "steps": [{"kind": "bad"}]}]));
+        assert!(host.set_settings("android-tv", &invalid).is_err());
+
+        host.stop_all().await;
+
+        let reloaded = Host::new(dir.clone(), Hooks::default());
+        reloaded.load().await;
+        let saved = reloaded.settings("android-tv");
+        let saved_rows = saved["commands"].as_array().unwrap();
+        assert_eq!(saved_rows.len(), 18);
+        // Original row 5 moved to index 3 after removing row 0; untouched fields & metadata stay intact.
+        assert_eq!(saved_rows[3]["id"], "cmd-5");
+        assert_eq!(saved_rows[3]["phrase"], "Команда 5");
+        assert_eq!(saved_rows[3]["reply"], "Включаю YouTube");
+        assert_eq!(saved_rows[3]["steps"][0]["kind"], "launch");
+        assert_eq!(saved_rows[3]["steps"][1]["kind"], "key");
+
+        reloaded.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

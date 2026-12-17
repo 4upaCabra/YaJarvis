@@ -10,9 +10,9 @@ pub struct System {
     pub wifi_dbm:i32, pub uptime_s:u64, pub disk_free_mb:u64, pub disk_total_mb:u64,
 }
 #[derive(Clone,Default,Serialize)]
-pub struct Point { pub t:i64, pub cpu:f32, pub temp:f32, pub mem:u32, pub wifi:i16, pub disk:u32, pub load:f32, pub me:f32 }
+pub struct Point { pub t:i64, pub cpu:f32, pub temp:f32, pub mem:u32, pub wifi:i16, pub disk:u32, pub load:f32, pub me:f32, pub me_mem_pct:Option<f32> }
 #[derive(Clone,Copy,Default)]
-struct Cpu {busy:u64,total:u64,own:u64}
+struct Cpu {busy:u64,total:u64,own:u64,mem_pct:Option<f32>}
 #[derive(Default)]
 struct State {
     sys: System,
@@ -82,6 +82,7 @@ impl Telemetry {
             t:now,
             cpu:usage as f32,
             me:own as f32,
+            me_mem_pct:cpu.and_then(|sample|sample.mem_pct),
             temp:sys.temp_c as f32,
             mem:sys.mem_total_mb.saturating_sub(sys.mem_avail_mb).min(u32::MAX as u64) as u32,
             wifi:sys.wifi_dbm.clamp(i16::MIN as i32,i16::MAX as i32) as i16,
@@ -111,7 +112,14 @@ fn cpu_times(text:&str,process:&str)->Option<Cpu>{
     let idle=ticks[3].saturating_add(ticks.get(4).copied().unwrap_or(0));
     let after=process.rsplit_once(')').map(|(_,rest)|rest).unwrap_or("");let stat:Vec<_>=after.split_whitespace().collect();
     let own=stat.get(11).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0).saturating_add(stat.get(12).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0));
-    Some(Cpu{busy:total.saturating_sub(idle),total,own})
+    Some(Cpu{busy:total.saturating_sub(idle),total,own,mem_pct:None})
+}
+// Use the process resident set, not virtual address space or system-wide memory usage.
+fn resident_percent(status: &str, total_mb: u64) -> Option<f32> {
+    if total_mb == 0 { return None; }
+    let kb = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace().next()?.parse::<u64>().ok()?;
+    Some((100.0 * kb as f32 / (total_mb as f32 * 1024.0)).min(100.0))
 }
 fn memory(text:&str)->(u64,u64){
     let field=|key:&str|text.lines().find_map(|line|line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
@@ -139,7 +147,11 @@ fn read(data:&Path)->(System,Option<Cpu>){
     let first=|text:String|text.split_whitespace().next().and_then(|v|v.parse::<f64>().ok()).filter(|n|n.is_finite()&&*n>=0.0).unwrap_or(0.0);
     let temperature=file("/sys/class/thermal/thermal_zone0/temp").trim().parse::<f64>().ok().filter(|n|n.is_finite()&&*n>0.0).unwrap_or(0.0)/1000.0;
     let sys=System{temp_c:temperature,mem_total_mb:total,mem_avail_mb:available,load1:first(file("/proc/loadavg")),wifi_dbm:wireless(&file("/proc/net/wireless")),uptime_s:first(file("/proc/uptime")) as u64,disk_free_mb:free,disk_total_mb:disk};
-    (sys,cpu_times(&file("/proc/stat"),&file("/proc/self/stat")))
+    let mut cpu=cpu_times(&file("/proc/stat"),&file("/proc/self/stat"));
+    if let Some(sample)=cpu.as_mut() {
+        sample.mem_pct=resident_percent(&file("/proc/self/status"),total);
+    }
+    (sys,cpu)
 }
 fn disk(path:&Path)->(u64,u64){
     #[cfg(unix)] {use std::os::unix::ffi::OsStrExt;
@@ -158,7 +170,21 @@ fn disk(path:&Path)->(u64,u64){
         assert_eq!(wireless("wlan0: 0000 60. -50. -256\n"),-50);assert_eq!(wireless("wlan0: 0000 60. 207. -256\n"),-49);assert_eq!(rssi("FAIL\nRSSI=-61\n"),-61);assert_eq!(rssi("RSSI=-999"),0);
         let own="1 (odd ) worker) R 0 0 0 0 0 0 0 0 0 0 12 8";
         let first=cpu_times("cpu 20 2 3 70 5 0 0 0 9 1\n",own).unwrap();assert_eq!((first.busy,first.total,first.own),(25,100,20));
-        assert_eq!(cpu_delta(Cpu{busy:75,total:200,own:30},first),(50.0,10.0));assert_eq!(cpu_delta(Cpu{busy:0,total:1,own:0},first),(0.0,0.0));
+        assert_eq!(cpu_delta(Cpu{busy:75,total:200,own:30,..Default::default()},first),(50.0,10.0));assert_eq!(cpu_delta(Cpu{busy:0,total:1,own:0,..Default::default()},first),(0.0,0.0));
+    }
+    #[test]
+    fn resident_memory_is_process_only_and_missing_samples_stay_unknown() {
+        let status = "VmSize: 65536 kB\nVmRSS:\t32768 kB\n";
+        assert_eq!(resident_percent(status, 256), Some(12.5));
+        assert_eq!(resident_percent(status, 0), None);
+        assert_eq!(resident_percent("VmSize: 65536 kB", 256), None);
+        let metrics = Telemetry::default();
+        let sys = System {disk_free_mb: 420, ..Default::default()};
+        let cpu = Cpu {mem_pct:resident_percent(status, 256), ..Default::default()};
+        metrics.record(sys,Some(cpu),unix(),Instant::now());
+        let points = metrics.since(900);
+        assert_eq!(points[0].me_mem_pct,Some(12.5));
+        assert_eq!(points[0].disk,420);
     }
     #[test]fn history_is_bounded_and_sampling_does_not_depend_on_http_polling(){
         let stats=Telemetry::default();let start=Instant::now();let now=unix();

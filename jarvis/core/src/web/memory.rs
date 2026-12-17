@@ -35,11 +35,16 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
     #[derive(Deserialize)]
     struct Req {
         profile: Option<String>,
+        base_profile: Option<String>,
         summary: Option<String>,
     }
     let (Some(m), Some(req)) = (mem(&app), body::<Req>(&b)) else { return bad("пустой запрос") };
     if let Some(p) = req.profile {
-        if let Err(e) = m.set_profile(&p) {
+        let result = match req.base_profile {
+            Some(base) => m.set_profile_if_current(Some(&base), &p),
+            None => m.set_profile(&p),
+        };
+        if let Err(e) = result {
             return bad(e);
         }
         log::info!("память: досье изменено в панели");

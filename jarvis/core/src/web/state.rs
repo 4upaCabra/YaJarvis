@@ -261,8 +261,10 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let wake_training = app.plugins.wake_training();
     let training_records = wake_training;
     let wake_word = if wake_training { app.engine.listener.phrase() } else { crate::wake_profiles::DEFAULT_PHRASE.into() };
-    let vqe_active = crate::vqe_ctl::is_standalone_vqe();
-    let vqe_st = if vqe_active { cached_vqe_status().await } else { None };
+    let vqe_st = if crate::vqe_ctl::is_standalone_vqe() { cached_vqe_status().await } else { None };
+    let vqe_active = vqe_st.is_some();
+    // После сбоя VQE могут отсутствовать оба процесса. Перезагрузка нужна лишь при конфликте режимов.
+    let alice_running = !vqe_active && crate::alice::voice_daemon_running();
     let ym_settings = app.plugins.settings("yandex-music");
     let ym_token = ym_settings.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let ym_quality = ym_settings.get("quality").and_then(Value::as_str).unwrap_or("high").to_string();
@@ -332,10 +334,10 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "offline_home_commands": s.offline_home_commands,
                      "bio_enabled": s.bio_enabled, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
-        "standalone": {"vqe_socket": vqe_active, "alice_running": !vqe_active,
+        "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),
                        "vqe_preset": vqe_st.as_ref().map(|st| st.preset.as_str()).filter(|p| !p.is_empty()),
-                       "reboot_required": s.standalone_no_alice != vqe_active,
+                       "reboot_required": if s.standalone_no_alice { alice_running } else { vqe_active },
                        "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing(),
                        "alarm_sound": super::standalone::default_alarm_sound_json(&app),
                        "offline_commands_available": app.engine.offline_commands_available(),

@@ -29,6 +29,8 @@ pub struct MusicLook {
     /// Сколько цветов обложки участвует (1..3); 0 — свой цвет без изменений.
     pub count: usize,
     pub brightness: i64,
+    /// Подсветка кольца и логотипа во время музыки (отдельно от дисплея).
+    pub ring_enabled: bool,
     /// RGB: радуга бежит по кругу, на ударах быстрее.
     pub rainbow: bool,
     pub display: MusicDisplayStyle,
@@ -986,6 +988,13 @@ impl Display {
         self.last_frame = None;
     }
 
+    /// Сбросить снимок дисплея без восстановления старых сегментов (когда часы ведёт сам Джарвис).
+    pub fn discard(&mut self) {
+        self.live = None;
+        self.saved = None;
+        self.last_frame = None;
+    }
+
     fn write_batch<'a>(&self, values: impl Iterator<Item = (&'a PathBuf, u8)>) -> io::Result<()> {
         // Both controller drivers queue a hardware update on the 1 → 0 transition.
         let mut result = (|| {
@@ -1029,7 +1038,7 @@ mod tests {
             fs::write(&d.channels[18], "0").unwrap();
             d.clock(f).unwrap();
             for (p, value) in d.channels.iter().zip(f) {
-                let expected = if value == 0 { 0 } else if level == 1.0 { 255 } else { 1 };
+                let expected = if value == 0 { 0 } else if level == 1.0 { 255 } else { 2 };
                 assert_eq!(fs::read_to_string(p).unwrap(), expected.to_string());
             }
             for p in &d.sync { assert_eq!(fs::read_to_string(p).unwrap(), "0"); }

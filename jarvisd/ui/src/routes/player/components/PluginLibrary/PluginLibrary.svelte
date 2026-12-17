@@ -32,7 +32,7 @@
   let musicState = $state.raw(null);
   let likes = $derived(providerLikes(musicState, source));
   onMount(() => {
-    if (yandex && (!externalTab || externalTab === "liked") && !externalPlaylist?.playlist) void openPlaylist(LIKED);
+    if ((yandex || externalTab === "liked") && (!externalTab || externalTab === "liked") && !externalPlaylist?.playlist) void openPlaylist(LIKED);
     if (embed && yandex && !loaded) {
       loaded = true;
       void fetchLibrary(false);
@@ -166,11 +166,36 @@
       if (seq !== librarySeq) return;
       library = data;
       loadError = data?.error || "";
+      const rawPlaylists = data?.playlists || data?.items || [];
+      const likedCount = Array.isArray(data?.liked)
+        ? data.liked.length
+        : typeof data?.liked_count === "number"
+          ? data.liked_count
+          : 0;
+      const hasLiked = Boolean(
+        data?.liked === true
+          || (Array.isArray(data?.liked) && data.liked.length > 0)
+          || typeof data?.liked_count === "number"
+          || rawPlaylists.some((pl) => pl.Liked),
+      );
+      const sections = (data?.sections || data?.mixes || [])
+        .map((s) => ({
+          id: String(s?.id ?? s?.ID ?? "").trim(),
+          label: String(s?.label ?? s?.title ?? s?.Title ?? s?.id ?? "").trim(),
+          icon: s?.icon || "",
+          kind: s?.kind || (s?.query ? "mix" : "playlist"),
+          count: s?.count ?? s?.Count ?? null,
+          query: s?.query || "",
+        }))
+        .filter((s) => s.id && s.label);
       onlibrary?.({
         source,
-        playlists: (data?.playlists || data?.items || []).filter((pl) => !pl.Liked),
+        playlists: rawPlaylists.filter((pl) => !pl.Liked),
+        hasLiked,
+        likedCount,
         albums: data?.albums || [],
         artists: data?.artists || [],
+        sections,
       });
       if (refresh && selectedPlaylist) void openPlaylist(selectedPlaylist, true);
     } catch (error) {
@@ -186,6 +211,10 @@
     selectedPlaylist = pl;
     playlistTracks = [];
     playlistError = "";
+    if (pl.query && (pl.kind === "wave" || pl.kind === "mix")) {
+      playlistLoading = false;
+      return;
+    }
     playlistLoading = true;
     try {
       const data = await musicPlaylistItems(source, pl.ID, refresh);
@@ -291,7 +320,7 @@
       {/if}
     </div>
   </div>
-  {:else if tab !== "wave"}
+  {:else if tab !== "wave" && !(selectedPlaylist?.query && (selectedPlaylist.kind === "wave" || selectedPlaylist.kind === "mix"))}
     <div class={styles.embedHead}>
       <h2 id="plugin-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "albums" ? "Альбомы" : tab === "artists" ? "Исполнители" : "Плейлисты"}</h2>
       {#if tab !== "wave"}
@@ -345,9 +374,22 @@
         </label>
       </div>
     {/if}
-    {#if selectedPlaylist}
+    {#if selectedPlaylist && selectedPlaylist.query && (selectedPlaylist.kind === "wave" || selectedPlaylist.kind === "mix")}
+      <div class="wave-stage">
+        <svg class="wave-mark" viewBox="0 0 300 110" aria-hidden="true">
+          {#each Array(49) as _, i}
+            {@const h = (9 + 38 * Math.pow(Math.sin(i * Math.PI / 16), 2)) * Math.sin(i * Math.PI / 48)}
+            <path d={'M' + (6 + i * 6) + ' ' + (55 - h) + 'v' + (2 * h)} stroke-opacity={0.3 + 0.7 * Math.sin(i * Math.PI / 48)} />
+          {/each}
+        </svg>
+        <h2 id="plugin-library-title">{selectedPlaylist.Title}</h2>
+        <button class={[styles.actionBtn, styles.actionPrimary]} type="button" disabled={busy} onclick={() => playAction({ action: "play", query: selectedPlaylist.query })}>
+          {@html icon("play", "solid")}<span>{busy ? "Запускаю…" : `Слушать «${selectedPlaylist.Title}»`}</span>
+        </button>
+      </div>
+    {:else if selectedPlaylist}
       <div class={styles.toolbar}>
-        {#if tab !== "liked"}
+        {#if tab !== "liked" && !tab.startsWith("section:")}
           <button class={styles.actionBtn} type="button" onclick={() => { closePlaylist(); filterText = ""; }}>
             {@html icon("left")}<span>Назад</span>
           </button>

@@ -115,6 +115,10 @@
   :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b :is(select,input[type=text],input[type=password],input[type=url],input[type=time],input[type=number]) {height:var(--pref-h);min-height:var(--pref-h);border-radius:var(--pref-r);font-size:13.5px}
   :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f .btn {min-height:var(--pref-h);padding:0 13px;border-radius:var(--pref-r);white-space:nowrap}
   /* Главный стиль для закреплённых вкладок (?pin) и профилей (/profiles/*) на десктопе. */
+  /* Название уже есть в боковом меню. В шапке оставляем подсказки и элементы управления. */
+  .pinned-page > .ph:has(> h1:only-child), .pinned-page > .ph h1 {display:none}
+  #view.pinned-page > :is(.ph,.sec) {margin-inline:auto}
+  #view.pinned-page > .ph .sub {margin-top:0}
   .app .view:is(.pinned-page,[data-route^="p:"]) {--pref-space:24px;--pref-ctl:300px;--pref-h:38px;--pref-r:10px}
   .app .view:is(.pinned-page,[data-route^="p:"])>.ph {margin-bottom:clamp(18px,2vw,24px)}
   .app .view:is(.pinned-page,[data-route^="p:"]) h1 {font-size:clamp(26px,2.3vw,34px);font-weight:800;letter-spacing:-.035em;line-height:1.18}

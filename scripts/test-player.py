@@ -19,6 +19,18 @@ class Player(panel.Fixture):
     def intercept(self, route):
         request = route.request
         url = urlparse(request.url)
+        if (url.hostname, url.path, request.method) == ("panel.test", "/api/music/library", "GET"):
+            src = parse_qs(url.query).get("source", [""])[0]
+            if src == "soundcloud":
+                return route.fulfill(json=dict(
+                    liked=True,
+                    liked_count=12,
+                    sections=[
+                        dict(id="mix", label="Микс дня", icon="radio", kind="mix", query="Микс дня"),
+                        dict(id="charts", label="Чарты", icon="bolt", kind="playlist", count=50),
+                    ],
+                    playlists=[dict(ID="sc:pl:1", Title="Избранный сет", Count=8)],
+                ))
         if (url.hostname, url.path, request.method) == ("panel.test", "/api/music", "POST"):
             body = request.post_data_json
             self.commands.append(body)
@@ -81,6 +93,14 @@ def check(browser, width):
     for selector in ("#pl-like", "#pl-related", "#pl-video", "#pl-repeat", "#plh a"):
         expect(page.locator(selector)).to_be_visible()
     assert page.locator("#plh").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    page.locator("#pl-video").click()
+    expect(page.locator("#plh")).to_have_attribute("data-video", "open")
+    video_box = page.locator("#plh iframe").evaluate("el => el.parentElement.getBoundingClientRect()")
+    assert video_box["height"] <= 425, video_box
+    if width >= 861:
+        assert page.locator('#view[data-route="player"]').evaluate("el => getComputedStyle(el).overflowY !== 'hidden'")
+    page.locator("#pl-video").click()
+    expect(page.locator("#plh")).not_to_have_attribute("data-video", "open")
     expect(page.locator("#player-queue-title")).to_be_visible()
     expect(page.locator("#player-history-title")).to_be_visible()
     if width > 860:
@@ -130,6 +150,14 @@ def check(browser, width):
     fixture.music.update(pos=12)
     page.reload()
     expect(page.locator("#plh")).to_contain_text("Artist")
+    if width <= 860:
+        page.locator(".dj-mtabs button").nth(2).click()
+    expect(page.locator('[data-tree-item="liked"]')).to_contain_text("Мне нравится")
+    expect(page.locator('[data-tree-item="sec-mix"]')).to_contain_text("Микс дня")
+    expect(page.locator('[data-tree-item="sec-charts"]')).to_contain_text("Чарты")
+    page.locator('[data-tree-item="sec-mix"]').click()
+    page.get_by_role("button", name="Слушать «Микс дня»").click()
+    assert fixture.commands[-1] == dict(action="play", source="soundcloud", query="Микс дня")
     fixture.music.update(playing=False, error="треки не открылись")
     page.goto(panel.ORIGIN + "/")
     expect(page.locator("#np-artist")).to_contain_text("SoundCloud не открыл поток")
@@ -205,7 +233,13 @@ def check_library(browser, width):
         page.evaluate("ok => window.finishMove(ok)", accept)
         expect(page.locator('[data-queue-index="0"] button[aria-label^=Включить]')).to_be_enabled()
     if width > 860:
-        page.locator("#pl-like").hover()
+        # Scrolling dismisses hints. Let the initial player layout and scroll settle before hovering.
+        like = page.locator("#pl-like")
+        expect(like).to_be_enabled()
+        page.evaluate("document.fonts.ready")
+        like.scroll_into_view_if_needed()
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        like.hover()
         hint = page.locator("body > .panel-tip")
         expect(hint).to_be_visible()
         assert hint.evaluate("e => e.matches(':popover-open') && e.getBoundingClientRect().right <= innerWidth")
@@ -323,12 +357,11 @@ def check_library(browser, width):
     assert thumb.count() == 0
     queue.evaluate("e=>e.lastElementChild.remove()")
     queue.locator("li").nth(2).hover()
+    before_wheel = port.evaluate("el => el.scrollTop")
     page.mouse.wheel(0, 100)
-    expect(thumb).to_have_count(1)
-    assert abs(thumb.bounding_box()["x"] + 12 - port.evaluate("el=>el.getBoundingClientRect().right")) < 2
-    assert thumb.evaluate("""e=>['::before','::after'].every(p =>
-        getComputedStyle(e,p).backgroundImage.startsWith('repeating-linear-gradient'))""")
-    expect(thumb).to_have_count(0, timeout=2200)
+    page.wait_for_function("([el,top]) => el.scrollTop > top", arg=[port.element_handle(), before_wheel])
+    page.wait_for_timeout(70)
+    expect(thumb).to_have_count(0)
     with page.expect_request(lambda r: r.method == "POST" and urlparse(r.url).path == "/api/music") as selected:
         page.locator('[data-queue-index="49"] button[aria-label^=Включить]').click()
     assert selected.value.post_data_json == dict(action="queue_play", source="yandex-music", index=49, expected="49")

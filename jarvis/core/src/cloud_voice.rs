@@ -472,12 +472,15 @@ impl Voice {
             return Err(failure.detail);
         }
 
-        let total = candidates.len();
         'cand: for (attempt_idx, cand) in candidates.iter().enumerate() {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let next_cand = candidates.get(attempt_idx + 1);
+            // A previous model can have placed this entire key on hold.
+            let available = |candidate: &crate::gemini_pool::Candidate| opts.gemini_pool.as_ref()
+                .is_none_or(|pool| pool.available(&candidate.key, &candidate.model, now_unix()));
+            if !available(cand) { continue; }
+            let next_cand = || candidates[attempt_idx + 1..].iter().find(|c| available(c));
             let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
             loop {
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
@@ -494,11 +497,12 @@ impl Voice {
                             tz,
                         )
                     {
+                        let next_cand = next_cand();
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
                             continue 'cand;
                         }
-                        let final_failure = if attempt_idx + 1 >= total {
+                        let final_failure = if next_cand.is_none() {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
                         } else {
                             failure
@@ -591,11 +595,12 @@ impl Voice {
                             tz,
                         )
                     {
+                        let next_cand = next_cand();
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
                             continue 'cand;
                         }
-                        let final_failure = if attempt_idx + 1 >= total {
+                        let final_failure = if next_cand.is_none() {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
                         } else {
                             failure

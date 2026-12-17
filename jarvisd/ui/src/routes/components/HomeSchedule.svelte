@@ -206,7 +206,7 @@
   .create :global(.ic) {width:16px;height:16px;color:var(--acc-ink);stroke-width:2}
   .none {flex:1;display:grid;place-items:center;min-height:96px;margin:0;color:var(--fg2);font:500 14px/1.4 var(--sans);text-align:center}
   .agenda-h {margin:0;padding:12px 0 4px;color:var(--fg2);font:650 13px/1.3 var(--sans)}
-  .events {min-height:0;overflow:auto;scrollbar-width:thin;padding-block:5px;flex:1}
+  .events {min-height:0;overflow:auto;scrollbar-width:none;padding-block:5px;flex:1}
   .event,.ringing,.summary {display:flex;align-items:center}
   .event,.ringing {padding:6px 0;min-height:56px}
   .events > div + div {border-top:1px solid var(--soft-line)}

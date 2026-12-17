@@ -2,6 +2,7 @@
   // «Плагины»: каталог (без id) или страница установленного плагина (с id).
   // Окно остаётся только для предупреждения о неофициальных плагинах.
   import { onMount } from "svelte";
+  import { goto } from "$app/navigation";
   import { bindConnections, closeConnectionDialog, connShowInline, getService } from "#state/connections.js";
   import { S } from "#state/panelState.js";
   import PluginWarning from "../../connections/[...openKey]/components/ConnectionDialog/PluginWarning.svelte";
@@ -23,10 +24,17 @@
     (next) => {
       if (!next) warning = null;
       else if (next.warning) warning = next.warning;
-      else if (next.item) inline = next;
+      else if (next.item) {
+        warning = null;
+        inline = next;
+      }
     },
     (next) => { phase = next; },
     "",
+    {
+      warningOnly: true,
+      onUploaded: (uploaded) => goto("/plugins/" + encodeURIComponent(uploaded.id)),
+    },
   ));
 
   let plugin = $derived(id && inline?.item?.x?.inst?.id === id ? inline : null);
@@ -47,7 +55,7 @@
   <Catalog {catalog} />
 {/if}
 
-<div class="modal" class:hidden={phase === "hidden"} class:in={phase === "in"} class:out={phase === "out"}
+<div class="modal" class:hidden={phase === "hidden" || !warning} class:in={phase === "in"} class:out={phase === "out"}
   role="dialog" aria-modal="true" bind:this={modal}>
   <div class="modal-bg" role="presentation" data-close onclick={closeConnectionDialog}></div>
   <div class="modal-card cn-card" id="cn-card">

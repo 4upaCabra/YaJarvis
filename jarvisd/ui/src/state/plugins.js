@@ -52,6 +52,22 @@ const repoKey = value => String(value || "").trim().replace(/^https?:\/\/github\
   .replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
 const sameRepo = (a, b) => !!repoKey(a) && repoKey(a) === repoKey(b);
 
+// For official packages repo is the installer catalog, source is the plugin's own repository.
+export function plSourceUrl(x) {
+  const owner = plRepo().split("/")[0];
+  const sources = x.official
+    ? [x.source, x.id && owner + "/yajarvis-plugin-" + x.id]
+    : [x.inst?.source, x.repo, x.source, x.url, x.inst?.homepage];
+  for (const source of sources) {
+    const repo = String(source || "").trim().replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\/+$/, "").replace(/\.git$/i, "");
+    if (/^[\w.-]+\/[\w.-]+$/.test(repo) && !repo.split("/").some(part => part === "." || part === "..")) {
+      return "https://github.com/" + repo;
+    }
+  }
+  return "";
+}
+
 // Only the repository the user installed may supply updates, even if a fork has the same id.
 export function plCatItem(p) {
   return p.official ? plOfficial(p.id) : communityCatalog().get(repoKey(p.source));

@@ -4,11 +4,13 @@
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
   import { reload } from "#state/panelState.js";
   import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin } from "#state/connections.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize } from "#state/plugins.js";
+  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
+  import PluginName from "./PluginName.svelte";
 
   let { plugin, services, panel } = $props();
   let item = $derived(plugin.item);
+  let source = $derived(plSourceUrl(item.x));
   let installed = $derived(item.x.inst);
   let update = $derived(plCatItem(installed));
   let toggling = $state(false);
@@ -35,10 +37,13 @@
 
 <header class="ph ph-row">
   <div>
-    <h1>{installed.name}</h1>
+    <h1><PluginName plugin={item.x} /></h1>
     {#if item.about}<p class="sub">{item.about}</p>{/if}
   </div>
-  <div class="actions"><a class="btn sm ghost" href="/plugins">Каталог плагинов</a></div>
+  <div class="actions">
+    {#if source}<a class="btn sm ghost pinned-source" href={source} target="_blank" rel="noopener noreferrer">Репозиторий</a>{/if}
+    <a class="btn sm ghost" href="/plugins">Каталог плагинов</a>
+  </div>
 </header>
 
 <section class="sec">
@@ -60,7 +65,7 @@
       {:else}
         <span class="ctl">Последняя</span>
       {/if}
-      <small>{meta}{#if installed.homepage}{" · "}<a href={installed.homepage} target="_blank" rel="noopener">исходный код</a>{/if}</small>
+      <small>{meta}</small>
     </div>
   </div>
 </section>
@@ -95,3 +100,7 @@
     </div>
   </div>
 </section>
+
+<style>
+  :global(.view:not(.pinned-page)) .pinned-source {display:none}
+</style>

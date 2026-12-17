@@ -803,10 +803,11 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 let q = s.bt_codec_quality.clone();
                 let with_mic = s.bt_route_mic;
                 let active_mac = crate::bluetooth::normalize_mac(&s.bt_active_mac);
+                let need_music = s.bt_route_music || !with_mic;
                 if let Err(e) = tokio::task::spawn_blocking(move || {
                     let res = crate::bluetooth::ensure_bluealsa_mode("source", &q, with_mic)?;
                     if let Some(mac) = active_mac {
-                        let _ = crate::bluetooth::connect_device(&mac);
+                        let _ = crate::bluetooth::connect_device(&mac, need_music);
                     }
                     Ok::<_, String>(res)
                 })
@@ -859,10 +860,15 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
             let label = name.unwrap_or_default().trim().to_string();
             let s0 = app.store.get();
             let (q, with_mic) = (s0.bt_codec_quality.clone(), s0.bt_route_mic);
+            let need_music = s0.bt_route_music || !with_mic;
             let m2 = mac.clone();
             let res = tokio::task::spawn_blocking(move || {
                 crate::bluetooth::ensure_bluealsa_mode("source", &q, with_mic)?;
-                crate::bluetooth::connect_device(&m2)
+                let result = crate::bluetooth::connect_device(&m2, need_music);
+                if result.is_err() && s0.bt_mode != "source" {
+                    let _ = crate::bluetooth::ensure_bluealsa_mode("sink", &q, with_mic);
+                }
+                result
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
@@ -1166,17 +1172,22 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
         return Err(e.to_string());
     }
     #[cfg(unix)]
-    if enabled == crate::alice::voice_daemon_running() {
-        if !crate::vqe_ctl::script_supports(&app.data_dir, "apply_mode") {
-            log::warn!("no-alice: требуется перезагрузка колонки (jarvisd.sh не поддерживает apply_mode)");
-            return Ok((false, true));
-        } else if !std::path::Path::new("/system/vendor/quasar/run.sh").is_file() {
-            log::warn!("no-alice: требуется перезагрузка колонки (/system/vendor/quasar/run.sh не найден)");
-            return Ok((false, true));
-        } else {
-            // Режим меняется сразу: скрипт в отдельном сеансе перезапускает Алису и Джарвиса.
-            let launched = detached_script(&app.data_dir, &["no-alice", "apply"]);
-            return Ok((launched, !launched));
+    {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let needs_apply = enabled == crate::alice::voice_daemon_running()
+            || (enabled && (!crate::vqe_ctl::is_standalone_vqe() || !mounts.contains("empty-launch.json")));
+        if needs_apply {
+            if !crate::vqe_ctl::script_supports(&app.data_dir, "apply_mode") {
+                log::warn!("no-alice: требуется перезагрузка колонки (jarvisd.sh не поддерживает apply_mode)");
+                return Ok((false, true));
+            } else if !std::path::Path::new("/system/vendor/quasar/run.sh").is_file() {
+                log::warn!("no-alice: требуется перезагрузка колонки (/system/vendor/quasar/run.sh не найден)");
+                return Ok((false, true));
+            } else {
+                // Режим меняется сразу: скрипт в отдельном сеансе перезапускает Алису и Джарвиса.
+                let launched = detached_script(&app.data_dir, &["no-alice", "apply"]);
+                return Ok((launched, !launched));
+            }
         }
     }
     Ok((false, false))

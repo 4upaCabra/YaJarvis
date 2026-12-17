@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_CTL_SOCKET: &str = "/tmp/jarvisd/vqe.ctl";
+
+static DESIRED_MUTE: AtomicBool = AtomicBool::new(false);
+static MUTE_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -22,6 +26,17 @@ pub struct VqeStatus {
     pub xruns: u64,
     pub muted: bool,
     pub fallback_raw: bool,
+    pub ref_active: bool,
+    pub ref_packets: u64,
+    pub device: String,
+    pub channels: u32,
+    pub mic_channels: u32,
+    pub speaker_channels: u32,
+    pub rate: u32,
+    pub pick: u32,
+    pub silent_ms: u64,
+    pub reopens: u64,
+    pub reason: String,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -49,11 +64,16 @@ pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static 
 
 #[cfg(target_os = "linux")]
 pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'static str> {
-    let tap = data_dir.join("vqe_tap.so");
+    // The executable loading the libraries is authoritative, even on a 64-bit kernel.
+    // An outdated tap can be the wrong ABI after a firmware or manual update.
     if let Some(ul) = detect_userland_in(&[
-        std::path::Path::new("/system/vendor/quasar/libs/libyandex_evil.so"),
         std::path::Path::new("/system/vendor/quasar/maind"),
-        tap.as_path(),
+        std::path::Path::new("/system/vendor/quasar/libs/libyandex_evil.so"),
+        std::path::Path::new("/system/vendor/quasar/libs/libyandex_vqe.so"),
+        std::path::Path::new("/system/vendor/quasar/lib/libyandex_evil.so"),
+        std::path::Path::new("/system/vendor/quasar/lib/libyandex_vqe.so"),
+        std::path::Path::new("/system/vendor/quasar/libs/libasound.so.2"),
+        std::path::Path::new("/system/vendor/quasar/lib/libasound.so.2"),
     ]) {
         return Some(ul);
     }
@@ -62,7 +82,7 @@ pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'st
     match (has_a64, has_a32) {
         (true, false) => Some("arm64"),
         (false, true) => Some("armhf"),
-        _ => None,
+        _ => elf_userland(&data_dir.join("vqe_tap.so")),
     }
 }
 
@@ -110,6 +130,17 @@ fn bundled_vqe(userland: &str) -> Option<&'static [u8]> {
 }
 
 #[cfg(target_os = "linux")]
+fn bundled_tap(userland: &str) -> Option<&'static [u8]> {
+    match userland {
+        #[cfg(bundled_tap_armhf)]
+        "armhf" => Some(include_bytes!(env!("JARVIS_TAP_ARMHF_PATH"))),
+        #[cfg(bundled_tap_arm64)]
+        "arm64" => Some(include_bytes!(env!("JARVIS_TAP_ARM64_PATH"))),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_bio_armhf)]
@@ -121,7 +152,7 @@ fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
+pub(crate) fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
     let target = data_dir.join(name);
     let existed = target.is_file();
     if existed && std::fs::read(&target).as_deref().is_ok_and(|cur| cur == bytes) {
@@ -168,7 +199,7 @@ pub(crate) fn ensure_jarvisd_sh(data_dir: &std::path::Path) {
     }
 }
 
-/// Устанавливает/обновляет встроенные бинарники `jarvis-vqe`, `jarvis-bio` и скрипт `jarvisd.sh` на колонке.
+/// Обновляет оба пути захвата микрофона, биометрию и скрипт запуска при замене ядра.
 pub fn ensure_station_helpers(data_dir: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
@@ -181,6 +212,10 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
         };
         if let Some(bytes) = bundled_vqe(ul) {
             ensure_helper(data_dir, "jarvis-vqe", ul, bytes);
+        }
+        if let Some(bytes) = bundled_tap(ul) {
+            // Atomic rename leaves the running voice daemon intact until its next start.
+            ensure_helper(data_dir, "vqe_tap.so", ul, bytes);
         }
         if let Some(bytes) = bundled_bio(ul) {
             ensure_helper(data_dir, "jarvis-bio", ul, bytes);
@@ -310,7 +345,9 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
     }
     let _guard = Guard(reply_path.clone());
     let sock = UnixDatagram::bind(&reply_path).map_err(|e| format!("vqe ctl bind: {e}"))?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let timeout = Some(Duration::from_millis(timeout_ms));
+    sock.set_read_timeout(timeout).map_err(|e| format!("vqe ctl timeout: {e}"))?;
+    sock.set_write_timeout(timeout).map_err(|e| format!("vqe ctl timeout: {e}"))?;
     sock.send_to(payload.to_string().as_bytes(), &dst)
         .map_err(|e| format!("vqe ctl send: {e}"))?;
     let mut buf = [0u8; 4096];
@@ -332,7 +369,48 @@ pub fn set_asr_mode(active: bool) -> bool {
 }
 
 pub fn set_mute(muted: bool) -> bool {
-    send_only(&json!({"op": "mute", "muted": muted}))
+    DESIRED_MUTE.store(muted, Ordering::Release);
+    let sent = send_only(&json!({"op": "mute", "muted": muted}));
+    MUTE_PENDING.store(!sent, Ordering::Release);
+    sent
+}
+
+#[cfg(target_os = "linux")]
+fn ctl_socket_stamp() -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(ctl_path()).ok()?;
+    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
+}
+
+#[cfg(target_os = "linux")]
+fn sync_mute_if_needed(last_stamp: &mut Option<(u64, u64, i64, i64)>) {
+    let Some(cur) = ctl_socket_stamp() else {
+        *last_stamp = None;
+        return;
+    };
+    let pending = MUTE_PENDING.load(Ordering::Acquire);
+    if !pending && *last_stamp == Some(cur) {
+        return;
+    }
+    let desired = DESIRED_MUTE.load(Ordering::Acquire);
+    if send_only(&json!({"op": "mute", "muted": desired})) {
+        MUTE_PENDING.store(false, Ordering::Release);
+        *last_stamp = Some(cur);
+    } else {
+        MUTE_PENDING.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_and_sync_mute(last_stamp: &mut Option<(u64, u64, i64, i64)>) {
+    *last_stamp = None;
+    for _ in 0..20 {
+        sync_mute_if_needed(last_stamp);
+        if last_stamp.is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }
 
 pub fn status() -> Option<VqeStatus> {
@@ -345,52 +423,129 @@ pub fn loopback_test() -> Result<Value, String> {
     serde_json::from_str(&raw).map_err(|_| "неверный ответ loopback_test".into())
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct CaptureWatch {
+    checked: bool,
+    down_since: Option<u64>,
+    last_attempt: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CaptureWatch {
+    fn action(&mut self, now: u64, enabled: bool, online: bool) -> Option<&'static str> {
+        if !enabled {
+            *self = Self::default();
+            return None;
+        }
+        if online {
+            self.down_since = None;
+        } else {
+            self.down_since.get_or_insert(now);
+        }
+        // The supervisor replaces jarvisd without stopping the previous capture binary.
+        if !self.checked {
+            self.checked = true;
+            return Some("refresh");
+        }
+        // Allow time for the isolated probe, ALSA negotiation, and in-process reopen.
+        // A single burst before a crash must not reset the retry limit.
+        let since_attempt = self.last_attempt.map_or(u64::MAX, |t| now.saturating_sub(t));
+        if now.saturating_sub(self.down_since?) < 18 || since_attempt < 30 {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        Some(if since_attempt < 60 { "raw" } else { "restart" })
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub fn spawn_watchdog(store: crate::settings::Store, data_dir: std::path::PathBuf) {
+pub fn spawn_watchdog(
+    store: crate::settings::Store,
+    data_dir: std::path::PathBuf,
+    mic: std::sync::Arc<crate::audio::Mic>,
+) {
     std::thread::Builder::new()
         .name("vqe-watchdog".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let mut down_since: Option<std::time::Instant> = None;
-            let mut last_attempt: Option<std::time::Instant> = None;
+            let mut watch = CaptureWatch::default();
+            let start = std::time::Instant::now();
+            let script = data_dir.join("jarvisd.sh");
+            let mut last_ctl_stamp = None;
+            sync_mute_if_needed(&mut last_ctl_stamp);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                let no_alice = store.with(|s| s.standalone_no_alice);
-                let script = data_dir.join("jarvisd.sh");
-                if !no_alice
-                    || !script.is_file()
-                    || !data_dir.join("jarvis-vqe").is_file()
-                    || !data_dir.join("no-alice").is_file()
-                    || crate::alice::voice_daemon_running()
-                    || is_standalone_vqe()
-                {
-                    down_since = None;
+                sync_mute_if_needed(&mut last_ctl_stamp);
+                let enabled = store.with(|s| s.standalone_no_alice)
+                    && !mic.is_muted()
+                    && !mic.is_external_override()
+                    && script.is_file()
+                    && data_dir.join("jarvis-vqe").is_file()
+                    && data_dir.join("no-alice").is_file()
+                    && !data_dir.join("no-mic").exists()
+                    && !crate::alice::voice_daemon_running();
+                // Only received PCM proves delivery. A dead process leaves vqe.ctl behind.
+                let Some(action) = watch.action(start.elapsed().as_secs(), enabled, mic.online()) else {
                     continue;
+                };
+                if action != "refresh" {
+                    log::warn!("автономный режим: нет кадров микрофона, jarvisd.sh ensure-vqe {action}");
                 }
-                let start = *down_since.get_or_insert_with(std::time::Instant::now);
-                if start.elapsed() < std::time::Duration::from_secs(5) {
-                    continue;
+                match std::process::Command::new("sh").arg(&script).args(["ensure-vqe", action]).status() {
+                    Ok(s) if s.success() => {
+                        if action != "refresh" || MUTE_PENDING.load(Ordering::Acquire) {
+                            wait_and_sync_mute(&mut last_ctl_stamp);
+                        } else {
+                            sync_mute_if_needed(&mut last_ctl_stamp);
+                        }
+                    }
+                    Ok(s) => log::warn!("автономный режим: ensure-vqe {action}: {s}"),
+                    Err(e) => log::warn!("автономный режим: ensure-vqe {action}: {e}"),
                 }
-                if last_attempt.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)) {
-                    continue;
-                }
-                last_attempt = Some(std::time::Instant::now());
-                log::warn!("автономный режим: jarvis-vqe не отвечает — перезапускаю через jarvisd.sh ensure-vqe");
-                let _ = std::process::Command::new("sh")
-                    .arg(&script)
-                    .arg("ensure-vqe")
-                    .status();
             }
         })
         .ok();
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn spawn_watchdog(_store: crate::settings::Store, _data_dir: std::path::PathBuf) {}
+pub fn spawn_watchdog(
+    _store: crate::settings::Store,
+    _data_dir: std::path::PathBuf,
+    _mic: std::sync::Arc<crate::audio::Mic>,
+) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_watch_retries_stalled_audio_then_bypasses_vqe() {
+        let mut w = CaptureWatch::default();
+        assert_eq!(w.action(3, true, false), Some("refresh"));
+        assert_eq!(w.action(18, true, false), None);
+        assert_eq!(w.action(21, true, false), Some("restart"));
+        assert_eq!(w.action(24, true, true), None);
+        assert_eq!(w.action(27, true, false), None);
+        assert_eq!(w.action(48, true, false), None);
+        assert_eq!(w.action(51, true, false), Some("raw"));
+        assert_eq!(w.action(54, true, true), None);
+        assert_eq!(w.action(114, true, false), None);
+        assert_eq!(w.action(132, true, false), Some("restart"));
+    }
+
+    #[test]
+    fn capture_watch_leaves_healthy_and_disabled_capture_alone() {
+        let mut w = CaptureWatch::default();
+        assert_eq!(w.action(3, true, true), Some("refresh"));
+        assert_eq!(w.action(33, true, true), None);
+        assert_eq!(w.action(36, true, false), None);
+        assert_eq!(w.action(39, true, true), None);
+        assert_eq!(w.action(60, true, false), None);
+        assert_eq!(w.action(90, false, false), None);
+        assert_eq!(w.action(180, false, false), None);
+        assert_eq!(w.action(183, true, true), Some("refresh"));
+    }
 
     #[test]
     fn parses_vqe_status_json() {

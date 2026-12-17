@@ -967,6 +967,9 @@ fn command_settled_ex(
     command_settled(schedule, is_stop, since, quiet_for)
 }
 
+/// Общий замок коротких системных сигналов и щелчка громкости, чтобы они не открывали ALSA одновременно.
+static CUE_GATE: Mutex<()> = Mutex::new(());
+
 const SAY_CACHE_BUDGET: u64 = 4 << 20;
 const SAY_CACHE_MAX_CHARS: usize = 80;
 const SAY_CACHE_MIN_MS: u128 = 150;
@@ -1638,11 +1641,11 @@ impl Engine {
                     }
                     // три канала Яндекса для этого же кадра (только в режиме без Алисы, от jarvis-vqe)
                     let mic_muted = e.mic.is_muted();
-                    let multi = if mic_muted || e.mic.is_external_override() {
+                    let (multi, raw_alsa) = if mic_muted || e.mic.is_external_override() {
                         None
                     } else {
                         crate::audio::multi().take(raw.len())
-                    };
+                    }.unzip();
                     let (live, busy, muted_input, input) = {
                         let mut st = e.st.lock().unwrap();
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
@@ -1756,13 +1759,13 @@ impl Engine {
                             min_prob: if live.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
                     let hit = if ready && enabled { det.feed_in(&raw, tuning) } else { None };
-                    // Шумоочищенный канал — только пока ждём слово: в разговоре (режим ASR) он совпадает с основным.
+                    // Второй канал VQE или усиленный резервный ALSA — только пока ждём слово.
                     let bnr = multi.as_deref().filter(|_| bnr_wake && ready && enabled && live.is_none() && !busy);
                     let hit_bnr = bnr.and_then(|m| {
                         let det_bnr = det_bnr.get_or_insert_with(|| crate::wake::load_detector(&e.data, &e.store, training_enabled));
                         let mut pcm: Vec<i16> = m.iter().map(|f| f[1]).collect();
                         jarvis_dsp::audio::gain_pcm(&mut pcm, e.store.mic_gain_db());
-                        det_bnr.feed_in(&pcm, tuning)
+                        det_bnr.feed_secondary(&pcm, tuning, raw_alsa.unwrap_or(false))
                     });
                     if let Some(condition) = condition.filter(|_| !mic_muted) {
                         let near_bnr = bnr.and_then(|_| det_bnr.as_ref()?.near_wake());
@@ -1777,7 +1780,7 @@ impl Engine {
                     }
                     let hit = match (hit, hit_bnr) {
                         (None, Some(h)) => {
-                            log::info!("Джарвис: слово «{}» услышано в шумоочищенном канале (уверенность {:.2})", h.phrase, h.prob);
+                            log::info!("Джарвис: слово «{}» услышано во втором канале (уверенность {:.2})", h.phrase, h.prob);
                             Some(h)
                         }
                         (hit, _) => hit,
@@ -2319,7 +2322,7 @@ impl Engine {
             match v {
                 VolumeAction::Step(d)=>if vol::claim_step(d){self.apply_volume_step(d)},
                 VolumeAction::Set(n)=>if vol::set_alice_volume(n).is_ok(){self.leds.flash_volume(n)},
-                VolumeAction::Mute(m)=>{let _=vol::set_mute(m);self.leds.set_muted(m);}
+                VolumeAction::Mute(m)=>{let _=vol::set_mute(m);}
             }
             return true;
         }
@@ -3047,8 +3050,7 @@ impl Engine {
         if self.timers.is_ringing() || self.store.with(|s| s.dnd()) { return; }
         let data = self.data.clone();
         self.rt.spawn_blocking(move || {
-            static CUE: Mutex<()> = Mutex::new(());
-            let Ok(_playing) = CUE.try_lock() else { return };
+            let Ok(_playing) = CUE_GATE.try_lock() else { return };
             let sound = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
             if !sound.native { return; }
             let player = Player::new(&data, Box::new(|| 50), Box::new(|| 1.0));
@@ -3056,6 +3058,7 @@ impl Engine {
             player.set_direct(true);
             if player.write(&sound.pcm).is_ok() { player.finish(Duration::from_secs(3)); }
             else { player.stop(true); }
+            player.wait_released(Duration::from_millis(800));
         });
     }
 
@@ -3520,8 +3523,7 @@ impl Engine {
         if self.store.with(|s| s.dnd()) { return; }
         let data = self.data.clone();
         self.rt.spawn_blocking(move || {
-            static VOLUME_CLICK: Mutex<()> = Mutex::new(());
-            let Ok(_playing) = VOLUME_CLICK.try_lock() else { return };
+            let Ok(_playing) = CUE_GATE.try_lock() else { return };
             // Короткий мягкий «тик»: громче — выше тон, вверх — тон чуть поднимается, вниз — опускается.
             let rate = crate::sounds::NATIVE_RATE;
             let click = crate::sounds::load(crate::sounds::Sound::Volume, rate);
@@ -3533,6 +3535,7 @@ impl Engine {
             let _ = player.write(&vec![0; rate / 50]);
             if player.write(&pcm).is_ok() { player.finish(Duration::from_secs(2)); }
             else { player.stop(true); }
+            player.wait_released(Duration::from_millis(800));
         });
     }
 
@@ -3950,9 +3953,10 @@ impl Engine {
                 let st = self.st.lock().unwrap();
                 (st.aborted, st.end_reason)
             };
-            events.ended(if aborted { end_reason.unwrap_or("stop") } else { "error" });
             // Команду выполнила колонка: её ответ («Сейчас 12:30», звук умного дома) не обрываем.
             if end_reason != Some("command") { self.player.stop(true); }
+            self.player.wait_released(Duration::from_millis(1500));
+            events.ended(if aborted { end_reason.unwrap_or("stop") } else { "error" });
             close(&sess);
             return failure;
         }
@@ -3967,12 +3971,14 @@ impl Engine {
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
             if x.dialog().take_stop_all() {
                 self.stop_voice("голосовая команда «стоп»");
+                self.player.wait_released(Duration::from_millis(1500));
                 events.ended("stop");
                 return None;
             }
             match received {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.player.stop(true);
+                    self.player.wait_released(Duration::from_millis(1500));
                     let (st_aborted, st_end_reason) = {
                         let st = self.st.lock().unwrap();
                         (st.aborted, st.end_reason)
@@ -4096,6 +4102,8 @@ impl Engine {
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
+                self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
                 if is_stop {
                     log::info!("разговор: остановлен по просьбе пользователя");
                     events.ended("stop");
@@ -4103,7 +4111,6 @@ impl Engine {
                     log::info!("разговор: музыка включена — закрываю разговор");
                     events.ended("command");
                 }
-                self.player.stop(true);
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4123,8 +4130,9 @@ impl Engine {
                     || armed.elapsed() >= Duration::from_secs(20)
                 {
                     log::info!("разговор: завершён после подтверждения инструмента");
-                    events.ended("command");
                     self.player.finish(Duration::from_secs(3));
+                    self.player.wait_released(Duration::from_millis(1500));
+                    events.ended("command");
                     x.dialog().finish_turn("");
                     close(&sess);
                     return None;
@@ -4157,8 +4165,9 @@ impl Engine {
                 (st.aborted || !st.live.as_ref().is_some_and(|l| same(l, &x)), st.end_reason)
             };
             if stopped {
-                events.ended(end_reason.unwrap_or("stop"));
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended(end_reason.unwrap_or("stop"));
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4190,8 +4199,9 @@ impl Engine {
                 last_voice.map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
-                events.ended("error");
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended("error");
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4203,8 +4213,9 @@ impl Engine {
                 && !x.dialog().heard_input_since(opening_at)
             {
                 log::info!("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
-                events.ended("false_wake");
                 self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended("false_wake");
                 x.dialog().annotate("ложное срабатывание", "");
                 x.dialog().finish_turn("");
                 close(&sess);
@@ -4282,6 +4293,7 @@ impl Engine {
                                 }
                             }
                             HandleResult::Done => {
+                                self.player.wait_released(Duration::from_millis(1500));
                                 events.ended(if x.dialog().stop_requested() { "stop" } else { "command" });
                                 close(&sess);
                                 {
@@ -4311,6 +4323,8 @@ impl Engine {
                                     (aborted, reason)
                                 };
                                 if aborted {
+                                    self.player.stop(true);
+                                    self.player.wait_released(Duration::from_millis(1500));
                                     events.ended(end_reason.unwrap_or("stop"));
                                     close(&sess);
                                     return None;
@@ -4344,6 +4358,7 @@ impl Engine {
                                             "command"
                                         }
                                     };
+                                    self.player.wait_released(Duration::from_millis(1500));
                                     events.ended(end_reason);
                                     return None;
                                 }
@@ -4377,6 +4392,7 @@ impl Engine {
                                         "command"
                                     }
                                 };
+                                self.player.wait_released(Duration::from_millis(1500));
                                 events.ended(end_reason);
                                 return None;
                             }
@@ -4399,8 +4415,9 @@ impl Engine {
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
-                events.ended(if single_reply_finished { "single_reply" } else { "idle" });
                 self.player.finish(Duration::from_secs(3));
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended(if single_reply_finished { "single_reply" } else { "idle" });
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4605,8 +4622,10 @@ impl Engine {
             quiet();
             match va {
                 crate::speakervol::VolumeAction::Mute(m) => {
-                    let _ = crate::speakervol::set_mute(m);
-                    self.leds.set_muted(m);
+                    if let Err(error) = crate::speakervol::set_mute(m) {
+                        log::warn!("громкость: не удалось переключить звук: {error}");
+                        return HandleResult::DoneSay("Не удалось переключить звук.".into());
+                    }
                 }
                 crate::speakervol::VolumeAction::Set(lvl) => {
                     if let Err(error) = crate::speakervol::set_alice_volume(lvl) {

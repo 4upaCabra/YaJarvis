@@ -113,7 +113,7 @@
   }
 </script>
 
-<section class={["card", styles.card]} id="plh" data-state={playback} aria-labelledby="pl-title">
+<section class={["card", styles.card]} id="plh" data-state={playback} data-video={videoOpen && canVideo ? "open" : undefined} aria-labelledby="pl-title">
   <CoverBackground {image} {fallback}/>
   <div class={styles.top}>
     <div class={styles.cover}>

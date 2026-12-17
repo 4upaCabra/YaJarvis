@@ -1,0 +1,335 @@
+<script>
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { icon } from "#helpers/core.js";
+  import PluginCollection from "./PluginCollection.svelte";
+  import styles from "./PluginCollection.module.css";
+
+  let {
+    field,
+    value = [],
+    onchange,
+    idPrefix = "pl-col",
+    depth = 0,
+  } = $props();
+
+  let editingIndex = $state(null);
+  let editingRow = $state(null);
+  let activeSection = $state("");
+
+  const isCollection = (f) => f?.type === "table" || f?.type === "repeater" || f?.type === "sequence";
+  const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
+
+  let rows = $derived(Array.isArray(value) ? value : []);
+  let subfields = $derived(Array.isArray(field?.fields) ? field.fields : []);
+  let maxItems = $derived(Math.min(200, Math.max(1, Number(field?.max_items) || 200)));
+  let canReorder = $derived(field?.reorder !== false && (Boolean(field?.reorder) || field?.type === "sequence" || field?.type === "repeater"));
+  let columns = $derived(
+    field?.columns?.length
+      ? field.columns
+      : subfields
+          .filter((f) => !isCollection(f))
+          .slice(0, 3)
+          .map((f) => ({ key: f.key, label: f.label || f.key })),
+  );
+
+  let sections = $derived.by(() => {
+    const map = new Map();
+    for (const sub of subfields) {
+      const name = (sub.section || "").trim() || "Основное";
+      if (!map.has(name)) map.set(name, []);
+      map.get(name).push(sub);
+    }
+    return [...map.entries()].map(([name, items]) => ({ name, items }));
+  });
+
+  $effect.pre(() => {
+    if (editingIndex !== null && (editingIndex < 0 || editingIndex >= rows.length)) {
+      editingIndex = null;
+      editingRow = null;
+    }
+  });
+
+  $effect.pre(() => {
+    if (sections.length && !sections.some((s) => s.name === activeSection)) {
+      activeSection = sections[0].name;
+    }
+  });
+
+  function defaultValueFor(sub) {
+    if (sub.default !== undefined && sub.default !== null) return clone(sub.default);
+    if (sub.type === "bool") return false;
+    if (sub.type === "number") return null;
+    if (sub.type === "select") return sub.options?.[0] ?? "";
+    if (isCollection(sub)) return [];
+    return "";
+  }
+
+  function createEmptyRow() {
+    const row = {};
+    for (const sub of subfields) row[sub.key] = defaultValueFor(sub);
+    return row;
+  }
+
+  function normalizeRow(raw) {
+    const base = raw && typeof raw === "object" ? clone(raw) : {};
+    for (const sub of subfields) {
+      if (!Object.hasOwn(base, sub.key) || base[sub.key] === undefined) {
+        base[sub.key] = defaultValueFor(sub);
+      }
+    }
+    return base;
+  }
+
+  function addRow() {
+    if (rows.length >= maxItems) return;
+    const nextRow = createEmptyRow();
+    const next = [...clone(rows), nextRow];
+    onchange(next);
+    if (field?.type === "table") {
+      editingIndex = next.length - 1;
+      editingRow = normalizeRow(nextRow);
+      activeSection = sections[0]?.name || "";
+    }
+  }
+
+  function removeRow(index) {
+    const next = clone(rows).filter((_, idx) => idx !== index);
+    if (editingIndex === index) {
+      editingIndex = null;
+      editingRow = null;
+    } else if (editingIndex !== null && editingIndex > index) {
+      editingIndex -= 1;
+    }
+    onchange(next);
+  }
+
+  function moveRow(index, delta) {
+    const target = index + delta;
+    if (target < 0 || target >= rows.length) return;
+    const next = clone(rows);
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    if (editingIndex === index) editingIndex = target;
+    else if (editingIndex === target) editingIndex = index;
+    onchange(next);
+  }
+
+  function openEdit(index) {
+    editingIndex = index;
+    editingRow = normalizeRow(rows[index]);
+    activeSection = sections[0]?.name || "";
+  }
+
+  function applyEdit() {
+    if (editingIndex === null || !editingRow) return;
+    const next = clone(rows);
+    next[editingIndex] = clone(editingRow);
+    editingIndex = null;
+    editingRow = null;
+    onchange(next);
+  }
+
+  function cancelEdit() {
+    editingIndex = null;
+    editingRow = null;
+  }
+
+  function updateItemField(index, key, val) {
+    const next = clone(rows);
+    const current = next[index] && typeof next[index] === "object" ? next[index] : {};
+    current[key] = val;
+    next[index] = current;
+    onchange(next);
+  }
+
+  function formatCell(row, colKey) {
+    const val = row?.[colKey];
+    if (typeof val === "boolean") return val ? "Да" : "Нет";
+    if (Array.isArray(val)) return `${val.length} шт.`;
+    if (val === null || val === undefined || val === "") return "—";
+    return String(val);
+  }
+</script>
+
+{#snippet controlFor(sub, val, id, onSet)}
+  {#if isCollection(sub) && depth < 3}
+    <PluginCollection
+      field={sub}
+      value={Array.isArray(val) ? val : []}
+      idPrefix={id}
+      depth={depth + 1}
+      onchange={(next) => onSet(next)}
+    />
+  {:else if sub.type === "select"}
+    <select {id} value={val ?? sub.options?.[0] ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
+      {#each sub.options || [] as option}<option value={option}>{option}</option>{/each}
+    </select>
+  {:else if sub.type === "bool"}
+    <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />
+  {:else if sub.type === "number"}
+    <input
+      {id}
+      type="number"
+      value={val ?? ""}
+      oninput={(e) => {
+        const raw = e.currentTarget.value;
+        const num = Number(raw);
+        onSet(raw === "" || !Number.isFinite(num) ? null : num);
+      }}
+    />
+  {:else if sub.type === "textarea"}
+    <textarea
+      {id}
+      rows="3"
+      value={val ?? ""}
+      oninput={(e) => onSet(e.currentTarget.value)}
+    ></textarea>
+  {:else}
+    <input
+      {id}
+      type="text"
+      autocomplete="off"
+      autocapitalize="off"
+      spellcheck="false"
+      value={val ?? ""}
+      oninput={(e) => onSet(e.currentTarget.value)}
+    />
+  {/if}
+{/snippet}
+
+<div id={idPrefix} class={styles.root} data-col-key={field.key} data-col-type={field.type}>
+  {#if field.type === "table"}
+    {#if rows.length}
+      <div class={styles.list} role="list">
+        {#each rows as row, index (index)}
+          <div class={[styles.row, { [styles.editing]: editingIndex === index }]} role="listitem" data-col-row={index}>
+            <div class={styles.cells}>
+              {#each columns as col (col.key)}
+                <div class={styles.cell}>
+                  <span class={styles.cellLabel}>{col.label || col.key}</span>
+                  <span class={styles.cellValue}>{formatCell(row, col.key)}</span>
+                </div>
+              {/each}
+            </div>
+            <div class={styles.actions}>
+              {#if canReorder}
+                <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
+                  aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
+                  {@html icon("up")}
+                </button>
+                <button type="button" class={styles.iconBtn} data-col-down={index} disabled={index === rows.length - 1}
+                  aria-label="Переместить ниже" title="Ниже" onclick={() => moveRow(index, 1)}>
+                  {@html icon("down")}
+                </button>
+              {/if}
+              <button type="button" class={styles.iconBtn} data-col-edit={index}
+                aria-label="Редактировать запись" title="Редактировать" onclick={() => openEdit(index)}>
+                {@html icon("edit")}
+              </button>
+              <button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
+                aria-label="Удалить запись" title="Удалить" onclick={() => removeRow(index)}>
+                {@html icon("trash")}
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class={styles.empty}>Записей пока нет</p>
+    {/if}
+
+    {#if editingIndex !== null && editingRow}
+      {@const currentSection = sections.find((s) => s.name === activeSection) || sections[0]}
+      <div class={styles.editor} data-col-editor={editingIndex}>
+        <div class={styles.editorHead}>
+          <strong>{field.item_label || "Запись"} #{editingIndex + 1}</strong>
+          {#if sections.length > 1}
+            <div class={styles.sectionPills} role="tablist" aria-label="Разделы записи">
+              {#each sections as sec (sec.name)}
+                <button
+                  type="button"
+                  role="tab"
+                  class={[currentSection?.name === sec.name && styles.on]}
+                  aria-selected={currentSection?.name === sec.name}
+                  data-col-sec={sec.name}
+                  onclick={() => { activeSection = sec.name; }}
+                >
+                  {sec.name}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        <div class={styles.subFields}>
+          {#each currentSection?.items || [] as sub (sub.key)}
+            {@const subId = `${idPrefix}-row${editingIndex}-${sub.key}`}
+            <div class={styles.subField}>
+              <label for={subId}>{sub.label || sub.key}</label>
+              {@render controlFor(sub, editingRow[sub.key], subId, (v) => { editingRow[sub.key] = v; })}
+              {#if sub.hint}<small>{sub.hint}</small>{/if}
+            </div>
+          {/each}
+        </div>
+        <div class={styles.editorFoot}>
+          <button type="button" class="btn sm ghost" data-col-cancel onclick={cancelEdit}>Отмена</button>
+          <button type="button" class="btn sm primary" data-col-apply onclick={applyEdit}>Применить</button>
+        </div>
+      </div>
+    {/if}
+  {:else}
+    {#if rows.length}
+      <div class={styles.list} role="list">
+        {#each rows as row, index (index)}
+          <div class={styles.cardItem} role="listitem" data-col-item={index}>
+            <div class={styles.cardHead}>
+              <span class={styles.cardTitle}>
+                {field.item_label || (field.type === "sequence" ? "Шаг" : "Элемент")} #{index + 1}
+              </span>
+              <div class={styles.actions}>
+                {#if canReorder}
+                  <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
+                    aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
+                    {@html icon("up")}
+                  </button>
+                  <button type="button" class={styles.iconBtn} data-col-down={index} disabled={index === rows.length - 1}
+                    aria-label="Переместить ниже" title="Ниже" onclick={() => moveRow(index, 1)}>
+                    {@html icon("down")}
+                  </button>
+                {/if}
+                <button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
+                  aria-label="Удалить элемент" title="Удалить" onclick={() => removeRow(index)}>
+                  {@html icon("trash")}
+                </button>
+              </div>
+            </div>
+            <div class={styles.cardFields}>
+              {#each subfields as sub (sub.key)}
+                {@const subId = `${idPrefix}-item${index}-${sub.key}`}
+                <div class={[styles.subField, { [styles.wideSub]: isCollection(sub) || sub.type === "textarea" }]}>
+                  <label for={subId}>{sub.label || sub.key}</label>
+                  {@render controlFor(sub, row?.[sub.key], subId, (v) => updateItemField(index, sub.key, v))}
+                  {#if sub.hint}<small>{sub.hint}</small>{/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class={styles.empty}>{field.type === "sequence" ? "Шаги пока не добавлены" : "Элементов пока нет"}</p>
+    {/if}
+  {/if}
+
+  <div class={styles.foot}>
+    <button
+      type="button"
+      class="btn sm"
+      data-col-add={field.key}
+      disabled={rows.length >= maxItems}
+      onclick={addRow}
+    >
+      {@html icon("plus")}
+      {field.add_label || (field.type === "sequence" ? "Добавить шаг" : "Добавить запись")}
+    </button>
+  </div>
+</div>

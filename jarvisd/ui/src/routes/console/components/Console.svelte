@@ -87,6 +87,7 @@
 
   function sendText(str) {
     if (!str || !sessionId || status === "exited") return;
+    term?.clearSelection();
     pendingBytes.push(encoder.encode(str));
     void flushInput();
   }
@@ -189,6 +190,15 @@
   }
 
   function handleKeyDown(event) {
+    // У canvas нет системного выделения. Без выделения Ctrl+C прерывает команду.
+    if (!event.isComposing && !event.altKey && (event.ctrlKey || event.metaKey) &&
+        (event.code === "KeyC" || event.key.toLowerCase() === "c") &&
+        (term?.hasSelection() || event.shiftKey || event.metaKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void copyScreen();
+      return;
+    }
     if (!sessionId) return;
     const seq = encodeKeyEvent(event, term?.isAppCursor() || false);
     if (seq !== null) {
@@ -215,6 +225,10 @@
 
   function pressQuickKey(item) {
     focusTerminal();
+    if (item[1] === "\x03" && term?.hasSelection()) {
+      void copyScreen();
+      return;
+    }
     if (item[2]) {
       const code = arrowMap[item[2]];
       sendText((term?.isAppCursor() ? "\x1bO" : "\x1b[") + code);
@@ -224,12 +238,14 @@
   }
 
   async function copyScreen() {
+    const selected = term?.hasSelection();
     try {
       await copyText(term?.getText() || "");
-      toast("Содержимое консоли скопировано");
+      toast(selected ? "Выделенный текст скопирован" : "Содержимое консоли скопировано");
     } catch {
       toast("Не получилось скопировать", true);
     }
+    if (!unmounted && (!document.activeElement || document.activeElement === document.body)) focusTerminal();
   }
 
   function clearScreen() {
@@ -251,12 +267,25 @@
     const onPageHide = () => {
       if (sessionId) sendCloseBeacon(sessionId);
     };
+    const onWindowKeyDown = (event) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey) return;
+      if (!(event.ctrlKey || event.metaKey) || (event.code !== "KeyC" && event.key.toLowerCase() !== "c")) return;
+      if (document.activeElement === capture || !term?.hasSelection()) return;
+      const ae = document.activeElement;
+      if (ae instanceof HTMLElement && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) return;
+      if (window.getSelection?.()?.toString()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void copyScreen();
+    };
     addEventListener("pagehide", onPageHide);
+    addEventListener("keydown", onWindowKeyDown);
     void connect(false);
 
     return () => {
       unmounted = true;
       removeEventListener("pagehide", onPageHide);
+      removeEventListener("keydown", onWindowKeyDown);
       closeStreamOnly();
       if (sessionId) sendCloseBeacon(sessionId);
       sessionId = "";
@@ -295,7 +324,7 @@
     </div>
   </div>
 
-  <div class={styles.viewport} role="presentation" onclick={focusTerminal}>
+  <div class={styles.viewport} role="presentation" onpointerdown={focusTerminal} onpointerup={focusTerminal} onclick={focusTerminal}>
     <canvas class={styles.screen} bind:this={canvas}></canvas>
     <textarea
       class={styles.capture}

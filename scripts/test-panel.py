@@ -8,7 +8,7 @@ import os
 import argparse
 import base64
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -37,6 +37,8 @@ class Fixture:
             stt_plugins=[], llm_plugins=[], gemini_model_info=[], memory={}, prompts=[],
             sys={}, usage={}, training={}, services={}, security=[dict(id="adb", title="ADB", hint="Отладка по сети: прошивка и восстановление колонки.", open=True, managed=True), dict(id="ssh", title="SSH", hint="Терминал колонки для диагностики.", open=False, managed=True)],
         )
+        state["sys"] = dict(temp_c=58, mem_total_mb=471, mem_avail_mb=306, disk_total_mb=1463, disk_free_mb=1277, wifi_dbm=-42)
+        self.older_turns = []
         self.group = dict(mode="off")
         self.posts = []
         self.timer_changes = []
@@ -53,15 +55,44 @@ class Fixture:
         )
         self.routes = {
             "/api/state": state, "/api/music": self.music,
-            "/api/journal": dict(mic=True, items=[], sys={}, active="demo", volume=5, volume_pct=55),
+            "/api/journal": dict(mic=True, items=[], sys=state["sys"], active="demo", volume=5, volume_pct=55),
+            "/api/stats": dict(points=[dict(t=i, temp=55+i, cpu=35+i, me=4+i, me_mem_pct=5,
+                                            wifi=-40-i, mem=145+i, disk=1280-i) for i in range(4)]),
             "/api/plugins": dict(free_mb=812, installed=[dict(id=k, name=n, enabled=True, official=True, running=True,
                 version="1", kind="lua", size=48000, icon=i, description=d,
-                settings=[dict(key="city", label="Город", type="text", hint="Для прогноза по умолчанию")] if k == "weather" else [],
-                values=dict(city="Москва") if k == "weather" else {})
+                settings=[
+                    dict(key="city", label="Город", type="text", hint="Для прогноза по умолчанию"),
+                    dict(
+                        key="devices",
+                        label="Устройства",
+                        type="table",
+                        reorder=True,
+                        add_label="Добавить устройство",
+                        item_label="Устройство",
+                        columns=[dict(key="name", label="Название"), dict(key="host", label="Адрес")],
+                        fields=[
+                            dict(key="name", label="Название", type="text", section="Подключение"),
+                            dict(key="host", label="Адрес", type="text", section="Подключение"),
+                            dict(
+                                key="steps",
+                                label="Команды",
+                                type="sequence",
+                                section="Команды",
+                                fields=[dict(key="cmd", label="Действие", type="text")],
+                            ),
+                        ],
+                    ),
+                ] if k == "weather" else [],
+                values=dict(
+                    city="Москва",
+                    devices=[dict(id="tv-1", name="Гостиная", host="192.168.1.10", steps=[dict(cmd="home")])],
+                ) if k == "weather" else {})
                 for k,n,i,d in [("weather","Погода","sun","Прогноз и погода сейчас"),("yandex-music","Яндекс Музыка","music","Треки, Моя волна и плейлисты"),
                     ("training","Обучение слова","mic","Своя фраза активации и дообучение")]]),
             "/api/plugins/catalog": dict(items=[
-                dict(id=k, repo="newfpv/YaJarvis", name=n, description=d, category=c, official=o, stars=s, updated=u, author="newfpv" if o else "someone", version="1")
+                dict(id=k, repo="newfpv/YaJarvis" if o else "someone/tasks",
+                     source=f"newfpv/yajarvis-plugin-{k}" if o else "", name=n, description=d,
+                     category=c, official=o, stars=s, updated=u, author="newfpv" if o else "someone", version="1")
                 for k,n,d,c,o,s,u in [
                     ("weather","Погода","Прогноз и погода сейчас","info",True,40,"2026-12-01"),
                     ("yandex-music","Яндекс Музыка","Треки, Моя волна и плейлисты","media",True,90,"2026-12-10"),
@@ -70,6 +101,14 @@ class Fixture:
                     ("todo","Список дел","Дела и напоминания голосом","productivity",False,12,"2026-10-02"),
                 ]]),
             "/api/leds/lamp": dict(light_sensor=True, ambient=dict(lux=0, percent=0)),
+            "/api/logs/hardware": dict(
+                version="demo", model="midi", arch="arm64", uptime_s=42,
+                no_alice=False, no_alice_marker=False, alice_running=True,
+                mic=dict(online=True, muted=False, external=False, gain_db=0, boost_db=0, levels_dbfs=[]),
+                vqe=dict(fallback_raw=False, preset="native", muted=False),
+                lights=dict(hardware=dict(mini1=False)),
+                volume=dict(backend="amixer", hardware=dict(mini1=False)),
+            ),
             "/api/train/wake/profiles":dict(profiles=[dict(id="",phrase="Джарвис")],selected=""),
             "/api/train/wake/diagnostics":dict(music=2,reply=3,peaks=[],base=4),
             "/api/bluetooth": dict(powered=False, supported=True, name="Midi"),
@@ -99,6 +138,24 @@ class Fixture:
             if not file.is_relative_to(PANEL) or not file.is_file():
                 file = PANEL / "index.html"
             return route.fulfill(path=file, content_type=MIME.get(file.suffix, "application/octet-stream"))
+        if path == "/api/journal" and "before" in parse_qs(url.query):
+            cursor = int(parse_qs(url.query)["before"][0])
+            older = [t for t in self.older_turns if t["id"] < cursor]
+            return route.fulfill(json=dict(items=older[:50], has_more=len(older)>50))
+        if path == "/api/bluetooth" and req.method == "POST" and req.post_data_json["action"] == "connect":
+            assert req.post_data_json["mac"] == self.routes[path]["active_mac"]
+            self.routes[path].update(active_profile="A2DP")
+            return route.fulfill(json=dict(ok=True, status=self.routes[path]))
+        if path == "/api/plugins/upload" and req.method == "POST":
+            return route.fulfill(json=dict(
+                ok=True,
+                plugin=dict(id="weather", name="Погода", version="1", kind="lua", source="file", official=False),
+            ))
+        if path == "/api/onboarded" and req.method == "POST":
+            self.settings["onboarded"] = True
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/test/net" and req.method == "POST":
+            return route.fulfill(json=dict(gemini=dict(ok=True, ms=42)))
         if path == "/api/console/stream":
             banner = base64.b64encode(b"root@Yandex-Station-Midi:/data/opt/jarvisd# \r\n").decode("ascii")
             return route.fulfill(
@@ -133,6 +190,11 @@ class Fixture:
             self.settings.update(req.post_data_json)
         if req.method == "POST":
             self.posts.append(path)
+            if path.startswith("/api/plugins/") and path.endswith("/settings"):
+                plugin_id = path[len("/api/plugins/"):-len("/settings")]
+                plugin = next(p for p in self.routes["/api/plugins"]["installed"] if p["id"] == plugin_id)
+                plugin["values"].update(req.post_data_json)
+                return route.fulfill(json=dict(ok=True))
             if path == "/api/speaker/house" and req.post_data_json["op"] == "note_voice":
                 self.routes[path]["note_voice"] = req.post_data_json["text"]
                 return route.fulfill(json=self.routes[path])
@@ -198,10 +260,31 @@ def check(browser, width):
     visit("/")
     page.locator("#home-chat").wait_for()
     check_volume()
+    expect(page.locator("#np-vol .meter > span")).to_have_text("0%")
+    expect(page.locator("#kpis .kpi")).to_have_count(5)
+    expect(page.locator("#kpis svg.spark:visible")).to_have_count(5)
+    assert page.locator("#kpis svg.spark").evaluate_all("""charts => charts.every(chart => {
+        const card = chart.parentElement;
+        const rect = chart.getBoundingClientRect();
+        return Math.abs(rect.width - card.clientWidth) <= 1 &&
+            Math.abs(rect.left - card.getBoundingClientRect().left - card.clientLeft) <= 1 &&
+            getComputedStyle(chart).maskImage === 'none';
+    })""")
+    expect(page.locator("#k-jarvis b")).to_have_text("6")
+    assert not page.locator("#kpis :is(.meta,.tip,.kbar,[data-tip])").count()
+    assert page.locator("#k-wifi .spark .l").get_attribute("d").count("L") == 3
+    expect(page.locator("#k-disk")).to_have_count(0)
+    if mobile:
+        assert page.locator("#k-wifi").bounding_box()["width"] > page.locator("#k-temp").bounding_box()["width"] * 1.5
+    else:
+        assert page.locator("#k-wifi").bounding_box()["width"] <= page.locator("#k-temp").bounding_box()["width"] + 1
+    for selector in ("#feed", "#hlogbox"):
+        assert page.locator(selector).evaluate("e=>getComputedStyle(e).scrollbarWidth==='none' && getComputedStyle(e).overflowY==='auto'")
+    assert page.locator("#hlogs").evaluate("e=>getComputedStyle(e).overflowY==='hidden' || getComputedStyle(e).scrollbarWidth==='none'")
     if mobile:
         assert page.locator("#home-chat").bounding_box()["height"] >= 430
         assert page.locator("#kpis").bounding_box()["y"] > page.locator("#hlogs").bounding_box()["y"]
-    for selector in ("#kpis", "#np", "#np-vol", "#hlogs", "#k-disk", ".add-timer", ".add-alarm", ".add-reminder"):
+    for selector in ("#kpis", "#np", "#np-vol", "#hlogs", "#k-wifi", ".add-timer", ".add-alarm", ".add-reminder"):
         page.locator(selector).first.wait_for()
     assert not page.locator("main .station").count()
     assert not page.locator(".shortcuts,#np-vol button,.agenda-head,.agenda .event").count()
@@ -226,7 +309,7 @@ def check(browser, width):
             page.set_viewport_size(dict(width=w, height=h))
             layout()
             assert page.evaluate("document.documentElement.scrollHeight <= innerHeight"), (w, h)
-            for sel in ("#vol", "#np-toggle", ".add-timer", "#hlogs", "#k-disk", ".agenda"):
+            for sel in ("#vol", "#np-toggle", ".add-timer", "#hlogs", "#k-wifi", ".agenda"):
                 assert page.locator(sel).evaluate("el => el.getBoundingClientRect().bottom <= innerHeight"), sel
     def open_editor(selector):
         click(selector)
@@ -235,6 +318,7 @@ def check(browser, width):
         assert page.url == ORIGIN + "/"
         assert dialog.evaluate("d => d.matches(':modal') && getComputedStyle(d, '::backdrop').backdropFilter.includes('blur')")
         assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1")
+        assert dialog.evaluate("d => getComputedStyle(d).scrollbarWidth === 'none'")
 
     def submit_editor():
         click('dialog.schedule-dialog button[type=submit]')
@@ -259,6 +343,7 @@ def check(browser, width):
     page.locator("#quick-timer").fill("3")
     submit_editor()
     assert fixture.timer_changes[-1] == ("POST", "/api/timers", {"kind": "timer", "seconds": 180, "label": ""})
+    assert page.locator(".agenda .events").evaluate("e => getComputedStyle(e).scrollbarWidth === 'none'")
     click('[aria-label="Пауза таймера"]')
     click('[aria-label="Продолжить таймер"]')
     open_editor(".add-alarm")
@@ -375,6 +460,8 @@ def check(browser, width):
         click('.preferences a[href="/speaker#'+section+'"]')
         assert page.locator(".settings-frame.overlay").count() == int(not mobile)
         page.locator(panel).wait_for()
+        expect(page.locator("#view > .ph h1")).to_be_visible()
+        assert not page.locator("#view[data-scroll-fade]").count()
         assert not page.locator("main details, main summary").count()
         assert page.locator(".device-body").count() == 1
         assert page.locator("#view").evaluate("v=>v.scrollWidth<=v.clientWidth+1"), (section,width)
@@ -472,13 +559,152 @@ def check(browser, width):
         visit("/" + tab)
         page.locator("main h1").first.wait_for()
         assert not page.locator("main details, main summary").count(), (tab, width)
+        if tab == "plugins":
+            music = page.locator(".cat-t b a:text-is('Яндекс Музыка')")
+            expect(music).to_have_attribute("href", "https://github.com/newfpv/yajarvis-plugin-yandex-music")
+            expect(music).to_have_attribute("target", "_blank")
+            expect(page.locator(".cat-t b a[href='https://github.com/someone/tasks']")).to_have_text("Список дел")
+            expect(page.locator(".cat-row:has(.cat-t b a:text-is('Яндекс Музыка')) .btn")).to_have_attribute("href", "/plugins/yandex-music")
+            sort_sel = page.get_by_label("Сортировка")
+            sort_sel.select_option("installed")
+            assert page.locator(".cat-list .cat-row").first.locator(".cat-ic.installed").count() == 1
+            sort_sel.select_option("popular")
+            page.locator('input[type="file"][accept*=".zip"]').set_input_files(
+                dict(name="demo-plugin.zip", mimeType="application/zip", buffer=b"PK\x05\x06" + b"\x00" * 18)
+            )
+            expect(page.get_by_role("heading", name="Неофициальный плагин")).to_be_visible()
+            page.locator("#pl-warn-yes").click()
+            page.wait_for_url("**/plugins/weather")
+            visit("/plugins")
+        if tab == "plugins/weather":
+            expect(page.locator("main h1 a")).to_have_attribute("href", "https://github.com/newfpv/yajarvis-plugin-weather")
+            expect(page.locator("main h1 a")).to_have_attribute("rel", "noopener noreferrer")
+            devices_col = page.locator('[data-col-key="devices"]')
+            devices_col.wait_for()
+            page.locator('[data-col-edit="0"]').click()
+            editor = page.locator('[data-col-editor="0"]')
+            editor.wait_for()
+            page.locator("#pl-setting-devices-row0-host").fill("192.168.1.55")
+            editor.locator('[data-col-sec="Команды"]').click()
+            expect(editor.locator('[data-col-sec="Команды"]')).to_have_attribute("aria-selected", "true")
+            editor.locator('[data-col-add="steps"]').click()
+            page.locator("#pl-setting-devices-row0-steps-item1-cmd").fill("mute")
+            editor.locator('[data-col-up="1"]').click()
+            expect(page.locator("#pl-setting-devices-row0-steps-item0-cmd")).to_have_value("mute")
+            expect(page.locator("#pl-setting-devices-row0-steps-item1-cmd")).to_have_value("home")
+            editor.locator('[data-col-sec="Подключение"]').click()
+            expect(page.locator("#pl-setting-devices-row0-host")).to_have_value("192.168.1.55")
+            editor.locator("[data-col-apply]").click()
+            editor.wait_for(state="detached")
+            expect(devices_col.locator('[data-col-row="0"]')).to_contain_text("192.168.1.55")
+            devices_col.locator('[data-col-add="devices"]').click()
+            expect(devices_col.locator('[data-col-row="1"]')).to_be_visible()
+            devices_col.locator("[data-col-cancel]").click()
+            devices_col.locator('[data-col-del="1"]').click()
+            expect(devices_col.locator('[data-col-row="1"]')).to_have_count(0)
+            click('[data-pl-save="weather"]')
+            page.locator('[data-pl-save="weather"]').wait_for(state="detached")
+            saved_devices = fixture.routes["/api/plugins"]["installed"][0]["values"]["devices"]
+            assert len(saved_devices) == 1, saved_devices
+            assert saved_devices[0]["id"] == "tv-1", saved_devices[0]
+            assert saved_devices[0]["host"] == "192.168.1.55", saved_devices[0]
+            assert saved_devices[0]["steps"] == [dict(cmd="mute"), dict(cmd="home")], saved_devices[0]
+        if tab == "logs":
+            sw = page.locator("label.sw")
+            expect(sw).to_contain_text("Автообновление")
+            expect(page.get_by_text("Обновлять сами")).to_have_count(0)
+            if mobile:
+                # Tapping a tooltip inside a label/switch must open the hint without toggling the checkbox.
+                page.evaluate("""() => {
+                    const host = document.createElement('label');
+                    host.className = 'sw';
+                    host.id = 'test-tip-sw';
+                    host.innerHTML = '<input type="checkbox"><span class="tr"></span>Тест <span class="tip" data-tip="Проверка подсказки">?</span>';
+                    document.querySelector('main').prepend(host);
+                }""")
+                tip_el = page.locator("#test-tip-sw .tip")
+                tip_el.click()
+                expect(page.locator("#panel-hint")).to_be_visible()
+                assert not page.locator("#test-tip-sw input").is_checked()
+                page.evaluate("document.getElementById('test-tip-sw')?.remove()")
+            for _ in range(10):
+                sw.click()
+            page.get_by_text("Диагностика оборудования", exact=False).wait_for()
+            expect(page.get_by_role("button", name="Скачать TXT")).to_be_enabled()
+            layout()
+            page.get_by_role("button", name="Остановить").click()
+            page.get_by_text("Диагностика оборудования · остановлена", exact=False).wait_for()
+        if tab == "plugins/training":
+            expect(page.locator("main h1 a")).to_have_attribute("href", "https://github.com/newfpv/yajarvis-plugin-training")
         if tab == "console":
-            page.locator("main canvas").wait_for()
+            canvas = page.locator("main canvas")
+            canvas.wait_for()
+            if not mobile:
+                assert page.locator("#view").evaluate("""view => {
+                    const card = view.querySelector('section.card');
+                    const gap = view.getBoundingClientRect().bottom - card.getBoundingClientRect().bottom;
+                    return gap >= 16 && gap <= 26 && view.scrollHeight <= view.clientHeight + 1;
+                }"""), ("console bottom clipped", width)
+                capture = page.get_by_label("Ввод в консоль")
+                expect(capture).to_be_focused()
+                page.wait_for_timeout(160)  # let the terminal finish fitting the connected toolbar
+                page.evaluate("""() => {
+                    Object.defineProperty(navigator, "clipboard", {value: undefined, configurable: true});
+                    document.execCommand = cmd => {
+                        if (cmd === "copy") window.copied = document.activeElement.value;
+                        return cmd === "copy";
+                    };
+                }""")
+                canvas.scroll_into_view_if_needed()
+                box = canvas.bounding_box()
+                before = fixture.posts.count("/api/console/input")
+                page.mouse.move(box["x"] + 13, box["y"] + 16)
+                page.mouse.down()
+                page.mouse.move(box["x"] + 40, box["y"] + 16)
+                page.mouse.up()
+                page.keyboard.press("Control+c")
+                page.wait_for_function("window.copied === 'root'")
+                expect(capture).to_be_focused()
+                assert fixture.posts.count("/api/console/input") == before
+                canvas.click(position={"x": 20, "y": 16})
+                page.keyboard.press("Control+Shift+C")
+                page.wait_for_function("window.copied.startsWith('root@Yandex-Station-Midi')")
+                # Double-click word selection + Ctrl+C even when hidden textarea was blurred.
+                page.evaluate("window.copied = ''")
+                canvas.dblclick(position={"x": 20, "y": 16})
+                page.evaluate("document.activeElement?.blur?.()")
+                page.keyboard.press("Control+c")
+                page.wait_for_function("window.copied.startsWith('root@Yandex-Station-Midi')")
+                assert fixture.posts.count("/api/console/input") == before
+                canvas.click(position={"x": 20, "y": 16})
+                with page.expect_request("**/api/console/input") as sent:
+                    page.keyboard.press("Control+c")
+                assert base64.b64decode(sent.value.post_data_json["data"]) == b"\x03"
         if tab == "plugins/training":
             page.locator("#wake-pick").wait_for()
             page.locator("#wake-music").wait_for()
         if tab == "security#updates":
             page.get_by_role("heading", name="Версия Джарвиса").wait_for()
+            if width in (390, 1280):
+                page.locator("#sec-wizard").click()
+                tour = page.locator('[data-wizard-tour="open"]')
+                expect(tour).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), ("wizard step 0", width)
+                tour.get_by_role("button", name="Дальше").click()
+                page.wait_for_url("**/plugins")
+                expect(tour).to_contain_text("на роутере")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), ("wizard step 1", width)
+                page.keyboard.press("Escape")
+                expect(page.locator("[data-wizard-tour]")).to_have_count(0)
+                visit("/security#updates")
+                page.locator("#sec-wizard").click()
+                expect(tour).to_be_visible()
+                for _ in range(5):
+                    tour.get_by_role("button", name="Дальше").click()
+                with page.expect_request("**/api/onboarded"):
+                    tour.get_by_role("button", name="Завершить").click()
+                expect(page.locator("[data-wizard-tour]")).to_have_count(0)
+                visit("/security#updates")
         if tab == "security#backup":
             page.get_by_role("heading", name="Резервная копия").wait_for()
         layout()
@@ -534,8 +760,36 @@ def check(browser, width):
                 assert row.evaluate("r=>getComputedStyle(r).boxShadow==='none' && getComputedStyle(r).borderRadius==='0px'")
         page.keyboard.press("Escape")
         page.wait_for_url(ORIGIN+"/")
+        # A hash-only navigation reuses the scroll container. A new section starts at its top.
+        page.evaluate("""localStorage.setItem('yajarvis.nav.pinned', JSON.stringify(['/speaker#light', '/speaker#audio']))""")
+        visit("/speaker?pin#light")
+        page.locator('#view.pinned-page [data-section="light"]').wait_for()
+        assert page.locator("#view").evaluate("v=>{v.scrollTop=v.scrollHeight; return v.scrollTop>0}")
+        click('a.pinned-setting[href="/speaker?pin#audio"]')
+        page.locator('#view.pinned-page [data-section="audio"]').wait_for()
+        assert page.locator("#view").evaluate("v=>v.scrollTop === 0")
+        page.evaluate("localStorage.removeItem('yajarvis.nav.pinned')")
+        for dst in ("speaker?pin#system", "speaker?pin#wake", "speaker?pin#modes", "speaker?pin#light",
+                    "speaker?pin#alice", "speaker?pin#house", "speaker?pin#bluetooth", "security?pin",
+                    "security?pin#updates", "security?pin#backup", "memory?pin", "connections?pin",
+                    "characters?pin", "charts?pin", "plugins/weather?pin"):
+            visit("/" + dst)
+            view = page.locator("#view.pinned-page")
+            expect(view.locator("> .ph h1")).to_be_hidden()
+            if dst.startswith(("speaker", "security")):
+                expect(view.locator("> .ph")).to_be_hidden()
+            if dst == "speaker?pin#system":
+                expect(view).to_have_accessible_name("Система")
+                expect(view.locator("h2").first).to_have_text("Местоположение")
+                assert view.evaluate("""v => Math.abs(v.querySelector('.device-body').getBoundingClientRect().top
+                    - v.getBoundingClientRect().top - parseFloat(getComputedStyle(v).paddingTop)) < 2""")
+            if dst == "charts?pin":
+                expect(page.get_by_label("Период графиков")).to_be_visible()
+            if dst == "plugins/weather?pin":
+                expect(view.get_by_role("link", name="Репозиторий")).to_have_attribute("href", "https://github.com/newfpv/yajarvis-plugin-weather")
         visit("/plugins?pin")
         page.locator("#view.pinned-page .cat-list").wait_for()
+        expect(page.locator("#view.pinned-page > .ph h1")).to_be_hidden()
         rows = page.locator("#view.pinned-page .cat-list .cat-row")
         assert rows.count() >= 2
         icons = page.locator(".cat-ic.installed")
@@ -557,17 +811,65 @@ def check(browser, width):
         pinned = page.locator("#view")
         assert pinned.evaluate("n => getComputedStyle(n).scrollbarWidth === 'none'")
         if pinned.evaluate("n=>n.scrollHeight>n.clientHeight"):
+            def edges(top, bottom):
+                page.wait_for_function("""([top, bottom]) => {
+                    const style = getComputedStyle(document.querySelector('#view'));
+                    return style.maskImage.includes('linear-gradient') &&
+                        (parseFloat(style.getPropertyValue('--fade-top')) > 0) === top &&
+                        (parseFloat(style.getPropertyValue('--fade-bottom')) > 0) === bottom;
+                }""", arg=[top, bottom])
+            edges(False, True)
             pinned.hover()
             page.mouse.wheel(0, 90)
             thumb = page.locator(".scroll-thumb.shown")
             expect(thumb).to_have_count(1)
-            assert abs(thumb.bounding_box()["x"] - pinned.bounding_box()["x"]) < 2
-            expect(thumb).to_have_count(0, timeout=2200)
+            rail, view = thumb.bounding_box(), pinned.bounding_box()
+            content = page.locator('[data-section="audio"]').bounding_box()
+            assert abs(rail["x"] + rail["width"]/2 - (view["x"] + content["x"])/2) < 2
+            assert abs(rail["y"] + rail["height"]/2 - view["y"] - view["height"]/2) < 2
+            assert rail["height"] < view["height"] * .4
+            ticks = thumb.locator("i").count()
+            fraction = pinned.evaluate("n => n.clientHeight/n.scrollHeight")
+            assert abs(thumb.locator("i.current").count() - ticks * fraction) <= 1
+            thumb.locator("i").nth(6).hover()
+            page.wait_for_function("""() => {
+                const bars = [...document.querySelectorAll('.scroll-thumb.shown i')];
+                return bars.slice(4,9).map(e => Math.round(new DOMMatrix(getComputedStyle(e,'::after').transform).a * 24)).join(',') === '10,16,24,16,10';
+            }""")
+            page.mouse.move(10, 10)
+            page.wait_for_function("() => !document.querySelector('.scroll-thumb.shown')", timeout=700)
+            page.wait_for_function("""() => {
+                const opacity = Number(getComputedStyle(document.querySelector('.scroll-thumb')).opacity);
+                return opacity > 0 && opacity < 1;
+            }""", timeout=400)
+            page.wait_for_function("() => getComputedStyle(document.querySelector('.scroll-thumb')).opacity === '0'", timeout=500)
+            pinned.evaluate("v => v.scrollTop = (v.scrollHeight - v.clientHeight)/2")
+            edges(True, True)
+            pinned.evaluate("v => v.scrollTop = v.scrollHeight")
+            edges(True, False)
+            pinned.evaluate("v => v.scrollTop = 0")
+            edges(False, True)
+            pinned.evaluate("v => v.querySelector('.device-body').style.minHeight = '400vh'")
+            page.mouse.move(rail["x"] + 9, rail["y"] + rail["height"]/2)
+            thumb.wait_for()
+            assert thumb.locator("i").count() >= ticks
+            assert abs(thumb.locator("i.current").count() - thumb.locator("i").count() *
+                       pinned.evaluate("v => v.clientHeight/v.scrollHeight")) <= 1
+            enlarged = thumb.bounding_box()
+            page.mouse.move(enlarged["x"]+8, enlarged["y"]+6)
+            page.mouse.down()
+            page.mouse.move(enlarged["x"]+8, enlarged["y"]+enlarged["height"]-2, steps=6)
+            page.mouse.up()
+            edges(True, False)
+            pinned.evaluate("v => v.querySelector('.device-body').hidden = true")
+            expect(thumb).to_have_count(0)
+            page.wait_for_function("() => getComputedStyle(document.querySelector('#view')).maskImage === 'none'")
         visit("/logs?pin")
-        page.locator('#view.pinned-page[data-route="logs"] h1').wait_for()
+        expect(page.locator('#view.pinned-page[data-route="logs"] h1')).to_be_hidden()
+        expect(page.get_by_label("Источник логов")).to_be_visible()
         assert page.locator("#view").evaluate("v=>v.scrollWidth<=v.clientWidth+1"), ("logs?pin", width)
         visit("/console?pin")
-        page.locator('#view.pinned-page[data-route="console"] h1').wait_for()
+        expect(page.locator('#view.pinned-page[data-route="console"] h1')).to_be_hidden()
         page.locator('#view.pinned-page[data-route="console"] canvas').wait_for()
         assert page.locator("#view").evaluate("v=>v.scrollWidth<=v.clientWidth+1"), ("console?pin", width)
         page.keyboard.press("Control+k")
@@ -576,6 +878,29 @@ def check(browser, width):
         field.press("Enter")
         page.wait_for_url("**/console")
         visit("/")
+    # Scroll back three pages while the normal journal refresh stays at 50 turns.
+    turns = [dict(id=i, ts=1700000000+i, text=f"Сообщение {i}", answer=f"Ответ {i}") for i in range(200, 0, -1)]
+    fixture.older_turns = turns[50:]
+    fixture.routes["/api/journal"].update(items=turns[:50], has_more=True)
+    visit("/")
+    feed = page.locator("#feed")
+    expect(feed.locator(".b.me")).to_have_count(50)
+    for count in (100, 150, 200):
+        anchor = feed.locator(".b.me").first.locator(".t").inner_text()
+        feed.evaluate("e => e.scrollTop=5")
+        expect(feed.locator(".b.me")).to_have_count(count)
+        assert feed.evaluate("e=>e.scrollTop>1000")
+        assert feed.get_by_text(anchor, exact=True).evaluate("e=>Math.abs(e.getBoundingClientRect().top-e.closest('#feed').getBoundingClientRect().top)<90")
+    expect(feed.locator(".b.me").first.locator(".t")).to_have_text("Сообщение 1")
+    fixture.routes["/api/journal"].update(items=[], has_more=False)
+    fixture.routes["/api/bluetooth"].update(mode="source", powered=True, active_codec="SBC", active_mac="00:11:22:33:44:55",
+        devices=[dict(mac="00:11:22:33:44:55", name="Наушники", paired=True, connected=True)])
+    visit("/speaker#bluetooth")
+    expect(page.locator("#bt-state")).to_contain_text("нет аудиовыхода")
+    assert not page.locator(".bt-badge").count()
+    page.get_by_role("button", name="Подключить звук").click()
+    expect(page.locator("#bt-state")).to_contain_text("Подключено: Наушники")
+    assert not page.locator(".bt-badge").count()
     # Other stations can lack the clock display, lighting and offline recognizer.
     fixture.routes["/api/state"]["speaker"].update(
         model="Станция без экрана", muted=True, display_animation=False,

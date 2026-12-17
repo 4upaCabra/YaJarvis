@@ -593,6 +593,11 @@ fn firmware_clock_on(raw: &str) -> bool {
     ["isClockOn", "clockEnabled"].iter().all(|k| v.get(*k).and_then(|x| x.as_bool()) != Some(false))
 }
 
+/// Есть ли запущенная Алиса, чьи часы ещё активны по настройкам прошивки.
+pub(crate) fn alice_owns_clock() -> bool {
+    voice_daemon_running() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
+}
+
 /// Дисплей занят часами Алисы. На Миди Джарвис один раз тихо выключает их и рисует свои,
 /// чтобы работали его настройки. Пока прошивка не записала, что её часы выключены, дисплей остаётся
 /// за ней: два источника не должны мигать поверх друг друга.
@@ -602,8 +607,7 @@ pub(crate) fn clock_belongs_to_alice(take_over: bool) -> bool {
     if let Some((at, alice)) = *cache && at.elapsed() < Duration::from_secs(2) {
         return alice;
     }
-    let running = voice_daemon_running();
-    let alice = running && (!take_over || std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw)));
+    let alice = if take_over { alice_owns_clock() } else { voice_daemon_running() };
     *cache = Some((Instant::now(), alice));
     drop(cache);
     if alice && take_over {

@@ -31,6 +31,73 @@ struct State {
     new_sent: bool,
     #[serde(default)]
     ver: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hwid: String,
+}
+
+fn clean_hw_seed(raw: &str) -> Option<String> {
+    let trimmed = raw.replace('\0', "").trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "0" | "unknown" | "none" | "null" | "00:00:00:00:00:00" | "0123456789abcdef" | "123456789abcdef"
+    ) || lower.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn serial_from_cmdline(cmdline: &str) -> Option<String> {
+    for prefix in ["androidboot.serialno=", "androidboot.deviceid="] {
+        if let Some(val) = cmdline
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(prefix))
+            .and_then(clean_hw_seed)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn hash_hwid_seed(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"yajarvis-install-hwid-v1:");
+    h.update(seed.as_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+/// Стабильный анонимный SHA-256 идентификатор колонки для защиты счётчика установок от дублей/сбросов.
+pub fn device_hwid() -> Option<String> {
+    if let Ok(usid) = std::fs::read_to_string("/sys/class/efuse/usid")
+        && let Some(seed) = clean_hw_seed(&usid)
+    {
+        return Some(hash_hwid_seed(&seed));
+    }
+    if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline")
+        && let Some(seed) = serial_from_cmdline(&cmdline)
+    {
+        return Some(hash_hwid_seed(&seed));
+    }
+    for path in [
+        "/proc/device-tree/serial-number",
+        "/etc/machine-id",
+        "/var/lib/dbus/machine-id",
+        "/sys/class/net/wlan0/address",
+        "/sys/class/net/eth0/address",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Some(seed) = clean_hw_seed(&raw)
+        {
+            return Some(hash_hwid_seed(&seed));
+        }
+    }
+    None
 }
 
 pub fn counter_model(id: &str) -> &'static str {
@@ -66,24 +133,27 @@ fn save_state(primary: &Path, fallback: Option<&Path>, st: &State) {
     let Ok(bytes) = serde_json::to_vec(st) else {
         return;
     };
-    if let Err(err) = jarvis_station::atomic(primary, &bytes) {
+    let primary_err = jarvis_station::atomic(primary, &bytes).err();
+    if let Some(err) = &primary_err {
         log::warn!("счётчик установок: не удалось записать {}: {err}", primary.display());
-        if let Some(alt) = fallback
-            && alt != primary
-            && let Err(alt_err) = jarvis_station::atomic(alt, &bytes)
-        {
-            log::warn!("счётчик установок: не удалось записать {}: {alt_err}", alt.display());
-        }
+    }
+    if let Some(alt) = fallback
+        && alt != primary
+        && let Err(alt_err) = jarvis_station::atomic(alt, &bytes)
+        && primary_err.is_some()
+    {
+        log::warn!("счётчик установок: не удалось записать {}: {alt_err}", alt.display());
     }
 }
 
-async fn ping_url(url: &str) -> Result<bool, String> {
-    let mut resp = crate::net::direct()
+async fn ping_url(url: &str, hwid: Option<&str>) -> Result<bool, String> {
+    let mut req = crate::net::direct()
         .get(url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| crate::net::short(&e))?;
+        .timeout(Duration::from_secs(30));
+    if let Some(id) = hwid.filter(|s| !s.is_empty()) {
+        req = req.header("X-YaJarvis-Device", id);
+    }
+    let mut resp = req.send().await.map_err(|e| crate::net::short(&e))?;
     let code = resp.status().as_u16();
     let mut drained = 0usize;
     while drained < 4096 {
@@ -106,12 +176,37 @@ async fn tick(
     model: &str,
     version: &str,
 ) -> bool {
+    let hwid = device_hwid();
+    tick_with_hwid(base_url, path, fallback, model, version, hwid.as_deref()).await
+}
+
+async fn tick_with_hwid(
+    base_url: &str,
+    path: &Path,
+    fallback: Option<&Path>,
+    model: &str,
+    version: &str,
+    hwid: Option<&str>,
+) -> bool {
     let mut st = load_state(path, fallback);
     let mut changed = false;
     let mut failed = false;
 
+    if let Some(cur) = hwid.filter(|s| !s.is_empty()) {
+        if st.hwid.is_empty() {
+            st.hwid = cur.to_owned();
+            changed = true;
+        } else if st.hwid != cur {
+            // Перенесённый бэкап /data на другой физической колонке: учитываем новую колонку заново.
+            st.new_sent = false;
+            st.ver.clear();
+            st.hwid = cur.to_owned();
+            changed = true;
+        }
+    }
+
     if !st.new_sent {
-        match ping_url(&format!("{base_url}/new-{model}")).await {
+        match ping_url(&format!("{base_url}/new-{model}"), hwid).await {
             Ok(true) => {
                 st.new_sent = true;
                 changed = true;
@@ -125,7 +220,7 @@ async fn tick(
     }
 
     if st.ver != version && !failed {
-        match ping_url(&format!("{base_url}/v{version}-{model}")).await {
+        match ping_url(&format!("{base_url}/v{version}-{model}"), hwid).await {
             Ok(true) => {
                 st.ver = version.to_owned();
                 changed = true;
@@ -265,7 +360,7 @@ mod tests {
         std::fs::write(&state_file, r#"{"new":true,"ver":"0.9.70"}"#).unwrap();
 
         let (base, hits) = mock_server(200).await;
-        assert!(tick(&base, &state_file, None, "lite", "0.10.12").await);
+        assert!(tick_with_hwid(&base, &state_file, None, "lite", "0.10.12", None).await);
         assert_eq!(*hits.lock().await, vec!["/v0.10.12-lite"]);
 
         let saved: State = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -273,11 +368,12 @@ mod tests {
             saved,
             State {
                 new_sent: true,
-                ver: "0.10.12".into()
+                ver: "0.10.12".into(),
+                hwid: String::new(),
             }
         );
 
-        assert!(tick(&base, &state_file, None, "lite", "0.10.12").await);
+        assert!(tick_with_hwid(&base, &state_file, None, "lite", "0.10.12", None).await);
         assert_eq!(hits.lock().await.len(), 1);
     }
 
@@ -287,7 +383,7 @@ mod tests {
         let state_file = dir.0.join("counter.json");
 
         let (base, hits) = mock_server(500).await;
-        assert!(!tick(&base, &state_file, None, "mini2", "0.10.12").await);
+        assert!(!tick_with_hwid(&base, &state_file, None, "mini2", "0.10.12", None).await);
         assert_eq!(*hits.lock().await, vec!["/new-mini2"]);
         assert!(!state_file.exists());
     }
@@ -298,7 +394,7 @@ mod tests {
         let state_file = dir.0.join("counter.json");
 
         let (base, hits) = mock_server(404).await;
-        assert!(!tick(&base, &state_file, None, "midi", "0.10.12").await);
+        assert!(!tick_with_hwid(&base, &state_file, None, "midi", "0.10.12", None).await);
         assert_eq!(*hits.lock().await, vec!["/new-midi", "/v0.10.12-midi"]);
         assert!(!state_file.exists());
     }
@@ -316,8 +412,42 @@ mod tests {
         let st = State {
             new_sent: true,
             ver: "0.10.27".into(),
+            hwid: "abc123".into(),
         };
         save_state(&missing_primary, Some(&fallback), &st);
         assert_eq!(load_state(&missing_primary, Some(&fallback)), st);
+    }
+
+    #[tokio::test]
+    async fn hwid_hash_is_deterministic_and_cloned_state_recounts_on_mismatch() {
+        assert_eq!(hash_hwid_seed("SER123456"), hash_hwid_seed("SER123456"));
+        assert_ne!(hash_hwid_seed("SER123456"), hash_hwid_seed("SER123457"));
+        assert_eq!(hash_hwid_seed("SER123456").len(), 32);
+        assert_eq!(
+            serial_from_cmdline("root=/dev/mmc androidboot.serialno=YNDX999123 androidboot.mode=normal"),
+            Some("YNDX999123".into())
+        );
+        assert_eq!(clean_hw_seed("00:00:00:00:00:00\n"), None);
+
+        let dir = TempDir::new();
+        let primary = dir.0.join("primary.json");
+        let fallback = dir.0.join("fallback.json");
+        let (base, hits) = mock_server(200).await;
+
+        // Legacy upgrade (empty hwid -> hwid_a) must NOT re-send /new-midi.
+        let hwid_a = hash_hwid_seed("BOARD-A");
+        std::fs::write(&primary, r#"{"new":true,"ver":"0.10.38"}"#).unwrap();
+        assert!(tick_with_hwid(&base, &primary, Some(&fallback), "midi", "0.10.39", Some(&hwid_a)).await);
+        assert_eq!(*hits.lock().await, vec!["/v0.10.39-midi"]);
+        assert!(fallback.exists());
+
+        // Same HWID on same version does not ping again.
+        assert!(tick_with_hwid(&base, &primary, Some(&fallback), "midi", "0.10.39", Some(&hwid_a)).await);
+        assert_eq!(hits.lock().await.len(), 1);
+
+        // Cloned /data onto another speaker (hwid_b != hwid_a) recounts both new and ver.
+        let hwid_b = hash_hwid_seed("BOARD-B");
+        assert!(tick_with_hwid(&base, &primary, Some(&fallback), "midi", "0.10.39", Some(&hwid_b)).await);
+        assert_eq!(*hits.lock().await, vec!["/v0.10.39-midi", "/new-midi", "/v0.10.39-midi"]);
     }
 }

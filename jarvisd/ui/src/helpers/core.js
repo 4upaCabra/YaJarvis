@@ -8,7 +8,7 @@ export const $ = (s, el = document) => el.querySelector(s);
 export const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const plural = (n, one, few, many) => { const a = Math.abs(n) % 100, b = a % 10; return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many; };
-export const tip = (t) => `<span class="tip" tabindex="0" data-tip="${esc(t)}">?</span>`;
+export const tip = (t) => `<span class="tip" role="button" aria-label="Подсказка" aria-expanded="false" tabindex="0" data-tip="${esc(t)}">?</span>`;
 
 // Иконки (lucide, 16px, линия 1.5) и кольцо — знак Джарвиса: повторяет световое кольцо колонки.
 export const ICONS = {
@@ -21,6 +21,8 @@ export const ICONS = {
   speaker: `<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/>`,
   x: `<path d="M18 6 6 18M6 6l12 12"/>`,
   right: `<path d="m9 18 6-6-6-6"/>`,
+  up: `<path d="m18 15-6-6-6 6"/>`,
+  down: `<path d="m6 9 6 6 6-6"/>`,
   done: `<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>`,
   todo: `<circle cx="12" cy="12" r="10"/>`,
   mic: `<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>`,
@@ -87,10 +89,15 @@ export async function api(method, url, body, { signal } = {}) {
 
 // Render hints outside scroll containers and clipped cover backgrounds.
 if (typeof document !== "undefined") {
-  let hint, anchor;
+  let hint, anchor, pinned, openedAt = 0, openScrollY = 0;
   function hideHint() {
+    if (anchor?.classList.contains("tip")) {
+      anchor.setAttribute("aria-expanded", "false");
+      anchor.removeAttribute("aria-describedby");
+    }
     hint?.remove();
     anchor = null;
+    pinned = false;
   }
   function showHint(event) {
     const target = event.target.closest?.("[data-tip]");
@@ -99,25 +106,62 @@ if (typeof document !== "undefined") {
     if (anchor === target) return;
     hideHint();
     anchor = target;
+    openedAt = Date.now();
+    openScrollY = window.scrollY;
     hint ??= document.createElement("div");
     hint.className = "panel-tip";
+    hint.id = "panel-hint";
     hint.role = "tooltip";
+    if (target.classList.contains("tip")) {
+      target.setAttribute("aria-expanded", "true");
+      target.setAttribute("aria-describedby", hint.id);
+    }
     hint.setAttribute("popover", "manual");
     hint.textContent = target.dataset.tip;
-    document.body.append(hint);
+    (target.closest("dialog[open]") || document.body).append(hint);
     hint.showPopover?.();
+    const vv = window.visualViewport;
+    const vx = vv?.offsetLeft || 0;
+    const vy = vv?.offsetTop || 0;
+    const vw = vv?.width || innerWidth;
+    const vh = vv?.height || innerHeight;
     const r = target.getBoundingClientRect();
     const w = hint.offsetWidth, h = hint.offsetHeight;
-    hint.style.left = Math.max(8, Math.min(innerWidth - w - 8, (r.left + r.right - w) / 2)) + "px";
-    hint.style.top = Math.max(8, r.top >= h + 16 ? r.top - h - 8 : Math.min(innerHeight - h - 8, r.bottom + 8)) + "px";
+    hint.style.left = Math.max(vx + 8, Math.min(vx + vw - w - 8, (r.left + r.right - w) / 2)) + "px";
+    hint.style.top = Math.max(vy + 8, r.top >= vy + h + 16 ? r.top - h - 8 : Math.min(vy + vh - h - 8, r.bottom + 8)) + "px";
   }
   for (const type of ["pointerover", "focusin"]) document.addEventListener(type, showHint);
   for (const type of ["pointerout", "focusout"]) document.addEventListener(type, event => {
-    if (anchor?.contains(event.target) && !anchor.contains(event.relatedTarget)) hideHint();
+    if (!pinned && anchor?.contains(event.target) && !anchor.contains(event.relatedTarget)) hideHint();
   });
-  document.addEventListener("pointerdown", hideHint, true);
+  document.addEventListener("pointerdown", event => {
+    if (event.target.closest?.(".tip[data-tip]")) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (!anchor?.contains(event.target) || !anchor.classList.contains("tip")) hideHint();
+  }, true);
+  function toggleHint(event) {
+    const target = event.target.closest?.(".tip[data-tip]");
+    if (!target) return;
+    // A question mark often lives inside a label for another setting.
+    event.preventDefault();
+    event.stopPropagation();
+    if (pinned && anchor === target) return hideHint();
+    showHint({target});
+    pinned = true;
+  }
+  document.addEventListener("click", toggleHint, true);
+  document.addEventListener("keydown", event => {
+    if ((event.key === "Enter" || event.key === " ") && !event.repeat) toggleHint(event);
+    if (event.key === "Tab") hideHint();
+  }, true);
   document.addEventListener("keydown", event => { if (event.key === "Escape") hideHint(); });
-  document.addEventListener("scroll", hideHint, true);
+  document.addEventListener("scroll", () => {
+    if (pinned && Date.now() - openedAt < 250 && Math.abs(window.scrollY - openScrollY) < 12) return;
+    hideHint();
+  }, true);
   window.addEventListener("resize", hideHint);
   window.addEventListener("blur", hideHint);
 }
@@ -266,10 +310,16 @@ globalThis.document?.addEventListener("click", (e) => {
 // скопировать текст: на http (адрес колонки в сети) navigator.clipboard недоступен — запасной способ
 export async function copyText(text) {
   try { await navigator.clipboard.writeText(text); return; } catch { /* ниже */ }
+  const prev = document.activeElement;
   const t = document.createElement("textarea");
   t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0";
   document.body.appendChild(t); t.select();
-  try { document.execCommand("copy"); } finally { t.remove(); }
+  try {
+    if (!document.execCommand("copy")) throw new Error("copy failed");
+  } finally {
+    t.remove();
+    if (prev instanceof HTMLElement && prev.isConnected) prev.focus({ preventScroll: true });
+  }
 }
 
 // ---------------------------------------------------------------- пружины (как в designbookmark motion: stiffness/damping)

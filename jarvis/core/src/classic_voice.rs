@@ -230,8 +230,9 @@ impl Classic {
                 } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
                     let answer = match va {
                         crate::speakervol::VolumeAction::Mute(m) => {
-                            let _ = crate::speakervol::set_mute(m);
-                            if m { "Микрофон выключен.".to_string() } else { "Микрофон включён.".to_string() }
+                            if crate::speakervol::set_mute(m).is_err() {
+                                "Не удалось переключить звук.".to_string()
+                            } else if m { "Звук выключен.".to_string() } else { "Звук включён.".to_string() }
                         }
                         crate::speakervol::VolumeAction::Set(lvl) => {
                             let _ = crate::speakervol::set_alice_volume(lvl);

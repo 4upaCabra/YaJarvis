@@ -1,6 +1,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import CardActions from "./CardActions.svelte";
+  import PluginCollection from "./PluginCollection.svelte";
   import { untrack } from "svelte";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
@@ -20,6 +21,10 @@
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
+  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
+  const isCollection = (type) => COLLECTION_TYPES.has(type);
+  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+
   let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
   let shown = $state({});
   let toggling = $state(false);
@@ -31,6 +36,7 @@
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
     if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
   }
 
@@ -49,6 +55,7 @@
   function settingValue(type, value) {
     if (type === "number") return value === "" || value == null ? null : Number(value);
     if (type === "password") return (value ?? "").trim();
+    if (isCollection(type)) return Array.isArray(value) ? value : [];
     return value;
   }
 
@@ -56,7 +63,11 @@
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
-    return Object.is(value, settingValue(type, initialValue(field))) ? [] : [[key, value]];
+    const initial = settingValue(type, initialValue(field));
+    if (isCollection(type)) {
+      return JSON.stringify(value) === JSON.stringify(initial) ? [] : [[key, value]];
+    }
+    return Object.is(value, initial) ? [] : [[key, value]];
   })));
 
   async function save() {
@@ -118,10 +129,13 @@
       <div class="sec-b">
         {#each fields as field (field.key)}
           {@const id = "pl-setting-" + field.key}
-          <div class="f" class:wide={field.type === "textarea"}>
+          <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
             <label for={id}>{field.label || field.key}</label>
             {#if field.type === "bool"}
               <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+                onchange={(next) => { draft[field.key] = next; }} />
+            {:else if isCollection(field.type)}
+              <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
                 onchange={(next) => { draft[field.key] = next; }} />
             {:else}
               {@render fieldControl(field, id)}
@@ -178,6 +192,13 @@
         {#if field.type === "bool"}
           <div class="f">
             <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+          </div>
+        {:else if isCollection(field.type)}
+          <div class="f wide">
+            <label for={id}>{@render label()}</label>
+            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+              onchange={(next) => { draft[field.key] = next; }} />
             {#if field.hint}<small class="muted">{field.hint}</small>{/if}
           </div>
         {:else}

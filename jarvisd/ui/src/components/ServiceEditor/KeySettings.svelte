@@ -11,7 +11,7 @@
   let keyDraft = $state("");
   const date = (seconds) => new Date(seconds * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
   const isBad = (status) => status === "invalid" || status === "quota_zero";
-  const isRest = (status) => status === "minute" || status === "suspected" || status === "daily" || status === "partial";
+  const isRest = (status) => ["minute", "suspected", "daily", "partial", "access_denied"].includes(status);
 </script>
 
 {#if id === "gemini"}

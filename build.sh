@@ -34,6 +34,8 @@ chmod +x "$tools/cc" "$tools/ar"
 
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-armhf.so" station/vqe_tap.c -ldl
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-arm64.so" station/vqe_tap.c -ldl
+export JARVIS_TAP_ARMHF_PATH="$tools/vqe_tap-armhf.so"
+export JARVIS_TAP_ARM64_PATH="$tools/vqe_tap-arm64.so"
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -o "$tools/spotcmd" station/spotcmd.c -ldl
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -o "$tools/spotcmd-arm64" station/spotcmd.c -ldl
 if [ -d "$(rustc --print target-libdir --target armv7-unknown-linux-gnueabihf)" ]; then
@@ -45,6 +47,7 @@ fi
 export JARVIS_SPOTCMD_ARM64_PATH="$tools/spotcmd-arm64"
 export JARVIS_SPOTCMD_ARMHF_PATH="$tools/spotcmd"
 "$ZIG" cc -target arm-linux-gnueabihf.2.17 -Os -s -o "$tools/mini1-pcm" station/mini1-pcm.c -ldl
+export JARVIS_MINI1_PCM_PATH="$tools/mini1-pcm"
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-armhf" station/jarvis_vqe.c -ldl -lm
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-arm64" station/jarvis_vqe.c -ldl -lm
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-bio-armhf" station/jarvis_bio.c -ldl -lm

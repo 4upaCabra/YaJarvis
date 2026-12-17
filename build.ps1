@@ -86,8 +86,10 @@ sys.exit(subprocess.call(command + args))
     [IO.File]::WriteAllLines($ar, @('@echo off', 'python "%~dp0zig.py" ar %*'), $utf8)
 
     $armhf = '-target', 'arm-linux-gnueabihf.2.30', '-mcpu=cortex_a7'
-    Invoke-BuildTool $zig cc @armhf -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-armhf.so') station/vqe_tap.c -ldl
-    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
+    Invoke-BuildTool $zig cc @armhf -shared -fPIC -O2 -s '-Wl,--version-script=station/vqe_tap.map' -o (Join-Path $tools 'vqe_tap-armhf.so') station/vqe_tap.c -ldl
+    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s '-Wl,--version-script=station/vqe_tap.map' -o (Join-Path $tools 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
+    Set-BuildEnv JARVIS_TAP_ARMHF_PATH (Join-Path $tools 'vqe_tap-armhf.so')
+    Set-BuildEnv JARVIS_TAP_ARM64_PATH (Join-Path $tools 'vqe_tap-arm64.so')
     Invoke-BuildTool $zig cc @armhf -O2 -s -o (Join-Path $tools 'spotcmd') station/spotcmd.c -ldl
     $spotcmdArm64 = Join-Path $tools 'spotcmd-arm64'
     Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s -o $spotcmdArm64 station/spotcmd.c -ldl
@@ -114,6 +116,7 @@ sys.exit(subprocess.call(command + args))
     Set-BuildEnv JARVIS_VQE_ARM64_PATH $vqeArm64
     Set-BuildEnv JARVIS_VQE_ARMHF_PATH $vqeArmhf
     Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
+    Set-BuildEnv JARVIS_MINI1_PCM_PATH (Join-Path $tools 'mini1-pcm')
 
     $builds = @()
     $coreAssets = @()

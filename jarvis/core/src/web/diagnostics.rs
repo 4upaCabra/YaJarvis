@@ -36,6 +36,49 @@ fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     }
 }
 
+/// Deliberately separate from the log tail and crash report. The panel samples
+/// this only on request. No transcript, audio, device address or account data.
+pub async fn hardware(State(app): State<App>) -> Response {
+    use std::sync::atomic::Ordering;
+    let result = tokio::task::spawn_blocking(move || {
+        let s = app.store.get();
+        let eng = &app.engine;
+        let muted = eng.mic.is_muted();
+        let vqe = crate::vqe_ctl::status();
+        let levels = if muted || vqe.as_ref().is_some_and(|v| v.muted) {
+            Vec::new()
+        } else {
+            crate::mic_stats::read_blocks().into_iter().rev().take(2)
+                .map(|b| json!({"mic":b.mics,"speaker":b.spk})).collect()
+        };
+        let model = crate::hardware::station_model();
+        json!({
+            "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
+            "device_id": crate::counter::device_hwid(),
+            "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
+            "no_alice_marker":app.data_dir.join("no-alice").exists(),
+            "alice_running":crate::alice::voice_daemon_running(),
+            "mic":{"online":eng.mic.online(), "muted":muted, "external":eng.mic.is_external_override(),
+                   "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
+            "vqe":vqe,
+            "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
+                    "ready":eng.listener.ready.load(Ordering::Relaxed),
+                    "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),
+                    "last_peak":eng.listener.peaks().into_iter().max_by_key(|peak| peak.at_ms)},
+            "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
+            "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
+                      "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
+                      "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
+                      "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status()},
+            "volume":crate::speakervol::hardware_status()
+        })
+    }).await;
+    match result {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Не удалось опросить оборудование"})),
+    }
+}
+
 pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
     let source = match query.get("src").map(String::as_str) {
         Some("alice") => "alice",
