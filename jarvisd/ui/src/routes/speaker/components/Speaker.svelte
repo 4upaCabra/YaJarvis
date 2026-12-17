@@ -72,6 +72,7 @@
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
   import Rooms from "./Rooms.svelte";
+  import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
   import { api, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
@@ -414,15 +415,15 @@
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
-  {@render toggle("Быстрый голосовой отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
+  {@render toggle("Быстрый отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
     (value) => saveToggle("wake_reply_enabled", value, "Отклик включён", "Отклик выключен"),
-    "После слова активации Джарвис сразу говорит «слушаю» или «угу».")}
+    "После слова активации Джарвис отвечает голосом или коротким сигналом.")}
   {#if settings.wake_reply_enabled !== false}
     <div class="f">
       <label for="wake-reply-sound">Чем откликаться</label>
       <SettingSelect id="wake-reply-sound" label="Чем откликаться" value={settings.wake_reply_sound || "voice"}
-        options={[["voice", "Голосом («угу»)"], ["alice", "Звуком Алисы"]]} disabled={pending.has("wake_reply_sound")}
-        onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик звуком Алисы" : "Отклик голосом")} />
+        options={[["voice", "Голосом («угу»)"], ["alice", "Системным звуком"]]} disabled={pending.has("wake_reply_sound")}
+        onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик системным звуком" : "Отклик голосом")} />
     </div>
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
@@ -562,6 +563,8 @@
   {@render settingSection("Эквалайзер", "", equalizerFields)}
   <Rooms {settings} {pending} {save}/>
 
+{:else if section==="sounds"}
+  <SystemSounds {settings} {pending} {save} />
 {:else if section==="bluetooth"}
   {@render settingSection("Wi-Fi", "", wifiSetupFields)}
   <BluetoothCard />

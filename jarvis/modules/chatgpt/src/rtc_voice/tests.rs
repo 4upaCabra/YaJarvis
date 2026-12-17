@@ -70,12 +70,12 @@ async fn xhttp_stream_one_call_carries_signaling_ice_dtls_opus_and_delegations()
 }
 
 async fn call(network:Value, fallback: bool){
-    call_mode(network, fallback, false).await;
+    call_mode(network, fallback, false, false).await;
 }
 
 #[tokio::test]
 async fn dot_connects_attaches_carries_audio_and_stops_without_a_live_call() {
-    call_mode(json!({}), false, true).await;
+    call_mode(json!({}), false, true, false).await;
 }
 
 #[tokio::test]
@@ -433,9 +433,16 @@ async fn http_response_with_location(loc: &str) -> reqwest::Response {
     reqwest::get(format!("http://{addr}/call")).await.unwrap()
 }
 
-async fn call_mode(network:Value, fallback: bool, dot: bool){
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_voice_reaches_a_tcp_only_peer_with_udp_enabled() {
+    // A wildcard bind advertises non-loopback interfaces. Use the same interfaces
+    // on both peers to match the local address of the outgoing ICE-TCP stream.
+    call_mode(json!({}), false, false, true).await;
+}
+
+async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
-        let tcp_only = network["socks"].is_string() && network["udp"] == false;
+        let tcp_only = remote_tcp || (network["socks"].is_string() && network["udp"] == false);
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
         let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
         let services:Callback=Arc::new(move|method,params|{let stats=stats.clone();let events=events.clone();let network=network.clone();Box::pin(async move{match method.as_str(){
@@ -448,7 +455,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool){
         let (channels,mut channel_rx)=tokio::sync::mpsc::channel(1);let (audio,mut audio_rx)=tokio::sync::mpsc::channel(32);
         let gathered=Arc::new(tokio::sync::Notify::new());let handler=Arc::new(PeerHandler{gathered:gathered.clone(),channel:channels,audio});
         let mut media=MediaEngine::default();media.register_codec(RTCRtpCodecParameters{rtp_codec:RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]},payload_type:111,..Default::default()},RtpCodecKind::Audio).unwrap();
-        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
+        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
         let remote_ssrc=0x54455354;
         let remote_codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]};
         let remote_track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("peer".into(),"audio".into(),"peer".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(remote_ssrc),..Default::default()},codec:remote_codec,..Default::default()}])).unwrap());

@@ -127,6 +127,16 @@ class Fixture:
             "/api/console/close": dict(ok=True),
         }
 
+        ids = ["spotter_start", "spotter_cancel", "volume", "on", "off", "error", "notification",
+               "timer", "bluetooth_on", "bluetooth_off"]
+        labels = ["Активация", "Отмена разговора", "Громкость", "Включение", "Выключение", "Ошибка",
+                  "Уведомление", "Таймер", "Подключение Bluetooth", "Отключение Bluetooth"]
+        self.routes["/api/sounds"] = dict(max_bytes=524288, sounds=[
+            dict(id=key, name=name, custom=False, max_ms=1400 if key == "spotter_start" else 1000 if key == "volume" else 5000)
+            for key, name in zip(ids, labels)
+        ])
+        self.sound_ops = []
+
     def intercept(self, route):
         req = route.request
         url = urlparse(req.url)
@@ -138,6 +148,20 @@ class Fixture:
             if not file.is_relative_to(PANEL) or not file.is_file():
                 file = PANEL / "index.html"
             return route.fulfill(path=file, content_type=MIME.get(file.suffix, "application/octet-stream"))
+        if path.startswith("/api/sounds/"):
+            assert req.headers["x-jarvis"] == "1"
+            catalog = self.routes["/api/sounds"]
+            item = next(s for s in catalog["sounds"] if s["id"] == path.split("/")[3])
+            self.sound_ops.append((req.method, path))
+            if req.method == "PUT":
+                assert req.post_data_buffer and req.headers["content-type"] == "application/octet-stream"
+                item.update(custom=True, format="mp3")
+            elif req.method == "DELETE":
+                item.update(custom=False)
+            else:
+                assert req.method == "POST" and path.endswith("/play")
+                return route.fulfill(json=dict(ok=True))
+            return route.fulfill(json=catalog)
         if path == "/api/journal" and "before" in parse_qs(url.query):
             cursor = int(parse_qs(url.query)["before"][0])
             older = [t for t in self.older_turns if t["id"] < cursor]
@@ -222,7 +246,37 @@ class Fixture:
         return route.fulfill(json=self.routes.get(path, {}))
 
 
+def check_system_sounds(browser, width):
+    fixture = Fixture()
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/speaker#sounds")
+    rows = page.locator('[data-section="sounds"] .cue')
+    expect(rows).to_have_count(10)
+    row = rows.filter(has_text="Отмена разговора")
+    with page.expect_file_chooser() as picker:
+        row.get_by_role("button", name="Заменить звук").click()
+    picker.value.set_files(dict(name="cancel.mp3", mimeType="audio/mpeg", buffer=b"fixture"))
+    expect(row).to_contain_text("Свой · MP3")
+    row.get_by_role("button", name="Послушать").click()
+    row.get_by_role("button", name="Сбросить").click()
+    assert rows.evaluate_all("rs => rs.every(r => r.scrollWidth <= r.clientWidth + 1)")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    row.get_by_role("button", name="Вернуть стандартный").click()
+    expect(row).to_contain_text("Стандартный")
+    target = "/api/sounds/spotter_cancel"
+    assert fixture.sound_ops == [("PUT", target), ("POST", target + "/play"), ("DELETE", target)]
+    assert not errors, errors
+    page.close()
+
+
 def check(browser, width):
+    check_system_sounds(browser, width)
     fixture = Fixture()
     errors = []
     mobile = width <= 860

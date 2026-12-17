@@ -73,6 +73,7 @@ pub fn hue_of([r, g, b]: Rgb) -> Option<f64> {
 }
 
 /// Расстояние между оттенками по кругу, 0..180.
+#[cfg(test)]
 pub fn hue_gap(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(360.0);
     d.min(360.0 - d)
@@ -93,47 +94,25 @@ impl Rhythm {
     }
 }
 
-/// Общий тон света: к какому цвету тянет музыка прямо сейчас. Цвет 0 — бас, 1 — середина,
-/// 2 — верха (у двух цветов второй отвечает за середину и верха). Побеждает громкое, и тон
-/// быстро, но без рывка переезжает к нему по кругу оттенков — через насыщенные цвета, не через серый.
-#[derive(Default)]
-pub struct Tone {
-    hue: Option<f64>,
+impl MusicLook {
+    /// Каждая капля сохраняет свой диапазон в течение всей вспышки. Удар и логотип
+    /// всегда берут первый цвет. Ни один промежуточный оттенок не вычисляется.
+    pub fn cover_color(&self, pos: f64) -> Rgb {
+        let band = (pos * 3.0) as usize;
+        self.colors[band.min(self.count.clamp(1, 3) - 1)]
+    }
 }
 
-impl Tone {
-    pub fn follow(&mut self, anchors: &[f64], sound: &Sound) -> f64 {
-        let mean = |r: std::ops::Range<usize>| {
-            let n = r.len() as f64;
-            sound.bands[r].iter().sum::<f64>() / n
-        };
-        let bass = mean(0..4) + 0.9 * sound.kick;
-        let middle = mean(4..8);
-        let high = mean(8..BANDS) + 0.5 * sound.hats;
-        let weights: &[f64] = match anchors.len() {
-            0 => return self.hue.unwrap_or(0.0),
-            1 => &[1.0],
-            2 => &[bass, 0.6 * middle + 0.6 * high],
-            _ => &[bass, middle, high],
-        };
-        let (mut x, mut y) = (0.0, 0.0);
-        for (&hue, &w) in anchors.iter().zip(weights) {
-            let w = w.powi(3);
-            x += w * hue.to_radians().cos();
-            y += w * hue.to_radians().sin();
-        }
-        let target = if x.hypot(y) < 1e-6 { self.hue.unwrap_or(anchors[0]) } else { y.atan2(x).to_degrees() };
-        let hue = match self.hue {
-            None => target,
-            Some(current) => {
-                let delta = (target - current + 540.0).rem_euclid(360.0) - 180.0;
-                current + delta * (1.0 - (-sound.dt / 0.09).exp())
-            }
-        };
-        let hue = hue.rem_euclid(360.0);
-        self.hue = Some(hue);
-        hue
+/// Выбор диапазона пропорционально энергии, без смены цвета у уже горящих капель.
+fn drop_position(sound: &Sound, random: f64) -> f64 {
+    let total = sound.bands.iter().sum::<f64>() + sound.hats;
+    if total < 0.001 { return random; }
+    let mut pick = random * total;
+    for (i, &band) in sound.bands.iter().enumerate() {
+        pick -= band;
+        if pick < 0.0 { return (i as f64 + 0.5) / BANDS as f64; }
     }
+    1.0
 }
 
 fn scale(c: Rgb, k: f64) -> Rgb {
@@ -190,7 +169,7 @@ impl Lights {
         while budget > 0.0 {
             if self.random() < budget.min(1.0) {
                 let i = (self.random() * RING as f64) as usize % RING;
-                let pos = self.random();
+                let pos = drop_position(sound, self.random());
                 let power = 0.6 + 0.4 * band_at(&sound.bands, pos);
                 if self.drops[i].0 < power {
                     self.drops[i] = (power, pos);
@@ -1113,21 +1092,23 @@ mod tests {
     }
 
     #[test]
-    fn rgb_tone_follows_the_loudest_frequencies() {
-        let mut tone = Tone::default();
-        let mut hue = 0.0;
-        const RGB_HUES: [f64; 3] = [0.0, 120.0, 240.0];
-        for _ in 0..60 {
-            hue = tone.follow(&RGB_HUES, &bass_only());
+    fn cover_drops_use_only_real_anchors_for_every_band() {
+        let mut look = MusicLook {
+            colors: [[1.0, 0.3, 0.1], [1.0, 0.4, 0.1], [0.2, 0.1, 1.0]],
+            count: 3, brightness: 100, ring_enabled: true, rainbow: false,
+            display: MusicDisplayStyle::Off, alice: None,
+        };
+        for count in 1..=3 {
+            look.count = count;
+            for i in 0..BANDS {
+                let mut sound = Sound::default();
+                sound.bands[i] = 1.0;
+                let pos = drop_position(&sound, 0.75);
+                assert_eq!(look.cover_color(pos), look.colors[(i / 4).min(count - 1)]);
+            }
+            assert_eq!(look.cover_color(1.0), look.colors[count - 1]);
+            assert_eq!(look.cover_color(0.0), look.colors[0]);
         }
-        assert!(hue_gap(hue, 0.0) < 15.0, "бас — красный: {hue}");
-        let mut treble = Sound { dt: 1.0 / 60.0, ..Sound::default() };
-        treble.bands[10] = 1.0;
-        treble.bands[11] = 1.0;
-        for _ in 0..60 {
-            hue = tone.follow(&RGB_HUES, &treble);
-        }
-        assert!(hue_gap(hue, 240.0) < 15.0, "верха — синий: {hue}");
     }
 
     #[test]

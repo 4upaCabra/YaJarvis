@@ -120,6 +120,11 @@ pub struct Open {
     pub proxy: Option<Arc<crate::vpn::Proxy>>,
 }
 
+// Single deadline for voice.open (gathering, signaling, ICE/DTLS and any retry).
+// The caller must receive the provider's classified failure before its own cutoff.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(42);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(OPEN_TIMEOUT.as_secs() + 3);
+
 impl ChatGptSession {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<ChatGptSession> {
         let (tx, rx) = sync_channel(400);
@@ -171,7 +176,7 @@ impl ChatGptSession {
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let t0 = Instant::now();
         let open = async {
-            let left = Duration::from_secs(42).saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
+            let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
             let response = if dot_id.is_empty() {
                 n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?
             } else {

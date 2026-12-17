@@ -81,6 +81,18 @@ struct St {
     playback_started_at: Option<Instant>,
     playback_ends_at: Option<Instant>,
     end_reason: Option<&'static str>,
+    cancel_signaled: bool,
+}
+
+impl St {
+    // Завершение по таймауту может совпасть с кнопкой или командой «стоп».
+    fn claim_cancel(&mut self) -> bool {
+        if self.cancel_signaled || self.aborted || (!self.busy && self.live.is_none()) {
+            return false;
+        }
+        self.cancel_signaled = true;
+        true
+    }
 }
 
 /// Сколько глушить микрофон после конца фразы: звук отстаёт от записи в плеер на канал к aplay
@@ -2667,6 +2679,7 @@ impl Engine {
             }
             let now = Instant::now();
             st.busy = true;
+            st.cancel_signaled = false;
             st.dialog_profile_id = Some(resolved_profile_id.clone());
             *self.last_profile.lock().unwrap() = Some(resolved_profile_id.clone());
             st.echo = EchoWindow::default();
@@ -3052,11 +3065,10 @@ impl Engine {
         self.rt.spawn_blocking(move || {
             let Ok(_playing) = CUE_GATE.try_lock() else { return };
             let sound = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
-            if !sound.native { return; }
             let player = Player::new(&data, Box::new(|| 50), Box::new(|| 1.0));
             if player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).is_err() { return; }
-            player.set_direct(true);
-            if player.write(&sound.pcm).is_ok() { player.finish(Duration::from_secs(3)); }
+            player.set_direct(sound.native);
+            if player.write(&sound.pcm).is_ok() { player.finish(Duration::from_secs(6)); }
             else { player.stop(true); }
             player.wait_released(Duration::from_millis(800));
         });
@@ -3541,6 +3553,15 @@ impl Engine {
 
     pub fn play_scenario_sound(&self, id: &str, volume: u8) -> Result<(), String> {
         let sound = crate::sounds::scenario_sound(&self.data, id)?;
+        self.play_short_sound(&sound, volume)
+    }
+
+    pub fn preview_system_sound(&self, kind: crate::sounds::Sound) -> Result<(), String> {
+        let sound = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
+        self.play_short_sound(&sound, 100)
+    }
+
+    fn play_short_sound(&self, sound: &crate::sounds::DecodedSound, volume: u8) -> Result<(), String> {
         if self.talking() || self.player.playing() || self.timers.is_ringing()
             || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
         {
@@ -3549,7 +3570,7 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::Acquire);
         let result = (|| {
             self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).map_err(|e| e.to_string())?;
-            self.player.set_direct(true);
+            self.player.set_direct(sound.native);
             for chunk in sound.pcm.chunks(sound.rate / 10) {
                 if self.speech_epoch.load(Ordering::Acquire) != epoch {
                     return Err(INTERRUPTED.into());
@@ -3909,7 +3930,11 @@ impl Engine {
             if self.st.lock().unwrap().aborted {
                 return Err(None);
             }
-            let ready_timeout = Duration::from_secs(if p.engine == "chatgpt" && self.store.with(|s| s.chatgpt_auto_switch) { 45 } else if matches!(p.engine.as_str(), "gemini" | "eleven_realtime") { 25 } else { 12 });
+            let ready_timeout = match p.engine.as_str() {
+                "chatgpt" => crate::chatgpt::READY_TIMEOUT,
+                "gemini" | "eleven_realtime" => Duration::from_secs(25),
+                _ => Duration::from_secs(12),
+            };
             if let Err(e) = x.ready(ready_timeout) {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
@@ -3992,6 +4017,7 @@ impl Engine {
                         } else {
                             st_end_reason.unwrap_or("stop")
                         };
+                        if reason == "stop" { self.cancel_listening(); }
                         events.ended(reason);
                         x.dialog().finish_turn("");
                         close(&sess);
@@ -4106,6 +4132,7 @@ impl Engine {
                 self.player.wait_released(Duration::from_millis(1500));
                 if is_stop {
                     log::info!("разговор: остановлен по просьбе пользователя");
+                    self.cancel_listening();
                     events.ended("stop");
                 } else {
                     log::info!("разговор: музыка включена — закрываю разговор");
@@ -4215,6 +4242,7 @@ impl Engine {
                 log::info!("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
+                self.cancel_listening();
                 events.ended("false_wake");
                 x.dialog().annotate("ложное срабатывание", "");
                 x.dialog().finish_turn("");
@@ -4294,6 +4322,7 @@ impl Engine {
                             }
                             HandleResult::Done => {
                                 self.player.wait_released(Duration::from_millis(1500));
+                                if x.dialog().stop_requested() { self.cancel_listening(); }
                                 events.ended(if x.dialog().stop_requested() { "stop" } else { "command" });
                                 close(&sess);
                                 {
@@ -4417,6 +4446,9 @@ impl Engine {
                 }
                 self.player.finish(Duration::from_secs(3));
                 self.player.wait_released(Duration::from_millis(1500));
+                if !single_reply_finished && !answered && !user_spoke {
+                    self.cancel_listening();
+                }
                 events.ended(if single_reply_finished { "single_reply" } else { "idle" });
                 x.dialog().finish_turn("");
                 close(&sess);
@@ -5726,9 +5758,19 @@ impl Engine {
         self.speech_epoch.load(Ordering::Acquire)
     }
 
+    fn cancel_cue(&self) {
+        if self.store.with(|s| s.wake_reply_enabled && s.wake_reply_sound == "alice") {
+            self.system_cue(crate::sounds::Sound::SpotterCancel);
+        }
+    }
+
+    fn cancel_listening(&self) {
+        if self.st.lock().unwrap().claim_cancel() { self.cancel_cue(); }
+    }
+
     pub fn end_chat(&self, reason: &str) {
-        let cancel_cue = self.actively_talking() && !self.player.playing() && !self.timers.is_ringing()
-            && self.store.with(|s| s.wake_reply_sound == "alice");
+        let alice = reason.to_lowercase().contains("алис");
+        let allow_cue = !self.timers.is_ringing() && !alice;
         self.speech_epoch.fetch_add(1, Ordering::SeqCst);
         self.speech_notify.notify_waiters();
         self.stop_alarm_preview();
@@ -5740,20 +5782,21 @@ impl Engine {
         if self.error_speaking.load(Ordering::Relaxed) {
             std::thread::spawn(alice::cancel_vocalize);
         }
-        let sess = {
+        let (sess, cancel_cue) = {
             let mut st = self.st.lock().unwrap();
+            let cue = allow_cue && st.claim_cancel();
             let sess = st.live.take();
             if st.busy || sess.is_some() {
                 st.aborted = true;
-                st.end_reason = Some(if reason.to_lowercase().contains("алис") { "alice" } else { "stop" });
+                st.end_reason = Some(if alice { "alice" } else { "stop" });
             }
             if sess.is_none() && st.busy {
                 log::info!("Джарвис: остановлен до начала разговора ({reason})");
             }
-            sess
+            (sess, cue)
         };
+        if cancel_cue { self.cancel_cue(); }
         if let Some(sess) = sess {
-            if cancel_cue { self.system_cue(crate::sounds::Sound::SpotterCancel); }
             log::info!("Джарвис: разговор прерван ({reason})");
             sess.dialog().mute();
             self.rt.spawn_blocking(move || sess.close());
@@ -7457,6 +7500,18 @@ mod tests {
         assert!(engine.ha_phrase_file_info(&pinned_name).is_some());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_cue_can_be_claimed_once_before_the_session_opens() {
+        let mut st = super::St::default();
+        assert!(!st.claim_cancel());
+        st.busy = true;
+        assert!(st.claim_cancel());
+        assert!(!st.claim_cancel());
+        st.cancel_signaled = false;
+        st.aborted = true;
+        assert!(!st.claim_cancel());
     }
 
     #[tokio::test]

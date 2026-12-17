@@ -1,12 +1,12 @@
 //! Системные звуки Алисы из прошивки колонки (Ogg Opus) с резервным синтезом.
 //! Сами `.opus`-файлы в репозиторий не входят: читаются на колонке динамически при запуске.
 
-use std::collections::HashMap;
+pub mod system;
 use std::ffi::c_int;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub const NATIVE_RATE: usize = 48_000;
 
@@ -15,7 +15,6 @@ const SOUND_DIRS: &[&str] = &[
     "/system/vendor/quasar/sounds/common",
     "/system/vendor/quasar/sounds/ru-RU",
     "/system/vendor/quasar/sounds/ru",
-    "/data/opt/jarvisd/sounds",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,9 +29,7 @@ pub enum Sound {
     /// Звук активации Алисы («тудун»): им можно откликаться на слово.
     SpotterStart,
     SpotterCancel,
-    #[allow(dead_code)]
     BtOn,
-    #[allow(dead_code)]
     BtOff,
 }
 
@@ -340,7 +337,7 @@ pub fn compose_wifi_connected_ip(
 pub struct DecodedSound {
     pub pcm: Vec<i16>,
     pub rate: usize,
-    /// `true`, если звук загружен из нативного Opus-файла колонки (мастер-уровень уже 0 dBFS).
+    /// Загруженный файл играет с собственным уровнем, без усиления речевого тракта.
     pub native: bool,
 }
 
@@ -376,8 +373,6 @@ pub fn alice_confirmation(schedule: bool) -> Option<DecodedSound> {
     paths.into_iter().find_map(|p| read_confirmation(Path::new(p)))
 }
 
-static CACHE: OnceLock<Mutex<HashMap<(Sound, usize), Arc<DecodedSound>>>> = OnceLock::new();
-
 /// Определяет звук подтверждения умного дома по тексту команды (включение / выключение).
 pub fn iot_sound_for(cmd: &str) -> Sound {
     let norm = crate::fastcmd::norm_text(cmd);
@@ -395,26 +390,18 @@ pub fn iot_sound_for(cmd: &str) -> Sound {
 /// Загружает звук из кэша, пытаясь прочитать системный `.opus` с колонки на `target_rate`;
 /// при его отсутствии или ошибке декодирования возвращает синтезированный звук 16 кГц.
 pub fn load(kind: Sound, target_rate: usize) -> Arc<DecodedSound> {
-    let rate = normalize_opus_rate(target_rate);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&(kind, rate)).cloned() {
-        return hit;
-    }
-    let decoded = load_from_disk(kind, rate)
-        .map(Arc::new)
-        .unwrap_or_else(|| Arc::new(fallback(kind)));
-    let mut guard = cache.lock().unwrap();
-    guard.entry((kind, rate)).or_insert_with(|| decoded.clone()).clone()
+    system::bank().load(kind, target_rate)
 }
 
-fn load_from_disk(kind: Sound, target_rate: usize) -> Option<DecodedSound> {
+fn load_from_disk(data: &Path, kind: Sound, target_rate: usize) -> Option<DecodedSound> {
     let names = kind.filenames();
     if names.is_empty() {
         return None;
     }
-    for dir in SOUND_DIRS {
+    let local = data.join("sounds");
+    for dir in std::iter::once(local.as_path()).chain(SOUND_DIRS.iter().map(Path::new)) {
         for name in names {
-            let path = Path::new(dir).join(name);
+            let path = dir.join(name);
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -430,7 +417,7 @@ fn load_from_disk(kind: Sound, target_rate: usize) -> Option<DecodedSound> {
 fn fallback(kind: Sound) -> DecodedSound {
     let (pcm, rate) = match kind {
         Sound::Timer => (crate::timers::chime(), 16_000),
-        Sound::Error => (crate::fastcmd::earcon(false), 16_000),
+        Sound::Error | Sound::SpotterCancel | Sound::BtOff => (crate::fastcmd::earcon(false), 16_000),
         _ => (crate::fastcmd::earcon(true), 16_000),
     };
     DecodedSound { pcm, rate, native: false }
@@ -1462,7 +1449,7 @@ mod tests {
         out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
     }
 
-    fn build_test_ogg_opus(pre_skip: u16, target_samples_48k: usize) -> Vec<u8> {
+    pub(super) fn build_test_ogg_opus(pre_skip: u16, target_samples_48k: usize) -> Vec<u8> {
         let mut err: c_int = 0;
         let enc = unsafe {
             libopus_sys::opus_encoder_create(
@@ -1689,7 +1676,7 @@ mod tests {
         }
     }
 
-    fn build_test_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+    pub(super) fn build_test_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
         let bits_per_sample: u16 = 16;
         let block_align = channels * (bits_per_sample / 8);
         let byte_rate = sample_rate * u32::from(block_align);

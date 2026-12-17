@@ -229,7 +229,6 @@ struct Midi {
     music: Option<crate::led_midi::MusicLook>,
     meter: crate::music_meter::Meter,
     lights: crate::led_midi::Lights,
-    tone: crate::led_midi::Tone,
     rhythm: crate::led_midi::Rhythm,
     spectrum: crate::led_spectrum::Spectrum,
     colors: [crate::led_midi::Rgb; 3],
@@ -976,9 +975,9 @@ impl St {
     }
 
     /// Свет музыки на кольце и кнопке Алисы: ничего не бегает по кругу, всё живёт на месте в такт.
-    /// Цвет — один насыщенный тон, который тянется к цвету самых громких частот (без белого).
+    /// Палитра обложки дискретная. Плавно меняется только яркость каждой капли.
     fn midi_music_frame(&mut self, sound: &crate::music_meter::Sound) {
-        use crate::led_midi::{blend, hue_of, vivid};
+        use crate::led_midi::{blend, vivid};
         if self.midi.ring.is_none() && self.midi.logo.is_none() {
             return;
         }
@@ -1001,35 +1000,24 @@ impl St {
             let (r, g, b) = matrix.apply(r, g, b);
             [r, g, b]
         };
-        // свой цвет — как выбран; чёрно-белая обложка — белый (единственный случай белого)
-        let fixed = look.filter(|look| !look.rainbow && (look.count == 0 || hue_of(look.colors[0]).is_none()));
-        let rainbow = look.is_some_and(|look| look.rainbow);
+        let cover = look.filter(|l| l.count > 0);
+        let rainbow = look.is_some_and(|l| l.rainbow);
         if rainbow {
             self.midi.rhythm.advance(sound);
-        }
-        // Оттенок кольца: (общий тон, разброс по частотам, радуга по кругу).
-        let (hue, spread, circle) = if let Some(look) = fixed {
-            // Свой цвет — ровно как выбран, только плавно меняем его при смене в настройках.
+        } else if let Some(l) = look.filter(|l| l.count == 0) {
             let mix = 1.0 - (-dt / 0.40).exp();
-            self.midi.colors[0] = blend(self.midi.colors[0], look.colors[0], mix);
-            (None, 0.0, false)
-        } else {
-            if rainbow {
-                (Some(self.midi.rhythm.phase * 360.0), 0.0, true)
-            } else {
-                let anchors: Vec<f64> = look.map_or_else(Vec::new, |look| {
-                    look.colors[..look.count.clamp(1, 3)].iter().filter_map(|&c| hue_of(c)).collect()
-                });
-                let anchors = if anchors.is_empty() { vec![215.0] } else { anchors };
-                let spread = if anchors.len() > 1 { 24.0 } else { 0.0 };
-                (Some(self.midi.tone.follow(&anchors, sound)), spread, false)
-            }
-        };
+            self.midi.colors[0] = blend(self.midi.colors[0], l.colors[0], mix);
+        }
         let custom = self.midi.colors[0];
-        let color = move |pos: f64, around: f64| match hue {
-            Some(hue) if circle => calibrated(vivid(hue + around * 360.0)),
-            Some(hue) => calibrated(vivid(hue + (0.5 - pos) * spread)),
-            None => calibrated(custom),
+        let phase = self.midi.rhythm.phase;
+        let color = move |pos: f64, around: f64| {
+            calibrated(if let Some(look) = cover {
+                look.cover_color(pos)
+            } else if rainbow {
+                vivid((phase + around) * 360.0)
+            } else {
+                custom
+            })
         };
         let brightness = self.midi.brightness;
         let (mut pixels, mut logo_pixels) = match look.and_then(|look| look.alice) {
@@ -1042,21 +1030,23 @@ impl St {
         // Пауза или тишина: последний кадр не обрывается, а медленно тает.
         let silent = sound.loud < 0.02 && sound.bands.iter().all(|&b| b < 0.03);
         if let Some((last_ring, last_logo)) = self.midi.music_last
-            && (silent || look.is_none())
+            && (silent || target == 0.0)
         {
             let keep = (-dt / 0.35).exp();
             for (px, last) in pixels.iter_mut().zip(last_ring) {
-                *px = std::array::from_fn(|c| px[c].max(last[c] * keep));
+                *px = last.map(|v| v * keep);
             }
             for (px, last) in logo_pixels.iter_mut().zip(last_logo) {
-                *px = std::array::from_fn(|c| px[c].max(last[c] * keep));
+                *px = last.map(|v| v * keep);
             }
         }
         self.midi.music_last = Some((pixels, logo_pixels));
         if let Some(ring) = &mut self.midi.ring {
+            if cover.is_some() { ring.cut(); }
             ring.paint(&pixels, brightness);
         }
         if let Some(logo) = &mut self.midi.logo {
+            if cover.is_some() { logo.cut(); }
             logo.paint(&logo_pixels, brightness);
         }
     }
@@ -1613,7 +1603,12 @@ impl St {
     }
 
     fn frame(&mut self) {
-        self.dim = if self.auto_dim { self.ambient.factor(Instant::now()) } else { 1.0 };
+        self.dim = if self.auto_dim {
+            let k = self.ambient.factor(Instant::now());
+            if self.midi.display.is_some() || self.midi.ring.is_some() {
+                crate::led_scene::midi_dim(k, self.ambient.has_sample())
+            } else { k }
+        } else { 1.0 };
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
         }
@@ -2070,6 +2065,10 @@ impl Leds {
             return;
         }
         let started = st.midi.music.is_none() && effect.is_some();
+        if effect.is_some_and(|next| next.count > 0
+            && st.midi.music.is_none_or(|old| old.colors != next.colors || old.count != next.count)) {
+            st.midi.music_last = None;
+        }
         st.midi.music = effect;
         if started
             && !st.off
@@ -2226,9 +2225,22 @@ impl Leds {
             st.eyes = s.eyes;
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            if let Some(count) = s.music_mode.cover_count()
+                && st.midi.music.is_some_and(|look| look.count > count)
+            {
+                st.midi.music_last = None;
+            }
             if let Some(look) = &mut st.midi.music {
                 look.display = s.music_display;
-                look.ring_enabled = s.music;
+                if let Some(count) = s.music_mode.cover_count() {
+                    // При переключении RGB → обложка не оставляем радугу до следующего тика.
+                    look.count = look.count.min(count);
+                    look.rainbow = false;
+                    look.alice = None;
+                    look.ring_enabled = s.music && look.count != 0;
+                } else {
+                    look.ring_enabled = s.music;
+                }
                 look.brightness = s.music_brightness.clamp(5, 100);
             }
             if s.music_display != crate::settings::MusicDisplayStyle::Bars {

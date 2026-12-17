@@ -408,6 +408,26 @@ fn passive_tcp_candidates_ignore_active_udp_and_duplicate_endpoints() {
     assert!(candidates.iter().all(|c| c.candidate.contains("tcptype passive")));
 }
 
+// Inline SDP alone does not start outbound ICE-TCP. A network that advertises
+// UDP may still drop it (for example, on a router upstream of the station).
+fn tcp_checks(answer: &str, tcp_only: bool) -> Result<Vec<rtc::peer_connection::transport::RTCIceCandidateInit>, String> {
+    let checks = passive_tcp_candidates(answer);
+    if tcp_only && checks.is_empty() {
+        return Err("VPN не поддерживает UDP, а ChatGPT не предложил подходящий пассивный TCP ICE".into());
+    }
+    Ok(checks)
+}
+
+#[test]
+fn mixed_ice_queues_tcp_even_if_udp_is_advertised() {
+    let udp = "a=candidate:1 1 UDP 123 192.0.2.2 9999 typ host\r\n";
+    let both = format!("{udp}a=candidate:2 1 TCP 122 192.0.2.1 443 typ host tcptype passive\r\n");
+    assert_eq!(tcp_checks(&both, false).unwrap().len(), 1);
+    assert_eq!(tcp_checks(&both, true).unwrap().len(), 1);
+    assert!(tcp_checks(udp, false).unwrap().is_empty());
+    assert!(tcp_checks(udp, true).is_err());
+}
+
 async fn connect_rtc_call(
     provider: &ChatGpt,
     id: &str,
@@ -547,10 +567,7 @@ async fn connect_rtc_call(
     let t_http = t0.elapsed();
     let (tcp_candidates, udp_candidates) = candidate_counts(&answer);
     eprintln!("chatgpt_voice_connect stage=signaling outcome=ok proxy={} tcp_only={tcp_only} tcp_candidates={tcp_candidates} udp_candidates={udp_candidates}", runtime.proxied());
-    let passive_candidates = if tcp_only { passive_tcp_candidates(&answer) } else { Vec::new() };
-    if tcp_only && passive_candidates.is_empty() {
-        return Err("VPN не поддерживает UDP, а ChatGPT не предложил подходящий пассивный TCP ICE".into());
-    }
+    let passive_candidates = tcp_checks(&answer, tcp_only)?;
     let bitrate = audio_bitrate(&answer);
     if claim_call_id.is_some() {
         eprintln!(
@@ -561,8 +578,16 @@ async fn connect_rtc_call(
     pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e| e.to_string())?)
         .await
         .map_err(|e| e.to_string())?;
+    let offered = passive_candidates.len();
+    let mut queued = 0;
     for candidate in passive_candidates {
-        pc.add_ice_candidate(candidate).await.map_err(|_| "[rtc_ice_dtls] Не удалось активировать TCP ICE".to_string())?;
+        if pc.add_ice_candidate(candidate).await.is_ok() {
+            queued += 1;
+        }
+    }
+    eprintln!("chatgpt_voice_connect stage=tcp_ice offered={offered} queued={queued}");
+    if tcp_only && queued == 0 {
+        return Err("[rtc_ice_dtls] Не удалось активировать TCP ICE".into());
     }
     let connected = tokio::time::timeout(Duration::from_secs(12), async {
         let state = *conn_rx

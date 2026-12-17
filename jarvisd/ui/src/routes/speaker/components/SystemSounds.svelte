@@ -1,0 +1,140 @@
+<script>
+  import { onMount } from "svelte";
+  import { api, upload, toast } from "#helpers/core.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+
+  let { settings, pending, save } = $props();
+  const url = "/api/sounds";
+  const controller = new AbortController();
+  const { signal } = controller;
+  let catalog = $state(null);
+  let busy = $state("");
+  let error = $state("");
+  let resetId = $state("");
+  let mode = $derived(settings.wake_reply_enabled === false ? "off" : settings.wake_reply_sound || "voice");
+  const groups = [
+    ["Разговор", ["spotter_start", "spotter_cancel", "error"]],
+    ["Колонка", ["volume", "timer", "notification"]],
+    ["Устройства", ["on", "off", "bluetooth_on", "bluetooth_off"]],
+  ];
+  function setMode(value) {
+    return save("wake_reply_sound", () => ({
+      wake_reply_enabled: value !== "off",
+      ...(value === "off" ? {} : { wake_reply_sound: value }),
+    }), "Отклик сохранён");
+  }
+  async function load() {
+    error = "";
+    try { catalog = await api("GET", url, undefined, { signal }); }
+    catch (e) { if (!signal.aborted) error = e.message; }
+  }
+  onMount(() => { void load(); return () => controller.abort(); });
+
+  async function action(item, op, file) {
+    if (busy) return;
+    resetId = "";
+    const path = url + "/" + encodeURIComponent(item.id);
+    busy = op + item.id;
+    try {
+      if (op === "play") {
+        await api("POST", path + "/play", {}, { signal });
+      } else if (op === "reset") {
+        catalog = await api("DELETE", path, undefined, { signal });
+        toast("Стандартный звук восстановлен");
+      } else {
+        if (!file?.size || file.size > catalog.max_bytes) throw new Error("Выберите непустой файл до 512 КиБ.");
+        catalog = await upload("PUT", path, file, { signal });
+        toast("Звук сохранён на колонке");
+      }
+    } catch (e) {
+      if (!signal.aborted) toast(e.message, true);
+    } finally { busy = ""; }
+  }
+</script>
+
+<section class="sec">
+  <div class="sec-h"><h2>Отклик на слово</h2></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="cue-mode">Чем откликаться</label>
+      <SettingSelect id="cue-mode" label="Чем откликаться" value={mode}
+        options={[["alice", "Системным звуком"], ["voice", "Голосом"], ["off", "Без отклика"]]}
+        disabled={pending.has("wake_reply_sound")} onchange={setMode} />
+      <small>{mode === "alice" ? "Сигнал отмены прозвучит при остановке разговора или если после активации ничего не сказать." : "Для звуков активации и отмены выберите «Системным звуком»."}</small>
+    </div>
+  </div>
+</section>
+{#if error}
+  <p role="alert">{error}</p><button class="btn" type="button" onclick={load}>Повторить</button>
+{:else if !catalog}
+  <p role="status">Загружаем звуки…</p>
+{:else}
+  {#each groups as [title, ids]}
+    <section class="sec">
+      <div class="sec-h"><h2>{title}</h2>
+        {#if title === "Разговор"}<p>MP3, WAV или Ogg Opus до 512 КиБ. Прослушивание на колонке.</p>{/if}
+      </div>
+      <div class="sec-b">
+        {#each catalog.sounds.filter(item => ids.includes(item.id)) as item (item.id)}
+          {@const playing = busy === "play" + item.id}
+          {@const resetting = resetId === item.id}
+          <div class="cue">
+            <button type="button" class="listen" disabled={!!busy} aria-label={"Послушать на колонке — " + item.name}
+              onclick={() => action(item, "play")}>
+              {#if playing}<span class="playing">•••</span>{:else}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 2.4a.7.7 0 0 1 1-.6l9 5.6a.7.7 0 0 1 0 1.2l-9 5.6a.7.7 0 0 1-1-.6z"/></svg>{/if}
+            </button>
+            <div class="about">
+              <strong>{item.name}</strong>
+              <small class:custom={item.custom}>{item.custom ? "Свой · " + item.format.toUpperCase() : "Стандартный"} · до {(item.max_ms / 1000).toLocaleString("ru-RU")} с</small>
+            </div>
+            <div class="actions">
+              {#if resetting}
+                <button class="btn" type="button" disabled={!!busy} onclick={() => action(item, "reset")}>Вернуть стандартный</button>
+                <button class="reset" type="button" onclick={() => resetId = ""}>Отмена</button>
+              {:else}
+                <input hidden type="file" accept=".mp3,.ogg,.opus,.wav,audio/mpeg,audio/ogg,audio/wav"
+                  aria-label={"Загрузить звук — " + item.name}
+                  onchange={(event) => {
+                    const input = event.currentTarget;
+                    const file = input.files?.[0];
+                    input.value = "";
+                    if (file) void action(item, "upload", file);
+                  }} />
+                <button class="btn" type="button" disabled={!!busy} aria-label={"Заменить звук — " + item.name}
+                  onclick={(event) => event.currentTarget.previousElementSibling.click()}>
+                  {busy === "upload" + item.id ? "Загрузка…" : "Заменить"}
+                </button>
+                {#if item.custom}
+                  <button class="reset" type="button" disabled={!!busy} aria-label={"Сбросить звук — " + item.name} onclick={() => resetId = item.id}>Сбросить</button>
+                {/if}
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/each}
+  <p class="note">Здесь меняются сигналы Джарвиса. Голосовые подтверждения Алисы и мелодии отдельных будильников имеют приоритет.</p>
+{/if}
+
+<style>
+  .cue { display:grid; grid-template-columns:38px minmax(0,1fr) auto; gap:12px; align-items:center; padding:14px 0; }
+  .cue + .cue { border-top:1px solid var(--soft-line); }
+  .listen { display:grid; place-items:center; width:38px; height:38px; border:0; border-radius:50%; color:var(--acc); background:color-mix(in srgb,var(--acc) 12%,transparent); cursor:pointer; }
+  .listen:hover { background:color-mix(in srgb,var(--acc) 22%,transparent); }
+  .about { display:grid; gap:4px; overflow-wrap:anywhere; }
+  .about strong { font-size:14px; font-weight:550; }
+  .about small, .note { font-size:12px; color:var(--fg3); line-height:1.55; }
+  .about .custom { color:var(--acc); }
+  .actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .actions .btn { font-size:13px; padding:8px 13px; min-height:36px; }
+  .reset { border:0; background:none; padding:8px 0; color:var(--fg2); cursor:pointer; font:inherit; font-size:13px; }
+  .reset:hover { color:var(--fg); }
+  button:disabled { opacity:.58; cursor:wait; }
+  .cue input[hidden] { display:none; }
+  .sec-b { container-type:inline-size; }
+  @container (max-width: 470px) {
+    .cue { grid-template-columns:38px minmax(0,1fr); gap:8px 12px; }
+    .actions { grid-column:2; }
+  }
+</style>

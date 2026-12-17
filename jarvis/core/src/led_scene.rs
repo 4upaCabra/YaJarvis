@@ -152,6 +152,12 @@ impl Ambient {
 
 pub const DARK_FACTOR: f64 = 2.0 / 255.0;
 
+/// Поднимаем только нижнюю границу Миди на пять процентных пунктов.
+/// До первого достоверного замера сохраняем защиту от вспышки при старте.
+pub fn midi_dim(dim: f64, sampled: bool) -> f64 {
+    if sampled { dim.max(DARK_FACTOR + 0.05) } else { dim }
+}
+
 /// Минимальный видимый сегмент при 0 лк, чуть ярче в полумраке, максимум от 150 лк.
 pub fn lux_factor(lux: f64) -> f64 {
     let light = lux.clamp(0.0, 150.0).ln_1p() / 151.0_f64.ln();
@@ -713,6 +719,10 @@ mod tests {
     #[test]
     fn darkness_dims_and_daylight_does_not() {
         assert_eq!(lux_factor(0.0), DARK_FACTOR);
+        assert_eq!((midi_dim(lux_factor(0.0), true) * 255.).round(), 15.);
+        assert_eq!(midi_dim(DARK_FACTOR, false), DARK_FACTOR);
+        assert_eq!(midi_dim(lux_factor(1.45), true), lux_factor(1.45));
+        assert_eq!(midi_dim(1.0, true), 1.0);
         assert!((0.08..0.10).contains(&lux_factor(1.45)));
         assert_eq!(lux_factor(150.0), 1.0);
         assert!(lux_factor(300.0) > 0.99);

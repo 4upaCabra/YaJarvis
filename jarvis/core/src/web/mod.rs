@@ -27,6 +27,7 @@ mod music;
 mod plugins;
 mod remote_access;
 mod standalone;
+mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
 mod talk;
@@ -163,6 +164,10 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
+        .route("/api/sounds", get(system_sounds::list))
+        .route("/api/sounds/{id}", put(system_sounds::replace).delete(system_sounds::reset)
+            .layer(DefaultBodyLimit::max(crate::sounds::system::MAX_BYTES)))
+        .route("/api/sounds/{id}/play", post(system_sounds::play))
         .route("/api/security/access/{id}", put(remote_access::change))
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))

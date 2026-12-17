@@ -1,6 +1,6 @@
 use crate::{
     led::{Leds, parse_hex},
-    led_midi::{MusicLook, Rgb, hue_of, vivid},
+    led_midi::{MusicLook, Rgb, hue_of},
     music::{Music, PlayingCover},
     plugins::Host,
     settings::{LedSettings, MusicLedMode, Store},
@@ -9,7 +9,6 @@ use crate::{
 use base64::Engine as _;
 use std::{io::{self, Cursor}, net::IpAddr, sync::Arc, time::{Duration, Instant}};
 
-const FALLBACK: Rgb = [0.08, 0.46, 1.0];
 /// Чёрно-белая обложка: тогда и подсветка белая.
 pub const WHITE: Rgb = [1.0, 1.0, 1.0];
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -19,21 +18,12 @@ type Palette = Vec<Rgb>;
 /// Без синтеза и придумывания контрастных оттенков: цвета могут быть похожими,
 /// а если на обложке нашлось меньше цветов, чем запрошено — используются только они.
 fn expand(palette: &[Rgb], count: usize) -> ([Rgb; 3], usize) {
-    if palette.first() == Some(&WHITE) {
-        return ([WHITE; 3], 1);
+    let used = palette.len().min(count.clamp(1, 3));
+    if used == 0 {
+        // Пока нет обложки, нет и цвета. Эквалайзер работает независимо от кольца.
+        return ([[0.0; 3]; 3], 0);
     }
-    let limit = count.clamp(1, 3);
-    let mut colors: Vec<Rgb> = palette
-        .iter()
-        .copied()
-        .filter(|&c| hue_of(c).is_some())
-        .take(limit)
-        .collect();
-    if colors.is_empty() {
-        colors.push(vivid(hue_of(FALLBACK).unwrap_or(215.0)));
-    }
-    let used = colors.len();
-    (std::array::from_fn(|i| colors[i.min(used - 1)]), used)
+    (std::array::from_fn(|i| palette[i.min(used - 1)]), used)
 }
 
 fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize, rainbow: bool) -> MusicLook {
@@ -54,7 +44,6 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let mut last_cover = None;
     let mut last_title = String::new();
     let mut palette = None::<Palette>;
-    let mut previous = None::<(Palette, Instant)>;
     let mut pending = None::<tokio::task::JoinHandle<Option<Palette>>>;
     let mut retry_at = Instant::now();
     loop {
@@ -97,9 +86,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 if let Some(old) = pending.take() {
                     old.abort();
                 }
-                if let Some(last) = palette.take() {
-                    previous = Some((last, now + Duration::from_secs(3)));
-                }
+                palette = None;
                 retry_at = now;
             }
             if pending.as_ref().is_some_and(|job| job.is_finished()) {
@@ -115,18 +102,15 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 pending = Some(tokio::spawn(player_palette(host.clone(), key.clone(), route)));
             }
             last_cover = Some(key);
-            let visible = palette.as_deref().or_else(|| {
-                previous.as_ref().filter(|(_, deadline)| now < *deadline).map(|(last, _)| last.as_slice())
-            });
-            let (colors, used) = expand(visible.unwrap_or_default(), count);
-            leds.set_music(Some(look(&settings, colors, used, false)));
         } else {
-            if let Some(old) = pending.take() {
-                old.abort();
-                retry_at = Instant::now();
-            }
-            leds.set_music(None);
+            if let Some(old) = pending.take() { old.abort(); }
+            last_cover = None;
+            palette = None;
         }
+        let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
+        let mut effect = look(&settings, colors, used, false);
+        effect.ring_enabled = used != 0;
+        leds.set_music(Some(effect));
     }
 }
 
@@ -259,7 +243,8 @@ fn decode_palette(bytes: &[u8]) -> Option<Palette> {
     limits.max_image_height = Some(2400);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?.thumbnail(48, 48).to_rgba8();
+    // Усреднение соседних пикселей при уменьшении картинки придумало бы новые цвета.
+    let image = reader.decode().ok()?.resize(48, 48, image::imageops::FilterType::Nearest).to_rgba8();
     cover_palette(image.pixels().map(|p| p.0))
 }
 
@@ -267,8 +252,10 @@ fn decode_palette(bytes: &[u8]) -> Option<Palette> {
 /// подсветке нужны насыщенные контрастные цвета. Если цвета на обложке нет совсем
 /// (только белое, чёрное и серое, а оттенки — лишь шум сжатия и сглаживание линий) — белый.
 fn cover_palette(pixels: impl Iterator<Item = [u8; 4]>) -> Option<Palette> {
-    const BINS: usize = 36;
-    let mut bins = [(0.0f64, 0.0f64, 0.0f64); BINS];
+    // Группируем близкие тона для ранжирования. Представитель каждой группы —
+    // реально встреченный пиксель с наибольшим суммарным весом, без усреднения RGB.
+    let mut bins = [0.0f64; 360];
+    let mut samples = std::collections::BTreeMap::new();
     let mut opaque = 0usize;
     for [r, g, b, alpha] in pixels {
         if alpha < 32 {
@@ -280,21 +267,28 @@ fn cover_palette(pixels: impl Iterator<Item = [u8; 4]>) -> Option<Palette> {
         let high = rgb[0].max(rgb[1]).max(rgb[2]);
         let chroma = high - rgb[0].min(rgb[1]).min(rgb[2]);
         let weight = chroma * chroma * f64::from(alpha) / 255.0;
-        let bin = &mut bins[(hue / 10.0) as usize % BINS];
-        bin.0 += weight * hue.to_radians().cos();
-        bin.1 += weight * hue.to_radians().sin();
-        bin.2 += weight;
+        let bin = hue as usize % bins.len();
+        bins[bin] += weight;
+        *samples.entry((bin, [r, g, b])).or_insert(0.0) += weight;
     }
-    let total: f64 = bins.iter().map(|b| b.2).sum();
+    let total: f64 = bins.iter().sum();
     if opaque > 0 && total / (opaque as f64) < 0.008 {
         return Some(vec![WHITE]);
     }
-    let mut order: Vec<usize> = (0..BINS).collect();
-    order.sort_by(|&a, &b| bins[b].2.total_cmp(&bins[a].2));
+    let mut best = [(0.0, [0u8; 3]); 360];
+    for ((bin, rgb), weight) in samples {
+        if weight > best[bin].0 { best[bin] = (weight, rgb); }
+    }
+    let mut order: Vec<usize> = (0..bins.len()).filter(|&i| bins[i] > 0.0).collect();
+    order.sort_by(|&a, &b| bins[b].total_cmp(&bins[a]));
     let colors: Palette = order.into_iter()
-        .take_while(|&i| bins[i].2 > 0.0 && bins[i].2 >= total * 0.02)
-        .take(8)
-        .map(|i| vivid(bins[i].1.atan2(bins[i].0).to_degrees()))
+        .take(3)
+        .map(|i| {
+            let rgb = best[i].1;
+            // Регулируем только яркость, сохраняя исходные пропорции каналов.
+            let peak = f64::from(*rgb.iter().max().unwrap());
+            rgb.map(|channel| f64::from(channel) / peak)
+        })
         .collect();
     (!colors.is_empty()).then_some(colors)
 }
@@ -302,7 +296,15 @@ fn cover_palette(pixels: impl Iterator<Item = [u8; 4]>) -> Option<Palette> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::led_midi::hue_gap;
+    use crate::led_midi::{hue_gap, vivid};
+
+    #[test]
+    fn close_shades_keep_pixel_ratios_and_missing_art_has_no_blue() {
+        let pixels = [[200, 80, 40, 255], [200, 80, 40, 255], [200, 90, 40, 255]];
+        let palette = cover_palette(pixels.into_iter()).unwrap();
+        assert_eq!(palette, [[1.0, 0.4, 0.2], [1.0, 0.45, 0.2]]);
+        assert_eq!(expand(&[], 3), ([[0.0; 3]; 3], 0));
+    }
 
     #[test]
     fn cover_colours_are_vivid_and_never_white_grey_or_black() {

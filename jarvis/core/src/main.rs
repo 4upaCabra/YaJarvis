@@ -275,6 +275,7 @@ fn main() {
     }
     jlog::init();
     let f = flags();
+    sounds::system::init(&f.data);
     // проверка слова на колонке без микрофона: jarvis wake-check -data /data/opt/jarvisd файл.wav…
     if std::env::args().nth(1).as_deref() == Some("wake-check") {
         let store = settings::Store::open(f.data.join("settings.json")).expect("настройки");
