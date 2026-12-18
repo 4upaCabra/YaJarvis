@@ -327,11 +327,14 @@ fn parse_multi(bytes: &[u8]) -> impl Iterator<Item = [i16; 3]> + '_ {
 /// ×6,5 с ограничителем даёт речь около −8 дБ — чуть громче Алисы.
 pub(crate) const PLAY_GAIN: f64 = 4.5;
 
+static APLAY_LOW_LATENCY_OK: AtomicBool = AtomicBool::new(true);
+
 struct Playing {
     child: Child,
     queue: Option<SyncSender<Vec<u8>>>,
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
+    low_latency: bool,
     lim: Limiter,
     up: Option<Upsampler>,
     boost: f64,
@@ -342,7 +345,6 @@ struct Playing {
     up_buf: Vec<i16>,
     /// Байт в очереди к aplay (ещё не отданы в его pipe): по ним видно, насколько голос отстаёт.
     queued: Arc<AtomicUsize>,
-    reference: Option<Arc<Mutex<PlaybackReference>>>,
     /// Байт в секунду на входе aplay (моно s16le).
     out_bps: usize,
     /// Частота PCM, которую нам дают (до апсемплинга).
@@ -383,6 +385,9 @@ const LIVE_LAG_OK: f64 = 0.2;
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
 pub struct Player {
     cur: Mutex<Option<Playing>>,
+    // finish_checked removes Playing before the pump finishes draining. Keep
+    // its reference available to the mic until the last write reaches ALSA.
+    reference: Arc<Mutex<PlaybackReference>>,
     closing: Arc<(Mutex<usize>, Condvar)>,
     generation: AtomicU64,
     mini1_pcm: Option<PathBuf>,
@@ -398,6 +403,7 @@ impl Player {
         let mini1_pcm = helper.is_file().then_some(helper);
         Arc::new(Player {
             cur: Mutex::default(),
+            reference: Arc::default(),
             closing: Arc::new((Mutex::new(0), Condvar::new())),
             generation: AtomicU64::new(0),
             mini1_pcm,
@@ -414,18 +420,24 @@ impl Player {
             .is_some_and(|p| !p.exited.load(Ordering::Acquire))
     }
 
-    /// Only PCM accepted by the output pipe, after gain, limiter and resampling.
-    pub fn playback_reference(&self, out: &mut Vec<i16>) -> u64 {
+    /// Последовательный поток референса (16 кГц моно), отданного в вывод с прошлого вызова.
+    pub fn take_render(&self, out: &mut Vec<i16>) -> (u64, bool) {
         out.clear();
-        let reference = self.cur.lock().unwrap().as_ref().and_then(|p| p.reference.clone());
-        if let Some(history) = reference {
-            let history = history.lock().unwrap();
-            let (a, b) = history.pcm.as_slices();
-            out.extend_from_slice(a);
-            out.extend_from_slice(b);
-            return history.first;
-        }
-        0
+        let cur = self.cur.lock().unwrap();
+        let playing = cur.as_ref().is_some_and(|p| !p.exited.load(Ordering::Acquire));
+        let mut history = self.reference.lock().unwrap();
+        history.take_stream(out);
+        (history.generation, playing)
+    }
+
+    // Called with cur locked. A write that unblocks after SIGINT must not
+    // populate the reference of the next answer.
+    fn cancel_generation(&self) {
+        let mut history = self.reference.lock().unwrap();
+        *history = PlaybackReference {
+            generation: self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            ..Default::default()
+        };
     }
 
     /// Дождаться завершения фоново закрываемых процессов вывода (SIGINT → SIGKILL) до открытия следующего PCM.
@@ -464,6 +476,7 @@ impl Player {
         } else {
             None
         };
+        let mut low_latency = false;
         let mut cmd = if let Some(ref bt_dev) = bt_pcm {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             cmd.args(["-q", "-D", bt_dev, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
@@ -476,6 +489,10 @@ impl Player {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             let device = bypass.map_or("default", |(_, pcm)| pcm);
             cmd.args(["-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
+            if APLAY_LOW_LATENCY_OK.load(Ordering::Relaxed) {
+                cmd.args(["-B", "80000", "-F", "20000"]);
+                low_latency = true;
+            }
             cmd
         };
         cmd.stdin(Stdio::piped())
@@ -501,16 +518,15 @@ impl Player {
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let queued = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicBool::new(false));
-        let reference = (role == crate::bluetooth::AudioRole::Voice && bt_pcm.is_none())
-            .then(|| Arc::new(Mutex::new(PlaybackReference::default())));
-        let pump_reference = reference.clone();
+        let pump_reference = (role == crate::bluetooth::AudioRole::Voice && bt_pcm.is_none())
+            .then(|| (self.reference.clone(), generation));
         let pump_queued = queued.clone();
         let pump_exited = exited.clone();
         let send_ref = bt_pcm.is_none() && (self.mini1_pcm.is_none() || out != OUT_RATE);
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
-            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out))?;
+            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             drop(tx);
@@ -531,6 +547,7 @@ impl Player {
             queue: Some(tx),
             pump: Some(pump),
             exited,
+            low_latency,
             lim: Limiter::new(rate),
             up,
             boost: 1.0,
@@ -539,7 +556,6 @@ impl Player {
             shaped: Vec::new(),
             up_buf: Vec::new(),
             queued,
-            reference,
             out_bps: out.max(1) * 2,
             in_rate: rate.max(1),
             lag_noted: false,
@@ -661,6 +677,9 @@ impl Player {
         }
         let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
         if !status.success() {
+            if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
+                log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
+            }
             return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
         }
         if !pump.is_finished() {
@@ -673,7 +692,7 @@ impl Player {
     pub fn interrupt_now(&self) {
         let playing = {
             let mut current = self.cur.lock().unwrap();
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.cancel_generation();
             current.take()
         };
         if let Some(mut p) = playing {
@@ -696,7 +715,7 @@ impl Player {
     pub fn stop(&self, now: bool) {
         let playing = {
             let mut current = self.cur.lock().unwrap();
-            if now { self.generation.fetch_add(1, Ordering::AcqRel); }
+            if now { self.cancel_generation(); }
             current.take()
         };
         let Some(mut p) = playing else { return };
@@ -794,27 +813,36 @@ pub(crate) fn send_vqe_ref_stereo_48k(stereo_s16le: &[u8]) {
 // displaces the reference we need for the current microphone frame.
 #[derive(Default)]
 struct PlaybackReference {
-    first: u64,
-    pcm: VecDeque<i16>,
+    generation: u64,
+    last_write: Option<Instant>,
+    stream: VecDeque<i16>,
     phase: usize,
 }
 
 impl PlaybackReference {
     const KEEP: usize = MIC_RATE as usize * 640 / 1000;
 
-    fn append(&mut self, data: &[u8], rate: usize) {
-        if rate == 0 { return; }
+    fn append(&mut self, generation: u64, data: &[u8], rate: usize) {
+        if generation != self.generation || rate == 0 { return; }
+        self.last_write = Some(Instant::now());
         for sample in data.chunks_exact(2) {
             self.phase += MIC_RATE as usize;
             if self.phase >= rate {
                 self.phase %= rate;
-                if self.pcm.len() == Self::KEEP {
-                    self.pcm.pop_front();
-                    self.first += 1;
+                let s = i16::from_le_bytes([sample[0], sample[1]]);
+                if self.stream.len() == Self::KEEP {
+                    self.stream.pop_front();
                 }
-                self.pcm.push_back(i16::from_le_bytes([sample[0], sample[1]]));
+                self.stream.push_back(s);
             }
         }
+    }
+
+    fn take_stream(&mut self, out: &mut Vec<i16>) {
+        if self.last_write.take().is_some_and(|t| t.elapsed() > Duration::from_millis(640)) {
+            self.stream.clear();
+        }
+        out.extend(self.stream.drain(..));
     }
 }
 
@@ -824,8 +852,9 @@ fn pump(
     queued: Arc<AtomicUsize>,
     exited: Arc<AtomicBool>,
     ref_rate: Option<usize>,
-    reference: Option<Arc<Mutex<PlaybackReference>>>,
+    reference: Option<(Arc<Mutex<PlaybackReference>>, u64)>,
     output_rate: usize,
+    low_latency: bool,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
     impl Drop for ExitFlag {
@@ -835,15 +864,27 @@ fn pump(
     }
     let _exit_guard = ExitFlag(exited);
     use std::io::Write;
-    for b in rx {
-        if let Some(rate) = ref_rate {
-            send_vqe_ref_mono(&b, rate);
+    let mut chunks_written = 0usize;
+    // Limit the distance between the VQE reference and the AEC3 reference
+    // even when an engine sends an entire sentence in a single write.
+    let period_bytes = (output_rate / 50).max(1) * 2;
+    for packet in rx {
+        for b in packet.chunks(period_bytes) {
+            if let Some(rate) = ref_rate {
+                send_vqe_ref_mono(b, rate);
+            }
+            if let Err(err) = stdin.write_all(b) {
+                if low_latency && chunks_written < 4 && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
+                    log::warn!("динамик (aplay): ранний обрыв при буфере 80 мс, переключаюсь на стандартный режим");
+                }
+                return Err(err);
+            }
+            chunks_written += 1;
+            if let Some((history, generation)) = &reference {
+                history.lock().unwrap().append(*generation, b, output_rate);
+            }
+            queued.fetch_sub(b.len(), Ordering::Relaxed);
         }
-        stdin.write_all(&b)?;
-        if let Some(history) = &reference {
-            history.lock().unwrap().append(&b, output_rate);
-        }
-        queued.fetch_sub(b.len(), Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1047,12 +1088,43 @@ mod tests {
         let mut history = super::PlaybackReference::default();
         for n in 0..16000i16 {
             let sample = n.to_le_bytes();
-            history.append(&sample, 48000);
-            history.append(&[sample, sample].concat(), 48000);
+            history.append(0, &sample, 48000);
+            history.append(0, &[sample, sample].concat(), 48000);
         }
-        assert_eq!(history.pcm.len(), super::PlaybackReference::KEEP);
-        assert_eq!(history.first, 5760);
-        assert!(history.pcm.into_iter().eq(5760..16000));
+
+        let mut drained = Vec::new();
+        history.take_stream(&mut drained);
+        assert_eq!(drained.len(), super::PlaybackReference::KEEP);
+        assert!(drained.into_iter().eq(5760..16000));
+        let mut second = Vec::new();
+        history.take_stream(&mut second);
+        assert!(second.is_empty());
+        history.append(0, &[42i16.to_le_bytes(), 42i16.to_le_bytes(), 42i16.to_le_bytes()].concat(), 48000);
+        history.take_stream(&mut second);
+        assert_eq!(second, vec![42]);
+    }
+
+    #[test]
+    fn reference_survives_drain_but_not_interrupt_or_long_idle() {
+        let player = super::Player::new(std::path::Path::new("."), Box::new(|| 50), Box::new(|| 1.0));
+        let mut out = vec![];
+        player.reference.lock().unwrap().append(0, &10i16.to_le_bytes(), 16000);
+        assert_eq!(player.take_render(&mut out), (0, false));
+        assert_eq!(out, vec![10]);
+        player.interrupt_now();
+        {
+            let mut r = player.reference.lock().unwrap();
+            r.append(0, &20i16.to_le_bytes(), 16000);
+            r.append(1, &30i16.to_le_bytes(), 16000);
+        }
+        assert_eq!(player.take_render(&mut out), (1, false));
+        assert_eq!(out, vec![30]);
+        let mut r = player.reference.lock().unwrap();
+        r.append(1, &40i16.to_le_bytes(), 16000);
+        r.last_write = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        drop(r);
+        player.take_render(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

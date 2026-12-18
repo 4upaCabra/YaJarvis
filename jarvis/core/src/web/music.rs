@@ -331,12 +331,54 @@ pub async fn youtube_search(
     }
 }
 
-pub async fn music_search(
+pub async fn music_suggest(
     State(app): State<App>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let query = q.get("q").map(|s| s.trim()).unwrap_or("");
     if query.is_empty() {
+        return reply(StatusCode::OK, json!({ "suggestions": [] }));
+    }
+    let requested = q
+        .get("source")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let Ok(target) = app.engine.music.resolve_provider(&app.plugins, requested) else {
+        return reply(StatusCode::OK, json!({ "suggestions": [] }));
+    };
+    let args = json!({ "query": query });
+    match app
+        .engine
+        .music
+        .call_provider(&app.plugins, &target.id, "suggest", args)
+        .await
+    {
+        Ok(value) => {
+            let suggestions = value
+                .get("suggestions")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .or_else(|| value.as_array().cloned())
+                .unwrap_or_default();
+            reply(
+                StatusCode::OK,
+                json!({ "source": target.id, "query": query, "suggestions": suggestions }),
+            )
+        }
+        Err(_) => reply(
+            StatusCode::OK,
+            json!({ "source": target.id, "query": query, "suggestions": [] }),
+        ),
+    }
+}
+
+pub async fn music_search(
+    State(app): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let query = q.get("q").map(|s| s.trim()).unwrap_or("");
+    let continuation = q.get("continuation").map(|s| s.trim()).unwrap_or("");
+    if query.is_empty() && continuation.is_empty() {
         return bad("Введите поисковый запрос");
     }
     let requested = q
@@ -361,6 +403,10 @@ pub async fn music_search(
         "date": q.get("date").map(String::as_str).unwrap_or(""),
         "duration": q.get("duration").map(String::as_str).unwrap_or(""),
         "live": q.get("live").is_some_and(|v| v == "1" || v == "true"),
+        "hd": q.get("hd").is_some_and(|v| v == "1" || v == "true"),
+        "subtitles": q.get("subtitles").is_some_and(|v| v == "1" || v == "true"),
+        "params": q.get("params").map(String::as_str).unwrap_or(""),
+        "continuation": continuation,
     });
     match app
         .engine

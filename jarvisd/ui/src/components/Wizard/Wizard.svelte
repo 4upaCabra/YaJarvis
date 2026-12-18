@@ -53,8 +53,8 @@
   let enabledPluginCount = $derived((snap?.plugins?.enabled || []).length);
 
   const stepMeta = [
-    { short: "Колонка", title: "Колонка и микрофоны", targets: [".device-status"], route: () => "/" },
-    { short: "Сеть", title: "VPN по желанию", targets: ["#vless", "#wg-file", ".vpn-choices", ".cat-search input"], route: () => vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins" },
+    { short: "Колонка", title: "Колонка и микрофоны", targets: ["#nav .open-preferences", ".phone-dock a[href='/speaker']", ".mobile-setting"], route: () => "/" },
+    { short: "Сеть", title: "VPN по желанию", targets: ["#vless", "#wg-file", ".vpn-choices", "#plugin-enabled", ".cat-search input"], route: () => vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins" },
     { short: "Голос", title: "Подключите ассистента", targets: ["#cg-in", ".cn-body input", "#svc-chatgpt", "#svc-gemini", "#conns button"], route: () => "/connections" },
     { short: "Проверка", title: "Проверьте связь", targets: ["#conn-net"], route: () => "/connections" },
     { short: "Активация", title: "Отклик на имя", targets: ["#speaker-wake_reply_enabled", "#wake-reply-sound"], route: () => "/speaker#wake" },
@@ -68,8 +68,29 @@
   let position = $state.raw(null);
   let frame;
   let focusTarget = false;
+  let focusAttempts = 0;
+  let settleTimers = [];
+  let navigatingByWizard = $state(false);
+  let navSeq = 0;
+  let baseline = $state({ voiceCount: 0, city: "", tz: "", netOk: false });
   let needsReturn = $derived(page.url.pathname + page.url.hash !== stepMeta[step].route()
     && !(step === 2 && page.url.pathname.startsWith("/connections/")));
+
+  function clearSettleTimers() {
+    for (const timer of settleTimers) clearTimeout(timer);
+    settleTimers = [];
+  }
+
+  function scheduleSettleRefreshes() {
+    clearSettleTimers();
+    for (const delay of [60, 220, 550, 950]) {
+      settleTimers.push(setTimeout(measureSpotlight, delay));
+    }
+  }
+
+  function hasOkNet(results) {
+    return Boolean(results && Object.values(results).some((r) => r?.ok));
+  }
 
   $effect(() => {
     if (!request || request === lastRequest) return;
@@ -90,6 +111,44 @@
     scheduleSpotlightRefresh();
   });
 
+  $effect(() => {
+    if (collapsed || navigatingByWizard || !lastRequest) return;
+    if (step === 1 && vpnPlugin?.enabled && page.url.pathname === "/plugins") {
+      focusTarget = true;
+      focusAttempts = 0;
+      void navigateIfNeeded("/plugins/vpn").then(() => {
+        scheduleSettleRefreshes();
+      });
+    }
+  });
+
+  $effect(() => {
+    if (collapsed || navigatingByWizard || !lastRequest) return;
+    const path = page.url.pathname;
+    const hash = page.url.hash;
+    const voiceCount = connectedVoices.length;
+    const netOk = hasOkNet(netResults);
+    const city = (snap?.settings?.city || "").trim();
+    const tz = snap?.settings?.timezone || "";
+    if (step === 0 && path === "/speaker") {
+      void openStep(1);
+    } else if (step === 1 && path === "/connections") {
+      void openStep(2);
+    } else if (step === 2 && voiceCount > baseline.voiceCount) {
+      void openStep(3);
+    } else if (step === 3 && ((netOk && !baseline.netOk) || (path === "/speaker" && hash === "#wake"))) {
+      void openStep(4);
+    } else if (step === 4 && path === "/speaker" && hash === "#system") {
+      void openStep(5);
+    } else if (step === 5 && city && city !== baseline.city) {
+      void openStep(6);
+    } else if (step === 6 && tz && tz !== baseline.tz) {
+      void openStep(7);
+    } else if (step === 7 && path === "/") {
+      void openStep(8);
+    }
+  });
+
   onMount(() => {
     void plLoad().finally(() => { rev += 1; });
     void plCatalog(false).finally(() => { rev += 1; });
@@ -105,6 +164,7 @@
     document.addEventListener("scroll", update, { passive: true, capture: true });
     return () => {
       clearTimeout(pollTimer);
+      clearSettleTimers();
       observer.disconnect();
       window.visualViewport?.removeEventListener("resize", update);
       cancelAnimationFrame(frame);
@@ -115,6 +175,7 @@
 
   onDestroy(() => {
     clearTimeout(pollTimer);
+    clearSettleTimers();
   });
 
   function currentUrl() {
@@ -128,12 +189,25 @@
 
   async function openStep(index) {
     const next = Math.max(0, Math.min(TOTAL_STEPS - 1, index));
+    const seq = ++navSeq;
+    navigatingByWizard = true;
     step = next;
     focusTarget = true;
+    focusAttempts = 0;
+    clearSettleTimers();
     await navigateIfNeeded(stepMeta[next].route());
     await tick();
+    if (seq !== navSeq) return;
+    baseline = {
+      voiceCount: connectedVoices.length,
+      city: (snap?.settings?.city || "").trim(),
+      tz: snap?.settings?.timezone || "",
+      netOk: hasOkNet(netResults),
+    };
+    navigatingByWizard = false;
     card?.querySelector("[data-guide-body]")?.scrollTo(0, 0);
     scheduleSpotlightRefresh();
+    scheduleSettleRefreshes();
   }
 
   function scheduleSpotlightRefresh() {
@@ -146,19 +220,49 @@
       .map(selector => document.querySelector(selector))
       .find(node => node instanceof HTMLElement && node.offsetWidth && node.offsetHeight);
     if (!target) { position = spotlight = null; return; }
-    if (focusTarget) {
-      focusTarget = false;
-      target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    }
-    const rect = target.getBoundingClientRect();
     const width = document.documentElement.clientWidth;
     const height = Math.min(innerHeight, window.visualViewport?.height || innerHeight);
-    if (rect.top < 0 || rect.bottom > height || rect.left < 0 || rect.right > width) {
+    const container = target.closest(".settings-frame.overlay #view");
+    const clip = container?.getBoundingClientRect();
+    const clipLeft = clip ? Math.max(0, clip.left) : 0;
+    const clipTop = clip ? Math.max(0, clip.top) : 0;
+    const clipRight = clip ? Math.min(width, clip.right) : width;
+    const clipBottom = clip ? Math.min(height, clip.bottom) : height;
+    const fits = (r) =>
+      r.top >= clipTop && r.bottom <= clipBottom && r.left >= clipLeft && r.right <= clipRight;
+
+    let rect = target.getBoundingClientRect();
+    if (focusTarget && focusAttempts < 8) {
+      if (focusAttempts === 0 || !fits(rect)) {
+        target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        rect = target.getBoundingClientRect();
+      }
+      focusAttempts += 1;
+      if (fits(rect)) {
+        focusTarget = false;
+      }
+    }
+    if (!fits(rect)) {
       position = spotlight = null;
       return;
     }
-    position = placement(rect, width, height, card.offsetWidth);
-    if (!position) { collapsed = true; spotlight = null; return; }
+    let nextPos = placement(rect, width, height, card.offsetWidth);
+    if (!nextPos) {
+      if (width >= 861) {
+        const onRight = rect.left + rect.width / 2 > width / 2;
+        nextPos = {
+          left: onRight ? 10 : Math.max(10, width - 10 - card.offsetWidth),
+          bottom: 10,
+          maxHeight: height - 20,
+          arrow: onRight ? "left" : "right",
+        };
+      } else {
+        collapsed = true;
+        spotlight = null;
+        return;
+      }
+    }
+    position = nextPos;
     spotlight = { top: rect.top - 4, left: rect.left - 4, width: rect.width + 8, height: rect.height + 8 };
   }
 
@@ -339,7 +443,7 @@
 
         {#if step === 0}
           <p class={styles.desc}>
-            На главной нажмите на название колонки, чтобы открыть настройки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Повторить проверку».
+            Откройте «Настройки» в меню, чтобы перейти к параметрам колонки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Повторить проверку».
           </p>
           <div class={styles.panel}>
             <div class={styles.kvRow}>

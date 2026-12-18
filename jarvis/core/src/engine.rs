@@ -6,7 +6,7 @@ mod plugin_wake;
 #[path = "voice_input.rs"]
 mod voice_input;
 
-use jarvis_dsp::echo::EchoCanceller;
+use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
 use crate::{
     alice,
     audio::{Mic, Player},
@@ -98,16 +98,14 @@ impl St {
     }
 }
 
-/// Сколько глушить микрофон после конца фразы: звук отстаёт от записи в плеер на канал к aplay
-/// (до ~0,7 с при потоке быстрее реального времени) и буфер dmix (160 мс). С 0,45 с хвост фразы
-/// звучал уже в открытый микрофон, и модель (ElevenLabs, Gemini) обрывала себя. Громкий голос
-/// хозяина в это время пропускает шлюз перебивания.
-const ECHO_TAIL: Duration = Duration::from_millis(800);
+/// Сколько помечать воспроизведение активным после конца записи в aplay с учётом хвоста буфера ALSA
+/// (~80–160 мс): WebRTC AEC3 чистит эхо непрерывно, а короткое окно лишь синхронизирует смену фаз.
+const ECHO_TAIL: Duration = Duration::from_millis(250);
 /// Детектор человеческой речи из прошивки Станции (тот же, что у Алисы).
 const HUMAN_VAD_MODEL: &str = "/system/vendor/quasar/spotter_models/vad";
 /// Детектор интонации перебивания из прошивки (`<intonation>`): человек начал перебивать говорящую колонку.
 const INTONATION_MODEL: &str = "/system/vendor/quasar/spotter_models/intonationInterruption";
-const INTERRUPT_ECHO_TAIL: Duration = Duration::from_millis(220);
+const INTERRUPT_ECHO_TAIL: Duration = Duration::from_millis(120);
 const WAKE_INTERRUPT_AEC_GRACE: Duration = Duration::from_millis(550);
 const WAKE_INTERRUPT_MIN_PROB: f32 = 0.88;
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
@@ -603,170 +601,26 @@ pub fn loud(pcm: &[i16]) -> bool {
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
-/// Во время ответа проверяем и громкую речь, и тихие слоги с паузами.
-/// До подтверждения отправляем тишину, начало фразы сохраняем локально.
-#[derive(Default)]
-struct BargeGate {
-    /// Сглаженный уровень эха (RMS), пока шлюз закрыт; 0 — ещё не измерен.
-    echo: f64,
-    open_until: Option<Instant>,
-    speaking_since: Option<Instant>,
-    onset: Vec<i16>,
-    onset_peak: f64,
-    soft: voice_input::SpeechWindow,
-    quietest_threshold: Option<f64>,
-    /// Сохраняем согласные перед первыми звучными участками фразы.
-    preroll: std::collections::VecDeque<i16>,
-    /// Для журнала: самый громкий кадр за ответ и сколько раз шлюз открывался.
-    loudest: f64,
-    opened: u32,
-}
-
-enum BargeFrame {
-    Pending,
-    Silence(usize),
-    Live,
-    Onset(Vec<i16>),
-}
-
-impl BargeFrame {
-    fn feed(self, session: &dyn Session, input: &[i16], boost_db: i64) {
-        let pcm = match &self {
-            Self::Pending => return,
-            Self::Silence(samples) => return feed_silence(session, *samples),
-            Self::Live => input,
-            Self::Onset(onset) => onset.as_slice(),
-        };
-        if boost_db > 0 {
-            session.feed(&boost(pcm, boost_db));
-        } else {
-            session.feed(pcm);
-        }
+fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
+    if pcm.is_empty() {
+        return;
+    }
+    if boost_db > 0 {
+        session.feed(&boost(pcm, boost_db));
+    } else {
+        session.feed(pcm);
     }
 }
 
 fn feed_silence(session: &dyn Session, samples: usize) {
     static ZERO: [i16; RATE / 4] = [0; RATE / 4];
+    if samples == 0 {
+        return;
+    }
     if samples <= ZERO.len() {
         session.feed(&ZERO[..samples]);
     } else {
         session.feed(&vec![0; samples]);
-    }
-}
-
-impl BargeGate {
-    /// Во сколько раз голос хозяина должен быть громче эха (≈ +6 дБ).
-    const RATIO: f64 = 2.0;
-    /// Ниже этого RMS — не речь хозяина, а шум или тихое эхо.
-    const MIN_RMS: f64 = 350.0;
-    /// Пока оцениваем фон, одной громкости недостаточно. Голос распознаём сразу.
-    const LEARN: Duration = Duration::from_millis(300);
-    /// Короткий всплеск остаточного эха не считается началом речи.
-    const ONSET_SAMPLES: usize = RATE * 60 / 1000;
-    /// Детектор речи Яндекса подтвердил голос человека: порог ниже.
-    const HUMAN_RATIO: f64 = 1.3;
-    const HUMAN_MIN_RMS: f64 = 200.0;
-    /// Сколько заглушённого звука отдаём вместе с началом речи.
-    const PREROLL: usize = RATE * 80 / 1000;
-    /// Сколько держать шлюз открытым после громкого кадра: слова не рвутся на слоги.
-    const HOLD: Duration = Duration::from_millis(520);
-
-    fn rms(pcm: &[i16]) -> f64 {
-        (pcm.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt()
-    }
-
-    /// Джарвис замолчал: следующий ответ меряем заново.
-    fn reset(&mut self) -> usize {
-        let Some(since) = self.speaking_since else { return 0 };
-        if since.elapsed() > Duration::from_secs(1) {
-            log::info!(
-                "перебивание: остаточный фон ~{:.0}, пик {:.0}, мин. порог {:.0}, открывался {} раз",
-                self.echo,
-                self.loudest,
-                self.quietest_threshold.unwrap_or(Self::MIN_RMS),
-                self.opened
-            );
-        }
-        let pending = self.onset.len();
-        *self = Self::default();
-        pending
-    }
-
-    /// Буфер короткого кандидата уходит целиком: речью при подтверждении или тишиной при отказе.
-    fn filter(&mut self, pcm: &[i16], now: Instant, human: bool, echo: bool) -> BargeFrame {
-        let level = Self::rms(pcm);
-        let since = *self.speaking_since.get_or_insert(now);
-        let open = self.open_until.is_some_and(|until| now < until);
-        let learning = now.duration_since(since) < Self::LEARN;
-        let threshold = if human {
-            (self.echo * Self::HUMAN_RATIO).max(Self::HUMAN_MIN_RMS)
-        } else {
-            (self.echo * Self::RATIO).max(Self::MIN_RMS)
-        };
-        let (soft_onset, voiced, soft_threshold) = self.soft.observe(pcm, human, echo);
-        let effective = if voiced { threshold.min(soft_threshold) } else { threshold };
-        self.quietest_threshold = Some(self.quietest_threshold.map_or(effective, |old| old.min(effective)));
-        self.loudest = self.loudest.max(level);
-        if open {
-            if voiced || (!echo && level > threshold && (human || level > 1400.)) {
-                self.open_until = Some(now + Self::HOLD);
-            }
-            self.soft.clear();
-            return BargeFrame::Live;
-        }
-        let strong = !learning && !echo && level > threshold;
-        if soft_onset || strong {
-            self.onset.extend_from_slice(pcm);
-            self.onset_peak = self.onset_peak.max(level);
-            // Residual playback on Midi can peak at 2200 RMS. A speech
-            // detector also hears the speaker itself, so require sustained
-            // near-end speech before returning any buffered samples.
-            let needed = if level >= 2800. && level > self.echo * 3. {
-                Self::ONSET_SAMPLES
-            } else if level >= 1550. {
-                RATE * 140 / 1000
-            } else {
-                RATE * 240 / 1000
-            };
-            if !soft_onset && self.onset.len() < needed {
-                return BargeFrame::Pending;
-            }
-            if soft_onset || Self::rms(&self.onset) >= (if human { 650. } else { 1450. }) {
-                self.opened += 1;
-                self.onset_peak = 0.0;
-                self.soft.clear();
-                log::info!(
-                    "перебивание: голос поверх ответа (уровень {level:.0}, эхо {:.0}{})",
-                    self.echo,
-                    if human { ", детектор речи" } else { "" }
-                );
-                self.open_until = Some(now + Self::HOLD);
-                let keep = if soft_onset { voice_input::SpeechWindow::KEEP } else { Self::PREROLL };
-                let start = self.preroll.len().saturating_sub(keep);
-                let mut speech: Vec<i16> = self.preroll.drain(start..).collect();
-                self.preroll.clear();
-                speech.append(&mut self.onset);
-                return BargeFrame::Onset(speech);
-            }
-        }
-        // Count each packet once even when the last one failed a sustained onset.
-        let suppressed = self.onset.len() + if strong { 0 } else { pcm.len() };
-        let onset = std::mem::take(&mut self.onset);
-        self.preroll.extend(onset);
-        if !strong { self.preroll.extend(pcm.iter().copied()); }
-        let extra = self.preroll.len().saturating_sub(voice_input::SpeechWindow::KEEP);
-        self.preroll.drain(..extra);
-        // Учитываем короткий всплеск в оценке эха, чтобы он не пробивал шлюз на каждом слоге.
-        self.echo = self.echo.max(std::mem::take(&mut self.onset_peak) * 0.55);
-        // Эхо меряем быстро вверх (громкая фраза ответа) и медленно вниз.
-        self.echo = if self.echo == 0.0 {
-            level
-        } else if level > self.echo {
-            self.echo * 0.7 + level * 0.3
-        } else {
-            self.echo * 0.97 + level * 0.03
-        };
-        BargeFrame::Silence(suppressed)
     }
 }
 
@@ -849,7 +703,7 @@ pub fn boost(pcm: &[i16], db: i64) -> Vec<i16> {
         return pcm.to_vec();
     }
     let k = 10f64.powf(db as f64 / 20.0);
-    pcm.iter().map(|&v| (v as f64 * k).clamp(-32767.0, 32767.0) as i16).collect()
+    pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip(v as f64 * k)).collect()
 }
 
 /// Отправить событие жизненного цикла диалога плагинам с правом `events`.
@@ -1652,10 +1506,11 @@ impl Engine {
                 let (_, rx) = e.mic.subscribe(256);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
-                let mut gate = BargeGate::default();
-                let mut reference = Vec::new();
-                let mut cleanup = voice_input::Cleanup::default();
-                let mut canceller = EchoCanceller::default();
+                let mut voice_proc: Option<VoiceProcessor> = None;
+                let mut render_chunk: Vec<i16> = Vec::with_capacity(1024);
+                let mut clean: Vec<i16> = Vec::with_capacity(320);
+                let mut last_render_gen: u64 = 0;
+                let mut double_talk = voice_input::DoubleTalkDetector::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1674,7 +1529,7 @@ impl Engine {
                     } else {
                         crate::audio::multi().take(raw.len())
                     }.unzip();
-                    let (live, busy, muted_input, mut input) = {
+                    let (live, busy, muted_input) = {
                         let mut st = e.st.lock().unwrap();
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
                             st.ring.reserve(3 * RATE + RATE / 25);
@@ -1695,29 +1550,44 @@ impl Engine {
                         if st.holding && st.live.is_none() && st.hold.len() < 20 * RATE {
                             st.hold.extend_from_slice(&raw);
                         }
-                        // VQE использует петлю с выхода на динамик. Остаточное эхо проверяем ниже.
                         let now = Instant::now();
                         let playback = st.echo.muted(now);
-                        (st.live.clone(), st.busy, playback, raw.clone())
+                        (st.live.clone(), st.busy, playback)
                     };
-                    let can_interrupt = !mic_muted && muted_input && e.store.voice_barge_in()
-                        && live.as_ref().is_some_and(|session| session.voice_barge_in());
-                    let echo_dominates = if can_interrupt {
-                        let first = e.player.playback_reference(&mut reference);
-                        !reference.is_empty() && canceller.process(Arc::make_mut(&mut input), &reference, first)
-                    } else {
-                        canceller = EchoCanceller::default();
-                        reference.clear();
-                        false
-                    };
-                    if live.is_some() && !mic_muted {
-                        cleanup.process(Arc::make_mut(&mut input), activity.background(), e.human_speaking());
-                    } else {
-                        cleanup = voice_input::Cleanup::default();
-                    }
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
-                    let heard = !muted_input && !input_locked && activity.observe(&input, busy, boost_db);
+                    let mut playing_voice = false;
+                    let mut proc_stats = CaptureStats::default();
+                    if live.is_some() && !mic_muted {
+                        let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
+                        let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
+                        playing_voice = is_playing;
+                        if rgen != last_render_gen {
+                            vp.reset_playback();
+                            last_render_gen = rgen;
+                        }
+                        if !render_chunk.is_empty() {
+                            vp.feed_render(&render_chunk);
+                        }
+                        proc_stats = vp.process_capture(&raw, &mut clean, playing_voice || muted_input);
+                    } else {
+                        voice_proc = None;
+                        render_chunk.clear();
+                        clean.clear();
+                        last_render_gen = 0;
+                        if let Some(s) = double_talk.reset() {
+                            log::info!(
+                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                            );
+                        }
+                    }
+                    let activity_pcm: &[i16] = if live.is_some() && !mic_muted {
+                        &clean
+                    } else {
+                        &raw
+                    };
+                    let heard = !muted_input && !input_locked && !activity_pcm.is_empty() && activity.observe(activity_pcm, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
                     if heard {
                         let now = Instant::now();
@@ -1885,51 +1755,80 @@ impl Engine {
                         batch.reset();
                     }
                     {
-                        let mut spot = e.phrase_spot.lock().unwrap();
-                        if let Some(sp) = spot.as_ref()
-                            && !sp.feed(&input)
-                        {
-                            *spot = None;
+                        let spot_pcm: &[i16] = if live.is_some() && !mic_muted { &clean } else { &raw };
+                        if !spot_pcm.is_empty() {
+                            let mut spot = e.phrase_spot.lock().unwrap();
+                            if let Some(sp) = spot.as_ref()
+                                && !sp.feed(spot_pcm)
+                            {
+                                *spot = None;
+                            }
                         }
                     }
-                    if !muted_input && live.is_some() && !input_locked {
-                        if let Some(v) = e.human_vad.get() {
-                            v.feed_multi(&input, multi.as_deref());
+                    let playback_active = muted_input || playing_voice;
+                    let barge_enabled = e.store.voice_barge_in()
+                        && live.as_ref().is_some_and(|session| session.voice_barge_in());
+                    let closing = live.as_ref().is_some_and(|session| {
+                        session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
+                    });
+                    if let Some(v) = e.human_vad.get() {
+                        if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
+                            v.feed_multi(&clean, if playback_active { None } else { multi.as_deref() });
+                        } else {
+                            v.idle();
                         }
-                    } else if live.is_none() || input_locked {
-                        if let Some(v) = e.human_vad.get() { v.idle(); }
                     }
-                    if !(muted_input && live.is_some()) {
-                        if let Some(v) = e.intonation.get() {
+                    if let Some(v) = e.intonation.get() {
+                        if live.is_some() && !mic_muted && playback_active && barge_enabled && !closing {
+                            v.feed_multi(&raw, multi.as_deref());
+                        } else {
                             v.idle();
                         }
                     }
                     if let Some(live) = live {
-                        let closing = live.dialog().close_after_reply_requested() || live.dialog().followups_blocked();
-                        let frame = if !closing && can_interrupt {
-                            if let Some(v) = e.human_vad.get() {
-                                v.feed_multi(&input, None);
-                            }
-                            if let Some(v) = e.intonation.get() {
-                                v.feed_multi(&raw, multi.as_deref());
-                            }
-                            gate.filter(&input, Instant::now(), e.human_speaking(), echo_dominates)
-                        } else {
-                            let pending = gate.reset();
-                            if muted_input || closing || mic_muted {
-                                BargeFrame::Silence(pending + input.len())
-                            } else {
-                                if pending > 0 {
-                                    feed_silence(&*live, pending);
+                        if mic_muted {
+                            let _ = double_talk.reset();
+                            feed_silence(&*live, raw.len());
+                        } else if !clean.is_empty() {
+                            if closing {
+                                if let Some(s) = double_talk.reset() {
+                                    log::info!(
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                    );
                                 }
-                                BargeFrame::Live
+                                feed_silence(&*live, clean.len());
+                            } else if playback_active {
+                                if barge_enabled {
+                                    if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                                        log::info!(
+                                            "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
+                                            proc_stats.erle_db,
+                                            proc_stats.delay_ms,
+                                            proc_stats.in_rms,
+                                            proc_stats.out_rms,
+                                            if e.human_speaking() { ", детектор речи" } else { "" }
+                                        );
+                                        live.dialog().confirmed_speech(Instant::now());
+                                        live.speech_onset();
+                                    }
+                                    // The detector can interrupt playback, but waiting for it
+                                    // must not erase the first consonant of a short command.
+                                    feed_voice(&*live, &clean, boost_db);
+                                } else {
+                                    let _ = double_talk.reset();
+                                    feed_silence(&*live, clean.len());
+                                }
+                            } else {
+                                if let Some(s) = double_talk.reset() {
+                                    log::info!(
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                    );
+                                }
+                                feed_voice(&*live, &clean, boost_db);
                             }
-                        };
-                        if matches!(&frame, BargeFrame::Onset(_)) {
-                            live.dialog().confirmed_speech(Instant::now());
-                            live.speech_onset();
                         }
-                        frame.feed(&*live, &input, boost_db);
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
                         if let Some(h) = hit {
                             let now = Instant::now();
@@ -1975,7 +1874,6 @@ impl Engine {
                         }
                         continue;
                     }
-                    gate.reset();
                     if busy {
                         continue;
                     }
@@ -6269,11 +6167,11 @@ mod tests {
         let half_second = vec![1500; 12_000];
         echo.played(now, &half_second, 24_000);
         echo.played(now + ms(10), &half_second, 24_000);
-        assert!(echo.muted(now + ms(1790)));
-        assert!(!echo.muted(now + ms(1801)));
+        assert!(echo.muted(now + ms(1240)));
+        assert!(!echo.muted(now + ms(1251)));
         echo.stopped(now + ms(300));
-        assert!(echo.muted(now + ms(1099)));
-        assert!(!echo.muted(now + ms(1101)));
+        assert!(echo.muted(now + ms(549)));
+        assert!(!echo.muted(now + ms(551)));
     }
 
     #[cfg(feature = "lua")]
@@ -6792,119 +6690,81 @@ mod tests {
     }
 
     #[test]
-    fn echo_reference_removes_delayed_playback_and_retains_another_voice() {
-        let reference: Vec<i16> = (0..6400).map(|i| {
-            let x = i as f64;
-            (8500.0 * (x * 0.10 + x * x * 0.00004).sin()) as i16
-        }).collect();
-        let talk: Vec<i16> = (0..320).map(|i| (950.0 * (i as f64 * 0.71).sin()) as i16).collect();
-        let mut both: Vec<i16> = reference[1237..1557].iter().zip(&talk).map(|(x,y)| x / 2 + y).collect();
-        super::EchoCanceller::default().process(&mut both, &reference, 0);
-        let residual: Vec<_> = both.iter().zip(&talk).map(|(x,y)| x-y).collect();
-        assert!(super::BargeGate::rms(&residual) < 70.);
-        let mut only_voice = talk.clone();
-        super::EchoCanceller::default().process(&mut only_voice, &reference, 0);
-        assert_eq!(only_voice, talk);
-        let now = std::time::Instant::now();
-        let mut window = super::EchoWindow::default();
-        for _ in 0..50 { window.played(now, &reference, 24_000); }
-        assert!(window.muted(now + std::time::Duration::from_secs(12)));
-    }
+    fn full_duplex_voice_processor_cancels_echo_and_detects_double_talk() {
+        let total = 450 * 160;
+        let mut render = Vec::with_capacity(total);
+        let mut capture = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / super::RATE as f32;
+            let env = (0.5 + 0.5 * (t * 4.0 * std::f32::consts::TAU).sin()).powf(0.8);
+            let spk = (5200.0
+                * env
+                * ((t * 190.0 * std::f32::consts::TAU).sin()
+                    + 0.4 * (t * 380.0 * std::f32::consts::TAU).sin())) as i16;
+            render.push(spk);
+        }
+        for i in 0..total {
+            let echo = if i >= 640 {
+                render[i - 640] as f32 * 0.35
+                    + render.get(i.saturating_sub(960)).copied().unwrap_or(0) as f32 * 0.14
+            } else {
+                0.0
+            };
+            let talk = if i >= 48_000 {
+                let t = (i - 48_000) as f32 / super::RATE as f32;
+                let w = t * 135.0 * std::f32::consts::TAU;
+                1400.0
+                    * (w.sin()
+                        + 0.65 * (2.0 * w).sin()
+                        + 0.42 * (3.0 * w).sin()
+                        + 0.25 * (4.0 * w).sin())
+            } else {
+                0.0
+            };
+            capture.push((echo + talk).clamp(-32767.0, 32767.0) as i16);
+        }
 
-    #[test]
-    fn barge_gate_ignores_own_echo_and_lets_owner_through() {
-        use super::{BargeFrame, BargeGate};
-        let tone = |amp: f64| -> Vec<i16> { (0..320).map(|i| ((i as f64 * 0.3).sin() * amp) as i16).collect() };
-        use std::time::{Duration, Instant};
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        // Ответ Джарвиса: эхо гуляет 600–1500 RMS-ish — шлюз закрыт.
-        for i in 0..100 {
-            let amp = if i % 10 < 5 { 900.0 } else { 2000.0 };
-            assert!(matches!(gate.filter(&tone(amp), t, false, false), BargeFrame::Silence(320)), "эхо прошло на кадре {i}");
-            t += Duration::from_millis(20);
-        }
-        // Подтверждённое начало речи отдаётся целиком, включая первый кадр.
-        let mut expected = Vec::new();
-        for amp in [6500.0, 7000.0] {
-            let frame = tone(amp);
-            expected.extend_from_slice(&frame);
-            assert!(matches!(gate.filter(&frame, t, false, false), BargeFrame::Pending));
-            t += Duration::from_millis(20);
-        }
-        let last = tone(9000.0);
-        expected.extend_from_slice(&last);
-        // Вместе с ним уходит и заглушённый хвост перед ним: начало слова не теряется.
-        assert!(matches!(gate.filter(&last, t, false, false), BargeFrame::Onset(samples)
-            if samples.len() == BargeGate::PREROLL + expected.len() && samples.ends_with(&expected)));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&tone(300.0), t, false, false), BargeFrame::Live));
-        t += Duration::from_millis(400);
-        assert!(matches!(gate.filter(&tone(300.0), t, false, false), BargeFrame::Live));
-        t += Duration::from_millis(500);
-        assert!(matches!(gate.filter(&tone(300.0), t, false, false), BargeFrame::Silence(320)));
-        assert_eq!(gate.reset(), 0);
-        assert!(matches!(gate.filter(&tone(9000.0), t, false, false), BargeFrame::Silence(320)));
-    }
-
-    #[test]
-    fn barge_gate_drops_echo_spikes_and_clears_an_unconfirmed_onset() {
-        use super::{BargeFrame, BargeGate};
-        use std::time::{Duration, Instant};
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        for _ in 0..18 {
-            assert!(matches!(gate.filter(&[424; 320], t, false, false), BargeFrame::Silence(320)));
-            t += Duration::from_millis(20);
-        }
-        // Замер с колонки: 1692 RMS на фоне 424 раньше открывали шлюз на 850 мс.
-        assert!(matches!(gate.filter(&[1692; 320], t, false, false), BargeFrame::Pending));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[424; 320], t, false, false), BargeFrame::Silence(640)));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[1692; 320], t, false, false), BargeFrame::Silence(320)));
-        t += Duration::from_millis(20);
-        assert!(matches!(gate.filter(&[3000; 320], t, false, false), BargeFrame::Pending));
-        assert_eq!(gate.reset(), 320);
-        assert_eq!(gate.reset(), 0);
-        assert!(matches!(gate.filter(&[424; 320], t, false, false), BargeFrame::Silence(320)));
-    }
-
-    #[test]
-    fn barge_gate_opens_on_quieter_voice_when_the_speech_detector_agrees() {
-        use super::{BargeFrame, BargeGate};
-        use std::time::{Duration, Instant};
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        for _ in 0..30 {
-            assert!(matches!(gate.filter(&[424; 320], t, false, false), BargeFrame::Silence(320)));
-            t += Duration::from_millis(20);
-        }
-        // Без детектора 640 — меньше двойного эха, это не голос.
-        assert!(matches!(gate.filter(&[640; 320], t, false, false), BargeFrame::Silence(320)));
-        t += Duration::from_millis(20);
-        // Детектор речи Яндекса слышит человека: порог ниже, шлюз открывается.
-        for _ in 0..11 {
-            assert!(matches!(gate.filter(&[700; 320], t, true, false), BargeFrame::Pending));
-            t += Duration::from_millis(20);
-        }
-        assert!(matches!(gate.filter(&[700; 320], t, true, false), BargeFrame::Onset(_)));
-    }
-
-    #[test]
-    fn short_speaker_echo_must_not_interrupt_even_when_vad_fires() {
-        use super::{BargeGate, BargeFrame};
-        use std::time::{Duration, Instant};
-        for (echo, burst) in [(212, 1030), (309, 763), (394, 1438), (170, 475), (123, 286)] {
-            let mut gate = BargeGate::default();
-            let mut t = Instant::now();
-            for level in std::iter::repeat_n(echo, 25).chain([burst,burst,burst,2000,1950,echo]) {
-                let frame = gate.filter(&[level; 320], t, true, false);
-                assert!(matches!(frame, BargeFrame::Pending | BargeFrame::Silence(_)));
-                t += Duration::from_millis(20);
+        let mut vp = super::VoiceProcessor::new();
+        let mut det = super::voice_input::DoubleTalkDetector::default();
+        let mut clean = Vec::new();
+        let mut triggered_idx = None;
+        let mut max_out = 0.0f32;
+        let mut last_stats = super::CaptureStats::default();
+        for (idx, (r, c)) in render.chunks_exact(160).zip(capture.chunks_exact(160)).enumerate() {
+            vp.feed_render(r);
+            let stats = vp.process_capture(c, &mut clean, true);
+            last_stats = stats;
+            if (60..300).contains(&idx) {
+                assert!(
+                    !det.observe(&clean, true, stats),
+                    "echo triggered false barge-in at {idx}: {stats:?}"
+                );
+            } else if idx >= 300 {
+                max_out = max_out.max(stats.out_rms);
+                if det.observe(&clean, true, stats) {
+                    triggered_idx = Some(idx);
+                    break;
+                }
             }
-            assert_eq!(gate.reset(), 0);
         }
+        let hit = triggered_idx.unwrap_or_else(|| {
+            panic!("near-end speech during echo did not trigger: max_out={max_out:.1}, floor={:.1}, last={last_stats:?}", det.floor())
+        });
+        assert!(hit <= 345, "double-talk too slow: frame {hit}");
+    }
+
+    #[test]
+    fn echo_window_stays_short_and_clears_on_interrupt() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut window = super::EchoWindow::default();
+        let half_second = vec![1500; 12_000];
+        window.played(now, &half_second, 24_000);
+        assert!(window.muted(now + ms(740)));
+        assert!(!window.muted(now + ms(751)));
+        window.stopped_with_tail(now + ms(100), super::INTERRUPT_ECHO_TAIL);
+        assert!(window.muted(now + ms(219)));
+        assert!(!window.muted(now + ms(221)));
     }
 
     #[tokio::test]

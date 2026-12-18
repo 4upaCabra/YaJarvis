@@ -6,6 +6,7 @@
     clockStr,
     music,
     musicSearch,
+    musicSuggest,
     playMusicAction,
     setMusicLike,
     subscribeLikes,
@@ -24,20 +25,41 @@
   let date = $state("");
   let duration = $state("");
   let live = $state(false);
+  let hd = $state(false);
+  let subtitles = $state(false);
+  let chips = $state.raw([]);
+  let correction = $state.raw(null);
+  let nextContinuation = $state("");
+  let activeChipContinuation = $state("");
+  let activeChipParams = $state("");
+  let loadingMore = $state(false);
+  let suggestions = $state.raw([]);
+  let showSuggest = $state(false);
+  let suggestIdx = $state(-1);
+  let suggestTimer = 0;
+  let suggestCtrl = null;
   let filtersDialog = $state();
-  let draft = $state({ date: "", duration: "", live: false });
-  let filterCount = $derived([date, duration, live].filter(Boolean).length);
+  let draft = $state({ date: "", duration: "", live: false, hd: false, subtitles: false });
+  let filterCount = $derived([date, duration, live, hd, subtitles].filter(Boolean).length);
 
   function openFilters() {
-    draft = { date, duration, live };
+    draft = { date, duration, live, hd, subtitles };
     filtersDialog.showModal();
   }
 
   function applyFilters(event) {
     event.preventDefault();
     filtersDialog.close();
-    if (date === draft.date && duration === draft.duration && live === draft.live) return;
-    ({ date, duration, live } = draft);
+    if (
+      date === draft.date
+      && duration === draft.duration
+      && live === draft.live
+      && hd === draft.hd
+      && subtitles === draft.subtitles
+    ) return;
+    ({ date, duration, live, hd, subtitles } = draft);
+    activeChipContinuation = "";
+    activeChipParams = "";
     onFilterChange();
   }
 
@@ -77,24 +99,84 @@
     });
     return () => {
       searchCtrl?.abort();
+      suggestCtrl?.abort();
+      clearTimeout(suggestTimer);
       unsubMusic();
       unsubLikes();
     };
   });
 
-  async function runSearch(raw = query) {
+  function closeSuggest() {
+    clearTimeout(suggestTimer);
+    suggestCtrl?.abort();
+    suggestTimer = 0;
+    showSuggest = false;
+    suggestIdx = -1;
+  }
+
+  function onQueryInput() {
+    suggestIdx = -1;
+    clearTimeout(suggestTimer);
+    suggestCtrl?.abort();
+    const q = String(query || "").trim();
+    if (!isYoutubeSource || !q || /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\b/i.test(q)) {
+      suggestions = [];
+      showSuggest = false;
+      return;
+    }
+    suggestTimer = setTimeout(async () => {
+      const ctrl = new AbortController();
+      suggestCtrl = ctrl;
+      const list = await musicSuggest({ source: "youtube", q }, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || String(query || "").trim() !== q) return;
+      suggestions = list;
+      showSuggest = list.length > 0;
+    }, 180);
+  }
+
+  function pickSuggestion(text) {
+    query = text;
+    closeSuggest();
+    activeChipContinuation = "";
+    activeChipParams = "";
+    void runSearch(text);
+  }
+
+  function onInputKeydown(event) {
+    if (!showSuggest || !suggestions.length) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      suggestIdx = (suggestIdx + 1) % suggestions.length;
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      suggestIdx = suggestIdx <= 0 ? suggestions.length - 1 : suggestIdx - 1;
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeSuggest();
+    } else if (event.key === "Enter" && suggestIdx >= 0 && suggestions[suggestIdx]) {
+      event.preventDefault();
+      pickSuggestion(suggestions[suggestIdx]);
+    }
+  }
+
+  async function runSearch(raw = query, { chipContinuation = "", chipParams = "" } = {}) {
     const q = String(raw || "").trim();
     const sourceId = activeSourceId;
     if (!q || !sourceId) return;
+    closeSuggest();
     lastQuery = q;
     searchCtrl?.abort();
     const ctrl = new AbortController();
     searchCtrl = ctrl;
     const seq = ++searchSeq;
     loading = true;
+    loadingMore = false;
     error = "";
     try {
       if (sourceId === "all") {
+        chips = [];
+        correction = null;
+        nextContinuation = "";
         const results = await Promise.allSettled(sources.map(({ id }) =>
           musicSearch({ source: id, q, type: "all" }, { signal: ctrl.signal })));
         if (seq !== searchSeq || ctrl.signal.aborted) return;
@@ -115,12 +197,31 @@
           source: sourceId,
           q,
           type: isYoutubeSource ? ytKind : isYandexMusicSource ? ymKind : "",
-          ...(isYoutubeSource ? { sort, date, duration, live } : {}),
+          ...(isYoutubeSource ? {
+            sort,
+            date,
+            duration,
+            live,
+            hd,
+            subtitles,
+            params: chipParams,
+            continuation: chipContinuation,
+          } : {}),
         },
         { signal: ctrl.signal },
       );
       if (seq !== searchSeq) return;
       items = data.items;
+      nextContinuation = isYoutubeSource ? (data.continuation || "") : "";
+      if (isYoutubeSource) {
+        if (Array.isArray(data.chips) && (data.chips.length > 0 || !chipContinuation)) {
+          chips = data.chips;
+        }
+        correction = data.correction || null;
+      } else {
+        chips = [];
+        correction = null;
+      }
     } catch (failure) {
       if (ctrl.signal.aborted || seq !== searchSeq) return;
       error = failure?.message || "Не удалось выполнить поиск";
@@ -129,15 +230,76 @@
     }
   }
 
+  async function loadMore() {
+    if (!isYoutubeSource || !nextContinuation || loading || loadingMore || !lastQuery) return;
+    loadingMore = true;
+    const seq = searchSeq;
+    const ctrl = new AbortController();
+    searchCtrl = ctrl;
+    try {
+      const data = await musicSearch(
+        {
+          source: "youtube",
+          q: lastQuery,
+          type: ytKind,
+          continuation: nextContinuation,
+        },
+        { signal: ctrl.signal },
+      );
+      if (seq !== searchSeq || ctrl.signal.aborted) return;
+      const seen = new Set(items.map((it) => `${itemKind(it)}:${it.ID}`));
+      const extra = data.items.filter((it) => !seen.has(`${itemKind(it)}:${it.ID}`));
+      items = [...items, ...extra];
+      nextContinuation = data.continuation || "";
+    } catch (failure) {
+      if (!ctrl.signal.aborted && seq === searchSeq) {
+        error = failure?.message || "Не удалось загрузить ещё результаты";
+      }
+    } finally {
+      if (seq === searchSeq) loadingMore = false;
+    }
+  }
+
+  function clickChip(chip) {
+    const activeQuery = query.trim() || lastQuery;
+    if (!activeQuery) return;
+    if (chip.continuation) {
+      activeChipContinuation = chip.continuation;
+      activeChipParams = "";
+      void runSearch(activeQuery, { chipContinuation: chip.continuation });
+    } else if (chip.params) {
+      const next = activeChipParams === chip.params ? "" : chip.params;
+      activeChipContinuation = "";
+      activeChipParams = next;
+      void runSearch(activeQuery, { chipParams: next });
+    } else {
+      activeChipContinuation = "";
+      activeChipParams = "";
+      ytKind = "all";
+      sort = "relevance";
+      date = "";
+      duration = "";
+      live = false;
+      hd = false;
+      subtitles = false;
+      void runSearch(activeQuery);
+    }
+  }
+
   function submit(event) {
     event.preventDefault();
+    activeChipContinuation = "";
+    activeChipParams = "";
     void runSearch(query);
   }
 
   function onFilterChange() {
     const activeQuery = query.trim() || lastQuery;
     if (activeQuery) {
-      void runSearch(activeQuery);
+      void runSearch(activeQuery, {
+        chipContinuation: activeChipContinuation,
+        chipParams: activeChipParams,
+      });
     }
   }
 
@@ -148,12 +310,20 @@
 
   function clearSearch() {
     searchCtrl?.abort();
+    closeSuggest();
     searchSeq++;
     query = "";
     lastQuery = "";
     items = [];
+    chips = [];
+    correction = null;
+    nextContinuation = "";
+    activeChipContinuation = "";
+    activeChipParams = "";
+    suggestions = [];
     error = "";
     loading = false;
+    loadingMore = false;
   }
 
   function itemKind(item) {
@@ -281,42 +451,73 @@
 
 {#if activeSourceId}
   <section class={["card", styles.section, { [styles.embed]: embed }]} aria-label={"Поиск в " + activeSourceName}>
-    <form class={styles.form} onsubmit={submit}>
-      <label class={styles.field}>
-        {@html icon("search")}
-        <input
-          type="text"
-          placeholder={activeSourceId === "all" ? "Поиск по всем сервисам…" : isYoutubeSource
-            ? "Запрос на YouTube или ссылка на видео/плейлист…"
-            : `Исполнитель, трек, альбом в «${activeSourceName}»…`}
-          autocomplete="off"
-          aria-label={`Поиск в «${activeSourceName}»`}
-          bind:value={query}
-        />
-        {#if query || lastQuery}
-          <button
-            class={["ib", styles.clearBtn]}
-            type="button"
-            aria-label="Очистить поиск"
-            onclick={clearSearch}
-          >
-            {@html icon("x")}
-          </button>
-        {/if}
-      </label>
-      <button
-        class={["btn primary", styles.searchBtn]}
-        type="submit"
-        disabled={loading || !query.trim()}
-      >
-        {loading ? "Ищу…" : "Найти"}
-      </button>
-    </form>
+    <div class={styles.searchWrap}>
+      <form class={styles.form} onsubmit={submit}>
+        <label class={styles.field}>
+          {@html icon("search")}
+          <input
+            type="text"
+            role={isYoutubeSource ? "combobox" : undefined}
+            aria-controls={isYoutubeSource && showSuggest && suggestions.length ? "yt-suggest-list" : undefined}
+            aria-expanded={isYoutubeSource ? (showSuggest && suggestions.length > 0) : undefined}
+            aria-autocomplete={isYoutubeSource ? "list" : undefined}
+            placeholder={activeSourceId === "all" ? "Поиск по всем сервисам…" : isYoutubeSource
+              ? "Запрос на YouTube или ссылка на видео/плейлист…"
+              : `Исполнитель, трек, альбом в «${activeSourceName}»…`}
+            autocomplete="off"
+            aria-label={`Поиск в «${activeSourceName}»`}
+            bind:value={query}
+            oninput={onQueryInput}
+            onfocus={() => {
+              if (isYoutubeSource && suggestions.length && query.trim()) showSuggest = true;
+            }}
+            onblur={() => {
+              setTimeout(() => { showSuggest = false; suggestIdx = -1; }, 120);
+            }}
+            onkeydown={onInputKeydown}
+          />
+          {#if query || lastQuery}
+            <button
+              class={["ib", styles.clearBtn]}
+              type="button"
+              aria-label="Очистить поиск"
+              onclick={clearSearch}
+            >
+              {@html icon("x")}
+            </button>
+          {/if}
+        </label>
+        <button
+          class={["btn primary", styles.searchBtn]}
+          type="submit"
+          disabled={loading || !query.trim()}
+        >
+          {loading ? "Ищу…" : "Найти"}
+        </button>
+      </form>
+
+      {#if isYoutubeSource && showSuggest && suggestions.length}
+        <ul id="yt-suggest-list" class={styles.suggestList} role="listbox" aria-label="Подсказки YouTube">
+          {#each suggestions as suggestion, idx (suggestion)}
+            <li role="option" aria-selected={idx === suggestIdx}>
+              <button
+                type="button"
+                class={[styles.suggestItem, { [styles.suggestActive]: idx === suggestIdx }]}
+                onmousedown={(e) => { e.preventDefault(); pickSuggestion(suggestion); }}
+              >
+                {@html icon("search")}
+                <span>{suggestion}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
 
     {#if isYoutubeSource}
       <div class={styles.filters}>
         <div class="section-pills result-types" role="group" aria-label="Тип результатов">
-          {#each [["all", "Всё"], ["video", "Видео"], ["playlist", "Плейлисты"]] as [value, label] (value)}
+          {#each [["all", "Всё"], ["video", "Видео"], ["shorts", "Shorts"], ["playlist", "Плейлисты"]] as [value, label] (value)}
             <button
               type="button"
               class={{ on: ytKind === value }}
@@ -324,9 +525,13 @@
               onclick={() => {
                 if (ytKind === value) return;
                 ytKind = value;
+                activeChipContinuation = "";
+                activeChipParams = "";
                 if (ytKind === "playlist") {
                   duration = "";
                   live = false;
+                  hd = false;
+                  subtitles = false;
                 }
                 onFilterChange();
               }}
@@ -347,7 +552,11 @@
               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4"/>
             </svg>
-            <select aria-label="Сортировка" bind:value={sort} onchange={onFilterChange}>
+            <select aria-label="Сортировка" bind:value={sort} onchange={() => {
+              activeChipContinuation = "";
+              activeChipParams = "";
+              onFilterChange();
+            }}>
               <option value="relevance">По релевантности</option>
               <option value="date">По дате</option>
               <option value="views">По просмотрам</option>
@@ -356,6 +565,41 @@
           </label>
         </div>
       </div>
+
+      {#if chips.length}
+        <div class={styles.chipsRow} role="group" aria-label="Фильтры YouTube">
+          {#each chips as chip (chip.label)}
+            <button
+              type="button"
+              class={[styles.ytChip, {
+                [styles.on]: chip.selected || (chip.params && activeChipParams === chip.params),
+              }]}
+              aria-pressed={chip.selected || (chip.params && activeChipParams === chip.params)}
+              onclick={() => clickChip(chip)}
+            >
+              {chip.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      {#if correction?.query}
+        <div class={styles.correctionBar}>
+          <span>{correction.kind === "did_you_mean" ? "Возможно, вы имели в виду:" : "Показаны результаты по запросу:"}</span>
+          <button
+            type="button"
+            class={styles.correctionBtn}
+            onclick={() => {
+              query = correction.query;
+              activeChipContinuation = "";
+              activeChipParams = "";
+              void runSearch(correction.query);
+            }}
+          >
+            {correction.query}
+          </button>
+        </div>
+      {/if}
 
       <dialog class={styles.popup} bind:this={filtersDialog} aria-label="Фильтры YouTube" closedby="any">
         <form onsubmit={applyFilters}>
@@ -382,13 +626,23 @@
                 <option value="long">Более 20 мин</option>
               </select>
             </label>
-            <button type="button" class={[styles.toggleChip, { [styles.on]: draft.live }]}
-              aria-pressed={draft.live} onclick={() => draft.live = !draft.live}>
-              {@html icon("radio")} Только эфиры
-            </button>
+            <div class={styles.popupFeatures}>
+              <button type="button" class={[styles.toggleChip, { [styles.on]: draft.live }]}
+                aria-pressed={draft.live} onclick={() => draft.live = !draft.live}>
+                {@html icon("radio")} Только эфиры
+              </button>
+              <button type="button" class={[styles.toggleChip, { [styles.on]: draft.hd }]}
+                aria-pressed={draft.hd} onclick={() => draft.hd = !draft.hd}>
+                HD
+              </button>
+              <button type="button" class={[styles.toggleChip, { [styles.on]: draft.subtitles }]}
+                aria-pressed={draft.subtitles} onclick={() => draft.subtitles = !draft.subtitles}>
+                Субтитры
+              </button>
+            </div>
           {/if}
           <footer>
-            <button type="button" class="btn ghost" onclick={() => draft = { date: "", duration: "", live: false }}>Сбросить</button>
+            <button type="button" class="btn ghost" onclick={() => draft = { date: "", duration: "", live: false, hd: false, subtitles: false }}>Сбросить</button>
             <button type="submit" class="btn primary">Применить</button>
           </footer>
         </form>
@@ -434,7 +688,7 @@
               class={qStyles.track}
               type="button"
               disabled={busy || !item.ID}
-              aria-label={container ? `Включить «${item.Title}»` : `Включить «${item.Title}»`}
+              aria-label={`Включить «${item.Title}»`}
               onclick={() => playItem(item)}
             >
               <span class={styles.thumbWrap}>
@@ -444,7 +698,7 @@
                   <span class={styles.thumbFallback}>{@html icon("music")}</span>
                 {/if}
                 {#if badge && !container}
-                  <span class={styles.durBadge}>{badge}</span>
+                  <span class={[styles.durBadge, { [styles.shortBadge]: item.is_short }]}>{badge}</span>
                 {/if}
               </span>
               <span class={qStyles.description}>
@@ -506,6 +760,18 @@
           </li>
         {/each}
       </ul>
+      {#if isYoutubeSource && nextContinuation}
+        <div class={styles.moreWrap}>
+          <button
+            type="button"
+            class="btn ghost"
+            disabled={loading || loadingMore}
+            onclick={loadMore}
+          >
+            {loadingMore ? "Загружаю…" : "Показать ещё"}
+          </button>
+        </div>
+      {/if}
     {:else if lastQuery && !loading && !error}
       <p class="empty">По запросу «{lastQuery}» ничего не найдено</p>
     {/if}

@@ -345,6 +345,8 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
     );
     let timeout = if long {
         70
+    } else if op == "suggest" {
+        5
     } else if matches!(
         op,
         "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike"

@@ -75,14 +75,19 @@
       backdrop.replaceChildren(copy);
     }
   });
+  let prevSelected = "";
   $effect(()=>{
+    const nextSelected = selected || "";
     if(!modal) backdrop?.replaceChildren();
     if(!current) filter="";
-    if(selected && (modal || pinnedView) && panel) panel.scrollTop=0;
-    if(selected && modal && panel){
-      panel.focus({preventScroll:true});
-      document.querySelector(".preferences .chosen")?.scrollIntoView({block:"nearest"});
+    if(nextSelected && nextSelected !== prevSelected){
+      if((modal || pinnedView) && panel) panel.scrollTop=0;
+      if(modal && panel){
+        panel.focus({preventScroll:true});
+        document.querySelector(".preferences .chosen")?.scrollIntoView({block:"nearest"});
+      }
     }
+    prevSelected = nextSelected;
   });
   function closeSettings(){void goto(previous,{replaceState:true,keepFocus:false})}
   function keydown(event){

@@ -1,141 +1,338 @@
-//! Остаточное эхо после VQE. Оба потока моно, 16 кГц.
-const FRAME: usize = 320;
+//! Полнодуплексная очистка голоса на базе WebRTC AEC3 и шумоподавления (`sonora-aec3` + `sonora-ns`).
+//! Работает строго по кадрам 10 мс (160 отсчётов @ 16 кГц) при любой нарезке пакетов с микрофона.
 
-// Проверяем каждую задержку, включая нечётные. На первом проходе хватает
-// каждого десятого отсчёта. Сдвиг на 3 бита оставляет запас для суммы
-// 32 произведений в i32 даже на максимальной громкости.
-#[inline(never)]
-fn delay(mic: &[i16], reference: &[i16]) -> usize {
-    let n = mic.len();
-    let mut best = 0.0;
-    let mut offset = 0;
-    for (lag, block) in reference.windows(n).enumerate() {
-        let (mut power, mut dot) = (0i32, 0i32);
-        let mut i = 0;
-        while i < n {
-            let x = i32::from(block[i] >> 3);
-            let y = i32::from(mic[i] >> 3);
-            power += x * x;
-            dot += x * y;
-            i += 10;
-        }
-        let dot2 = (dot as f32) * (dot as f32);
-        if power >= 16 * (n / 10) as i32 && dot2 > best * power as f32 {
-            best = dot2 / power as f32;
-            offset = lag;
+use std::collections::VecDeque;
+
+use sonora_aec3::{
+    block::Block,
+    block_framer::BlockFramer,
+    block_processor::BlockProcessor,
+    common::{BLOCK_SIZE, FRAME_SIZE, SUB_FRAME_LENGTH},
+    config::EchoCanceller3Config,
+    frame_blocker::FrameBlocker,
+};
+use sonora_ns::{
+    config::{OVERLAP_SIZE, SuppressionLevel},
+    noise_suppressor::NoiseSuppressor,
+};
+
+/// Число отсчётов в одном кадре обработки (10 мс при 16 кГц).
+pub const FRAME_SAMPLES: usize = FRAME_SIZE;
+const SUB_FRAME: usize = SUB_FRAME_LENGTH;
+const SAMPLE_RATE_HZ: usize = 16_000;
+const MAX_RENDER_QUEUE: usize = SAMPLE_RATE_HZ * 640 / 1000;
+const ECHO_TAIL_FRAMES: u16 = 25;
+// AEC3 delays the signal by one block in the framer and one in the synthesis filter.
+const AEC_DELAY: usize = 2 * BLOCK_SIZE;
+const HPF_ALPHA: f32 = 0.975;
+
+/// Метрики и состояние эхо-/шумоподавления за обработанный пакет микрофона.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureStats {
+    pub in_rms: f32,
+    pub out_rms: f32,
+    pub render_rms: f32,
+    pub erle_db: f32,
+    pub delay_ms: i32,
+    pub echo_active: bool,
+    pub converged: bool,
+}
+
+// When bypassing a filter keep both paths sample-aligned. Even a one-sample
+// mismatch colours consonants when the paths are mixed.
+fn delayed<const N: usize>(
+    history: &mut [f32; N],
+    frame: &[f32; FRAME_SAMPLES],
+) -> [f32; FRAME_SAMPLES] {
+    let mut out = [0.0; FRAME_SAMPLES];
+    out[..N].copy_from_slice(history);
+    out[N..].copy_from_slice(&frame[..FRAME_SAMPLES - N]);
+    history.copy_from_slice(&frame[FRAME_SAMPLES - N..]);
+    out
+}
+
+/// Микрофонный канал VQE уже очищен. Оцениваем устойчивый фон в паузах,
+/// чтобы не принимать первое слово или ответ динамика за образец шума.
+struct RoomNoise {
+    ns: NoiseSuppressor,
+    history: [f32; OVERLAP_SIZE],
+    minima: [f32; 3],
+    frames: usize,
+    mix: f32,
+}
+
+impl RoomNoise {
+    fn new() -> Self {
+        Self {
+            ns: NoiseSuppressor::with_level(SuppressionLevel::K12dB),
+            history: [0.0; OVERLAP_SIZE],
+            minima: [0.0; 3],
+            frames: 0,
+            mix: 0.0,
         }
     }
-    offset
-}
 
-// Уточняем задержку по полному кадру. Порог задаётся долей энергии,
-// которую должна объяснять одна и та же копия голоса динамика.
-fn matching_block<'a>(
-    mic: &[i16],
-    reference: &'a [i16],
-    offset: usize,
-    mut score: f64,
-) -> Option<(usize, &'a [i16], f64)> {
-    let n = mic.len();
-    let mut best = None;
-    for lag in offset.saturating_sub(2)..=(offset + 2).min(reference.len() - n) {
-        let block = &reference[lag..lag + n];
-        let r2 = dot(block, block);
-        if r2 < (32 * 32 * n) as f64 {
-            continue;
+    fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES]) {
+        let dry = delayed(&mut self.history, frame);
+        // Minimum of the post-AEC signal over the last 0.5–0.75 s.
+        let slot = (self.frames / 25) % self.minima.len();
+        if self.frames % 25 == 0 {
+            self.minima[slot] = f32::INFINITY;
         }
-        let cross = dot(block, mic);
-        if cross * cross > score * r2 {
-            score = cross * cross / r2;
-            best = Some((lag, block, cross / r2));
+        let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        self.minima[slot] = self.minima[slot].min(rms);
+        self.frames += 1;
+        let floor = self.minima.iter().copied().fold(f32::INFINITY, f32::min);
+        let target = ((floor - 16.0) / 64.0).clamp(0.0, 1.0);
+        // Analyse exactly the signal being filtered, after AEC3, including its delay.
+        self.ns.analyze(frame);
+        self.ns.process(frame);
+        let step = (target - self.mix).clamp(-0.15, 0.04) / FRAME_SAMPLES as f32;
+        for (x, direct) in frame.iter_mut().zip(dry) {
+            self.mix = (self.mix + step).clamp(0.0, 1.0);
+            *x = direct + self.mix * (*x - direct);
         }
     }
-    best
 }
 
-fn dot(a: &[i16], b: &[i16]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| i64::from(x) * i64::from(y))
-        .sum::<i64>() as f64
+/// Потоковый процессор речи для Станции. При молчащем динамике AEC3 спит.
+pub struct VoiceProcessor {
+    aec3: BlockProcessor,
+    render_blocker: FrameBlocker,
+    capture_blocker: FrameBlocker,
+    capture_framer: BlockFramer,
+    noise: RoomNoise,
+    dry_history: [f32; AEC_DELAY],
+    render_block: Block,
+    capture_block: Block,
+    out_sub: Vec<Vec<Vec<f32>>>,
+    hp_last: f32,
+    hp_y: f32,
+    render_q: VecDeque<i16>,
+    cap_in: VecDeque<i16>,
+    aec_running: bool,
+    echo_tail_frames: u16,
+    echo_frames: u32,
 }
 
-// Сначала проверяем продолжение уже найденной копии. Позиция задаётся в
-// отсчётах с начала воспроизведения, независимо от размеров пакетов плеера.
-#[derive(Default)]
-pub struct EchoCanceller {
-    next: Option<u64>,
-    reflection: Option<isize>,
+impl Default for VoiceProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl EchoCanceller {
-    /// `first` — номер первого отсчёта истории после ресемплинга в 16 кГц.
-    /// Возвращает true, если в большей части пакета преобладало эхо.
-    pub fn process(&mut self, input: &mut [i16], reference: &[i16], first: u64) -> bool {
-        let mut matched = 0;
-        for mic in input.chunks_mut(FRAME) {
-            let n = mic.len();
-            let predicted = self
-                .next
-                .and_then(|pos| pos.checked_sub(first))
-                .filter(|&i| i + n as u64 <= reference.len() as u64)
-                .map(|pos| pos as usize);
-            self.next = self.next.map(|pos| pos + n as u64);
-            if n < FRAME / 2 || n > reference.len() {
-                continue;
-            }
-            let minimum = (32 * 32 * n) as f64;
-            let energy = dot(mic, mic);
-            if energy < minimum {
-                continue;
-            }
-            let found = predicted
-                .and_then(|i| matching_block(mic, reference, i, 0.52 * energy))
-                .or_else(|| matching_block(mic, reference, delay(mic, reference), 0.45 * energy));
-            let Some((lag, direct, gain)) = found else {
-                continue;
-            };
-            self.next = Some(first + (lag + n) as u64);
-            for (sample, &played) in mic.iter_mut().zip(direct) {
-                *sample = (f64::from(*sample) - gain * f64::from(played)).round() as i16;
-            }
-            let residual = dot(mic, mic);
-            // Не принимаем похожую гласную в произвольном месте ответа
-            // за устойчивое эхо. При смене задержки нужна более точная копия.
-            let stable = predicted.is_some_and(|i| i.abs_diff(lag) <= 320);
-            if residual < (if stable { 0.34 } else { 0.15 }) * energy {
-                matched += n;
-            }
-            if residual < minimum {
-                continue;
-            }
-            // Ищем отражение только в пределах 40 мс от первой задержки.
-            let start = lag.saturating_sub(640);
-            let local = &reference[start..(lag + n + 640).min(reference.len())];
-            let found = self
-                .reflection
-                .and_then(|d| (lag - start).checked_add_signed(d))
-                .filter(|&i| i + n <= local.len())
-                .and_then(|i| matching_block(mic, local, i, 0.28 * residual))
-                .or_else(|| matching_block(mic, local, delay(mic, local), 0.42 * residual));
-            let Some((i, reflected, _)) = found else {
-                continue;
-            };
-            // Ортогонализация исключает повторное добавление прямого эха.
-            let cross = dot(reflected, direct);
-            let projection = cross / dot(direct, direct);
-            let power = dot(reflected, reflected) - projection * cross;
-            if power < minimum {
-                continue;
-            }
-            self.reflection = Some((start + i) as isize - lag as isize);
-            let scale = dot(mic, reflected) / power;
-            for ((sample, &x), &y) in mic.iter_mut().zip(direct).zip(reflected) {
-                let tail = f64::from(y) - projection * f64::from(x);
-                *sample = (f64::from(*sample) - scale * tail).round() as i16;
+impl VoiceProcessor {
+    /// Создаёт процессор с настройками для 16 кГц моно (Миди ARM64 и Лайт ARMv7).
+    pub fn new() -> Self {
+        let mut cfg = EchoCanceller3Config::default();
+        cfg.delay.delay_headroom_samples = 32;
+        // React to the start of a local syllable in 16 ms. Only relax the
+        // high-band mask when AEC3 has identified near-end speech.
+        cfg.suppressor.dominant_nearend_detection.trigger_threshold = 4;
+        cfg.suppressor.dominant_nearend_detection.enr_threshold = 0.6;
+        cfg.suppressor.nearend_tuning.mask_hf.enr_transparent = 0.3;
+        cfg.suppressor.nearend_tuning.mask_hf.enr_suppress = 0.7;
+        Self {
+            aec3: BlockProcessor::new(&cfg, SAMPLE_RATE_HZ, 1, 1),
+            render_blocker: FrameBlocker::new(1, 1),
+            capture_blocker: FrameBlocker::new(1, 1),
+            capture_framer: BlockFramer::new(1, 1),
+            noise: RoomNoise::new(),
+            dry_history: [0.0; AEC_DELAY],
+            render_block: Block::new(1, 1),
+            capture_block: Block::new(1, 1),
+            out_sub: vec![vec![vec![0.0f32; SUB_FRAME]]],
+            hp_last: 0.0,
+            hp_y: 0.0,
+            render_q: VecDeque::with_capacity(MAX_RENDER_QUEUE),
+            cap_in: VecDeque::with_capacity(FRAME_SAMPLES * 4),
+            aec_running: false,
+            echo_tail_frames: 0,
+            echo_frames: 0,
+        }
+    }
+
+    /// Подаёт референс воспроизведённого звука динамика (моно 16 кГц).
+    pub fn feed_render(&mut self, pcm_16k: &[i16]) {
+        if pcm_16k.is_empty() {
+            return;
+        }
+        let overflow = (self.render_q.len() + pcm_16k.len()).saturating_sub(MAX_RENDER_QUEUE);
+        if overflow > 0 {
+            let drop_n = overflow.min(self.render_q.len());
+            self.render_q.drain(..drop_n);
+        }
+        if pcm_16k.len() > MAX_RENDER_QUEUE {
+            self.render_q
+                .extend(&pcm_16k[pcm_16k.len() - MAX_RENDER_QUEUE..]);
+        } else {
+            self.render_q.extend(pcm_16k);
+        }
+    }
+
+    /// Сбрасывает очередь референса при новом потоке ответа, сохраняя сходимость AEC3.
+    pub fn reset_playback(&mut self) {
+        self.render_q.clear();
+    }
+
+    /// Передаёт внешнюю оценку задержки тракта в AEC3 (в миллисекундах).
+    pub fn set_stream_delay_ms(&mut self, delay_ms: i32) {
+        self.aec3.set_audio_buffer_delay(delay_ms);
+    }
+
+    fn feed_render_frame_to_aec3(&mut self, frame: &[f32; FRAME_SAMPLES]) {
+        for sub in frame.chunks_exact(SUB_FRAME) {
+            let view = vec![vec![sub]];
+            self.render_blocker
+                .insert_sub_frame_and_extract_block(&view, &mut self.render_block);
+            self.aec3.buffer_render(&self.render_block);
+            if self.render_blocker.is_block_available() {
+                self.render_blocker.extract_block(&mut self.render_block);
+                self.aec3.buffer_render(&self.render_block);
             }
         }
-        matched > input.len() / 2
+    }
+
+    fn pop_render_frame(&mut self) -> Option<([f32; FRAME_SAMPLES], f32)> {
+        if self.render_q.len() < FRAME_SAMPLES {
+            return None;
+        }
+        let mut frame = [0.0f32; FRAME_SAMPLES];
+        let mut pow = 0.0f32;
+        for (dst, s) in frame.iter_mut().zip(self.render_q.drain(..FRAME_SAMPLES)) {
+            let v = f32::from(s);
+            pow += v * v;
+            *dst = v;
+        }
+        Some((frame, (pow / FRAME_SAMPLES as f32).sqrt()))
+    }
+
+    /// Обрабатывает очередной чанк с микрофона (любой длины), выдавая 0 или более 10 мс кадров в `out`.
+    pub fn process_capture(
+        &mut self,
+        input: &[i16],
+        out: &mut Vec<i16>,
+        playback_active: bool,
+    ) -> CaptureStats {
+        out.clear();
+        self.cap_in.extend(input);
+
+        let mut frames_processed = 0usize;
+        let mut in_pow_sum = 0.0f32;
+        let mut out_pow_sum = 0.0f32;
+        let mut render_pow_sum = 0.0f32;
+        let mut render_count = 0usize;
+
+        while self.cap_in.len() >= FRAME_SAMPLES {
+            let mut hpf = [0.0f32; FRAME_SAMPLES];
+            let mut in_pow = 0.0f32;
+            let mut saturated = false;
+            for (dst, s) in hpf.iter_mut().zip(self.cap_in.drain(..FRAME_SAMPLES)) {
+                let x = f32::from(s);
+                self.hp_y = HPF_ALPHA * (self.hp_y + x - self.hp_last);
+                self.hp_last = x;
+                in_pow += self.hp_y * self.hp_y;
+                if self.hp_y.abs() >= 32700.0 {
+                    saturated = true;
+                }
+                *dst = self.hp_y;
+            }
+            in_pow_sum += in_pow / FRAME_SAMPLES as f32;
+
+            // One render frame per mic frame. Playing two frames to "catch up"
+            // changes the measured delay and breaks cancellation on bursty writes.
+            let render = self.pop_render_frame();
+            let mut aec_out = delayed(&mut self.dry_history, &hpf);
+            if let Some((_, r_rms)) = render {
+                render_pow_sum += r_rms * r_rms;
+                render_count += 1;
+            }
+            if render.is_some_and(|(_, level)| level > 60.0) {
+                self.echo_tail_frames = ECHO_TAIL_FRAMES;
+                self.echo_frames = self.echo_frames.saturating_add(1);
+            } else {
+                self.echo_tail_frames = self.echo_tail_frames.saturating_sub(1);
+            }
+            let active = self.echo_tail_frames != 0 || (playback_active && render.is_some());
+            if active || self.aec_running {
+                let r_frame = render.map_or([0.0; FRAME_SAMPLES], |(f, _)| f);
+                self.feed_render_frame_to_aec3(&r_frame);
+                let filtered = self.cancel_echo(&hpf, saturated);
+                if self.aec_running && active {
+                    aec_out = filtered;
+                } else {
+                    // The first AEC frame contains samples from before the pause.
+                    // Keep the delayed mic until fresh samples reach the output.
+                    for (i, (x, wet)) in aec_out.iter_mut().zip(filtered).enumerate() {
+                        let mix = if active {
+                            i.saturating_sub(AEC_DELAY) as f32 / (FRAME_SAMPLES - AEC_DELAY) as f32
+                        } else {
+                            1.0 - i as f32 / FRAME_SAMPLES as f32
+                        };
+                        *x += mix * (wet - *x);
+                    }
+                }
+            }
+            self.aec_running = active;
+            self.noise.process(&mut aec_out);
+
+            let mut out_pow = 0.0f32;
+            for &v in &aec_out {
+                let clamped = v.clamp(-32768.0, 32767.0).round() as i16;
+                let s = f32::from(clamped);
+                out_pow += s * s;
+                out.push(clamped);
+            }
+            out_pow_sum += out_pow / FRAME_SAMPLES as f32;
+            frames_processed += 1;
+        }
+
+        let metrics = self.aec3.get_metrics();
+        let erle_db = metrics.echo_return_loss_enhancement as f32;
+        CaptureStats {
+            in_rms: if frames_processed > 0 {
+                (in_pow_sum / frames_processed as f32).sqrt()
+            } else {
+                0.0
+            },
+            out_rms: if frames_processed > 0 {
+                (out_pow_sum / frames_processed as f32).sqrt()
+            } else {
+                0.0
+            },
+            render_rms: if render_count > 0 {
+                (render_pow_sum / render_count as f32).sqrt()
+            } else {
+                0.0
+            },
+            erle_db,
+            delay_ms: metrics.delay_ms,
+            echo_active: self.echo_tail_frames > 0,
+            converged: self.echo_frames >= 15 || erle_db >= 6.0,
+        }
+    }
+
+    fn cancel_echo(&mut self, hpf: &[f32; FRAME_SAMPLES], saturated: bool) -> [f32; FRAME_SAMPLES] {
+        let mut out = [0.0; FRAME_SAMPLES];
+        for (sub, dst) in hpf
+            .chunks_exact(SUB_FRAME)
+            .zip(out.chunks_exact_mut(SUB_FRAME))
+        {
+            self.capture_blocker
+                .insert_sub_frame_and_extract_block(&[vec![sub]], &mut self.capture_block);
+            self.aec3
+                .process_capture(false, saturated, None, &mut self.capture_block);
+            self.capture_framer
+                .insert_block_and_extract_sub_frame(&self.capture_block, &mut self.out_sub);
+            dst.copy_from_slice(&self.out_sub[0][0]);
+            if self.capture_blocker.is_block_available() {
+                self.capture_blocker.extract_block(&mut self.capture_block);
+                self.aec3
+                    .process_capture(false, saturated, None, &mut self.capture_block);
+                self.capture_framer.insert_block(&self.capture_block);
+            }
+        }
+        out
     }
 }
 
@@ -143,48 +340,181 @@ impl EchoCanceller {
 mod tests {
     use super::*;
 
-    fn render(n: usize) -> Vec<i16> {
-        let mut seed = 43u32;
-        (0..n)
-            .map(|_| {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 16) as i16
-            })
-            .collect()
+    fn synth_voice(i: usize, base_hz: f32, env_hz: f32, amp: f32, seed: u32) -> f32 {
+        let t = i as f32 / SAMPLE_RATE_HZ as f32;
+        let env = (0.5 + 0.5 * (t * env_hz * std::f32::consts::TAU).sin()).powf(0.8);
+        if env < 0.08 {
+            return 0.0;
+        }
+        let pitch = base_hz * (1.0 + 0.14 * (t * 2.7 * std::f32::consts::TAU).sin());
+        let mut s = 0.0f32;
+        for h in 1..=8 {
+            let ph = t * pitch * h as f32 * std::f32::consts::TAU;
+            s += ph.sin() / (h as f32).powf(0.9);
+        }
+        let burst = if env < 0.35 {
+            (((seed >> 16) as i16) as f32 / 32768.0) * 0.45
+        } else {
+            0.0
+        };
+        (s * 0.45 + burst) * env * amp
     }
 
-    #[test]
-    fn follows_two_paths_across_render_bursts_and_delay_changes() {
-        let reference = render(22000);
-        for size in [160, 320] {
-            let mut filter = EchoCanceller::default();
-            for frame in 0..30 {
-                let pos = 1367 + frame * size + if frame < 15 { 0 } else { 809 };
-                let first = frame / 4 * 4 * size;
-                let mut mic: Vec<_> = (pos..pos + size)
-                    .map(|i| reference[i] / 5 + reference[i - 157] / 18)
-                    .collect();
-                assert!(filter.process(&mut mic, &reference[first..first + 10240], first as u64));
-                assert!(
-                    dot(&mic, &mic) < 9.0 * size as f64,
-                    "size={size}, frame={frame}"
-                );
+    fn rms(s: &[i16]) -> f64 {
+        (s.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+    }
+
+    fn synth_room(
+        total: usize,
+        double_talk_range: std::ops::Range<usize>,
+        noise_scale: f32,
+    ) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
+        let mut render = Vec::with_capacity(total);
+        let mut near_only = Vec::with_capacity(total);
+        let mut capture = Vec::with_capacity(total);
+        let mut rng = 0x1234_5678u32;
+        let rir: &[(usize, f32)] = &[(640, 0.36), (800, -0.19), (1120, 0.12), (1760, -0.06)];
+        for i in 0..total {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let spk = synth_voice(i, 195.0, 4.1, 6800.0, rng);
+            render.push(spk.clamp(-32767.0, 32767.0) as i16);
+        }
+        for i in 0..total {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (((rng >> 16) as i16) as f32) * noise_scale;
+            let mut echo = 0.0f32;
+            for &(lag, g) in rir {
+                if i >= lag {
+                    echo += render[i - lag] as f32 * g;
+                }
             }
+            let near = if double_talk_range.contains(&i) {
+                synth_voice(
+                    i - double_talk_range.start,
+                    128.0,
+                    3.3,
+                    4200.0,
+                    rng ^ 0xA5A5_5A5A,
+                )
+            } else {
+                0.0
+            };
+            near_only.push(near.clamp(-32767.0, 32767.0) as i16);
+            capture.push((echo + near + noise).clamp(-32767.0, 32767.0) as i16);
         }
+        (render, capture, near_only)
     }
 
     #[test]
-    fn loud_unrelated_audio_and_missing_history_are_safe() {
-        let reference = render(11000);
-        let mut mic = reference[10400..10720].to_vec();
-        let original = mic.clone();
-        let mut filter = EchoCanceller::default();
-        for history in [&reference[..0], &reference[..159], &reference[..10240]] {
-            assert!(!filter.process(&mut mic, history, 0));
-            assert_eq!(mic, original);
+    fn cancels_multi_tap_room_echo_with_high_erle() {
+        let total = 320 * 160;
+        let (render, capture, _) = synth_room(total, 0..0, 0.015);
+        let mut vp = VoiceProcessor::new();
+        let mut out = Vec::with_capacity(total);
+        let mut scratch = Vec::with_capacity(160);
+        for (r, c) in render.chunks_exact(160).zip(capture.chunks_exact(160)) {
+            vp.feed_render(r);
+            vp.process_capture(c, &mut scratch, true);
+            out.extend_from_slice(&scratch);
         }
-        let mut full = [i16::MIN; 320];
-        assert!(filter.process(&mut full, &[i16::MAX; 320], 0));
-        assert_eq!(full, [0; 320]);
+        let echo_in = rms(&capture[20_000..]);
+        let echo_out = rms(&out[20_000..]);
+        let erle = 20.0 * (echo_in / echo_out.max(1.0)).log10();
+        assert!(
+            erle >= 18.0,
+            "expected >= 18 dB ERLE, got {erle:.2} dB (in={echo_in:.1}, out={echo_out:.1})"
+        );
+    }
+
+    #[test]
+    fn preserves_near_end_speech_during_double_talk() {
+        let total = 480 * 160;
+        let (render, capture, near_only) = synth_room(total, 40_000..72_000, 0.015);
+        let mut vp = VoiceProcessor::new();
+        let mut out = Vec::with_capacity(total);
+        let mut scratch = Vec::with_capacity(160);
+        let mut last_stats = CaptureStats::default();
+        for (r, c) in render.chunks_exact(160).zip(capture.chunks_exact(160)) {
+            vp.feed_render(r);
+            last_stats = vp.process_capture(c, &mut scratch, true);
+            out.extend_from_slice(&scratch);
+        }
+        assert!(last_stats.converged);
+        let echo_only_out = rms(&out[20_000..38_000]);
+        let clean_near_rms = rms(&near_only[43_200..68_800]);
+        let dt_out_rms = rms(&out[43_200..68_800]);
+        assert!(
+            dt_out_rms >= clean_near_rms * 0.55,
+            "double-talk speech crushed: out={dt_out_rms:.1} vs clean={clean_near_rms:.1}"
+        );
+        assert!(
+            dt_out_rms > echo_only_out * 6.0,
+            "near speech did not stand out above residual echo: dt={dt_out_rms:.1}, echo={echo_only_out:.1}"
+        );
+    }
+
+    #[test]
+    fn handles_arbitrary_chunk_sizes_like_midi_160_and_32() {
+        let total = 160 * 160;
+        let (render, capture, _) = synth_room(total, 0..0, 0.01);
+        let mut vp = VoiceProcessor::new();
+        let mut total_out = 0usize;
+        let mut scratch = Vec::new();
+        let mut pos = 0usize;
+        let mut r_pos = 0usize;
+        let pattern = [160usize, 160, 160, 32];
+        let mut step = 0usize;
+        while pos < capture.len() {
+            let take = pattern[step % pattern.len()].min(capture.len() - pos);
+            let r_take = take.min(render.len() - r_pos);
+            if r_take > 0 {
+                vp.feed_render(&render[r_pos..r_pos + r_take]);
+                r_pos += r_take;
+            }
+            vp.process_capture(&capture[pos..pos + take], &mut scratch, true);
+            assert_eq!(scratch.len() % FRAME_SAMPLES, 0);
+            total_out += scratch.len();
+            pos += take;
+            step += 1;
+        }
+        assert!(
+            total - total_out < FRAME_SAMPLES,
+            "lost samples: total={total}, out={total_out}"
+        );
+    }
+
+    #[test]
+    fn suppresses_stationary_fan_noise_and_keeps_quiet_speech() {
+        let total = 320 * 160; // 3.2 s: first 2.0s stationary fan noise, then quiet speech
+        let mut rng = 0xCAFE_BABEu32;
+        let mut input = Vec::with_capacity(total);
+        for i in 0..total {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (((rng >> 16) as i16) as f32) * 0.02; // ~380 RMS noise
+            let speech = if i >= 32_000 {
+                synth_voice(i - 32_000, 140.0, 3.0, 1600.0, rng)
+            } else {
+                0.0
+            };
+            input.push((noise + speech).clamp(-32767.0, 32767.0) as i16);
+        }
+        let mut vp = VoiceProcessor::new();
+        let mut out = Vec::with_capacity(total);
+        let mut scratch = Vec::with_capacity(160);
+        for c in input.chunks_exact(160) {
+            vp.process_capture(c, &mut scratch, false);
+            out.extend_from_slice(&scratch);
+        }
+        let noise_in = rms(&input[16_000..30_400]);
+        let noise_out = rms(&out[16_000..30_400]);
+        let speech_out = rms(&out[35_200..48_000]);
+        assert!(
+            noise_out < noise_in * 0.35,
+            "fan noise not suppressed enough: in={noise_in:.1}, out={noise_out:.1}"
+        );
+        assert!(
+            speech_out > noise_out * 3.0 && speech_out > 120.0,
+            "quiet speech lost: speech_out={speech_out:.1}, noise_out={noise_out:.1}"
+        );
     }
 }

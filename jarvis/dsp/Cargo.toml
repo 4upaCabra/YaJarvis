@@ -8,3 +8,5 @@ description = "Звук Джарвиса: спектры, детекторы с�
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sonora-aec3 = "0.3.0"
+sonora-ns = "0.3.0"

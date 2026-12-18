@@ -116,6 +116,7 @@ class Fixture:
             "/api/speaker/room": dict(eq=[0, -3, 0, 0, 0]),
             "/api/speaker/group": self.group, "/api/speaker/volume": dict(percent=65, volume=7),
             "/api/music/search": dict(items=[dict(track, ID="999", kind="playlist")]),
+            "/api/music/suggest": dict(suggestions=["тест один", "тест два"]),
             "/api/music/library": dict(playlists=[dict(track, ID="1:23", Count="25")]),
             "/api/music/playlist/liked": dict(tracks=[track]),
             "/api/youtube/library": dict(liked=[], playlists=[]),
@@ -553,6 +554,37 @@ def check(browser, width):
         click(".dj-mtabs button:nth-child(2)")
     else:
         click('.dj-tree button:has-text("Поиск музыки")')
+    yt_input = page.locator('input[aria-label*="YouTube"]').first
+    fixture.routes["/api/music/search"] = dict(
+        items=[
+            dict(ID="vid11111111", Title="Обычное видео", Author="Канал", Duration="1:17", kind="video"),
+            dict(ID="sht22222222", Title="Короткий ролик", Author="Автор", Duration="Shorts", is_short=True, kind="video"),
+        ],
+        chips=[
+            dict(label="Все", selected=True),
+            dict(label="Без размытия", continuation="UNBLUR_CONT"),
+        ],
+        correction=dict(kind="showing_results_for", query="правильный запрос"),
+        continuation="PAGE_2_TOK",
+        blurred=True,
+    )
+    yt_input.fill("тест")
+    page.locator('#yt-suggest-list button:has-text("тест один")').click()
+    page.get_by_text("Обычное видео", exact=True).wait_for()
+    page.get_by_role("button", name="Без размытия").click()
+    page.get_by_role("button", name="Показать ещё").wait_for()
+    fixture.routes["/api/music/search"] = dict(
+        items=[dict(ID="vid33333333", Title="Вторая страница", Author="Канал 2", Duration="0:21", kind="video")],
+        continuation="",
+    )
+    page.get_by_role("button", name="Показать ещё").click()
+    page.get_by_text("Вторая страница", exact=True).wait_for()
+    page.get_by_text("Обычное видео", exact=True).wait_for()
+    page.get_by_role("button", name="Shorts", exact=True).wait_for()
+    page.get_by_role("button", name="Фильтры").click()
+    expect(page.get_by_role("button", name="HD", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Субтитры", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Закрыть", exact=True).click()
     fixture.routes["/api/speaker/house"]["audio"] = dict(mode="lead", side="both", peers=1, local_only=True)
     visit("/speaker")
     assert not page.locator("#view #np-vol").count()

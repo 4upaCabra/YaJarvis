@@ -1,60 +1,32 @@
-//! Дополнительная очистка сигнала после аппаратного VQE. Работает на моно 16 кГц.
+//! Полнодуплексная диагностика речи и детекция перебивания поверх WebRTC AEC3 + NS.
 //! Модели активации остаются на своих исходных каналах.
-use super::{BargeGate, RATE};
 
-pub(super) struct Cleanup {
-    last: f32,
-    hp: f32,
-    gain: f32,
+use std::collections::VecDeque;
+
+use jarvis_dsp::echo::CaptureStats;
+
+use super::RATE;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EchoSummary {
+    pub avg_erle_db: f64,
+    pub avg_in_rms: f64,
+    pub avg_out_rms: f64,
+    pub delay_ms: i32,
+    pub triggers: u32,
 }
 
-impl Default for Cleanup {
-    fn default() -> Self {
-        Self {
-            last: 0.,
-            hp: 0.,
-            gain: 1.,
-        }
-    }
+pub(super) fn rms(pcm: &[i16]) -> f64 {
+    (pcm.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt()
 }
 
-impl Cleanup {
-    // Suppress steady low-frequency rumble, then attenuate only frames close
-    // to the measured room floor. Fast attack preserves quiet word onsets.
-    pub(super) fn process(&mut self, pcm: &mut [i16], background: f32, speech: bool) {
-        for frame in pcm.chunks_mut(RATE / 100) {
-            let mut power = 0f32;
-            for x in frame.iter_mut() {
-                let v = f32::from(*x);
-                self.hp = 0.971 * (self.hp + v - self.last);
-                self.last = v;
-                power += self.hp * self.hp;
-                *x = self.hp as i16;
-            }
-            let rms = (power / frame.len() as f32).sqrt();
-            let floor = background.clamp(5., 100.) * 1.25;
-            let target = if speech {
-                1.
-            } else {
-                (rms / floor - 1.).clamp(0.14, 1.)
-            };
-            let speed = if target > self.gain { 0.06 } else { 0.002 };
-            for sample in frame {
-                self.gain += (target - self.gain) * speed;
-                *sample = (f32::from(*sample) * self.gain) as i16;
-            }
-        }
-    }
-}
-
-// A second cue for soft speech: repeated glottal pulses across a 20 ms window.
-// Reject constant hum, DC, unvoiced noise and isolated peaks. This does not
-// identify a speaker and never replaces the explicit microphone mute.
+// Второй признак тихой речи: повторяющиеся голосовые импульсы (основной тон) в окне 20 мс.
+// Отсекает гул, постоянную составляющую, глухой шум и одиночные щелчки.
 pub(super) fn voiced(pcm: &[i16]) -> bool {
     if pcm.len() < RATE / 100 {
         return false;
     }
-    let level = BargeGate::rms(pcm);
+    let level = rms(pcm);
     let peak = super::peak(pcm);
     if level < 40. || peak < 1.62 * level || peak > 7. * level {
         return false;
@@ -78,49 +50,100 @@ pub(super) fn voiced(pcm: &[i16]) -> bool {
     false
 }
 
-// Гласные отделены согласными и паузами. Ищем несколько звучных отрезков
-// в последних 300 мс, даже если ни один не тянется непрерывно целую четверть секунды.
-#[derive(Default)]
-pub(super) struct SpeechWindow {
+/// Детектор встречной речи (double-talk) на очищенном после AEC3+NS сигнале.
+/// Не режет поток во время пауз и работает только для мгновенного сброса хвоста ответа при перебивании.
+pub(super) struct DoubleTalkDetector {
     recent: Vec<i16>,
-    frames: std::collections::VecDeque<(usize, bool, bool)>,
+    frames: VecDeque<(usize, bool, bool)>,
     samples: usize,
     floor: f64,
+    triggered: bool,
+    frames_seen: u32,
+    triggers: u32,
+    in_rms_sum: f64,
+    out_rms_sum: f64,
+    erle_sum: f64,
+    last_delay_ms: i32,
 }
 
-impl SpeechWindow {
-    pub(super) const KEEP: usize = RATE * 300 / 1000;
+impl Default for DoubleTalkDetector {
+    fn default() -> Self {
+        Self {
+            recent: Vec::new(),
+            frames: VecDeque::new(),
+            samples: 0,
+            floor: 35.0,
+            triggered: false,
+            frames_seen: 0,
+            triggers: 0,
+            in_rms_sum: 0.0,
+            out_rms_sum: 0.0,
+            erle_sum: 0.0,
+            last_delay_ms: 0,
+        }
+    }
+}
 
-    pub(super) fn observe(&mut self, pcm: &[i16], human: bool, echo: bool) -> (bool, bool, f64) {
-        let mut threshold = 0.;
-        let mut pitched = false;
-        for chunk in pcm.chunks(RATE / 100) {
+impl DoubleTalkDetector {
+    pub(super) const KEEP: usize = RATE * 240 / 1000;
+
+    #[cfg(test)]
+    pub(super) fn is_triggered(&self) -> bool {
+        self.triggered
+    }
+
+    #[cfg(test)]
+    pub(super) fn floor(&self) -> f64 {
+        self.floor
+    }
+
+    /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
+    pub(super) fn observe(&mut self, clean: &[i16], human: bool, stats: CaptureStats) -> bool {
+        if clean.is_empty() {
+            return false;
+        }
+        self.frames_seen += 1;
+        self.in_rms_sum += f64::from(stats.in_rms);
+        self.out_rms_sum += f64::from(stats.out_rms);
+        self.erle_sum += f64::from(stats.erle_db);
+        self.last_delay_ms = stats.delay_ms;
+
+        if self.triggered {
+            return false;
+        }
+
+        for chunk in clean.chunks(RATE / 100) {
             let n = chunk.len();
             let expired = (self.recent.len() + n).saturating_sub(RATE / 50);
             self.recent.drain(..expired);
             self.recent.extend_from_slice(chunk);
-            let level = BargeGate::rms(chunk);
-            threshold = if human {
-                (self.floor * 2.4).max(36.)
+
+            let level = rms(chunk);
+            let mut threshold = if human {
+                (self.floor * 2.5).max(75.0)
             } else {
-                (self.floor * 3.).max(46.)
+                (self.floor * 3.2).max(115.0)
             };
-            let active = !echo && level > threshold;
-            let pulse = active && voiced(&self.recent);
-            pitched |= pulse;
-            // Learn the residual floor from gaps. A plosive must not raise
-            // the threshold for the following quiet vowel.
-            if !pulse {
-                let change = (level - self.floor).clamp(-self.floor, self.floor.max(12.));
-                self.floor += change * if change < 0. { 0.10 } else { 0.035 };
+            if stats.echo_active && !stats.converged {
+                threshold = threshold.max(280.0);
             }
+            let active = level > threshold;
+            let pulse = active && voiced(&self.recent);
+
+            // Пол поднимается только от ровного остаточного фона, но не от голоса пользователя.
+            if !pulse && level < self.floor * 2.5 {
+                let change = (level - self.floor).clamp(-self.floor, self.floor.max(12.0));
+                self.floor += change * if change < 0.0 { 0.12 } else { 0.04 };
+            }
+
             self.frames.push_back((n, active, pulse));
             self.samples += n;
             while self.samples > Self::KEEP {
                 self.samples -= self.frames.pop_front().unwrap().0;
             }
         }
-        let (mut sound, mut voice) = (0, 0);
+
+        let (mut sound, mut voice) = (0usize, 0usize);
         for &(n, active, pulse) in &self.frames {
             if active {
                 sound += n;
@@ -130,141 +153,150 @@ impl SpeechWindow {
             }
         }
         let ms = RATE / 1000;
+        let clean_rms = rms(clean);
+        let strong_unvoiced = (!stats.echo_active || (stats.converged && stats.erle_db >= 10.0))
+            && sound >= 100 * ms
+            && clean_rms >= (self.floor * 7.0).max(450.0);
         let confirmed = if human {
-            (voice >= 50 * ms && sound >= 70 * ms) || (voice >= 30 * ms && sound >= 100 * ms)
+            (voice >= 40 * ms && sound >= 60 * ms)
+                || (voice >= 30 * ms && sound >= 80 * ms)
+                || strong_unvoiced
         } else {
-            voice >= 70 * ms && sound >= 90 * ms
+            (voice >= 60 * ms && sound >= 80 * ms)
+                || (sound >= 100 * ms && clean_rms >= (self.floor * 4.5).max(260.0))
         };
-        (confirmed, pitched, threshold)
+        if confirmed {
+            self.triggered = true;
+            self.triggers += 1;
+            return true;
+        }
+        false
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) fn reset(&mut self) -> Option<EchoSummary> {
+        let summary = (self.frames_seen >= 100).then(|| {
+            let n = f64::from(self.frames_seen);
+            EchoSummary {
+                avg_erle_db: self.erle_sum / n,
+                avg_in_rms: self.in_rms_sum / n,
+                avg_out_rms: self.out_rms_sum / n,
+                delay_ms: self.last_delay_ms,
+                triggers: self.triggers,
+            }
+        });
         self.frames.clear();
         self.recent.clear();
         self.samples = 0;
+        self.triggered = false;
+        self.frames_seen = 0;
+        self.triggers = 0;
+        self.in_rms_sum = 0.0;
+        self.out_rms_sum = 0.0;
+        self.erle_sum = 0.0;
+        self.last_delay_ms = 0;
+        self.floor = self.floor.clamp(15.0, 90.0);
+        summary
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::BargeFrame;
-    use std::time::{Duration, Instant};
 
-    fn speech(i: usize) -> i16 {
+    fn speech(i: usize, amp: f32) -> i16 {
         let t = i as f32 * std::f32::consts::TAU * 135. / RATE as f32;
-        (125. * t.sin() + 85. * (2. * t).sin() + 58. * (3. * t).sin()) as i16
+        (amp * (0.50 * t.sin() + 0.34 * (2. * t).sin() + 0.23 * (3. * t).sin())) as i16
     }
 
-    #[test]
-    fn quiet_voice_during_reply_opens_without_a_blind_first_syllable() {
-        for (frame, human) in [(160, true), (320, true), (320, false)] {
-            let mut gate = BargeGate::default();
-            let mut t = Instant::now();
-            let mut opened = false;
-            let mut expected = Vec::new();
-            for index in 0..(RATE / 4 / frame) {
-                let pcm: Vec<i16> = (index * frame..(index + 1) * frame).map(speech).collect();
-                expected.extend_from_slice(&pcm);
-                if let BargeFrame::Onset(v) = gate.filter(&pcm, t, human, false) {
-                    assert_eq!(v, expected);
-                    opened = true;
-                    break;
-                }
-                t += Duration::from_secs_f64(frame as f64 / RATE as f64);
-            }
-            assert!(opened, "frame={frame}, human={human}");
+    fn converged_stats(in_rms: f32, out_rms: f32) -> CaptureStats {
+        CaptureStats {
+            in_rms,
+            out_rms,
+            render_rms: 900.0,
+            erle_db: 22.0,
+            delay_ms: 40,
+            echo_active: true,
+            converged: true,
         }
     }
 
     #[test]
-    fn hum_noise_and_single_click_do_not_open_the_gate() {
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
+    fn quiet_human_speech_and_short_stop_trigger_double_talk_fast() {
+        for (frame, human, amp) in [(160, true, 320.0), (160, false, 480.0)] {
+            let mut det = DoubleTalkDetector::default();
+            let mut triggered_ms = None;
+            let frames = RATE / 4 / frame;
+            for i in 0..frames {
+                let pcm: Vec<i16> = (i * frame..(i + 1) * frame).map(|k| speech(k, amp)).collect();
+                let stats = converged_stats(600.0, rms(&pcm) as f32);
+                if det.observe(&pcm, human, stats) {
+                    triggered_ms = Some((i + 1) * frame * 1000 / RATE);
+                    assert!(!det.observe(&pcm, human, stats));
+                    break;
+                }
+            }
+            let elapsed = triggered_ms.expect("speech should trigger double-talk");
+            assert!(elapsed <= 120, "frame={frame} human={human} took {elapsed}ms");
+        }
+    }
+
+    #[test]
+    fn short_syllables_across_unvoiced_gap_still_trigger() {
+        let mut det = DoubleTalkDetector::default();
+        for i in 0..16 {
+            let part: Vec<i16> = (i * 160..(i + 1) * 160)
+                .map(|n| {
+                    if (4..8).contains(&i) {
+                        (n % 9) as i16 - 4
+                    } else {
+                        speech(n, 360.0)
+                    }
+                })
+                .collect();
+            if det.observe(&part, true, converged_stats(500.0, 220.0)) {
+                assert!(i >= 4);
+                return;
+            }
+        }
+        panic!("did not trigger across short unvoiced gap");
+    }
+
+    #[test]
+    fn hum_noise_click_and_low_residual_echo_do_not_trigger() {
+        let mut det = DoubleTalkDetector::default();
         let mut seed = 53u32;
-        for i in 0..160 {
-            let mut frame = [0; 320];
+        for i in 0..200 {
+            let mut frame = [0i16; 160];
             for (j, x) in frame.iter_mut().enumerate() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 *x = if i < 80 {
-                    (170. * (j as f32 * 0.03927).sin()) as i16
+                    (50. * (j as f32 * 0.03927).sin()) as i16
                 } else {
-                    ((seed >> 24) as i16 - 128) * 2
+                    ((seed >> 26) as i16 - 32).clamp(-45, 45)
                 };
             }
             if i == 42 {
                 frame[88] = 27000;
             }
-            assert!(!matches!(
-                gate.filter(&frame, t, true, false),
-                BargeFrame::Live | BargeFrame::Onset(_)
-            ));
-            t += Duration::from_millis(20);
+            let stats = converged_stats(800.0, rms(&frame) as f32);
+            assert!(!det.observe(&frame, true, stats), "false trigger on frame {i}");
         }
     }
 
     #[test]
-    fn floor_is_attenuated_and_voice_recovers_without_a_cut() {
-        let mut filter = Cleanup::default();
-        let mut noise: Vec<i16> = [10, -12, 12, -10].repeat(1600);
-        filter.process(&mut noise, 22., false);
-        assert!(BargeGate::rms(&noise[5000..]) < 3.);
-        let mut near: Vec<_> = (0..640).map(speech).collect();
-        filter.process(&mut near, 22., false);
-        assert!(BargeGate::rms(&near[160..]) > 85.);
-    }
-
-    #[test]
-    fn short_syllables_across_unvoiced_gap_keep_the_consonants() {
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        let mut expected = Vec::new();
-        for i in 0..16 {
-            let part: Vec<i16> = (i * 160..(i + 1) * 160)
-                .map(|n| {
-                    if (4..9).contains(&i) {
-                        (n % 11) as i16 - 5
-                    } else {
-                        speech(n)
-                    }
-                })
-                .collect();
-            expected.extend_from_slice(&part);
-            if let BargeFrame::Onset(samples) = gate.filter(&part, t, true, false) {
-                assert!(i >= 9);
-                assert_eq!(samples, expected);
-                return;
-            }
-            t += Duration::from_millis(10);
+    fn loud_user_speech_does_not_poison_noise_floor() {
+        let mut det = DoubleTalkDetector::default();
+        let baseline = det.floor();
+        for i in 0..30 {
+            let loud: Vec<i16> = (i * 160..(i + 1) * 160).map(|k| speech(k, 8000.0)).collect();
+            let _ = det.observe(&loud, true, converged_stats(8000.0, 5000.0));
         }
-        panic!("lost syllables separated by a 50 ms gap");
-    }
-
-    #[test]
-    fn correlated_voice_cannot_trigger_barge_in_even_when_vad_fires() {
-        let mut gate = BargeGate::default();
-        let mut t = Instant::now();
-        for i in 0..50 {
-            let part: Vec<_> = (i * 320..(i + 1) * 320).map(speech).collect();
-            assert!(matches!(
-                gate.filter(&part, t, true, true),
-                BargeFrame::Silence(320)
-            ));
-            t += Duration::from_millis(20);
-        }
-        gate.reset();
-        for i in 0..4 {
-            let part: Vec<_> = (i * 160..(i + 1) * 160).map(speech).collect();
-            assert!(!matches!(
-                gate.filter(&part, t, true, false),
-                BargeFrame::Onset(_)
-            ));
-            t += Duration::from_millis(10);
-        }
-        gate.reset();
-        assert!(matches!(
-            gate.filter(&[0; 160], t, true, false),
-            BargeFrame::Silence(160)
-        ));
+        assert!(det.is_triggered());
+        det.reset();
+        assert!(
+            det.floor() <= baseline + 5.0,
+            "floor poisoned by voice: before={baseline}, after={}",
+            det.floor()
+        );
     }
 }

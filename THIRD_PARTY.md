@@ -19,6 +19,11 @@ The panel's visual design was inspired by **dimap's [yapanel](https://github.com
 The standard public OAuth identifiers used by upstream clients identify applications; they are not the author's account tokens or personal API keys. Each user must authenticate separately.
 
 Rust dependency versions and sources are pinned in `jarvis/Cargo.lock`.
+Voice input uses [Sonora](https://github.com/dignifiedquire/sonora) 0.3.0
+for WebRTC echo cancellation and noise suppression (sonora-aec3, sonora-ns,
+sonora-common-audio, sonora-fft and sonora-simd). The BSD-3-Clause notice
+is included in [LICENSES/Sonora-LICENSE](LICENSES/Sonora-LICENSE).
+
 The optional Rust ChatGPT module bundles Opus through `libopus_sys` (BSD-style;
 full notice in `LICENSES/Opus-COPYING`) and uses webrtc-rs (MIT OR Apache-2.0).
 The optional YouTube module also uses Opus and runs the player URL helper in

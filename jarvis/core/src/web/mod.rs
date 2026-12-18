@@ -274,6 +274,7 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
         .route("/api/music", get(music::get).post(music::post))
         .route("/api/music/search", get(music::music_search))
+        .route("/api/music/suggest", get(music::music_suggest))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))

@@ -440,12 +440,16 @@ export function youtubePlaylistItems(id, refresh = false) {
 
 export async function musicSearch({
   source = "",
-  q,
+  q = "",
   type = "",
   sort = "relevance",
   date = "",
   duration = "",
   live = false,
+  hd = false,
+  subtitles = false,
+  params: chipParams = "",
+  continuation = "",
 } = {}, { signal } = {}) {
   const params = new URLSearchParams();
   if (source) params.set("source", source);
@@ -455,9 +459,35 @@ export async function musicSearch({
   if (date) params.set("date", date);
   if (duration && type !== "playlist") params.set("duration", duration);
   if (live && type !== "playlist") params.set("live", "1");
+  if (hd && type !== "playlist") params.set("hd", "1");
+  if (subtitles && type !== "playlist") params.set("subtitles", "1");
+  if (chipParams) params.set("params", chipParams);
+  if (continuation) params.set("continuation", continuation);
   const data = await api("GET", `/api/music/search?${params.toString()}`, undefined, { signal });
   const result = data?.value ?? data;
-  return { ...data, items: mediaList(result?.items ?? result?.tracks ?? result, source) };
+  return {
+    ...data,
+    items: mediaList(result?.items ?? result?.tracks ?? result, source),
+    continuation: typeof result?.continuation === "string" ? result.continuation : "",
+    chips: Array.isArray(result?.chips) ? result.chips : [],
+    correction: result?.correction ?? null,
+    blurred: Boolean(result?.blurred),
+  };
+}
+
+export async function musicSuggest({ source = "youtube", q = "" } = {}, { signal } = {}) {
+  const clean = String(q || "").trim();
+  if (!clean) return [];
+  const params = new URLSearchParams();
+  if (source) params.set("source", source);
+  params.set("q", clean);
+  try {
+    const data = await api("GET", `/api/music/suggest?${params.toString()}`, undefined, { signal });
+    const list = data?.suggestions ?? data?.value?.suggestions;
+    return Array.isArray(list) ? list.filter((s) => typeof s === "string" && s.trim()) : [];
+  } catch {
+    return [];
+  }
 }
 
 export function youtubeSearch({
@@ -467,8 +497,12 @@ export function youtubeSearch({
   date = "",
   duration = "",
   live = false,
+  hd = false,
+  subtitles = false,
+  params = "",
+  continuation = "",
 } = {}, { signal } = {}) {
-  return musicSearch({ source: "youtube", q, type, sort, date, duration, live }, { signal });
+  return musicSearch({ source: "youtube", q, type, sort, date, duration, live, hd, subtitles, params, continuation }, { signal });
 }
 
 // History can contain tracks from several providers with identical IDs.
