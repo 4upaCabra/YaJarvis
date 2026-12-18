@@ -421,26 +421,73 @@ pub fn watch(on_reset: impl Fn() + Send + 'static) {
     });
 }
 
-// Midi exposes both KEY_MUTE and the latched switch on the gpio-keys device.
-// EVIOCGBIT tells us whether the switch exists, EVIOCGSW returns its current value.
 #[cfg(any(target_os = "linux", test))]
 const SW_MUTE_DEVICE: u16 = 0x0e;
 
 #[cfg(any(target_os = "linux", test))]
-fn switch_bit(bits: &[u8]) -> bool {
-    bits.get((SW_MUTE_DEVICE / 8) as usize).is_some_and(|b| b & (1 << (SW_MUTE_DEVICE % 8)) != 0)
+fn has_bit(bits: &[u8], code: u16) -> bool {
+    bits.get((code / 8) as usize).is_some_and(|b| b & (1 << (code % 8)) != 0)
+}
+
+// Lite's gpio-keys-filter exposes the *level* of the hardware latch as EV_KEY.
+// Only use a key as a latch if the device tree explicitly identifies it as such.
+// A momentary KEY_MUTE must keep its short press and Bluetooth hold gestures.
+#[cfg(any(target_os = "linux", test))]
+fn latched_mute_key(node: &std::path::Path) -> Option<u16> {
+    std::fs::read_dir(node).ok()?.flatten().find_map(|button| {
+        let label = std::fs::read_to_string(button.path().join("label")).ok()?;
+        if !matches!(label.trim_end_matches('\0'), "btn_mute_state" | "mic_mute_state" | "mute_state") {
+            return None;
+        }
+        let cell = std::fs::read(button.path().join("linux,code")).ok()?;
+        let code = u16::try_from(u32::from_be_bytes(cell.try_into().ok()?)).ok()?;
+        matches!(code, KEY_MUTE | KEY_MICMUTE).then_some(code)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MicLatch {
+    Switch,
+    Key(u16),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl MicLatch {
+    fn matches_event(self, typ: u16, code: u16) -> bool {
+        match self {
+            Self::Switch => typ == 5 && code == SW_MUTE_DEVICE,
+            Self::Key(key) => typ == 1 && code == key,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn detect(fd: std::os::fd::RawFd, path: &std::path::Path) -> Option<Self> {
+        // Midi also has a momentary KEY_MUTE. Its EV_SW is authoritative.
+        if input_bit(fd, 0x25, SW_MUTE_DEVICE) == Some(true) {
+            return Some(Self::Switch);
+        }
+        let node = std::path::Path::new("/sys/class/input").join(path.file_name()?).join("device/device/of_node");
+        let code = latched_mute_key(&node)?;
+        input_bit(fd, 0x21, code)?.then_some(Self::Key(code))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read(self, fd: std::os::fd::RawFd) -> Option<bool> {
+        match self {
+            Self::Switch => input_bit(fd, 0x1b, SW_MUTE_DEVICE), // EVIOCGSW
+            Self::Key(code) => input_bit(fd, 0x18, code), // EVIOCGKEY
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn switch_state(fd: std::os::fd::RawFd) -> Option<bool> {
-    let read = |nr: u32| {
-        let mut bits = [0u8; 8];
-        let req = (2u32 << 30) | ((bits.len() as u32) << 16) | ((b'E' as u32) << 8) | nr;
-        // SAFETY: fd stays open for this call and the ioctl size matches the output buffer.
-        let rc = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
-        (rc >= 0).then(|| switch_bit(&bits))
-    };
-    if read(0x20 + 5)? { read(0x1b) } else { None }
+fn input_bit(fd: std::os::fd::RawFd, nr: u32, code: u16) -> Option<bool> {
+    let mut bits = [0u8; 32];
+    let req = (2u32 << 30) | ((bits.len() as u32) << 16) | ((b'E' as u32) << 8) | nr;
+    // SAFETY: fd stays open for this call and the ioctl size matches the output buffer.
+    let rc = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
+    (rc >= 0).then(|| has_bit(&bits, code))
 }
 
 pub fn mic_switch() -> Option<bool> {
@@ -450,7 +497,8 @@ pub fn mic_switch() -> Option<bool> {
         for dev in std::fs::read_dir("/dev/input").ok()?.flatten() {
             if dev.file_name().to_string_lossy().starts_with("event")
                 && let Ok(f) = std::fs::File::open(dev.path())
-                && let Some(muted) = switch_state(f.as_raw_fd())
+                && let Some(latch) = MicLatch::detect(f.as_raw_fd(), &dev.path())
+                && let Some(muted) = latch.read(f.as_raw_fd())
             {
                 return Some(muted);
             }
@@ -493,11 +541,6 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
     const fn eviocgbit_key(len: usize) -> u32 {
         (2 << 30) | ((len as u32) << 16) | ((b'E' as u32) << 8) | 0x21
     }
-    fn has_bit(bits: &[u8], code: u16) -> bool {
-        let i = code as usize / 8;
-        i < bits.len() && (bits[i] & (1 << (code as usize % 8))) != 0
-    }
-
     // Действия выполняет отдельный поток: разбор касаний не ждёт громкость, музыку и звук
     // щелчка, иначе следующие касания приходят с опозданием и смах путается с нажатиями
     // (у Алисы тоже: распознаватель кнопок отдельно от исполнения).
@@ -519,6 +562,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
     };
 
     let mut fds: Vec<OwnedFd> = Vec::new();
+    let mut latches = Vec::new();
     let mut media=Vec::new();
     let req = eviocgbit_key(96);
     for d in devs {
@@ -530,8 +574,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut bits = [0u8; 96];
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        let switch = switch_state(fd);
-        if let Some(muted) = switch {
+        let switch = MicLatch::detect(fd, &d);
+        if let Some(muted) = switch.and_then(|latch| latch.read(fd)) {
             // Close the gap between startup and registering the input listener.
             on_action(ButtonAction::MicSwitch(muted));
         }
@@ -548,6 +592,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 && (has_bit(&bits,KEY_ACTION)||has_bit(&bits,KEY_PLAYPAUSE)){
                 media.push(fd);
             }
+            latches.push(switch);
             fds.push(owned);
         }
     }
@@ -635,11 +680,13 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-                            if typ == 5 && code == SW_MUTE_DEVICE && matches!(val, 0 | 1) {
-                                on_action(ButtonAction::MicSwitch(val == 1));
+                            if latches[i].is_some_and(|latch| latch.matches_event(typ, code)) {
+                                if matches!(val, 0 | 1) {
+                                    on_action(ButtonAction::MicSwitch(val == 1));
+                                }
                             } else if typ == 0 && code == 3 {
                                 // SYN_DROPPED: restore the latched state after an input overrun.
-                                if let Some(muted) = switch_state(p.fd) {
+                                if let Some(muted) = latches[i].and_then(|latch| latch.read(p.fd)) {
                                     on_action(ButtonAction::MicSwitch(muted));
                                 }
                             } else if typ == 1
@@ -665,6 +712,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     grabbed.retain(|fd|*fd!=pfds[i].fd);
                     media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
+                    latches.remove(i);
                     fds.remove(i);
                 }
             }
@@ -974,9 +1022,33 @@ mod tests {
 }
 
 #[test]
+fn lite_mute_is_a_level_only_for_explicit_state_keys() {
+    let node = std::env::temp_dir().join(format!("jarvis-keys-{}", crate::settings::rand_hex(6)));
+    let button = node.join("button@0");
+    std::fs::create_dir_all(&button).unwrap();
+    for code in [KEY_MUTE, KEY_MICMUTE] {
+        std::fs::write(button.join("linux,code"), u32::from(code).to_be_bytes()).unwrap();
+        std::fs::write(button.join("label"), b"btn_mute\0").unwrap();
+        assert_eq!(latched_mute_key(&node), None);
+        std::fs::write(button.join("label"), b"btn_mute_state\0").unwrap();
+        let latch = MicLatch::Key(latched_mute_key(&node).unwrap());
+        assert!(latch.matches_event(1, code));
+        assert!(!latch.matches_event(1, KEY_ACTION));
+        assert!(!MicLatch::Switch.matches_event(1, code));
+        let mut bits = [0u8; 32];
+        bits[code as usize / 8] |= 1 << (code % 8);
+        assert!(has_bit(&bits, code));
+    }
+    assert!(MicLatch::Switch.matches_event(5, SW_MUTE_DEVICE));
+    std::fs::write(button.join("linux,code"), u32::from(KEY_ACTION).to_be_bytes()).unwrap();
+    assert_eq!(latched_mute_key(&node), None);
+    std::fs::remove_dir_all(&node).unwrap();
+}
+
+#[test]
 fn muted_boot_and_first_press_follow_switch_in_either_event_order() {
-    assert!(!switch_bit(&[0xff, 0x20]));
-    assert!(switch_bit(&[0, 0x40]));
+    assert!(!has_bit(&[0xff, 0x20], SW_MUTE_DEVICE));
+    assert!(has_bit(&[0, 0x40], SW_MUTE_DEVICE));
     for boot in [true, false] {
         let after = !boot;
         assert_eq!(mute_after_press(Some(after), boot), after);

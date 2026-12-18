@@ -1941,7 +1941,7 @@ impl Engine {
         );
         {
             let mut st = self.st.lock().unwrap();
-            if st.live.as_ref().is_some_and(|l| same(l, live)) {
+            if !self.mic.is_muted() && st.live.as_ref().is_some_and(|l| same(l, live)) {
                 st.pending_wake = Some(next);
                 st.aborted = true;
                 st.end_reason = Some("switch");
@@ -2584,6 +2584,9 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
+        if self.mic.is_muted() {
+            return;
+        }
         if crate::multiroom::house::in_call() {
             if matches!(source, "слово" | "алиса" | "яндекс")
                 && !self.recording_word.load(Ordering::Acquire) {
@@ -2620,9 +2623,9 @@ impl Engine {
                 .unwrap_or_else(|| s.active_profile());
             (p.id, p.name)
         });
-        let (clip, wake_at) = {
+        let (clip, wake_at, epoch) = {
             let mut st = self.st.lock().unwrap();
-            if st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+            if self.mic.is_muted() || st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
                 return;
             }
             let now = Instant::now();
@@ -2640,7 +2643,9 @@ impl Engine {
             st.local_turn = LocalTurn::Idle;
             st.hold.clear();
             st.holding = true;
-            (st.ring.make_contiguous().to_vec(), now)
+            // Reserve the epoch with the turn so mute can cancel it before the worker starts.
+            let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            (st.ring.make_contiguous().to_vec(), now, epoch)
         };
         self.store.set_dialog_profile(Some(resolved_profile_id.clone()));
         self.leds.configure(&self.store.led_for());
@@ -2653,7 +2658,6 @@ impl Engine {
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
-        let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         if by_word {
             self.start_phrase_spot(&clip[clip.len().saturating_sub(RATE / 4)..], epoch);
         }
@@ -2714,7 +2718,9 @@ impl Engine {
                 let pause = if !e.timers.is_ringing() {
                     e.rt.block_on(e.music.pause_for_voice(&e.host))
                 } else { None };
-                let failure = if let Some(target) = target {
+                let failure = if e.mic.is_muted() || e.st.lock().unwrap().aborted {
+                    None
+                } else if let Some(target) = target {
                     e.plugin_wake_turn(target, &clip, epoch);
                     None
                 } else if e.timers.is_ringing() && e.local_command_turn(&wake_phrase, epoch, wake_at, &preroll, false) {
@@ -2771,7 +2777,7 @@ impl Engine {
                 if !e.saying.load(Ordering::Relaxed) {
                     e.leds.set(Mode::Off);
                 }
-                if let Some(failure) = failure && queued.is_none() {
+                if let Some(failure) = failure && queued.is_none() && !e.mic.is_muted() {
                     e.announce_voice_failure(failure);
                 }
                 if let Some(pw) = queued {
@@ -5714,6 +5720,26 @@ impl Engine {
         if self.st.lock().unwrap().claim_cancel() { self.cancel_cue(); }
     }
 
+    /// One cancellation path for physical switches, momentary keys and Home Assistant.
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic.set_muted(muted);
+        if muted {
+            let active = {
+                let mut st = self.st.lock().unwrap();
+                st.pending_wake = None;
+                st.hold.clear();
+                st.holding = false;
+                st.ring.clear();
+                (st.busy && !st.aborted) || st.live.is_some() || self.saying.load(Ordering::Relaxed)
+            };
+            self.reset_wake.store(true, Ordering::Relaxed);
+            if active {
+                self.end_chat("микрофон выключен");
+            }
+        }
+        self.leds.set_muted(muted);
+    }
+
     pub fn end_chat(&self, reason: &str) {
         let alice = reason.to_lowercase().contains("алис");
         let allow_cue = !self.timers.is_ringing() && !alice;
@@ -7080,6 +7106,47 @@ mod tests {
         assert!(!busy.accept(true, t0 + ms(80)));
         assert!(!busy.accept(false, t0 + ms(230))); // only 150ms since stale loud at 80ms
         assert!(busy.accept(true, t0 + ms(270))); // >=220ms from start and >=180ms since 80ms
+    }
+
+    #[tokio::test]
+    async fn mute_aborts_opening_or_live_dialog_and_drops_queued_wake() {
+        for live in [false, true] {
+            let dir = std::env::temp_dir().join(format!("jarvis-mute-{}", crate::settings::rand_hex(6)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let e = new_test_engine(&dir);
+            let session = SpySession::new(std::time::Instant::now());
+            {
+                let mut st = e.st.lock().unwrap();
+                st.busy = true;
+                st.holding = !live;
+                st.hold.push(1);
+                st.ring.push_back(2);
+                if live {
+                    st.live = Some(session.clone());
+                }
+                st.pending_wake = Some(super::PendingWake {
+                    source: "слово".into(), phrase: "Джарвис".into(), prob: 1.0, profile_id: None,
+                });
+            }
+            let before = e.speech_generation();
+            e.set_mic_muted(true);
+            assert!(e.mic.is_muted());
+            assert!(!e.actively_talking());
+            assert_ne!(before, e.speech_generation());
+            if live { assert!(session.dialog.muted()); }
+            {
+                let mut st = e.st.lock().unwrap();
+                assert!(st.aborted && st.live.is_none() && st.pending_wake.is_none());
+                assert!(!st.holding && st.hold.is_empty() && st.ring.is_empty());
+                st.busy = false;
+                st.aborted = false;
+            }
+            e.trigger("кнопка", 1.0);
+            assert!(!e.talking());
+            e.set_mic_muted(false);
+            assert!(!e.mic.is_muted() && !e.talking());
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

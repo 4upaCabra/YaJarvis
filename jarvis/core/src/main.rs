@@ -896,23 +896,18 @@ async fn run(f: Flags, store: settings::Store) {
             }
             buttons::ButtonAction::MuteToggle | buttons::ButtonAction::MicSwitch(_) => {
                 let current = app.engine.mic.is_muted();
-                let muted = if let buttons::ButtonAction::MicSwitch(value) = act {
-                    value
+                let hardware = if let buttons::ButtonAction::MicSwitch(value) = act {
+                    Some(value)
                 } else {
                     if app.engine.timers.is_ringing() {
                         app.engine.dismiss_timer_button("кнопка");
                     }
-                    let hardware = buttons::mic_switch();
-                    let next = buttons::mute_after_press(hardware, current);
-                    buttons::persist_mic_muted(&app.data_dir, hardware, next);
-                    next
+                    buttons::mic_switch()
                 };
+                let muted = buttons::mute_after_press(hardware, current);
                 if current != muted {
-                    app.engine.mic.set_muted(muted);
-                    if muted && app.engine.talking() {
-                        app.engine.end_chat("кнопка mute");
-                    }
-                    app.engine.leds.set_muted(muted);
+                    app.engine.set_mic_muted(muted);
+                    buttons::persist_mic_muted(&app.data_dir, hardware, muted);
                     log::info!("Микрофон {}", if muted { "выключен" } else { "включён" });
                 }
             }

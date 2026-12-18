@@ -527,10 +527,8 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             let e = app.engine.clone();
             let data_dir = app.data_dir.clone();
             match tokio::task::spawn_blocking(move || {
+                e.set_mic_muted(muted);
                 crate::buttons::persist_mic_muted(&data_dir, hardware, muted);
-                e.mic.set_muted(muted);
-                if muted && e.talking() { e.end_chat("микрофон выключен"); }
-                e.leds.set_muted(muted);
             })
             .await
             {
