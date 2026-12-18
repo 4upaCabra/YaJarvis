@@ -3683,7 +3683,8 @@ impl Engine {
         let result = (|| {
             self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).map_err(|e| e.to_string())?;
             self.player.set_direct(sound.native);
-            for chunk in sound.pcm.chunks(sound.rate / 10) {
+            let pcm = crate::sounds::system::short_pcm(sound);
+            for chunk in pcm.chunks(sound.rate / 10) {
                 if self.speech_epoch.load(Ordering::Acquire) != epoch {
                     return Err(INTERRUPTED.into());
                 }

@@ -47,6 +47,21 @@ fn limit_ms(kind: Sound) -> usize {
     }
 }
 
+/// Firmware timer melodies can be longer than the short-sound player timeout.
+/// Only bound previews and scenario cues. The ringing timer uses the full clip.
+pub fn short_pcm(sound: &DecodedSound) -> std::borrow::Cow<'_, [i16]> {
+    let limit = sound.rate * MAX_MS / 1000;
+    if sound.pcm.len() <= limit {
+        return std::borrow::Cow::Borrowed(&sound.pcm);
+    }
+    let mut pcm = sound.pcm[..limit].to_vec();
+    let fade = (sound.rate / 20).max(1);
+    for (i, sample) in pcm.iter_mut().rev().take(fade).enumerate() {
+        *sample = (i64::from(*sample) * i as i64 / fade as i64) as i16;
+    }
+    std::borrow::Cow::Owned(pcm)
+}
+
 // Не декодируем произвольный файл целиком до проверки длительности.
 fn decode(kind: Sound, bytes: &[u8], rate: usize) -> Result<DecodedSound, String> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
@@ -190,6 +205,23 @@ impl Bank {
 mod tests {
     use super::super::tests::{build_test_ogg_opus, build_test_wav};
     use super::*;
+
+    #[test]
+    fn long_firmware_timer_preview_fades_without_truncating_the_alarm() {
+        for rate in [16_000, NATIVE_RATE] {
+            let mut sound = DecodedSound { pcm: vec![2400; rate * 12], rate, native: true };
+            let preview = short_pcm(&sound);
+            assert_eq!(preview.len(), rate * 5);
+            assert_eq!(preview[rate * 5 - rate / 20 - 1], 2400);
+            assert_eq!(preview.last(), Some(&0));
+            assert!(preview.windows(2).all(|p| p[0] >= p[1]));
+            assert_eq!(sound.pcm.len(), rate * 12);
+            assert_eq!(sound.pcm[rate * 5 - 1], 2400);
+            sound.pcm.truncate(rate * 5);
+            assert!(matches!(short_pcm(&sound), std::borrow::Cow::Borrowed(_)));
+            assert_eq!(short_pcm(&sound).last(), Some(&2400));
+        }
+    }
 
     #[test]
     fn overrides_are_isolated_validated_and_reset_at_all_rates() {
