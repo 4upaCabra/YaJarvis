@@ -37,6 +37,8 @@ pub trait Session: Send + Sync {
     fn voice_barge_in(&self) -> bool {
         true
     }
+    /// Локально подтверждено начало новой фразы во время ответа.
+    fn speech_onset(&self) {}
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None

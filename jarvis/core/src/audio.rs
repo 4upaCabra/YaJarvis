@@ -325,7 +325,7 @@ fn parse_multi(bytes: &[u8]) -> impl Iterator<Item = [i16; 3]> + '_ {
 
 /// Усиление голоса Джарвиса при громкости 100% (голос моделей приходит тихим, около −22 дБ):
 /// ×6,5 с ограничителем даёт речь около −8 дБ — чуть громче Алисы.
-const PLAY_GAIN: f64 = 4.5;
+pub(crate) const PLAY_GAIN: f64 = 4.5;
 
 struct Playing {
     child: Child,
@@ -342,6 +342,7 @@ struct Playing {
     up_buf: Vec<i16>,
     /// Байт в очереди к aplay (ещё не отданы в его pipe): по ним видно, насколько голос отстаёт.
     queued: Arc<AtomicUsize>,
+    reference: Option<Arc<Mutex<PlaybackReference>>>,
     /// Байт в секунду на входе aplay (моно s16le).
     out_bps: usize,
     /// Частота PCM, которую нам дают (до апсемплинга).
@@ -411,6 +412,20 @@ impl Player {
             .unwrap()
             .as_ref()
             .is_some_and(|p| !p.exited.load(Ordering::Acquire))
+    }
+
+    /// Only PCM accepted by the output pipe, after gain, limiter and resampling.
+    pub fn playback_reference(&self, out: &mut Vec<i16>) -> u64 {
+        out.clear();
+        let reference = self.cur.lock().unwrap().as_ref().and_then(|p| p.reference.clone());
+        if let Some(history) = reference {
+            let history = history.lock().unwrap();
+            let (a, b) = history.pcm.as_slices();
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            return history.first;
+        }
+        0
     }
 
     /// Дождаться завершения фоново закрываемых процессов вывода (SIGINT → SIGKILL) до открытия следующего PCM.
@@ -486,13 +501,16 @@ impl Player {
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let queued = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicBool::new(false));
+        let reference = (role == crate::bluetooth::AudioRole::Voice && bt_pcm.is_none())
+            .then(|| Arc::new(Mutex::new(PlaybackReference::default())));
+        let pump_reference = reference.clone();
         let pump_queued = queued.clone();
         let pump_exited = exited.clone();
         let send_ref = bt_pcm.is_none() && (self.mini1_pcm.is_none() || out != OUT_RATE);
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
-            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out)))?;
+            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             drop(tx);
@@ -521,6 +539,7 @@ impl Player {
             shaped: Vec::new(),
             up_buf: Vec::new(),
             queued,
+            reference,
             out_bps: out.max(1) * 2,
             in_rate: rate.max(1),
             lag_noted: false,
@@ -584,14 +603,16 @@ impl Player {
         }
         let q = p.queue.as_ref().ok_or("плеер закрыт")?;
         let len = b.len();
-        q.try_send(b).map_err(|_| "плеер не успевает")?;
         p.queued.fetch_add(len, Ordering::Relaxed);
+        if q.try_send(b).is_err() {
+            p.queued.fetch_sub(len, Ordering::Relaxed);
+            return Err("плеер не успевает");
+        }
         Ok(())
     }
 
-    /// Кусок живого голоса из разговора. Голос приходит в реальном темпе, поэтому если aplay
-    /// хоть раз притормозил (загрузка процессора), отставание само уже не уйдёт и копится до
-    /// конца разговора. Пока отстаём больше LIVE_LAG_MAX, выкидываем тихие куски (паузы).
+    /// Синхронный поток интеркома. Для ответа модели, пришедшего с опережением,
+    /// используем write — паузы и тихие согласные являются частью ответа.
     pub fn write_live(&self, pcm: &[i16]) -> Result<(), &'static str> {
         {
             let mut cur = self.cur.lock().unwrap();
@@ -769,12 +790,42 @@ pub(crate) fn send_vqe_ref_stereo_48k(stereo_s16le: &[u8]) {
     let _ = stereo_s16le;
 }
 
+// Render history is per player generation. Future audio in the model queue never
+// displaces the reference we need for the current microphone frame.
+#[derive(Default)]
+struct PlaybackReference {
+    first: u64,
+    pcm: VecDeque<i16>,
+    phase: usize,
+}
+
+impl PlaybackReference {
+    const KEEP: usize = MIC_RATE as usize * 640 / 1000;
+
+    fn append(&mut self, data: &[u8], rate: usize) {
+        if rate == 0 { return; }
+        for sample in data.chunks_exact(2) {
+            self.phase += MIC_RATE as usize;
+            if self.phase >= rate {
+                self.phase %= rate;
+                if self.pcm.len() == Self::KEEP {
+                    self.pcm.pop_front();
+                    self.first += 1;
+                }
+                self.pcm.push_back(i16::from_le_bytes([sample[0], sample[1]]));
+            }
+        }
+    }
+}
+
 fn pump(
     mut stdin: ChildStdin,
     rx: Receiver<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     exited: Arc<AtomicBool>,
     ref_rate: Option<usize>,
+    reference: Option<Arc<Mutex<PlaybackReference>>>,
+    output_rate: usize,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
     impl Drop for ExitFlag {
@@ -789,6 +840,9 @@ fn pump(
             send_vqe_ref_mono(&b, rate);
         }
         stdin.write_all(&b)?;
+        if let Some(history) = &reference {
+            history.lock().unwrap().append(&b, output_rate);
+        }
         queued.fetch_sub(b.len(), Ordering::Relaxed);
     }
     Ok(())
@@ -986,6 +1040,19 @@ mod tests {
         mic.push(&[[4, 5, 6]], false);
         assert_eq!(mic.take(1), Some((vec![[4, 5, 6]], false)));
         assert!(mic.take(1).is_none());
+    }
+
+    #[test]
+    fn speaker_reference_tracks_rendered_frames_across_packet_boundaries() {
+        let mut history = super::PlaybackReference::default();
+        for n in 0..16000i16 {
+            let sample = n.to_le_bytes();
+            history.append(&sample, 48000);
+            history.append(&[sample, sample].concat(), 48000);
+        }
+        assert_eq!(history.pcm.len(), super::PlaybackReference::KEEP);
+        assert_eq!(history.first, 5760);
+        assert!(history.pcm.into_iter().eq(5760..16000));
     }
 
     #[test]

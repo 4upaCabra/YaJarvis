@@ -2,6 +2,7 @@
 //! Сами `.opus`-файлы в репозиторий не входят: читаются на колонке динамически при запуске.
 
 pub mod system;
+pub(crate) mod cues;
 use std::ffi::c_int;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -53,9 +54,9 @@ impl Sound {
         match self {
             Sound::TurnOn => &["alice-iot-sounds-turn-on.opus", "alice_iot_sounds_turn_on.opus"],
             Sound::TurnOff => &["alice-iot-sounds-turn-off.opus", "alice_iot_sounds_turn_off.opus"],
-            Sound::Error => &[],
+            Sound::Error => &["alice-iot-sounds-on-off-unknown-state.opus", "alice_iot_sounds_on_off_unknown_state.opus"],
             Sound::Volume => &["volume_up.opus", "volume_up.mp3", "volume_sound.opus", "volume_sound.mp3"],
-            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3"],
+            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3", "volume_sound.opus", "volume_sound.mp3"],
             Sound::Timer => &["timer.opus", "timer.wav"],
             Sound::Notification => &["notification_sound.opus", "notification_sound.mp3"],
             Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3"],
@@ -415,8 +416,12 @@ fn load_from_disk(data: &Path, kind: Sound, target_rate: usize) -> Option<Decode
         return None;
     }
     let local = data.join("sounds");
-    for dir in std::iter::once(local.as_path()).chain(SOUND_DIRS.iter().map(Path::new)) {
+    // User uploads are checked by Bank first. Prefer the actual firmware to legacy data files.
+    for dir in SOUND_DIRS.iter().map(Path::new).chain(std::iter::once(local.as_path())) {
         for name in names {
+            if kind == Sound::VolumeDown && dir == local && name.starts_with("volume_sound.") {
+                continue; // The old local override belonged to volume up only.
+            }
             let path = dir.join(name);
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;

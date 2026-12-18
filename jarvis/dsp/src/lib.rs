@@ -2,6 +2,7 @@
 //! совпадение проверяется тестами на тех же моделях и векторах (Python, «золотые» данные Go).
 
 pub mod audio;
+pub mod echo;
 pub mod kws;
 pub mod oww;
 

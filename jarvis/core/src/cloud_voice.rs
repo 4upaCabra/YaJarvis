@@ -871,7 +871,9 @@ impl Voice {
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
                         log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
-                        self.dialog.mute();
+                        // Gemini ends the interrupted turn on the wire. Muting until a
+                        // transcript arrives can swallow the next short reply entirely.
+                        if !gemini { self.dialog.mute(); }
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
                         gemini_turn_interrupted = true;
@@ -924,7 +926,9 @@ impl Voice {
                             }
                             music_turn.note_other();
                         }
-                        for part in content.pointer("/modelTurn/parts").and_then(Value::as_array).into_iter().flatten() {
+                        for part in content.pointer("/modelTurn/parts")
+                            .filter(|_| content["interrupted"] != true)
+                            .and_then(Value::as_array).into_iter().flatten() {
                             if let Some(data) = part.pointer("/inlineData/data").and_then(Value::as_str) {
                                 self.audio(data).await?;
                                 speaking = true;
@@ -1031,6 +1035,7 @@ impl Voice {
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
+                            let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
                             let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
                             let music = declared && name == "play_music";
@@ -1040,7 +1045,8 @@ impl Voice {
                             // Keep reading the websocket while waiting for the end of the phrase.
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
-                            let local = if declared && matches!(name.as_str(), "schedule" | "set_lamp") {
+                            let mut missing_vacuum_request = false;
+                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp")) {
                                 let mut turn = dialog.user_turn_snapshot();
                                 for _ in 0..32 {
                                     if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
@@ -1048,7 +1054,11 @@ impl Voice {
                                     tokio::time::sleep(Duration::from_millis(50)).await;
                                     turn = dialog.user_turn_snapshot();
                                 }
-                                if (turn_id != 0 && turn.turn_id != turn_id) || tools.speaker_handles(&turn.text) {
+                                if vacuum && (turn.text.trim().is_empty() || (!turn.user_finalized && !turn.turn_complete
+                                    && turn.since_last_user_chunk < Duration::from_millis(750))) {
+                                    missing_vacuum_request = true;
+                                    false
+                                } else if (turn_id != 0 && turn.turn_id != turn_id) || tools.speaker_handles(&turn.text) {
                                     true
                                 } else if name == "schedule" {
                                     let key = serde_json::from_str::<Value>(&arguments).unwrap_or_default().to_string();
@@ -1058,7 +1068,9 @@ impl Voice {
                                     false
                                 }
                             } else { false };
-                            let result = if local {
+                            let result = if missing_vacuum_request {
+                                "Не удалось расслышать команду целиком. Уборка не запущена. Уточни, где убрать.".to_owned()
+                            } else if local {
                                 "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
                             } else if declared {
                                 match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
@@ -1402,6 +1414,36 @@ mod tests {
         assert_eq!(config["instructions"], "Jarvis");
     }
 
+    #[tokio::test]
+    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
+        let voice = Voice {
+            id: "gemini".into(),
+            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "gemini", "test")),
+            rt: tokio::runtime::Handle::current(),
+            pending: Mutex::default(),
+            output: Mutex::default(),
+            audio: Mutex::default(),
+            ready: Mutex::default(),
+            commands: tokio::sync::mpsc::channel(1).0,
+            cancelled: AtomicBool::new(false),
+            close: tokio::sync::Notify::new(),
+            interrupted: AtomicBool::new(false),
+            last_failure: Mutex::default(),
+        };
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        voice.dialog.provider_turn_complete();
+        voice.speech_onset();
+        assert!(voice.interrupted());
+        assert!(!voice.interrupted());
+        voice.dialog.on_user("А дальше?");
+        assert!(!voice.dialog.muted());
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+    }
+
     #[test]
     fn speech_started_does_not_mute_initial_turn_before_model_speaks() {
         let ev = json!({"type": "input_audio_buffer.speech_started"});
@@ -1555,6 +1597,13 @@ impl Session for Voice {
     }
     fn dialog(&self) -> &Dialog {
         &self.dialog
+    }
+    fn speech_onset(&self) {
+        // Once turnComplete has arrived, Gemini no longer has a running
+        // response to interrupt, but the speaker can still be draining it.
+        if self.id == "gemini" && self.dialog.is_turn_complete() {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
     }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::SeqCst)

@@ -9,6 +9,12 @@ use std::{
     time::Duration,
 };
 
+mod vacuum;
+
+pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
+    name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
+}
+
 static DEFS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("tooldefs.json")).unwrap());
 
 fn def(name: &str) -> Value {
@@ -633,17 +639,38 @@ impl Tools {
         Ok((v["speech"].as_str().unwrap_or("").to_string(), v["feedback"] == true))
     }
 
+    fn ha_room_action(&self, text: &str) -> Option<Result<Value, &'static str>> {
+        self.store.with(|s| {
+            if !s.use_home("homeassistant") { return None; }
+            vacuum::room_request(text, &s.home_assistant)
+        }).filter(|_| self.host.provider("homeassistant").is_ok())
+    }
+
+    pub(crate) fn local_vacuum_room(&self, text: &str) -> bool {
+        self.ha_room_action(text).is_some()
+    }
+
     /// Пылесос в Home Assistant — быстрым путём, без модели.
     pub async fn ha_vacuum(&self, text: &str) -> Option<String> {
         if !self.ready("homeassistant") || !self.use_ch("homeassistant") {
             return None;
+        }
+        if let Some(action) = self.ha_room_action(text) {
+            let args = match action {
+                Ok(a) => a.to_string(),
+                Err(reason) => return Some(reason.into()),
+            };
+            return Some(match self.vendor("homeassistant", "control", args.into(), Duration::from_secs(20)).await {
+                Ok(v) => vacuum::feedback(as_str(&v)),
+                Err(e) => e,
+            });
         }
         let intent = self.vendor("homeassistant", "intent", text.into(), Duration::from_secs(1)).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
         if !intent || !self.ha_alive().await {
             return None;
         }
         Some(match self.vendor("homeassistant", "command", text.into(), Duration::from_secs(20)).await {
-            Ok(v) => as_str(&v),
+            Ok(v) => vacuum::feedback(as_str(&v)),
             Err(e) => e,
         })
     }
@@ -887,6 +914,7 @@ impl Tools {
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
         crate::multiroom::house::matches(text)
+            || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
@@ -995,7 +1023,11 @@ impl Tools {
                     if let Some(event) = home_event_from_args(&a) {
                         crate::led::fire_event(event);
                     }
-                    as_str(&v)
+                    if ch == "homeassistant" && vacuum::starts_cleaning(&a) && a["action"] != "batch" {
+                        vacuum::feedback(as_str(&v))
+                    } else {
+                        as_str(&v)
+                    }
                 }
                 Err(e) => e,
             };

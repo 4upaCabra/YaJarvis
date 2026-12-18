@@ -277,14 +277,33 @@ mod tests {
         assert_eq!(lookup("volume"), Some(up));
         assert_eq!(Sound::volume_step(-1), down);
         assert_eq!(Sound::volume_step(1), up);
-        assert_ne!(bank.load(up, NATIVE_RATE).pcm, bank.load(down, NATIVE_RATE).pcm);
+        assert!(up.filenames().contains(&"volume_sound.mp3"));
+        assert!(down.filenames().contains(&"volume_sound.mp3"));
+        assert!(!down.filenames().contains(&"volume_up.mp3"));
+        let original_down = bank.load(down, NATIVE_RATE);
         bank.change(up, Some(&build_test_wav(1, NATIVE_RATE as u32, 8400))).unwrap();
+        assert_eq!(bank.load(down, NATIVE_RATE).pcm, original_down.pcm);
+        let after_restart = Bank::new(&dir);
+        assert_eq!(after_restart.load(down, NATIVE_RATE).pcm, original_down.pcm);
+        assert_eq!(after_restart.list()["sounds"].as_array().unwrap().iter().find(|item| item["id"] == "volume_down").unwrap()["custom"], false);
         bank.change(down, Some(&build_test_wav(1, NATIVE_RATE as u32, 4200))).unwrap();
         assert!(bank.change(down, Some(&build_test_wav(1, 48_000, 48001))).is_err());
         assert_eq!(bank.load(down, NATIVE_RATE).pcm.len(), 4200);
         bank.change(down, None).unwrap();
+        assert_eq!(bank.load(down, NATIVE_RATE).pcm, original_down.pcm);
         assert_eq!(bank.load(up, NATIVE_RATE).pcm.len(), 8400);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_default_has_a_firmware_source_and_no_override() {
+        let dir = std::env::temp_dir().join(format!("jarvis-stock-{}", crate::settings::rand_hex(8)));
+        let bank = Bank::new(&dir);
+        for (id, _, kind) in entries() {
+            assert!(!kind.filenames().is_empty(), "{id}");
+            assert!(!bank.path(kind).exists());
+        }
+        assert!(bank.list()["sounds"].as_array().unwrap().iter().all(|item| item["custom"] == false));
     }
 
     #[test]
