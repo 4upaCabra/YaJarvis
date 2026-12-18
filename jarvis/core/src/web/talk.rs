@@ -95,13 +95,17 @@ pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response
             None => return super::bad("пустой запрос"),
         },
     };
-    match tokio::task::spawn_blocking(move || crate::speakervol::set_volume_percent(percent))
+    let button = input["button"] == true;
+    match tokio::task::spawn_blocking(move || {
+        let previous = if button { crate::speakervol::speaker_percent() } else { None };
+        crate::speakervol::set_volume_percent(percent).map(|pct| (pct, pct - previous.unwrap_or(pct)))
+    })
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
     {
-        Ok(pct) => {
-            if input["button"] == true {
-                app.engine.volume_step_feedback(pct as f64 / 10.0, 0);
+        Ok((pct, dir)) => {
+            if button {
+                app.engine.volume_step_feedback(pct as f64 / 10.0, dir);
             }
             reply(StatusCode::OK, json!({"volume": (pct + 5) / 10, "percent": pct}))
         }

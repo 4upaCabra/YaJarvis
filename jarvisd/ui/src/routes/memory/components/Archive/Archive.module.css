@@ -7,31 +7,43 @@
 
 .turns {
   display: grid;
-  gap: 4px;
-  max-height: 620px;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: min(620px, 68dvh);
+  scrollbar-gutter: stable;
   margin: 0 -6px;
   padding: 0 6px;
   overflow: auto;
 }
 
 .day {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding: 10px 0 6px;
-  background: var(--card);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0 4px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   color: var(--fg3);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: .02em;
 }
 
+.day::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--soft-line);
+}
+
 .turn {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 10px;
-  padding: 10px 10px 10px 8px;
+  padding: 12px 10px;
+  border: 1px solid var(--soft-line);
+  background: color-mix(in srgb, var(--raise) 50%, transparent);
   border-radius: 11px;
   transition: background .15s;
 }
@@ -75,7 +87,7 @@
 
 .messages p {
   display: grid;
-  grid-template-columns: 72px 1fr;
+  grid-template-columns: 72px minmax(0, 1fr);
   gap: 10px;
   margin: 0;
   color: var(--ink2);
@@ -119,8 +131,9 @@
 }
 
 @media (max-width: 520px) {
+  .turn { gap: 6px; padding: 10px 6px; }
   .messages p {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0;
   }
 }

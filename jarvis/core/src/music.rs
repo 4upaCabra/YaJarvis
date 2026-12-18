@@ -308,6 +308,17 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
         .map_err(|e| format!("состояние музыки: {e}"))
 }
 
+fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
+    let state = reply.get("state").filter(|v| v.is_object()).unwrap_or(reply);
+    if state["pcm_released"] == false || reply["pcm_released"] == false || reply["value"]["pcm_released"] == false {
+        return None;
+    }
+    let st: Remote = serde_json::from_value(state.clone()).ok()?;
+    let current = track_id(&st.cur);
+    (st.active && st.paused && !st.playing
+        && (track.is_empty() || current.is_empty() || current == track)).then_some(st)
+}
+
 fn provider_label(provider: &MusicProvider) -> String {
     if provider.id == "youtube" {
         "с YouTube".into()
@@ -411,6 +422,10 @@ impl Music {
         }
     }
 
+    pub fn cancel_voice_resume(&self) {
+        self.bump_transport_seq();
+    }
+
     fn bump_transport_seq(&self) -> u64 {
         *self.voice_pause.lock().unwrap() = None;
         self.transport_seq.fetch_add(1, Ordering::AcqRel) + 1
@@ -418,22 +433,50 @@ impl Music {
 
     /// Поставить активный музыкальный плагин на паузу для голосового ответа и вернуть токен автовозобновления.
     pub async fn pause_for_voice(&self, host: &Host) -> Option<VoicePauseToken> {
-        let (provider_id, track) = {
-            let st = self.state.lock().unwrap();
-            if !st.playing {
-                return None;
-            }
-            let pid = self.active_provider_id()?;
-            (pid, track_id(&st.cur))
-        };
-        let target = host.music_provider(&provider_id)?;
         let seq = self.transport_seq.load(Ordering::Acquire);
-        self.call_resolved_inner(host, target, "pause", Value::Null, false, false).await.ok()?;
+        let provider_id = self.active_provider_id()?;
+        let target = host.music_provider(&provider_id)?;
+        // Independent processes may hold the PCM device. In-process streams use
+        // the normal mixer and ducking, so never pause them for a conversation.
+        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_)) {
+            return None;
+        }
+        let track = {
+            let st = self.state.lock().unwrap();
+            if !st.playing { return None; }
+            track_id(&st.cur)
+        };
+        if self.transport_seq.load(Ordering::Acquire) != seq { return None; }
+        // Do not infer pause from a successful RPC alone. Older providers
+        // report paused in state, newer ones can also signal actual PCM release.
+        let request = |op: &'static str| target.runtime.request(
+            "music", json!({"op": op, "args": Value::Null}), Duration::from_secs(3),
+        );
+        let acknowledged = async {
+            let mut reply = request("pause").await.ok()?;
+            loop {
+                if self.transport_seq.load(Ordering::Acquire) != seq
+                    || self.active_provider_id().as_deref() != Some(provider_id.as_str())
+                    || reply["error"].as_str().is_some_and(|s| !s.is_empty()) {
+                    return None;
+                }
+                if let Some(st) = voice_pause_ack(&reply, &track) { return Some(st); }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                reply = request("state").await.ok()?;
+            }
+        };
+        let Ok(Some(st)) = tokio::time::timeout(Duration::from_millis(1400), acknowledged).await else {
+            log::debug!("музыка: плагин не подтвердил паузу для ответа");
+            return None;
+        };
+        if self.transport_seq.load(Ordering::Acquire) != seq { return None; }
+        self.set_remote(st);
+        let mut pause = self.voice_pause.lock().unwrap();
         if self.transport_seq.load(Ordering::Acquire) != seq {
             return None;
         }
         let token = VoicePauseToken { provider: provider_id, track_id: track, seq };
-        *self.voice_pause.lock().unwrap() = Some(token.clone());
+        *pause = Some(token.clone());
         Some(token)
     }
 
@@ -452,8 +495,8 @@ impl Music {
             return false;
         }
         let can_resume = {
-            let st = self.state.lock().unwrap();
             let active_id = self.active_provider_id();
+            let st = self.state.lock().unwrap();
             active_id.as_deref() == Some(token.provider.as_str())
                 && st.active
                 && st.paused
@@ -466,7 +509,10 @@ impl Music {
         let Some(target) = host.music_provider(&token.provider) else {
             return false;
         };
-        self.call_resolved_inner(host, target, "resume", Value::Null, false, true).await.is_ok()
+        if self.transport_seq.compare_exchange(token.seq, token.seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok()
     }
 
     pub(crate) fn playing_cover(&self) -> Option<PlayingCover> {
@@ -1098,9 +1144,9 @@ impl Music {
     /// Если он играет — поступаем как после своего play: прежний источник останавливаем, Алису
     /// ставим на паузу и следим за плагином, чтобы работали карточка, «пауза» и приглушение.
     pub async fn adopt_from_command(&self, host: &Host, provider_id: &str, state: Option<Value>) {
+        let Some(target) = host.music_provider(provider_id) else { return };
         self.bump_transport_seq();
         self.init_history(&host.data_dir, &[]);
-        let Some(target) = host.music_provider(provider_id) else { return };
         let st = match state {
             Some(v) => serde_json::from_value::<Remote>(v).ok(),
             None => {
@@ -3842,6 +3888,20 @@ mod tests {
         assert_eq!(merged[3]["ID"], "yt-old");
         assert_eq!(merged[4]["ID"], "1002");
         assert_eq!(merged[4]["source"], "yandex-music");
+    }
+
+    #[test]
+    fn voice_pause_needs_real_status_and_honors_pcm_release() {
+        let mut reply = json!({"state":{"playing":false, "active":true, "paused":true, "cur":{"ID":"t1"}}});
+        assert!(voice_pause_ack(&json!({"ok":true}), "t1").is_none());
+        assert!(voice_pause_ack(&reply, "t2").is_none());
+        assert!(voice_pause_ack(&reply, "t1").is_some());
+        reply["state"]["pcm_released"] = false.into();
+        assert!(voice_pause_ack(&reply, "t1").is_none());
+        reply["state"]["pcm_released"] = true.into();
+        assert!(voice_pause_ack(&reply, "t1").is_some());
+        reply["state"]["playing"] = true.into();
+        assert!(voice_pause_ack(&reply, "t1").is_none());
     }
 
     #[test]

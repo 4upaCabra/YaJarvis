@@ -23,6 +23,7 @@ pub enum Sound {
     TurnOff,
     Error,
     Volume,
+    VolumeDown,
     Timer,
     /// Звук уведомления Алисы: им начинается напоминание.
     Notification,
@@ -34,12 +35,27 @@ pub enum Sound {
 }
 
 impl Sound {
+    pub fn volume_step(direction: i64) -> Self {
+        if direction < 0 { Self::VolumeDown } else { Self::Volume }
+    }
+
+    pub fn for_volume_action(action: crate::speakervol::VolumeAction) -> Self {
+        use crate::speakervol::VolumeAction::*;
+        Self::volume_step(match action {
+            Step(delta) => delta,
+            Set(level) => level - crate::speakervol::speaker_volume().unwrap_or(level),
+            Mute(true) => -1,
+            Mute(false) => 1,
+        })
+    }
+
     fn filenames(self) -> &'static [&'static str] {
         match self {
             Sound::TurnOn => &["alice-iot-sounds-turn-on.opus", "alice_iot_sounds_turn_on.opus"],
             Sound::TurnOff => &["alice-iot-sounds-turn-off.opus", "alice_iot_sounds_turn_off.opus"],
             Sound::Error => &[],
-            Sound::Volume => &["volume_sound.opus", "volume_sound.mp3"],
+            Sound::Volume => &["volume_up.opus", "volume_up.mp3", "volume_sound.opus", "volume_sound.mp3"],
+            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3"],
             Sound::Timer => &["timer.opus", "timer.wav"],
             Sound::Notification => &["notification_sound.opus", "notification_sound.mp3"],
             Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3"],
@@ -416,6 +432,10 @@ fn load_from_disk(data: &Path, kind: Sound, target_rate: usize) -> Option<Decode
 
 fn fallback(kind: Sound) -> DecodedSound {
     let (pcm, rate) = match kind {
+        Sound::Volume | Sound::VolumeDown => {
+            let dir = if kind == Sound::VolumeDown { -1 } else { 1 };
+            (crate::engine::volume_tick(5., dir, 16_000), 16_000)
+        }
         Sound::Timer => (crate::timers::chime(), 16_000),
         Sound::Error | Sound::SpotterCancel | Sound::BtOff => (crate::fastcmd::earcon(false), 16_000),
         _ => (crate::fastcmd::earcon(true), 16_000),

@@ -47,6 +47,7 @@ struct Peer {
     who: Identity,
     ip: Ipv4Addr,
     seen: Instant,
+    text_notes: bool,
 }
 struct Network {
     home: Home,
@@ -255,10 +256,11 @@ async fn discover() -> io::Result<()> {
                     if pending.len()>=8{continue}
                     let expected=n.home.key;
                     pending.spawn(async move{
-                        let p=Peer{who,ip,seen:Instant::now()};
-                        if request(&p,Request::Ping,&[]).await.is_ok()
+                        let mut p=Peer{who,ip,seen:Instant::now(),text_notes:false};
+                        if let Ok(capability)=request(&p,Request::Ping,&[]).await
                             && let Some(n)=NET.lock().unwrap().as_mut()
                             && n.home.key==expected{
+                                p.text_notes = capability == NOTE_CAPABILITY;
                                 n.peers.insert(p.who.id.clone(),p);
                                 log::info!("ЯДОМ: защищённое соединение с колонкой установлено");
                         }
@@ -1343,8 +1345,9 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
                 return Err("Введите до 220 символов".into());
             }
             let h = home().ok_or(LOST)?;
-            let capability = request(&p, Request::Ping, &[]).await?;
-            send_note(h.note_voice, &capability, text, |req, bytes| {
+            // The authenticated discovery ping already negotiated text support.
+            let capability = if p.text_notes { NOTE_CAPABILITY } else { "" };
+            send_note(h.note_voice, capability, text, |req, bytes| {
                 let target = &p;
                 async move { request(target, req, &bytes).await }
             }, || async {
@@ -1353,7 +1356,7 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
                     .await.map_err(|_| "Ошибка синтеза")?
                     .map_err(|_| "Не удалось озвучить сообщение. Проверьте голос ассистента.".to_string())
             }).await?;
-            Ok(delivered(&p.who.name, text.trim()))
+            Ok(delivered(text))
         }
         "call" => {
             if app.timers.is_ringing() || app.engine.music_playing() || receiving() {
@@ -1530,24 +1533,8 @@ fn sender_from(name: &str) -> String {
         format!("{name}а")
     }
 }
-fn delivered(name: &str, text: &str) -> String {
-    let mut chars = text.chars();
-    let initial = chars
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .unwrap_or_default();
-    let to = if let Some(stem) = name.strip_suffix("ия") {
-        format!("{stem}ии")
-    } else if let Some(stem) = name.strip_suffix(['а', 'я']) {
-        format!("{stem}е")
-    } else if let Some(stem) = name.strip_suffix(['й', 'ь']) {
-        format!("{stem}ю")
-    } else if name.ends_with(['и', 'у', 'ю', 'о', 'е', 'э', 'ы']) {
-        name.to_owned()
-    } else {
-        format!("{name}у")
-    };
-    format!("«{initial}{}» — передал {to}.", chars.as_str().trim_end_matches('.'))
+fn delivered(text: &str) -> String {
+    format!("«{}» передано.", text.trim())
 }
 fn forms(name: &str) -> Vec<String> {
     let s = norm_text(name);
@@ -1734,6 +1721,10 @@ fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
             .iter().find_map(|prefix| s.strip_prefix(prefix)
                 .filter(|tail| tail.is_empty() || tail.starts_with(' ')).map(str::trim_start))
     }
+    // «Передай <имя> <фраза>» is literal dictation, even for "что" or "напоминание".
+    if verb == "передай" && before.is_none() && !device && !explicit_messenger(cmd) {
+        return Some(("message", rest.to_owned()));
+    }
     let address_end = suffix(rest);
     let rest = address_end.unwrap_or(rest);
     let after = message_kind(rest);
@@ -1837,7 +1828,7 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
         return explicit_message(cmd).then(|| Err("Сначала свяжите колонки в настройках дома.".into()));
     };
     let list=peers();
-    let me=Peer{ who:h.me, ip:Ipv4Addr::LOCALHOST, seen:Instant::now() };
+    let me=Peer{ who:h.me, ip:Ipv4Addr::LOCALHOST, seen:Instant::now(), text_notes:true };
     let mut found = vec![];
     for p in &list {
         if let Some((op, arg)) = parse(cmd, &p.who.name) {
@@ -2193,6 +2184,13 @@ mod tests {
 
     #[test]
     fn russian_destination() {
+        let raw = "Передай Маше: Что, уже 18:30?";
+        let (_, body) = parse(&norm_text(raw), "Маша").unwrap();
+        assert_eq!(delivered(original_body(raw, &body)), "«Что, уже 18:30?» передано.");
+        for tail in ["что всё готово", "сообщение принято", "напоминание через пять минут"] {
+            let tail = norm_text(tail);
+            assert_eq!(parse(&format!("передай маше {tail}"), "Маша"), Some(("message", tail)));
+        }
         assert_eq!(sender_from("Паша"), "Паши");
         assert_eq!(sender_from("Маша"), "Маши");
         assert_eq!(sender_from("Миди"), "Миди");
@@ -2248,6 +2246,7 @@ mod tests {
             who: test_home(name, 1, id).me,
             ip: Ipv4Addr::LOCALHOST,
             seen: Instant::now(),
+            text_notes: true,
         };
         let lite = peer("Лайт", 2);
         let mut network = Network {
@@ -2392,7 +2391,8 @@ mod tests {
             let (to, op, body) = intent(phrase).unwrap().unwrap();
             assert_eq!(op, "message");
             assert_eq!(body, "как дела");
-            assert_eq!(delivered(&to.who.name, &body), "«Как дела» — передал Маше.");
+            assert_eq!(to.who.name, "Маша");
+            assert_eq!(delivered(&body), "«как дела» передано.");
         }
         for phrase in [
             "Джервис, включи музыку на машину-колонку.",

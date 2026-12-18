@@ -17,6 +17,16 @@
   transition: top .2s var(--ease), left .2s var(--ease), width .2s var(--ease), height .2s var(--ease);
 }
 
+.spotlight::after {
+  content: "";
+  position: absolute;
+  border: 7px solid transparent;
+}
+.spotlight[data-side=top]::after { bottom: 100%; left: 50%; border-top-color: var(--acc); }
+.spotlight[data-side=bottom]::after { top: 100%; left: 50%; border-bottom-color: var(--acc); }
+.spotlight[data-side=left]::after { right: 100%; top: 40%; border-left-color: var(--acc); }
+.spotlight[data-side=right]::after { left: 100%; top: 40%; border-right-color: var(--acc); }
+
 .wizCard {
   position: fixed;
   right: 20px;
@@ -97,7 +107,7 @@
 
 .dots {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(9, minmax(0, 1fr));
   gap: 5px;
   margin-top: 6px;
 }
@@ -338,7 +348,7 @@
     left: max(10px, env(safe-area-inset-left));
     right: max(10px, env(safe-area-inset-right));
     bottom: max(10px, env(safe-area-inset-bottom));
-    width: auto;
+    width: min(368px, calc(100vw - 20px));
     max-width: 100%;
     max-height: 48dvh;
     padding: 13px 14px;

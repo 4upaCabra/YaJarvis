@@ -3,7 +3,7 @@ use crate::{
     led_midi::{MusicLook, Rgb, hue_of},
     music::{Music, PlayingCover},
     plugins::Host,
-    settings::{LedSettings, MusicLedMode, Store},
+    settings::{LedSettings, Store},
     vpn::{Proxy, Route},
 };
 use base64::Engine as _;
@@ -26,15 +26,15 @@ fn expand(palette: &[Rgb], count: usize) -> ([Rgb; 3], usize) {
     (std::array::from_fn(|i| palette[i.min(used - 1)]), used)
 }
 
-fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize, rainbow: bool) -> MusicLook {
+fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize) -> MusicLook {
     MusicLook {
         colors,
         count,
         brightness: settings.music_brightness.clamp(5, 100),
         ring_enabled: settings.music,
-        rainbow,
+        mode: settings.music_mode,
         display: settings.music_display,
-        alice: (settings.music_mode == MusicLedMode::Alice).then_some(settings.alice_preset),
+        alice_preset: settings.alice_preset,
     }
 }
 
@@ -75,7 +75,6 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 &settings,
                 [[r, g, b]; 3],
                 0,
-                ring_active && settings.music_mode == MusicLedMode::Rgb,
             )));
             continue;
         };
@@ -108,7 +107,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             palette = None;
         }
         let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
-        let mut effect = look(&settings, colors, used, false);
+        let mut effect = look(&settings, colors, used);
         effect.ring_enabled = used != 0;
         leds.set_music(Some(effect));
     }
@@ -279,23 +278,38 @@ fn cover_palette(pixels: impl Iterator<Item = [u8; 4]>) -> Option<Palette> {
     for ((bin, rgb), weight) in samples {
         if weight > best[bin].0 { best[bin] = (weight, rgb); }
     }
-    let mut order: Vec<usize> = (0..bins.len()).filter(|&i| bins[i] > 0.0).collect();
-    order.sort_by(|&a, &b| bins[b].total_cmp(&bins[a]));
-    let colors: Palette = order.into_iter()
-        .take(3)
-        .map(|i| {
+    // У градиента три самых частых тона могут отличаться на 1°. Первый оставляем
+    // доминирующим. Для следующих учитываем и вес, и отличие от уже выбранных.
+    // Единичные артефакты JPEG не должны выигрывать из-за большого контраста.
+    let mut colors = Palette::with_capacity(3);
+    let min_weight = (total * 0.003).min(bins.iter().copied().fold(0.0, f64::max));
+    for _ in 0..3 {
+        let mut next = None;
+        let mut score = 0.0;
+        for (i, &weight) in bins.iter().enumerate() {
+            if weight <= 0.0 || weight < min_weight { continue; }
             let rgb = best[i].1;
-            // Регулируем только яркость, сохраняя исходные пропорции каналов.
             let peak = f64::from(*rgb.iter().max().unwrap());
-            rgb.map(|channel| f64::from(channel) / peak)
-        })
-        .collect();
+            let color = rgb.map(|c| f64::from(c) / peak);
+            let gap = colors.iter().map(|old| {
+                color.iter().zip(old).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+            }).fold(1.0, f64::min);
+            let rank = weight * (gap / 0.22).min(1.0).powi(2);
+            if rank > score {
+                score = rank;
+                next = Some(color);
+            }
+        }
+        let Some(color) = next else { break };
+        colors.push(color);
+    }
     (!colors.is_empty()).then_some(colors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::MusicLedMode;
     use crate::led_midi::{hue_gap, vivid};
 
     #[test]
@@ -329,6 +343,29 @@ mod tests {
         let palette = cover_palette(pixels).unwrap();
         assert_eq!(palette, vec![WHITE]);
         assert_eq!(expand(&palette, 2), ([WHITE; 3], 1));
+    }
+
+    #[test]
+    fn gradient_does_not_fill_all_slots_with_near_duplicates_or_jpeg_noise() {
+        let pixels = std::iter::repeat_n([255, 96, 24, 255], 400)
+            .chain(std::iter::repeat_n([255, 100, 24, 255], 380))
+            .chain(std::iter::repeat_n([255, 104, 24, 255], 360))
+            .chain(std::iter::repeat_n([255, 32, 0, 255], 100))
+            .chain(std::iter::repeat_n([255, 170, 55, 255], 80))
+            .chain([[0, 255, 0, 255]]);
+        let palette = cover_palette(pixels).unwrap();
+        assert_eq!(palette, [[255, 96, 24], [255, 32, 0], [255, 170, 55]]
+            .map(|rgb| rgb.map(|c| f64::from(c) / 255.0)));
+        for mode in [MusicLedMode::CoverOne, MusicLedMode::Gradient, MusicLedMode::CoverTwo, MusicLedMode::CoverThree] {
+            let n = mode.cover_count().unwrap();
+            let (colors, used) = expand(&palette, n);
+            let settings = LedSettings { music_mode: mode, ..Default::default() };
+            let frame = look(&settings, colors, used);
+            assert_eq!(frame.mode, mode);
+            for (i, pos) in [0.0, 0.5, 1.0].into_iter().enumerate() {
+                assert_eq!(frame.cover_color(pos), palette[i.min(n - 1)]);
+            }
+        }
     }
 
     #[test]

@@ -27,17 +27,22 @@ fn entries() -> impl Iterator<Item = (&'static str, &'static str, Sound)> {
         ("spotter_cancel", "Отмена разговора", Sound::SpotterCancel),
     ]
     .into_iter()
-    .chain(SCENARIO_SOUNDS.iter().copied())
+    .chain(SCENARIO_SOUNDS.iter().copied().filter(|e| e.2 != Sound::Volume))
+    .chain([
+        ("volume_up", "Громче", Sound::Volume),
+        ("volume_down", "Тише", Sound::VolumeDown),
+    ])
 }
 
 pub fn lookup(id: &str) -> Option<Sound> {
+    if id == "volume" { return Some(Sound::Volume); }
     entries().find(|e| e.0 == id).map(|e| e.2)
 }
 
 fn limit_ms(kind: Sound) -> usize {
     match kind {
         Sound::SpotterStart => 1_400,
-        Sound::Volume => 1_000,
+        Sound::Volume | Sound::VolumeDown => 1_000,
         _ => MAX_MS,
     }
 }
@@ -106,7 +111,9 @@ impl Bank {
     }
 
     fn path(&self, kind: Sound) -> PathBuf {
-        let id = entries().find(|e| e.2 == kind).expect("system sound id").0;
+        // Keep the pre-split upload and the old API route for existing users.
+        let id = if kind == Sound::Volume { "volume" }
+            else { entries().find(|e| e.2 == kind).expect("system sound id").0 };
         self.data.join("sounds-custom").join(format!("{id}.bin"))
     }
 
@@ -189,7 +196,7 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("jarvis-signals-{}", crate::settings::rand_hex(8)));
         let bank = Bank::new(&data);
-        assert_eq!(bank.list()["sounds"].as_array().unwrap().len(), 10);
+        assert_eq!(bank.list()["sounds"].as_array().unwrap().len(), 11);
         for (id, _, kind) in entries() {
             assert_eq!(lookup(id), Some(kind));
         }
@@ -227,6 +234,25 @@ mod tests {
         assert_eq!(bank.list()["sounds"][1]["custom"], false);
         assert!(!bank.load(Sound::Error, 48_000).native);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn step_sounds_are_independent_and_keep_the_old_volume_upload() {
+        let dir = std::env::temp_dir().join(format!("jarvis-steps-{}", crate::settings::rand_hex(8)));
+        let bank = Bank::new(&dir);
+        let up = lookup("volume_up").unwrap();
+        let down = lookup("volume_down").unwrap();
+        assert_eq!(lookup("volume"), Some(up));
+        assert_eq!(Sound::volume_step(-1), down);
+        assert_eq!(Sound::volume_step(1), up);
+        assert_ne!(bank.load(up, NATIVE_RATE).pcm, bank.load(down, NATIVE_RATE).pcm);
+        bank.change(up, Some(&build_test_wav(1, NATIVE_RATE as u32, 8400))).unwrap();
+        bank.change(down, Some(&build_test_wav(1, NATIVE_RATE as u32, 4200))).unwrap();
+        assert!(bank.change(down, Some(&build_test_wav(1, 48_000, 48001))).is_err());
+        assert_eq!(bank.load(down, NATIVE_RATE).pcm.len(), 4200);
+        bank.change(down, None).unwrap();
+        assert_eq!(bank.load(up, NATIVE_RATE).pcm.len(), 8400);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -127,12 +127,12 @@ class Fixture:
             "/api/console/close": dict(ok=True),
         }
 
-        ids = ["spotter_start", "spotter_cancel", "volume", "on", "off", "error", "notification",
+        ids = ["spotter_start", "spotter_cancel", "volume_up", "volume_down", "on", "off", "error", "notification",
                "timer", "bluetooth_on", "bluetooth_off"]
-        labels = ["Активация", "Отмена разговора", "Громкость", "Включение", "Выключение", "Ошибка",
+        labels = ["Активация", "Отмена разговора", "Громче", "Тише", "Включение", "Выключение", "Ошибка",
                   "Уведомление", "Таймер", "Подключение Bluetooth", "Отключение Bluetooth"]
         self.routes["/api/sounds"] = dict(max_bytes=524288, sounds=[
-            dict(id=key, name=name, custom=False, max_ms=1400 if key == "spotter_start" else 1000 if key == "volume" else 5000)
+            dict(id=key, name=name, custom=False, max_ms=1400 if key == "spotter_start" else 1000 if key.startswith("volume_") else 5000)
             for key, name in zip(ids, labels)
         ])
         self.sound_ops = []
@@ -257,7 +257,13 @@ def check_system_sounds(browser, width):
     page.route("**/*", fixture.intercept)
     page.goto(ORIGIN + "/speaker#sounds")
     rows = page.locator('[data-section="sounds"] .cue')
-    expect(rows).to_have_count(10)
+    expect(rows).to_have_count(11)
+    for name, cue in (("Громче", "volume_up"), ("Тише", "volume_down")):
+        path = f"/api/sounds/{cue}/play"
+        with page.expect_response("**" + path):
+            rows.filter(has_text=name).get_by_role("button", name="Послушать").click()
+        assert fixture.sound_ops[-1] == ("POST", path)
+    fixture.sound_ops.clear()
     row = rows.filter(has_text="Отмена разговора")
     with page.expect_file_chooser() as picker:
         row.get_by_role("button", name="Заменить звук").click()
@@ -275,8 +281,49 @@ def check_system_sounds(browser, width):
     page.close()
 
 
+def check_vpn(browser, width):
+    fixture = Fixture()
+    fixture.routes["/api/plugins"]["installed"].append(dict(id="vpn", name="VPN", kind="rust", version="0.4.0",
+        enabled=True, official=True, running=True, description="VPN", icon="shield", settings=[], values={}))
+    page = browser.new_page(viewport=dict(width=width, height=640), service_workers="block")
+    page.set_default_timeout(6000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", fixture.intercept)
+    saved = []
+    def save(route):
+        assert route.request.method == "PUT"
+        saved.append(route.request.post_data_json["link"])
+        fixture.routes["/api/state"]["vless"] = dict(set=True, name="WireGuard", security="WireGuard", handshake=True)
+        route.fulfill(json={"ok": True})
+    page.route("**/api/vless", save)
+    page.goto(ORIGIN + "/plugins/vpn")
+    page.locator(".vpn-choices").get_by_text("WireGuard", exact=True).click()
+    field = page.locator("#wg-file")
+    def select(raw):
+        field.set_input_files(dict(name="local.conf", mimeType="text/plain", buffer=raw))
+        page.locator(".cn-body .btn.primary").first.click()
+    select(b"wrong header")
+    expect(page.locator(".cn-body [role=alert]")).to_contain_text("[Interface]")
+    assert saved == []
+    sample = b"# fixture\n[Interface]\nPrivateKey = synthetic-value\n[Peer]\n"
+    with page.expect_response("**/api/vless"):
+        select(sample)
+    assert saved == [sample.decode().strip()]
+    expect(page.locator(".cn-body")).to_contain_text("Сервер подтвердил")
+    assert "synthetic-value" not in page.content()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator(".vpn-choices").get_by_text("Подписки", exact=True).click()
+    expect(page.locator(".cn-body")).to_contain_text("Серверы VPN")
+    page.locator(".vpn-choices").get_by_text("Ссылка", exact=True).click()
+    expect(page.locator("#vless")).to_have_value("")
+    assert not errors, errors
+    page.close()
+
+
 def check(browser, width):
     check_system_sounds(browser, width)
+    check_vpn(browser, width)
     fixture = Fixture()
     errors = []
     mobile = width <= 860
@@ -548,6 +595,14 @@ def check(browser, width):
             slider.wait_for()
             toggle.click(force=True)
             slider.wait_for(state="detached")
+            modes = page.locator("#led-music-mode")
+            for mode in ("cover_three", "gradient", "cover_one", "cover_two", "rgb", "gradient", "cover_one"):
+                with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as change:
+                    modes.select_option(mode)
+                assert change.value.post_data_json == {"led": {"music_mode": mode}}
+                expect(modes).to_have_value(mode)
+                expect(modes).to_be_enabled()
+                expect(page.get_by_text("На сильных ударах баса", exact=False)).to_have_count(int(mode == "gradient"))
             # Voice or the other client changes the lamp while the lighting page is open.
             fixture.routes["/api/leds/lamp"].update(lamp="night", ambient=dict(lux=151, percent=100))
             page.locator('[data-section=light] select option:checked:text-is("Ночник")').wait_for(state="attached")
@@ -753,14 +808,19 @@ def check(browser, width):
                 visit("/security#updates")
                 page.locator("#sec-wizard").click()
                 expect(tour).to_be_visible()
-                for _ in range(5):
+                for title in ("VPN по желанию", "Подключите ассистента", "Проверьте связь", "Отклик на имя", "Укажите город",
+                              "Часовой пояс", "Выберите плагины", "Попробуйте команду"):
                     tour.get_by_role("button", name="Дальше").click()
+                    expect(tour).to_contain_text(title)
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (title, width)
                 with page.expect_request("**/api/onboarded"):
                     tour.get_by_role("button", name="Завершить").click()
                 expect(page.locator("[data-wizard-tour]")).to_have_count(0)
                 visit("/security#updates")
         if tab == "security#backup":
             page.get_by_role("heading", name="Резервная копия").wait_for()
+            page.locator('main a[href="/security#reset"]').last.click()
+            page.get_by_role("heading", name="Подготовка к продаже").wait_for()
         layout()
     fixture.music.update(track=None, playing=False, paused=False)
     visit("/")

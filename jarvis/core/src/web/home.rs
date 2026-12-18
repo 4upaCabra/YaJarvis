@@ -13,11 +13,12 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.map_err(|_| bad("внутренняя ошибка"))
 }
 
-pub async fn get(State(_app): State<App>) -> Response {
+pub async fn get(State(app): State<App>) -> Response {
     match home() {
         Ok(h) => {
             let mut v = h.snapshot();
             v["templates"] = home::scenarios::templates();
+            v["command_plugins"] = json!(app.plugins.scenario_targets());
             reply(StatusCode::OK, v)
         }
         Err(r) => r,

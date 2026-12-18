@@ -1,6 +1,6 @@
 use crate::led::gamma_brightness;
 use crate::music_meter::{BANDS, Sound};
-use crate::settings::MusicDisplayStyle;
+use crate::settings::{AliceSpectrum, MusicDisplayStyle, MusicLedMode};
 use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
@@ -31,11 +31,10 @@ pub struct MusicLook {
     pub brightness: i64,
     /// Подсветка кольца и логотипа во время музыки (отдельно от дисплея).
     pub ring_enabled: bool,
-    /// RGB: радуга бежит по кругу, на ударах быстрее.
-    pub rainbow: bool,
+    pub mode: MusicLedMode,
     pub display: MusicDisplayStyle,
     /// Режим «Как у Алисы»: пресет её анимации спектра вместо капель.
-    pub alice: Option<crate::settings::AliceSpectrum>,
+    pub alice_preset: AliceSpectrum,
 }
 
 pub fn blend(a: Rgb, b: Rgb, amount: f64) -> Rgb {
@@ -79,7 +78,7 @@ pub fn hue_gap(a: f64, b: f64) -> f64 {
     d.min(360.0 - d)
 }
 
-/// Ход радуги в режиме RGB «по кругу».
+/// Движение цветовой волны в режимах RGB и «Градиент».
 #[derive(Default)]
 pub struct Rhythm {
     /// Поворот радуги, доля круга.
@@ -87,32 +86,40 @@ pub struct Rhythm {
 }
 
 impl Rhythm {
-    /// Радуга обходит кольцо за ~6 с в тишине и разгоняется на ударах.
+    /// Скорость зависит от громкости и ударов баса.
     pub fn advance(&mut self, sound: &Sound) {
-        self.phase += sound.dt * (0.16 + 1.1 * sound.kick.powi(2) + 0.25 * sound.loud);
+        self.phase += sound.dt * (1.1 * sound.kick.powi(2) + 0.41 * sound.loud);
         self.phase = self.phase.rem_euclid(1.0);
     }
 }
 
+/// Основной тон задаёт частота. Даже при полном обороте волны бас остаётся
+/// тёплым, середина зелёной, а высокие частоты синими и фиолетовыми.
+pub fn frequency_color(pos: f64, phase: f64, around: f64) -> Rgb {
+    let wave = ((around - phase) * std::f64::consts::TAU).sin();
+    vivid(265.0 * pos + 15.0 * wave)
+}
+
 impl MusicLook {
-    /// Каждая капля сохраняет свой диапазон в течение всей вспышки. Удар и логотип
-    /// всегда берут первый цвет. Ни один промежуточный оттенок не вычисляется.
+    /// В обычных режимах обложки используем только исходные оттенки.
     pub fn cover_color(&self, pos: f64) -> Rgb {
         let band = (pos * 3.0) as usize;
         self.colors[band.min(self.count.clamp(1, 3) - 1)]
     }
 }
 
-/// Выбор диапазона пропорционально энергии, без смены цвета у уже горящих капель.
-fn drop_position(sound: &Sound, random: f64) -> f64 {
-    let total = sound.bands.iter().sum::<f64>() + sound.hats;
-    if total < 0.001 { return random; }
-    let mut pick = random * total;
-    for (i, &band) in sound.bands.iter().enumerate() {
-        pick -= band;
-        if pick < 0.0 { return (i as f64 + 0.5) / BANDS as f64; }
-    }
-    1.0
+/// Одна волна на всё кольцо. Сохраняем насыщенность обложки, меняем тон
+/// максимум на 8° в каждую сторону. Монохромная обложка остаётся монохромной.
+pub fn gradient(base: Rgb, phase: f64, around: f64, pos: f64) -> Rgb {
+    let wave = ((around - phase) * std::f64::consts::TAU).sin();
+    let Some(hue) = hue_of(base) else { return scale(base, 0.86 + 0.14 * wave) };
+    let hue = hue + 6.0 * wave + 4.0 * (pos - 0.5);
+    let low = base.into_iter().fold(1.0, f64::min);
+    let high = base.into_iter().fold(0.0, f64::max);
+    [5.0, 3.0, 1.0].map(|offset| {
+        let x = (offset + hue / 60.0).rem_euclid(6.0);
+        high - (high - low) * x.min(4.0 - x).clamp(0.0, 1.0)
+    })
 }
 
 fn scale(c: Rgb, k: f64) -> Rgb {
@@ -122,10 +129,8 @@ fn scale(c: Rgb, k: f64) -> Rgb {
 pub const RING: usize = 24;
 pub const LOGO: usize = 6;
 
-fn band_at(bands: &[f64; BANDS], pos: f64) -> f64 {
-    let x = pos.clamp(0.0, 1.0) * (BANDS - 1) as f64;
-    let i = (x.floor() as usize).min(BANDS - 2);
-    bands[i] + (bands[i + 1] - bands[i]) * (x - i as f64)
+fn band_position(band: usize) -> f64 {
+    (band as f64 + 0.5) / BANDS as f64
 }
 
 /// Плавный порог: ниже `from` — полная темнота, выше — мягко до 1.
@@ -136,56 +141,96 @@ fn gate(v: f64, from: f64) -> f64 {
 /// Состояние капель на кольце между кадрами.
 pub struct Lights {
     drops: [(f64, f64); RING],
-    seed: u32,
+    previous: [f64; BANDS],
+    refractory: [f64; 3],
+    since_beat: f64,
+    period: f64,
+    cursor: usize,
 }
 
 impl Default for Lights {
     fn default() -> Self {
-        Self { drops: [(0.0, 0.0); RING], seed: 0x9e37_79b9 }
+        Self {
+            drops: [(0.0, 0.0); RING], previous: [0.0; BANDS], refractory: [0.0; 3],
+            since_beat: 2.0, period: 0.5, cursor: 0,
+        }
     }
 }
 
 impl Lights {
-    fn random(&mut self) -> f64 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 17;
-        self.seed ^= self.seed << 5;
-        f64::from(self.seed) / f64::from(u32::MAX)
+    fn accent(&mut self, i: usize, level: f64, pos: f64) {
+        let drop = &mut self.drops[i % RING];
+        if level >= drop.0 {
+            *drop = (level, pos);
+        }
     }
 
-    /// Кадр кольца «Капли»: в темноте вспыхивают и гаснут отдельные точки — чем громче, тем их больше.
+    /// Длинные ноты держат мягкий свет, новые атаки рисуют отдельные капли.
     /// Линейная яркость каналов 0..1 (гамма и общая яркость — при записи).
     /// `color(pos, around)`: pos — место на шкале частот (0 бас, 1 верха), around — доля круга 0..1.
-    pub fn ring(&mut self, sound: &Sound, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; RING] {
-        let kick = sound.kick;
-        let around = |i: usize| i as f64 / RING as f64;
-        let fade = (-sound.dt / 0.28).exp();
-        for (light, _) in &mut self.drops {
-            *light *= fade;
+    pub fn ring(&mut self, sound: &Sound, gradient: bool, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; RING] {
+        self.since_beat += sound.dt;
+        if sound.beat {
+            if (0.18..=1.2).contains(&self.since_beat) {
+                self.period += 0.35 * (self.since_beat - self.period);
+            }
+            self.since_beat = 0.0;
+        } else if self.since_beat > 1.5 {
+            self.period = 0.5;
         }
-        // капель тем больше, чем громче; бас и удары дают яркие, верха — мелкие
-        let chance = sound.dt * (26.0 * sound.loud + 30.0 * sound.hats);
-        let mut budget = chance;
-        while budget > 0.0 {
-            if self.random() < budget.min(1.0) {
-                let i = (self.random() * RING as f64) as usize % RING;
-                let pos = drop_position(sound, self.random());
-                let power = 0.6 + 0.4 * band_at(&sound.bands, pos);
-                if self.drops[i].0 < power {
-                    self.drops[i] = (power, pos);
+        let tail = (0.47 * self.period).clamp(0.12, 0.34);
+        let fade = [1.0, 0.78, 0.52].map(|k| (-sound.dt / (tail * k)).exp());
+        for (light, pos) in &mut self.drops {
+            if sound.beat && *pos == 0.0 { *pos = band_position(0); }
+            *light *= fade[((*pos * 3.0) as usize).min(2)];
+        }
+        // Ловим рост конкретной полосы. Ограничиваем повтор одной атаки,
+        // чтобы растянутая нота не создавала серию случайных вспышек.
+        for group in 0..3 {
+            self.refractory[group] -= sound.dt;
+            let mut rise = 0.0;
+            let mut band = 0;
+            for b in group * 4..group * 4 + 4 {
+                let delta = sound.bands[b] - self.previous[b];
+                if delta > rise {
+                    rise = delta;
+                    band = b;
                 }
             }
-            budget -= 1.0;
-        }
-        if sound.beat {
-            for _ in 0..3 {
-                let i = (self.random() * RING as f64) as usize % RING;
-                self.drops[i] = (kick.max(0.7), 0.0);
+            if rise > 0.085 && self.refractory[group] <= 0.0 && !(group == 0 && sound.beat) {
+                let level = (0.34 + 0.45 * sound.bands[band] + 0.85 * rise).min(1.0);
+                let at = self.cursor + 2 * band;
+                self.accent(at, level, band_position(band));
+                self.accent(at + 1, level * 0.58, band_position(band));
+                self.refractory[group] = [0.12, 0.085, 0.055][group];
+                self.cursor = (self.cursor + 5) % RING;
             }
         }
+        self.previous = sound.bands;
+        if sound.beat {
+            self.cursor = (self.cursor + 5) % RING;
+            for i in [self.cursor, (self.cursor + RING / 2) % RING] {
+                // Только у центров басового удара pos == 0.
+                self.drops[i] = (sound.kick.max(0.76), 0.0);
+                self.accent(i + 1, sound.kick * 0.66, band_position(0));
+                self.accent(i + RING - 1, sound.kick * 0.66, band_position(0));
+            }
+            self.refractory[0] = 0.12;
+        }
         std::array::from_fn(|i| {
-            let (light, pos) = self.drops[i];
-            scale(color(pos, around(i)), gate(light, 0.04))
+            let (mut light, mut pos) = self.drops[i];
+            if i % 2 == 0 {
+                let b = i / 2;
+                let sustained = sound.bands[b] * (0.34 + 0.44 * sound.loud);
+                if sustained > light {
+                    (light, pos) = (sustained, band_position(b));
+                }
+            }
+            let rgb = color(pos, i as f64 / RING as f64);
+            let rgb = if gradient && pos == 0.0 && light > 0.45 {
+                blend(rgb, [1.0; 3], gate(sound.kick.min(light), 0.48))
+            } else { rgb };
+            scale(rgb, gate(light, 0.04))
         })
     }
 
@@ -215,6 +260,15 @@ pub struct Strip<const PIXELS: usize> {
 
 /// Переход между картинками кольца (громкость, настроение, состояние, музыка) — секунд.
 pub const RING_FADE: f64 = 0.45;
+
+// Apply the minimum PWM to the pixel, not each component. For example, a
+// dim orange [0.05, 0.019, 0.005] used to turn into white [1, 1, 1].
+fn rgb_pwm(rgb: Rgb) -> [u8; 3] {
+    let peak = rgb.into_iter().fold(0.0, f64::max);
+    let level = gamma_brightness(peak, 255);
+    if level == 0 { return [0; 3]; }
+    rgb.map(|channel| ((channel / peak).powf(2.2) * level as f64).round() as u8)
+}
 
 impl<const PIXELS: usize> Strip<PIXELS> {
     pub fn discover(device: &str, name: &str) -> Option<Self> {
@@ -249,8 +303,8 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         self.shown = want;
         let mut frame = [[0; 3]; PIXELS];
         for (pixel, rgb) in frame.iter_mut().zip(&want) {
-            for (color, &index) in rgb.iter().zip(&self.channels) {
-                pixel[index] = gamma_brightness(*color, 255) as u8;
+            for (color, index) in rgb_pwm(*rgb).into_iter().zip(self.channels) {
+                pixel[index] = color;
             }
         }
         self.write_frame(frame.as_flattened());
@@ -1058,7 +1112,7 @@ mod tests {
         let mut lights = Lights::default();
         let sound = Sound { hats: 1.0, ..bass_only() };
         for _ in 0..30 {
-            for p in lights.ring(&sound, &red) {
+            for p in lights.ring(&sound, false, &red) {
                 assert!(p[1] == 0.0 && p[2] == 0.0, "{p:?}");
             }
         }
@@ -1076,7 +1130,7 @@ mod tests {
         for frame in 0..60 {
             sound.beat = frame % 20 == 0;
             sound.kick = if sound.beat { 1.0 } else { sound.kick * 0.8 };
-            for p in lights.ring(&sound, &red) {
+            for p in lights.ring(&sound, false, &red) {
                 if p[0] > 0.05 { lit += 1 }
                 if p[0] == 0.0 { dark += 1 }
             }
@@ -1086,29 +1140,116 @@ mod tests {
         let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         let mut last = [[1.0; 3]; RING];
         for _ in 0..120 {
-            last = lights.ring(&silent, &red);
+            last = lights.ring(&silent, false, &red);
         }
         assert!(last.iter().all(|p| p[0] < 0.02), "в тишине кольцо гаснет");
+    }
+
+    #[test]
+    fn gradient_stays_close_to_the_cover_through_the_red_seam() {
+        for base in [[1.0, 0.38, 0.09], [1.0, 0.0, 0.02], [0.1, 0.35, 1.0], [0.6, 1.0, 0.15]] {
+            let hue = hue_of(base).unwrap();
+            let mut shades = std::collections::BTreeSet::new();
+            for i in 0..RING {
+                let around = i as f64 / RING as f64;
+                for pos in [0.0, 0.5, 1.0] {
+                    let rgb = gradient(base, 0.0, around, pos);
+                    assert!(hue_gap(hue_of(rgb).unwrap(), hue) <= 8.001);
+                    assert!(rgb.into_iter().all(|c| (0.0..=1.0).contains(&c)));
+                    shades.insert(rgb_pwm(rgb));
+                }
+            }
+            assert!(shades.len() >= 5, "{base:?} {shades:?}");
+        }
+        assert_eq!(gradient([0.0; 3], 0.0, 0.25, 0.5), [0.0; 3]);
+        let [r, g, b] = gradient([1.0; 3], 0.0, 0.75, 0.5);
+        assert!(r == g && g == b && r < 1.0);
+    }
+
+    #[test]
+    fn gradient_flashes_only_on_bass_and_returns_to_colour() {
+        let mut lights = Lights::default();
+        let mut s = Sound { kick: 1.0, ..bass_only() };
+        let flash = lights.ring(&s, true, &red);
+        assert_eq!(flash.into_iter().filter(|rgb| rgb_pwm(*rgb) == [255; 3]).count(), 2);
+        s.beat = false;
+        assert!(lights.ring(&s, false, &red).iter().all(|p| p[1] == 0.0));
+        for _ in 0..8 {
+            s.kick *= (-s.dt / 0.14).exp();
+            lights.ring(&s, true, &red);
+        }
+        let after = lights.ring(&s, true, &red);
+        assert!(after.iter().all(|p| p[1] == 0.0 && p[2] == 0.0));
+        assert!(after.iter().any(|p| p[0] > 0.35));
+    }
+
+    #[test]
+    fn each_attack_lights_its_band_and_sustained_notes_do_not_flicker() {
+        for band in [0, 6, 10] {
+            let mut lights = Lights::default();
+            let mut s = Sound { loud: 0.8, dt: 1.0 / 60.0, ..Default::default() };
+            let color = |pos: f64, _: f64| {
+                let mut c = [0.0; 3];
+                c[(pos * 3.0) as usize] = 1.0;
+                c
+            };
+            s.bands[band] = 0.8;
+            let onset = lights.ring(&s, false, &color);
+            assert!(onset.iter().any(|p| p[band / 4] > 0.9));
+            for _ in 0..120 { lights.ring(&s, false, &color); }
+            let steady = lights.ring(&s, false, &color);
+            assert!(steady[band * 2][band / 4] > 0.4);
+            for _ in 0..60 { assert_eq!(lights.ring(&s, false, &color), steady); }
+        }
+    }
+
+    #[test]
+    fn fading_cover_never_turns_white_or_green_in_the_framebuffer() {
+        let orange = [1.0, 96.0 / 255.0, 24.0 / 255.0];
+        assert_eq!(rgb_pwm(scale(orange, 0.05)), [1, 0, 0]);
+        assert_eq!(rgb_pwm([0.05; 3]), [1; 3]);
+        assert_eq!(rgb_pwm([0.0; 3]), [0; 3]);
+        for i in 1..=1000 {
+            let level = i as f64 / 1000.0;
+            let [r, g, b] = rgb_pwm(scale(orange, level));
+            assert!(r == 0 || (r > g && g >= b));
+            assert_eq!(r, gamma_brightness(level, 255) as u8);
+            for (channel, ratio) in [(g, orange[1]), (b, orange[2])] {
+                assert!((f64::from(channel) - f64::from(r) * ratio.powf(2.2)).abs() <= 0.5);
+            }
+        }
     }
 
     #[test]
     fn cover_drops_use_only_real_anchors_for_every_band() {
         let mut look = MusicLook {
             colors: [[1.0, 0.3, 0.1], [1.0, 0.4, 0.1], [0.2, 0.1, 1.0]],
-            count: 3, brightness: 100, ring_enabled: true, rainbow: false,
-            display: MusicDisplayStyle::Off, alice: None,
+            count: 3, brightness: 100, ring_enabled: true, mode: MusicLedMode::CoverThree,
+            display: MusicDisplayStyle::Off, alice_preset: AliceSpectrum::Ball,
         };
         for count in 1..=3 {
             look.count = count;
             for i in 0..BANDS {
-                let mut sound = Sound::default();
-                sound.bands[i] = 1.0;
-                let pos = drop_position(&sound, 0.75);
+                let pos = band_position(i);
                 assert_eq!(look.cover_color(pos), look.colors[(i / 4).min(count - 1)]);
             }
             assert_eq!(look.cover_color(1.0), look.colors[count - 1]);
             assert_eq!(look.cover_color(0.0), look.colors[0]);
         }
+    }
+
+    #[test]
+    fn rgb_follows_frequency_at_every_position_in_the_wave() {
+        for i in 0..RING {
+            for band in 0..BANDS {
+                let pos = band_position(band);
+                let rgb = frequency_color(pos, 0.0, i as f64 / RING as f64);
+                assert!(hue_gap(hue_of(rgb).unwrap(), 265.0 * pos) <= 17.0);
+            }
+        }
+        let mut rhythm = Rhythm { phase: 0.4 };
+        rhythm.advance(&Sound { dt: 0.1, ..Sound::default() });
+        assert_eq!(rhythm.phase, 0.4);
     }
 
     #[test]

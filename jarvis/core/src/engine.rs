@@ -362,6 +362,8 @@ const LOCAL_PHRASE_SILENCE: Duration = Duration::from_millis(700);
 
 #[derive(Default)]
 struct EchoWindow {
+    // At most two seconds of speaker PCM at the mic rate. Kept in RAM for this turn only.
+    reference: Vec<i16>,
     queued_until: Option<Instant>,
     mute_until: Option<Instant>,
 }
@@ -372,12 +374,36 @@ impl EchoWindow {
     }
 
     fn played_with_tail(&mut self, now: Instant, pcm: &[i16], rate: usize, tail: Duration) {
+        if rate == 0 || pcm.is_empty() { return; }
         let start = self.queued_until.map_or(now, |end| end.max(now));
+        if self.queued_until.is_some_and(|end| now.saturating_duration_since(end) > ECHO_TAIL) {
+            self.reference.clear();
+        }
+        let count = pcm.len() * RATE / rate;
+        let keep = 2 * RATE;
+        if self.reference.len() + count > keep {
+            let expired = (self.reference.len() + count - keep).max(RATE / 4).min(self.reference.len());
+            self.reference.drain(..expired);
+        }
+        for i in count.saturating_sub(keep)..count {
+            let pos = i * rate;
+            let index = pos / RATE;
+            let a = i64::from(pcm[index]);
+            let b = i64::from(*pcm.get(index + 1).unwrap_or(&pcm[index]));
+            self.reference.push((a + (b - a) * (pos % RATE) as i64 / RATE as i64) as i16);
+        }
         let end = start + Duration::from_secs_f64(pcm.len() as f64 / rate as f64);
         self.queued_until = Some(end);
         if peak(pcm) > 100.0 {
             self.mute_until = Some(end + tail);
         }
+    }
+
+    fn audible_reference(&self, now: Instant) -> &[i16] {
+        let ahead = self.queued_until.map(|end| end.saturating_duration_since(now)).unwrap_or_default();
+        let future = (ahead.as_secs_f64() * RATE as f64) as usize;
+        let end = self.reference.len().saturating_sub(future.saturating_sub(RATE / 12));
+        &self.reference[end.saturating_sub(RATE * 2 / 5)..end]
     }
 
     fn muted(&self, now: Instant) -> bool {
@@ -392,6 +418,50 @@ impl EchoWindow {
         self.queued_until = None;
         if self.muted(now) {
             self.mute_until = Some(now + tail);
+        }
+    }
+}
+
+/// Subtract only the correlated part of a delayed speaker signal. A coarse
+/// lag search is followed by a full-frame check so unrelated speech survives.
+fn remove_playback_echo(input: &mut [i16], reference: &[i16]) {
+    const FRAME: usize = RATE / 50;
+    for mic in input.chunks_mut(FRAME) {
+        let n = mic.len();
+        if n < FRAME / 2 || n > reference.len() { continue; }
+        let energy = |pcm: &[i16]| pcm.iter().map(|&x| i64::from(x) * i64::from(x)).sum::<i64>();
+        let m2 = energy(mic);
+        if m2 < 100 * 100 * n as i64 { continue; }
+        let mut best = 0.0;
+        let mut offset = 0;
+        for (lag, block) in reference.windows(n).enumerate() {
+            let mut r2 = 0i64;
+            let mut dot = 0i64;
+            for (&x, &y) in block.iter().zip(mic.iter()).step_by(10) {
+                r2 += i64::from(x) * i64::from(x);
+                dot += i64::from(x) * i64::from(y);
+            }
+            if r2 == 0 { continue; }
+            let score = (dot as f64).powi(2) / r2 as f64;
+            if score > best { best = score; offset = lag; }
+        }
+        let mut gain = 0.0;
+        let mut score = 0.45 * m2 as f64;
+        for lag in offset.saturating_sub(2)..=(offset + 2).min(reference.len() - n) {
+            let block = &reference[lag..lag + n];
+            let r2 = energy(block) as f64;
+            if r2 < (100 * 100 * n) as f64 { continue; }
+            let dot = block.iter().zip(mic.iter()).map(|(&x,&y)| i64::from(x)*i64::from(y)).sum::<i64>() as f64;
+            if dot * dot / r2 > score {
+                score = dot * dot / r2;
+                gain = dot / r2;
+                offset = lag;
+            }
+        }
+        if gain != 0.0 {
+            for (sample, &played) in mic.iter_mut().zip(&reference[offset..]) {
+                *sample = (f64::from(*sample) - gain * f64::from(played)).round() as i16;
+            }
         }
     }
 }
@@ -1640,6 +1710,7 @@ impl Engine {
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut gate = BargeGate::default();
+                let mut reference = Vec::new();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1658,7 +1729,7 @@ impl Engine {
                     } else {
                         crate::audio::multi().take(raw.len())
                     }.unzip();
-                    let (live, busy, muted_input, input) = {
+                    let (live, busy, muted_input, mut input) = {
                         let mut st = e.st.lock().unwrap();
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
                             st.ring.reserve(3 * RATE + RATE / 25);
@@ -1680,8 +1751,17 @@ impl Engine {
                             st.hold.extend_from_slice(&raw);
                         }
                         // VQE использует петлю с выхода на динамик. Остаточное эхо проверяем ниже.
-                        (st.live.clone(), st.busy, st.echo.muted(Instant::now()), raw.clone())
+                        let now = Instant::now();
+                        let playback = st.echo.muted(now);
+                        reference.clear();
+                        if playback && st.live.is_some() && e.store.voice_barge_in() {
+                            reference.extend_from_slice(st.echo.audible_reference(now));
+                        }
+                        (st.live.clone(), st.busy, playback, raw.clone())
                     };
+                    if !reference.is_empty() {
+                        remove_playback_echo(Arc::make_mut(&mut input), &reference);
+                    }
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
                     let heard = !muted_input && !input_locked && activity.observe(&input, busy, boost_db);
@@ -1690,7 +1770,11 @@ impl Engine {
                         let now = Instant::now();
                         e.st.lock().unwrap().input_at = Some(now);
                         if let Some(session) = &live {
-                            session.dialog().heard_input(now);
+                            if e.human_speaking() {
+                                session.dialog().confirmed_speech(now);
+                            } else {
+                                session.dialog().heard_input(now);
+                            }
                         }
                     }
                     if busy || live.is_some() {
@@ -1855,10 +1939,14 @@ impl Engine {
                             *spot = None;
                         }
                     }
-                    if !(muted_input && live.is_some()) {
+                    if !muted_input && live.is_some() && !input_locked {
                         if let Some(v) = e.human_vad.get() {
-                            v.idle();
+                            v.feed_multi(&input, multi.as_deref());
                         }
+                    } else if live.is_none() || input_locked {
+                        if let Some(v) = e.human_vad.get() { v.idle(); }
+                    }
+                    if !(muted_input && live.is_some()) {
                         if let Some(v) = e.intonation.get() {
                             v.idle();
                         }
@@ -1871,7 +1959,7 @@ impl Engine {
                             && live.voice_barge_in()
                         {
                             if let Some(v) = e.human_vad.get() {
-                                v.feed_multi(&raw, multi.as_deref());
+                                v.feed_multi(&input, None);
                             }
                             if let Some(v) = e.intonation.get() {
                                 v.feed_multi(&raw, multi.as_deref());
@@ -1888,6 +1976,9 @@ impl Engine {
                                 BargeFrame::Live
                             }
                         };
+                        if matches!(&frame, BargeFrame::Onset(_)) {
+                            live.dialog().confirmed_speech(Instant::now());
+                        }
                         frame.feed(&*live, &input, boost_db);
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
                         if let Some(h) = hit {
@@ -2018,7 +2109,7 @@ impl Engine {
     }
 
     fn on_named_spotter_wake(self: &Arc<Self>, wake_key: &str, source: &str, phrase: &str) {
-        if !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
+        if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
         if !crate::vqe_ctl::is_standalone_vqe() {
@@ -2290,6 +2381,14 @@ impl Engine {
         }
         let cmd=fastcmd::command_for_phrase(&text,wake);
         if !alarm && crate::multiroom::house::matches(&cmd) {return false;}
+        if !alarm && let Some(home) = crate::home::get()
+            && let Some(scenario) = crate::home::scenarios::phrase_match(&home.scenarios(), &cmd)
+        {
+            if self.speech_epoch.load(Ordering::SeqCst) != epoch { return false; }
+            let result = home.run_scenario(&scenario.id, "локальная фраза");
+            self.iot_earcon(&cmd, result.is_ok());
+            return true;
+        }
         if !alarm && let Some(phrase) = self.match_ha_phrase(&cmd) {
             log::info!("Джарвис: «{text}» → сценарий HA, распознано на колонке");
             self.execute_ha_phrase(&phrase, epoch);
@@ -2314,6 +2413,7 @@ impl Engine {
             return true;
         }
         if fastcmd::is_stop(&cmd) {
+            if self.alarm_blocks_voice() { return true; }
             if !self.dismiss_timer("локальная команда") { self.stop_voice("стоп"); }
             return true;
         }
@@ -2574,7 +2674,7 @@ impl Engine {
             crate::speakervol::voice_step(delta);
             self.leds.flash_volume(next);
         } else {
-            self.volume_button_feedback(crate::speakervol::step_volume(delta));
+            self.volume_step_feedback(crate::speakervol::step_volume(delta) as f64, delta);
         }
     }
 
@@ -2763,6 +2863,9 @@ impl Engine {
                 }
                 let mut guard = ConverseGuard { engine: &e, completed: false };
                 let preroll = if by_word { clip.clone() } else { vec![] };
+                let pause = if !e.timers.is_ringing() {
+                    e.rt.block_on(e.music.pause_for_voice(&e.host))
+                } else { None };
                 let failure = if let Some(target) = target {
                     e.plugin_wake_turn(target, &clip, epoch);
                     None
@@ -2787,6 +2890,12 @@ impl Engine {
                         Some(resolved_profile_id),
                     )
                 };
+                if let Some(token) = pause
+                    && e.player.wait_released(Duration::from_millis(1500))
+                    && !e.player.playing() && !e.timers.is_ringing()
+                {
+                    e.rt.block_on(e.music.resume_if_voice_paused(&e.host, &token));
+                }
                 guard.completed = true;
                 *e.phrase_spot.lock().unwrap() = None;
                 let queued = {
@@ -3524,10 +3633,6 @@ impl Engine {
         self.play_wifi_prompt(crate::sounds::WifiPrompt::Ok);
     }
 
-    pub fn volume_button_feedback(&self, level: i64) {
-        self.volume_step_feedback(level as f64, 0);
-    }
-
     /// Отклик на шаг громкости кнопкой: кольцо (и число на дисплее Миди), щелчок — только там,
     /// где громкость больше нечем показать.
     pub fn volume_step_feedback(&self, level: f64, dir: i64) {
@@ -3538,7 +3643,7 @@ impl Engine {
             let Ok(_playing) = CUE_GATE.try_lock() else { return };
             // Короткий мягкий «тик»: громче — выше тон, вверх — тон чуть поднимается, вниз — опускается.
             let rate = crate::sounds::NATIVE_RATE;
-            let click = crate::sounds::load(crate::sounds::Sound::Volume, rate);
+            let click = crate::sounds::load(crate::sounds::Sound::volume_step(dir), rate);
             let pcm = if click.native { click.pcm.clone() } else { volume_tick(level, dir, rate) };
             // ALSA mixes this short cue independently of music and speech.
             let player = Player::new(&data, Box::new(|| 50), Box::new(|| 1.0));
@@ -3558,6 +3663,13 @@ impl Engine {
 
     pub fn preview_system_sound(&self, kind: crate::sounds::Sound) -> Result<(), String> {
         let sound = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
+        if matches!(kind, crate::sounds::Sound::Volume | crate::sounds::Sound::VolumeDown) {
+            // The amplifier can still be waking up when a short click ends.
+            let mut pcm = vec![0; sound.rate / 10];
+            pcm.extend_from_slice(&sound.pcm);
+            pcm.resize(pcm.len() + sound.rate / 12, 0);
+            return self.play_short_sound(&crate::sounds::DecodedSound { pcm, rate: sound.rate, native: sound.native }, 100);
+        }
         self.play_short_sound(&sound, 100)
     }
 
@@ -4057,9 +4169,7 @@ impl Engine {
                         let wrote = self.player.write_live(&pcm).is_ok();
                         if wrote {
                             let now = Instant::now();
-                            if p.engine == "gemini" || p.is_classic() {
-                                self.st.lock().unwrap().echo.played(now, &pcm, x.rate());
-                            }
+                            self.st.lock().unwrap().echo.played(now, &pcm, x.rate());
                             if is_loud {
                                 let mut st = self.st.lock().unwrap();
                                 if !speaking || st.playback_started_at.is_none() {
@@ -4439,13 +4549,15 @@ impl Engine {
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
             if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
-                if single_reply_finished {
+                self.player.finish(Duration::from_secs(3));
+                // Older external players use this log line as their release signal.
+                if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
+                    log::warn!("разговор: голосовой выход ещё занят");
+                } else if single_reply_finished {
                     log::info!("разговор: один ответ — снова жду слово активации");
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
-                self.player.finish(Duration::from_secs(3));
-                self.player.wait_released(Duration::from_millis(1500));
                 if !single_reply_finished && !answered && !user_spoke {
                     self.cancel_listening();
                 }
@@ -4652,6 +4764,7 @@ impl Engine {
         }
         if let Some(va) = crate::speakervol::parse_volume_command(&cmd) {
             quiet();
+            let cue = crate::sounds::Sound::for_volume_action(va);
             match va {
                 crate::speakervol::VolumeAction::Mute(m) => {
                     if let Err(error) = crate::speakervol::set_mute(m) {
@@ -4680,7 +4793,7 @@ impl Engine {
                 }
             }
             note("громкость", "");
-            self.play_sound(crate::sounds::Sound::Volume);
+            self.play_sound(cue);
             return HandleResult::Done;
         }
         if let Some(matched) = self.match_ha_phrase(&cmd) {
@@ -5474,10 +5587,9 @@ impl Engine {
 
     /// Прервать разговор и поставить активную музыку на паузу (голосовая команда «стоп»).
     pub fn stop_voice(&self, reason: &str) {
+        if self.alarm_blocks_voice() { return; }
+        self.music.cancel_voice_resume();
         self.end_chat(reason);
-        if self.alarm_blocks_voice() && self.is_alarm_streaming() {
-            return;
-        }
         let (music, host) = (self.music.clone(), self.host.clone());
         self.rt.spawn(async move { music.pause_all(&host).await; });
     }
@@ -5826,7 +5938,9 @@ impl Engine {
                 e.observe_alice_interaction(line, Instant::now());
                 if line.contains("Toggle play/pause") {
                     if e.timers.is_ringing() {
-                        let _ = e.dismiss_timer_button("кнопка");
+                        // Alice logs the same transport frame for voice and button.
+                        // Only the input-device handler can prove a physical press.
+                        if !e.alarm_blocks_voice() { let _ = e.dismiss_timer_button("кнопка"); }
                     } else {
                         e.rt.block_on(e.music.pause_button(&e.host));
                     }
@@ -6742,6 +6856,26 @@ mod tests {
     }
 
     #[test]
+    fn echo_reference_removes_delayed_playback_and_retains_another_voice() {
+        let reference: Vec<i16> = (0..6400).map(|i| {
+            let x = i as f64;
+            (8500.0 * (x * 0.10 + x * x * 0.00004).sin()) as i16
+        }).collect();
+        let talk: Vec<i16> = (0..320).map(|i| (950.0 * (i as f64 * 0.71).sin()) as i16).collect();
+        let mut both: Vec<i16> = reference[1237..1557].iter().zip(&talk).map(|(x,y)| x / 2 + y).collect();
+        super::remove_playback_echo(&mut both, &reference);
+        let residual: Vec<_> = both.iter().zip(&talk).map(|(x,y)| x-y).collect();
+        assert!(super::BargeGate::rms(&residual) < 70.);
+        let mut only_voice = talk.clone();
+        super::remove_playback_echo(&mut only_voice, &reference);
+        assert_eq!(only_voice, talk);
+        let now = std::time::Instant::now();
+        let mut window = super::EchoWindow::default();
+        for _ in 0..50 { window.played(now, &reference, 24_000); }
+        assert!(window.reference.len() <= 2 * super::RATE);
+    }
+
+    #[test]
     fn barge_gate_ignores_own_echo_and_lets_owner_through() {
         use super::{BargeFrame, BargeGate};
         let tone = |amp: f64| -> Vec<i16> { (0..320).map(|i| ((i as f64 * 0.3).sin() * amp) as i16).collect() };
@@ -6901,6 +7035,8 @@ mod tests {
         assert!(!engine.alarm_blocks_button());
         assert!(!engine.dismiss_timer("стоп"));
         engine.on_command("стоп");
+        engine.on_command("джарвис стоп");
+        engine.stop_voice("Джарвис, стоп");
         engine.begin_wake("слово", 0.99, None, None);
         engine.end_chat("стоп");
         assert!(timers.is_ringing());

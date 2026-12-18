@@ -125,6 +125,7 @@ pub struct Hooks {
     pub music_ctl: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
     /// Любая команда умного дома голосом через другие источники (HA, Яндекс, Xiaomi…).
     pub command: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    pub plugin: Arc<dyn Fn(String, String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
     pub volume: Arc<dyn Fn(i64) + Send + Sync>,
     pub room: Arc<dyn Fn() -> String + Send + Sync>,
 }

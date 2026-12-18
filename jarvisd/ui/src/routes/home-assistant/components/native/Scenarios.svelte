@@ -7,10 +7,11 @@
 
   const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
   const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство" };
-  const ACTION_TYPES = { device: "Устройства", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда голосом", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
+  const ACTION_TYPES = { device: "Устройства", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
   const OPS = { eq: "равно", ne: "не равно", gt: "больше", lt: "меньше", changed: "изменилось" };
   const MUSIC = ["пауза", "продолжи", "стоп", "следующее", "включи похожее"];
 
+  let commandPlugins = $derived(data.command_plugins || []);
   let scenarios = $derived(data.scenarios || []);
   let devices = $derived(data.devices || []);
   let powered = $derived(devices.filter(isPowered));
@@ -43,6 +44,7 @@
     if (type === "volume") return { type, level: 5 };
     if (type === "music_control") return { type, command: "пауза" };
     if (type === "scenario") return { type, id: scenarios.find((s) => s.id !== draft.id)?.id || "" };
+    if (type === "plugin") return { type, id: commandPlugins[0]?.id || "", text: "" };
     if (type === "say") return { type, text: "" };
     if (type === "music") return { type, query: "" };
     return { type: "command", text: "" };
@@ -295,6 +297,15 @@
             <input type="text" bind:value={a.query} placeholder="моя волна, или исполнитель и песня">
           {:else if a.type === "music_control"}
             <select bind:value={a.command}>{#each MUSIC as m (m)}<option value={m}>{m}</option>{/each}</select>
+          {:else if a.type === "plugin"}
+            <select aria-label="Плагин" bind:value={a.id}>
+              {#if !commandPlugins.some((p) => p.id === a.id)}
+                <option value={a.id}>{a.id ? a.id + " · недоступен" : "Выберите плагин"}</option>
+              {/if}
+              {#each commandPlugins as p (p.id)}<option value={p.id}>{p.name || p.id}</option>{/each}
+            </select>
+            <input aria-label="Фраза для плагина" type="text" maxlength="300" bind:value={a.text} placeholder="Включи мою волну">
+            <small>{commandPlugins.length ? "Команду получит только выбранный плагин." : "Включите плагин с поддержкой команд в разделе подключений."}</small>
           {:else if a.type === "command"}
             <input type="text" bind:value={a.text} placeholder="закрой шторы">
             <small>Для устройств Home Assistant, Яндекса, Xiaomi и Smart Life — как сказали бы голосом.</small>

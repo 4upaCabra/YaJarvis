@@ -9,7 +9,7 @@
   import { closeWizard } from "#state/wizard.js";
   import styles from "./Wizard.module.css";
 
-  const TOTAL_STEPS = 6;
+  import { placement } from "./placement.js";
   const OPTIONAL_EXTENSIONS = [
     { id: "yandex-music", label: "Яндекс Музыка" },
     { id: "youtube", label: "YouTube" },
@@ -53,43 +53,23 @@
   let enabledPluginCount = $derived((snap?.plugins?.enabled || []).length);
 
   const stepMeta = [
-    {
-      short: "Колонка",
-      title: "Проверка колонки и микрофонов",
-      targets: ['[data-route="home"] .device-status', "#kpis", "#view"],
-      route: () => "/",
-    },
-    {
-      short: "Сеть и VPN",
-      title: "Сеть и VPN (по желанию)",
-      targets: ["[data-pl-card='vpn']", ".cat-row:has(a[href='/plugins/vpn'])", ".cat-list", "#view"],
-      route: () => (vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins"),
-    },
-    {
-      short: "Голос и ИИ",
-      title: "Голосовой движок и ИИ",
-      targets: ["#conns", ".overlay #view", "#view"],
-      route: () => "/connections",
-    },
-    {
-      short: "Активация",
-      title: "Слово активации и система",
-      targets: ['[data-section="wake"]', ".device-body", "#view"],
-      route: () => "/speaker#wake",
-    },
-    {
-      short: "Плагины",
-      title: "Музыка, умный дом и плагины",
-      targets: [".cat-list", ".cat-search", "#view"],
-      route: () => "/plugins",
-    },
-    {
-      short: "Готово",
-      title: "Всё готово к работе",
-      targets: ["#home-chat", ".dashboard .tg", "#view"],
-      route: () => "/",
-    },
+    { short: "Колонка", title: "Колонка и микрофоны", targets: [".device-status"], route: () => "/" },
+    { short: "Сеть", title: "VPN по желанию", targets: ["#vless", "#wg-file", ".vpn-choices", ".cat-search input"], route: () => vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins" },
+    { short: "Голос", title: "Подключите ассистента", targets: ["#cg-in", ".cn-body input", "#svc-chatgpt", "#svc-gemini", "#conns button"], route: () => "/connections" },
+    { short: "Проверка", title: "Проверьте связь", targets: ["#conn-net"], route: () => "/connections" },
+    { short: "Активация", title: "Отклик на имя", targets: ["#speaker-wake_reply_enabled", "#wake-reply-sound"], route: () => "/speaker#wake" },
+    { short: "Город", title: "Укажите город", targets: ["#s-city"], route: () => "/speaker#system" },
+    { short: "Время", title: "Часовой пояс", targets: ["#s-tz"], route: () => "/speaker#system" },
+    { short: "Плагины", title: "Выберите плагины", targets: [".cat-search input"], route: () => "/plugins" },
+    { short: "Проверка голоса", title: "Попробуйте команду", targets: ["#say", "#talk", ".chat-profile"], route: () => "/" },
   ];
+  const TOTAL_STEPS = stepMeta.length;
+  let card = $state();
+  let position = $state.raw(null);
+  let frame;
+  let focusTarget = false;
+  let needsReturn = $derived(page.url.pathname + page.url.hash !== stepMeta[step].route()
+    && !(step === 2 && page.url.pathname.startsWith("/connections/")));
 
   $effect(() => {
     if (!request || request === lastRequest) return;
@@ -103,6 +83,8 @@
   $effect(() => {
     void step;
     void collapsed;
+    void card;
+    void needsReturn;
     void page.url.pathname;
     void page.url.hash;
     scheduleSpotlightRefresh();
@@ -112,11 +94,20 @@
     void plLoad().finally(() => { rev += 1; });
     void plCatalog(false).finally(() => { rev += 1; });
     void checkHardware();
-    const update = () => measureSpotlight();
+    const update = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measureSpotlight);
+    };
+    const observer = new MutationObserver(update);
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.visualViewport?.addEventListener("resize", update);
     addEventListener("resize", update);
     document.addEventListener("scroll", update, { passive: true, capture: true });
     return () => {
       clearTimeout(pollTimer);
+      observer.disconnect();
+      window.visualViewport?.removeEventListener("resize", update);
+      cancelAnimationFrame(frame);
       removeEventListener("resize", update);
       document.removeEventListener("scroll", update, { capture: true });
     };
@@ -138,57 +129,37 @@
   async function openStep(index) {
     const next = Math.max(0, Math.min(TOTAL_STEPS - 1, index));
     step = next;
+    focusTarget = true;
     await navigateIfNeeded(stepMeta[next].route());
     await tick();
+    card?.querySelector("[data-guide-body]")?.scrollTo(0, 0);
     scheduleSpotlightRefresh();
   }
 
   function scheduleSpotlightRefresh() {
     clearTimeout(pollTimer);
-    if (collapsed) {
-      spotlight = null;
-      return;
-    }
-    measureSpotlight();
-    pollTimer = setTimeout(() => {
-      measureSpotlight();
-      setTimeout(measureSpotlight, 240);
-    }, 80);
+    pollTimer = setTimeout(measureSpotlight, 60);
   }
 
   function measureSpotlight() {
-    if (collapsed || typeof document === "undefined") {
-      spotlight = null;
+    const target = !collapsed && !needsReturn && card && stepMeta[step].targets
+      .map(selector => document.querySelector(selector))
+      .find(node => node instanceof HTMLElement && node.offsetWidth && node.offsetHeight);
+    if (!target) { position = spotlight = null; return; }
+    if (focusTarget) {
+      focusTarget = false;
+      target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    }
+    const rect = target.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const height = Math.min(innerHeight, window.visualViewport?.height || innerHeight);
+    if (rect.top < 0 || rect.bottom > height || rect.left < 0 || rect.right > width) {
+      position = spotlight = null;
       return;
     }
-    const candidates = stepMeta[step]?.targets || [];
-    let el = null;
-    for (const selector of candidates) {
-      try {
-        const node = document.querySelector(selector);
-        if (node instanceof HTMLElement) {
-          const rect = node.getBoundingClientRect();
-          if (rect.width > 16 && rect.height > 16) {
-            el = { rect };
-            break;
-          }
-        }
-      } catch {}
-    }
-    if (!el) {
-      spotlight = null;
-      return;
-    }
-    const pad = 6;
-    const top = Math.max(4, el.rect.top - pad);
-    const left = Math.max(4, el.rect.left - pad);
-    const right = Math.min(window.innerWidth - 4, el.rect.right + pad);
-    const bottom = Math.min(window.innerHeight - 4, el.rect.bottom + pad);
-    if (right - left < 20 || bottom - top < 20) {
-      spotlight = null;
-      return;
-    }
-    spotlight = { top, left, width: right - left, height: bottom - top };
+    position = placement(rect, width, height, card.offsetWidth);
+    if (!position) { collapsed = true; spotlight = null; return; }
+    spotlight = { top: rect.top - 4, left: rect.left - 4, width: rect.width + 8, height: rect.height + 8 };
   }
 
   async function checkHardware() {
@@ -284,7 +255,7 @@
   let vpnSummary = $derived.by(() => {
     if (vpnState?.error) return { cls: "kvBad", text: `Ошибка: ${vpnState.error}` };
     if (vpnState?.set) {
-      const ok = vpnState.tcp_tunnel_health?.status === "traffic_ok";
+      const ok = vpnState.handshake || vpnState.tcp_tunnel_health?.status === "traffic_ok";
       return {
         cls: ok ? "kvOk" : "",
         text: ok ? `Подключён (${vpnState.name || vpnState.host || "VPN"})` : `Задан (${vpnState.name || vpnState.host || "проверка"})`,
@@ -299,6 +270,7 @@
   {#if !collapsed && spotlight}
     <div
       class={styles.spotlight}
+      data-side={position?.arrow}
       aria-hidden="true"
       style:top={`${spotlight.top}px`}
       style:left={`${spotlight.left}px`}
@@ -313,14 +285,17 @@
       class={styles.pill}
       onclick={() => {
         collapsed = false;
-        scheduleSpotlightRefresh();
+        void openStep(step);
       }}
     >
       <span class={styles.pillDot} aria-hidden="true"></span>
       <span>Мастер настройки · {step + 1}/{TOTAL_STEPS}</span>
     </button>
   {:else}
-    <aside class={styles.wizCard} role="region" aria-label="Интерактивный мастер настройки YaJarvis">
+    <aside bind:this={card} class={styles.wizCard}
+      style:left={position ? position.left + "px" : undefined}
+      style:bottom={position ? position.bottom + "px" : undefined}
+      style:max-height={position ? Math.min(position.maxHeight, 490) + "px" : undefined} role="region" aria-label="Интерактивный мастер настройки YaJarvis">
       <div>
         <div class={styles.top}>
           <span class={styles.stepLabel}>Шаг {step + 1} из {TOTAL_STEPS} · {stepMeta[step].short}</span>
@@ -356,12 +331,15 @@
         </div>
       </div>
 
-      <div class={styles.body}>
+      <div class={styles.body} data-guide-body>
+        {#if needsReturn || !spotlight}
+          <button type="button" class="btn sm" onclick={() => void openStep(step)}>Показать, куда нажать</button>
+        {/if}
         <h2 class={styles.title}>{stepMeta[step].title}</h2>
 
         {#if step === 0}
           <p class={styles.desc}>
-            Проверим состояние колонки, микрофонов и режима работы с Алисой перед настройкой ИИ и плагинов.
+            На главной нажмите на название колонки, чтобы открыть настройки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Повторить проверку».
           </p>
           <div class={styles.panel}>
             <div class={styles.kvRow}>
@@ -384,7 +362,7 @@
           </div>
         {:else if step === 1}
           <p class={styles.desc}>
-            VPN нужен только для сервисов с ограничениями по региону (например, Gemini, OpenAI или YouTube). Алиса всегда работает напрямую.
+            {vpnPlugin?.enabled ? "Вставьте ссылку или выберите конфигурацию. Сохраните её, отметьте нужные сервисы и нажмите «Проверить связь»." : "Введите VPN в поиске каталога. Откройте плагин и нажмите «Установить». Если сервисы уже работают, переходите дальше."}
           </p>
           <div class={styles.warnBox}>
             {@html icon("shield")}
@@ -393,7 +371,7 @@
           <div class={styles.panel}>
             <div class={styles.kvRow}>
               <span class={styles.kvKey}>Протоколы</span>
-              <span class={styles.kvVal}>VLESS / REALITY, SOCKS5, HTTP/HTTPS, подписки</span>
+              <span class={styles.kvVal}>WireGuard, VLESS, SOCKS5, HTTP(S)</span>
             </div>
             <div class={styles.kvRow}>
               <span class={styles.kvKey}>Статус</span>
@@ -412,7 +390,7 @@
           </div>
         {:else if step === 2}
           <p class={styles.desc}>
-            Подключите хотя бы одного голосового или текстового ассистента слева в списке — достаточно Gemini, ChatGPT или OpenAI.
+            Нажмите «Подключить» рядом с нужным сервисом. Для ChatGPT добавьте аккаунт и подтвердите вход. Для Gemini вставьте ключ и нажмите «Сохранить».
           </p>
           <div class={styles.chips}>
             {#each voiceServices as svc (svc.id)}
@@ -444,8 +422,10 @@
             <button type="button" class="btn sm ghost" onclick={() => void navigateIfNeeded("/connections")}>Открыть «Голос и ИИ»</button>
           </div>
         {:else if step === 3}
+          <p class={styles.desc}>Нажмите «Проверить» под списком сервисов. Дождитесь ответа. Если видите ошибку, вернитесь к подключению и проверьте ключ и маршрут VPN.</p>
+        {:else if step === 4}
           <p class={styles.desc}>
-            Здесь настраиваются чувствительность микрофона, отклик на имя и совместная работа со штатной Алисой.
+            Включите «Быстрый отклик». Ниже выберите голос или системный звук. Назовите ассистента по имени и дождитесь отклика.
           </p>
           <div class={styles.panel}>
             <div class={styles.kvRow}>
@@ -462,9 +442,13 @@
             <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/speaker#system")}>Город и язык</button>
             <button type="button" class="btn sm" onclick={() => void navigateIfNeeded("/speaker#alice")}>Режим Алисы</button>
           </div>
-        {:else if step === 4}
+        {:else if step === 5}
+          <p class={styles.desc}>Введите название города и нажмите вне поля. Дождитесь подтверждения сохранения. Город нужен для местных прогнозов.</p>
+        {:else if step === 6}
+          <p class={styles.desc}>Откройте список и выберите свой часовой пояс. Проверьте время на колонке, чтобы будильники срабатывали вовремя.</p>
+        {:else if step === 7}
           <p class={styles.desc}>
-            Музыка и умный дом подключаются отдельными плагинами из каталога. Можно поставить только те, которыми пользуетесь.
+            Введите название плагина, например «Погода». Откройте карточку, проверьте разрешения и нажмите «Установить». Настройки появятся в разделе «Плагины».
           </p>
           <div class={styles.chips}>
             {#each OPTIONAL_EXTENSIONS as ext (ext.id)}
@@ -486,7 +470,7 @@
           </div>
         {:else}
           <p class={styles.desc}>
-            Базовый обзор завершён. Позже вы всегда можете вернуться к любому разделу через меню слева или открыть мастера в «Обслуживании».
+            Введите «Который час?» и нажмите стрелку отправки. Для голосовой проверки нажмите микрофон при пустом поле. Повторить знакомство можно в «Обслуживание → Обновления».
           </p>
           <div class={styles.panel}>
             <div class={styles.kvRow}>

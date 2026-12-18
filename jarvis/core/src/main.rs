@@ -513,6 +513,7 @@ async fn run(f: Flags, store: settings::Store) {
             }),
         )
     };
+    log::info!("запуск: проверяю подсветку и дисплей");
     let leds = {
         let st = store.clone();
         let l = led::Leds::new(Box::new(move || st.led_for()));
@@ -533,6 +534,7 @@ async fn run(f: Flags, store: settings::Store) {
         leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));
         leds.fire("boot");
     }
+    log::info!("запуск: подсветка готова, загружаю таймеры");
     let timers = timers::Timers::open(f.data.join("timers.json"));
     {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
@@ -718,6 +720,7 @@ async fn run(f: Flags, store: settings::Store) {
         let e_say = Arc::downgrade(&engine);
         let (m1, h1, m2, h2) = (music.clone(), host.clone(), music.clone(), host.clone());
         let cmd_tools = home_tools.clone();
+        let (plugin_host, plugin_music) = (host.clone(), music.clone());
         home.start(
             home::Hooks {
                 rt: tokio::runtime::Handle::current(),
@@ -738,6 +741,16 @@ async fn run(f: Flags, store: settings::Store) {
                 command: Arc::new(move |text| {
                     let t = cmd_tools.clone();
                     Box::pin(async move { t.fast_smart_home(&text).await.map(|r| r.answer).unwrap_or_else(|| "команда не распознана".into()) })
+                }),
+                plugin: Arc::new(move |id, text| {
+                    let (h, m) = (plugin_host.clone(), plugin_music.clone());
+                    Box::pin(async move {
+                        let state = h.scenario_command(&id, &text).await?;
+                        if h.music_provider(&id).is_some() {
+                            m.adopt_from_command(&h, &id, state).await;
+                        }
+                        Ok(())
+                    })
                 }),
                 volume: Arc::new(|level| {
                     if let Err(e) = crate::speakervol::set_alice_volume(level) {
@@ -855,10 +868,12 @@ async fn run(f: Flags, store: settings::Store) {
         music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
     }
     memory.set_summarizer(Some(engine.summarizer()));
+    log::info!("запуск: включаю распознавание");
     engine.run(det);
     mic_stats::spawn_watch();
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
+    log::info!("запуск: готовлю веб-панель");
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
     #[cfg(unix)]

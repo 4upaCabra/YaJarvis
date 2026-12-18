@@ -1173,6 +1173,29 @@ impl Host {
         self.inner.lock().unwrap().plugins.values().filter_map(|p| p.rt.clone()).collect()
     }
 
+    // Scenarios must never fall through to a different plugin or the assistant.
+    fn scenario_target(p: &Plugin) -> Option<&Runtime> {
+        let commands = p.manifest.provides("commands")
+            || p.manifest.permissions.iter().any(|perm| perm == "commands");
+        p.rt.as_ref().filter(|rt| commands && rt.running())
+    }
+
+    pub fn scenario_targets(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().plugins.iter()
+            .filter(|(_, p)| Self::scenario_target(p).is_some())
+            .map(|(id, p)| json!({"id": id, "name": p.manifest.name})).collect()
+    }
+
+    pub async fn scenario_command(&self, id: &str, text: &str) -> Result<Option<Value>, String> {
+        let rt = self.inner.lock().unwrap().plugins.get(id)
+            .and_then(Self::scenario_target).cloned()
+            .ok_or_else(|| format!("Плагин {id} выключен или не поддерживает команды"))?;
+        match rt.command_outcome_state(text).await {
+            (CommandOutcome::Handled(_), state) => Ok(state),
+            _ => Err(format!("Плагин {id} не принял команду")),
+        }
+    }
+
     pub fn wake_training(&self) -> bool {
         self.wake_training_cached.load(Ordering::Acquire)
     }

@@ -29,7 +29,7 @@
   import { api, icon, tip, toast, toastProgress } from "#helpers/core.js";
   import { reload, S } from "#state/panelState.js";
   import styles from "./ProfileVoice.module.css";
-  import { ageRanges, paces, searchVoices, voiceAge } from "./voiceSearch.js";
+  import { ageRanges, searchVoices, voiceAge } from "./voiceSearch.js";
 
   let { initial, onedit, previewModels, dirty = false, profileId = "" } = $props();
   const controller = new AbortController();
@@ -64,14 +64,12 @@
   let catalogLoading = $state(false);
   let catalogError = $state("");
   let catalogQuery = $state("");
-  let catalogLang = $state("ru-RU");
+  let catalogLang = $state("");
   let catalogGender = $state("");
   let catalogPitch = $state("");
-  let catalogPace = $state("");
   let likes = $state.raw(S.settings?.gemini_voice_likes || []);
   let likeBusy = $state(false);
   let catalogAge = $state("");
-  let catalogLangTouched = false;
   let catalogLimit = $state(60);
   let catalogRequest;
   let wake = $state.raw(null);
@@ -106,9 +104,9 @@
       .sort((a, b) => (b.code === "ru-RU") - (a.code === "ru-RU") || a.name.localeCompare(b.name, "ru"));
   });
   let catalogSearch = $derived(searchVoices(catalog || [], catalogQuery,
-    { lang: catalogLang, gender: catalogGender, pitch: catalogPitch, age: catalogAge, pace: catalogPace }));
+    { lang: catalogLang, gender: catalogGender, pitch: catalogPitch, age: catalogAge }));
   let catalogShown = $derived(catalogSearch.items);
-  let activeFilters = $derived([catalogLang, catalogGender, catalogAge, catalogPitch, catalogPace].filter(Boolean).length);
+  let activeFilters = $derived([catalogLang, catalogGender, catalogAge, catalogPitch].filter(Boolean).length);
   let likedIds = $derived(new Set(likes.map((item) => item.id)));
   let likedItems = $derived(likes.map((item) => ({ id: item.id, name: item.name || item.id, note: item.note, liked: true })));
   // Голос, выбранный в каталоге, показываем в общей сетке, даже если его нет в коротком списке.
@@ -343,11 +341,9 @@
 
   function resetFilters() {
     catalogLang = "";
-    catalogLangTouched = true;
     catalogGender = "";
     catalogAge = "";
     catalogPitch = "";
-    catalogPace = "";
     catalogLimit = 60;
   }
 
@@ -438,6 +434,7 @@
 
 {#snippet options(items, more = false)}
   <div class="voices">
+    {#if items.length}
     <select aria-label="Голос" value={items.some(item => item.id === selected) ? selected : ""}
       onchange={ev => choose(ev.currentTarget.value)}>
       {#if !items.some(item => item.id === selected)}<option value="" disabled>Выберите голос</option>{/if}
@@ -445,6 +442,7 @@
         <option value={item.id}>{item.name}{item.note ? " · " + item.note : ""}</option>
       {/each}
     </select>
+    {/if}
     {#each items.filter(item => item.id === selected) as item (item.id)}
       <div class="row">
         <button class="ib {styles.action}" type="button" data-play={item.id}
@@ -517,12 +515,18 @@
         {#if engine === "openai" && customItems.length}
           <div class="vgroup"><div class="gh">Мои голоса</div>{@render options(customItems)}</div>
         {/if}
-        {#each groups as group, index}
-          {@const catalogGroup = gemini && group.items.some((item) => isCatalogVoice(item.id))}
-          <div class="vgroup"><div class="gh">{group.name}</div>
-            {@render options(catalogGroup && catalogPick ? [...group.items, catalogPick] : group.items, catalogGroup)}</div>
-          {#if catalogGroup && likedItems.length}
-            <div class="vgroup"><div class="gh">Понравившиеся · только Gemini 4 Live</div>{@render options(likedItems)}</div>
+        {#if gemini && likedItems.length}
+          <div class="vgroup"><div class="gh">Понравившиеся · Gemini 4 Live</div>{@render options(likedItems)}</div>
+        {/if}
+        {#if gemini}
+          <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>
+            {@render options(catalogPick ? [catalogPick] : [], true)}
+          </div>
+        {/if}
+        {#each groups as group}
+          {@const items = gemini ? group.items.filter(item => !likedIds.has(item.id)) : group.items}
+          {#if items.length}
+            <div class="vgroup"><div class="gh">{group.name}</div>{@render options(items)}</div>
           {/if}
         {/each}
       {/if}
@@ -660,12 +664,12 @@
     <div class={styles.search}>
       <input type="text" placeholder="Опишите голос: жизнерадостный мужской…" bind:value={catalogQuery}
         aria-label="Поиск голоса по описанию"
-        oninput={() => { catalogLimit = 60; if (!catalogLangTouched && catalogLang === "ru-RU") catalogLang = ""; }} autocomplete="off">
+        oninput={() => { catalogLimit = 60; }} autocomplete="off">
     </div>
       <div class={styles.filterPanel} id="gemini-catalog-filters">
         <div class={styles.filterGroup}>
           <label class="lbl" for="gemini-catalog-lang">Язык</label>
-          <select id="gemini-catalog-lang" bind:value={catalogLang} onchange={() => { catalogLimit = 60; catalogLangTouched = true; }}>
+          <select id="gemini-catalog-lang" bind:value={catalogLang} onchange={() => { catalogLimit = 60; }}>
             <option value="">Все языки ({catalog.length})</option>
             {#each catalogLangs as lang (lang.code)}
               <option value={lang.code}>{lang.name} ({lang.count})</option>
@@ -675,7 +679,6 @@
         {@render filterChips("Пол", [["", "Любой"], ["male", "Мужской"], ["female", "Женский"]], catalogGender, (value) => { catalogGender = value; })}
         {@render filterChips("Возраст", [["", "Любой"], ...ageRanges.map((range) => [range.id, range.label])], catalogAge, (value) => { catalogAge = value; })}
         {@render filterChips("Тон", [["", "Любой"], ["low", "Низкий"], ["medium", "Средний"], ["high", "Высокий"]], catalogPitch, (value) => { catalogPitch = value; })}
-        {@render filterChips("Темп речи", [["", "Любой"], ...paces.map((pace) => [pace.id, pace.label])], catalogPace, (value) => { catalogPace = value; })}
         {#if activeFilters}
           <div><button class="btn sm ghost" type="button" onclick={resetFilters}>Сбросить фильтры</button></div>
         {/if}

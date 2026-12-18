@@ -603,6 +603,20 @@ mod tests {
     }
 
     #[test]
+    fn music_mode_is_shared_across_profiles_without_alice() {
+        let mut s = Settings::default();
+        s.standalone_no_alice = true;
+        for (mode, count) in [("cover_three", 3), ("gradient", 1), ("cover_one", 1), ("cover_two", 2)] {
+            patch_settings(&mut s, &json!({"led":{"music_mode":mode}})).unwrap();
+            assert_eq!(s.led_for().music_mode.cover_count(), Some(count));
+            let saved = serde_json::to_value(&s).unwrap();
+            assert_eq!(saved["led"]["music_mode"], mode);
+            s = serde_json::from_value(saved).unwrap();
+            assert_eq!(json!(s.led_for().music_mode), mode);
+        }
+    }
+
+    #[test]
     fn patch_preserves_secrets_and_other_switches() {
         let mut s = Settings::default();
         s.timezone = "Europe/Minsk".into();

@@ -55,7 +55,7 @@ impl Classic {
                     }
                     let (started,finished)=vad.feed_chunks(&pcm);
                     if vad.speaking {
-                        actor.dialog.heard_input(std::time::Instant::now());
+                        actor.dialog.confirmed_speech(std::time::Instant::now());
                     }
                     if started && !tasks.is_empty() {
                         tasks.abort_all();
@@ -228,6 +228,7 @@ impl Classic {
                         crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     }
                 } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
+                    let cue = crate::sounds::Sound::for_volume_action(va);
                     let answer = match va {
                         crate::speakervol::VolumeAction::Mute(m) => {
                             if crate::speakervol::set_mute(m).is_err() {
@@ -246,7 +247,7 @@ impl Classic {
                     };
                     if self.generation.load(Ordering::SeqCst) == generation {
                         self.dialog.on_bot(&answer);
-                        self.play_sound(crate::sounds::Sound::Volume, generation).await?;
+                        self.play_sound(cue, generation).await?;
                         self.dialog.finish_turn("");
                         if self.dialog.user_turns()==1 { self.dialog.request_close(); }
                     }

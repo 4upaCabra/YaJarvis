@@ -68,7 +68,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
-                      "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
+                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
                       "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status()},
             "volume":crate::speakervol::hardware_status()
         })
@@ -163,6 +163,12 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.yandex_token);
     push_secret(&mut set, &s.vless);
+    for line in s.vless.lines() {
+        if let Some((key,value)) = line.split_once('=')
+            && matches!(key.trim().to_ascii_lowercase().as_str(), "privatekey" | "presharedkey" | "publickey" | "endpoint") {
+            push_secret(&mut set, value.split(['#', ';']).next().unwrap_or("").trim());
+        }
+    }
     if let Some((_, rest)) = s.vless.trim().split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _)) = authority.rsplit_once('@')
@@ -1284,6 +1290,16 @@ mod tests {
         std::fs::write(&path, format!("{}\nlast\n", "x".repeat(2 << 20))).unwrap();
         assert_eq!(tail(&path, 400, "").unwrap(), vec!["last"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wireguard_fields_are_redacted_outside_the_profile() {
+        let mut s = crate::settings::Settings::default();
+        s.vless = "[Interface]\nPrivateKey = private-example= # client\n[Peer]\nPresharedKey = shared-example=\nEndpoint = test.example:51820".into();
+        let log = redact_secrets("private-example= shared-example= test.example:51820", &collect_secrets(&s));
+        for secret in ["private-example", "shared-example", "test.example"] {
+            assert!(!log.contains(secret));
+        }
     }
 
     #[test]

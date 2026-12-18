@@ -14,7 +14,7 @@
   let mode = $derived(settings.wake_reply_enabled === false ? "off" : settings.wake_reply_sound || "voice");
   const groups = [
     ["Разговор", ["spotter_start", "spotter_cancel", "error"]],
-    ["Колонка", ["volume", "timer", "notification"]],
+    ["Колонка", ["volume_up", "volume_down", "volume", "timer", "notification"]],
     ["Устройства", ["on", "off", "bluetooth_on", "bluetooth_off"]],
   ];
   function setMode(value) {
@@ -82,11 +82,11 @@
             <button type="button" class="listen" disabled={!!busy} aria-label={"Послушать на колонке — " + item.name}
               onclick={() => action(item, "play")}>
               {#if playing}<span class="playing">•••</span>{:else}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 2.4a.7.7 0 0 1 1-.6l9 5.6a.7.7 0 0 1 0 1.2l-9 5.6a.7.7 0 0 1-1-.6z"/></svg>{/if}
+              <span class="about">
+                <strong>{item.name}</strong>
+                <small class:custom={item.custom}>{item.custom ? "Свой · " + item.format.toUpperCase() : "Стандартный"} · до {(item.max_ms / 1000).toLocaleString("ru-RU")} с</small>
+              </span>
             </button>
-            <div class="about">
-              <strong>{item.name}</strong>
-              <small class:custom={item.custom}>{item.custom ? "Свой · " + item.format.toUpperCase() : "Стандартный"} · до {(item.max_ms / 1000).toLocaleString("ru-RU")} с</small>
-            </div>
             <div class="actions">
               {#if resetting}
                 <button class="btn" type="button" disabled={!!busy} onclick={() => action(item, "reset")}>Вернуть стандартный</button>
@@ -118,11 +118,12 @@
 {/if}
 
 <style>
-  .cue { display:grid; grid-template-columns:38px minmax(0,1fr) auto; gap:12px; align-items:center; padding:14px 0; }
+  .cue { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; align-items:center; padding:14px 0; }
   .cue + .cue { border-top:1px solid var(--soft-line); }
-  .listen { display:grid; place-items:center; width:38px; height:38px; border:0; border-radius:50%; color:var(--acc); background:color-mix(in srgb,var(--acc) 12%,transparent); cursor:pointer; }
-  .listen:hover { background:color-mix(in srgb,var(--acc) 22%,transparent); }
-  .about { display:grid; gap:4px; overflow-wrap:anywhere; }
+  .listen { display:grid; grid-template-columns:38px minmax(0,1fr); gap:12px; align-items:center; min-height:48px; text-align:left; color:var(--acc); background:none; padding:0; border:0; border-radius:12px; cursor:pointer; font:inherit; }
+  .listen svg, .playing { box-sizing:border-box; width:38px; height:38px; background:color-mix(in srgb,var(--acc) 12%,transparent); border-radius:50%; padding:11px; }
+  .listen:hover { background:var(--raise); }
+  .about { display:grid; gap:4px; color:var(--fg); overflow-wrap:anywhere; }
   .about strong { font-size:14px; font-weight:550; }
   .about small, .note { font-size:12px; color:var(--fg3); line-height:1.55; }
   .about .custom { color:var(--acc); }
@@ -134,7 +135,7 @@
   .cue input[hidden] { display:none; }
   .sec-b { container-type:inline-size; }
   @container (max-width: 470px) {
-    .cue { grid-template-columns:38px minmax(0,1fr); gap:8px 12px; }
-    .actions { grid-column:2; }
+    .cue { grid-template-columns:minmax(0,1fr); gap:8px; }
+    .actions { padding-left:50px; }
   }
 </style>

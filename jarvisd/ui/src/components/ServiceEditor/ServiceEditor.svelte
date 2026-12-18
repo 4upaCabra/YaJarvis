@@ -1,4 +1,5 @@
 <script>
+  import { act, api } from "#helpers/core.js";
   import { connNetTest, NET_NAMES, serviceAction, VPN_NAMES } from "#state/connections.js";
   import AccountSettings from "./AccountSettings.svelte";
   import HomeAssistant from "./HomeAssistant.svelte";
@@ -15,6 +16,43 @@
   let homeAssistant = $state();
   let network = $state.raw(null);
   let vpnLink = $state("");
+  let mode = $state("");
+  let wireguard = $derived(vpn.security === "WireGuard");
+  let selected = $derived(mode || (wireguard ? "wg" : snapshot.vpn_subscriptions?.length ? "subscriptions" : "link"));
+  let wgFile = $state.raw(null);
+  let wgError = $state("");
+  let saving = $state(false);
+
+  $effect(() => {
+    if (id !== "vpn" || !wireguard || vpn.handshake || vpn.error) return;
+    // The core refreshes the tunnel snapshot every 30 seconds.
+    const timer = setTimeout(() => refresh().catch(() => {}), 31000);
+    return () => clearTimeout(timer);
+  });
+
+  async function importProfile(event) {
+    const file = wgFile;
+    if (!file || saving) return;
+    const button = event.currentTarget;
+    const input = body.querySelector("#wg-file");
+    wgError = "";
+    saving = true;
+    try {
+      if (!file.size || file.size > 32768) throw new Error("Выберите непустой файл .conf до 32 КиБ.");
+      const link = (await file.text()).trim();
+      const first = link.split(/\r?\n/).map(s => s.trim()).find(s => s && !/^[#;]/.test(s));
+      if (first?.toLowerCase() !== "[interface]") throw new Error("В начале файла нужен раздел [Interface].");
+      await act(button, async () => {
+        await api("PUT", "/api/vless", { link });
+        input.value = "";
+        wgFile = null;
+        network = null;
+        await refresh();
+      }, "Профиль WireGuard сохранён");
+    } catch (error) {
+      wgError = error.message || "Не удалось прочитать файл.";
+    } finally { saving = false; }
+  }
 
   function action(event) {
     return serviceAction(event.currentTarget, body, refresh);
@@ -36,31 +74,56 @@
   {:else if id === "homeassistant"}
     <HomeAssistant state={snapshot} {refresh} bind:this={homeAssistant} />
   {:else if id === "vpn"}
-    {#if vpn.set && vpn.host}
-      <div class={["vpn", vpn.error || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "bad" : vpn.tcp_tunnel_health?.status === "traffic_ok" ? "ok" : ""]}><b>{vpn.name || vpn.host}</b><small>{vpn.host}:{vpn.port} · {vpn.network} + {vpn.security}</small></div>
-    {:else if vpn.set}
-      <p class="err">{vpn.error || "VPN запускается…"}</p>
+    {#if vpn.set}
+      <div class={["vpn", vpn.error || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "bad" : vpn.handshake || vpn.tcp_tunnel_health?.status === "traffic_ok" ? "ok" : ""]}>
+        <b>{vpn.name || vpn.host || "VPN"}</b>
+        {#if wireguard}
+          <small>{vpn.handshake ? "Сервер подтвердил соединение" : "Ожидаем ответ сервера"} · UDP</small>
+        {:else if vpn.host}
+          <small>{vpn.host}:{vpn.port} · {[vpn.network, vpn.security].filter(Boolean).join(" · ")}</small>
+        {/if}
+      </div>
     {:else}
-      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку VLESS (<code>vless://…</code>) либо прокси (<code>socks5://…</code>, <code>http://…</code>, <code>https://…</code>).</p>
+      <p class="note">Сейчас все сервисы подключаются напрямую.</p>
     {/if}
     {#if vpn.error}<p class="err">{vpn.error}</p>{/if}
     {#if vpn.set && vpn.tcp_tunnel_health}
       {@const health = vpn.tcp_tunnel_health}
       <p class={["note", health.status === "setup_failed" || health.status === "setup_timeout" ? "err" : ""]}>
-        Последнее TCP-соединение: {health.status === "traffic_ok" ? "получен ответ через туннель" : health.status === "setup_ok" ? "туннель установлен, ответ ещё не получен" : health.status === "setup_failed" ? "ошибка установки туннеля" : health.status === "setup_timeout" ? "таймаут установки туннеля" : "ещё не проверено"}
+        {health.status === "traffic_ok" ? "Получен ответ через туннель" : health.status === "setup_ok" ? "Ожидаем первый ответ" : health.status === "setup_failed" ? "Ошибка соединения" : health.status === "setup_timeout" ? "Время подключения истекло" : "Связь ещё не проверена"}
         {#if typeof health.age_ms === "number"} · {Math.floor(health.age_ms / 1000)} с назад{/if}
       </p>
     {/if}
-    <VpnSubscriptions state={snapshot} {refresh} />
-    <div class="f">
-      <label for="vless">Ссылка VPN или прокси вручную</label>
-      <textarea id="vless" class="code" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" aria-label="Ссылка VPN или прокси" bind:value={vpnLink}></textarea>
+    <div class="vpn-choices" role="group" aria-label="Способ подключения">
+      {#each [["link", "Ссылка"], ["wg", "WireGuard"], ["subscriptions", "Подписки"]] as [kind, label] (kind)}
+        <button type="button" class="btn" aria-pressed={selected === kind} disabled={saving}
+          onclick={() => { if (selected !== kind) { mode = kind; wgFile = null; wgError = ""; vpnLink = ""; } }}>{label}</button>
+      {/each}
     </div>
-    <div class="row">
+    {#if selected === "subscriptions"}
+      <VpnSubscriptions state={snapshot} {refresh} />
+    {:else if selected === "wg"}
+      <div class="f">
+        <label for="wg-file">Файл WireGuard</label>
+        <input id="wg-file" type="file" accept=".conf" disabled={saving}
+          onchange={(e) => { wgFile = e.currentTarget.files?.[0]; wgError = ""; }}>
+        <small class="note">Нужен плагин VPN 0.4.0 или новее. Один Peer, адрес DNS внутри туннеля, до 32 КиБ. В файле есть закрытый ключ.</small>
+        {#if wgError}<p class="err" role="alert">{wgError}</p>{/if}
+      </div>
+      <button type="button" class="btn primary" disabled={!wgFile || saving} onclick={importProfile}>{vpn.set ? "Заменить профиль" : "Подключить"}</button>
+    {:else}
+      <div class="f">
+        <label for="vless">Ссылка VPN или прокси</label>
+        <textarea id="vless" class="code" rows="2" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" autocomplete="off" bind:value={vpnLink}></textarea>
+      </div>
       <button type="button" class="btn primary save" id="vless-save" disabled={!vpnLink.trim()} onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
-      <span class="spacer"></span><button type="button" class="btn" data-net
+    {/if}
+    <h3>Проверка связи</h3>
+    <div class="row">
+      <button type="button" class="btn" data-net
         onclick={(event) => connNetTest(event.currentTarget, (result) => { network = result; })}>Проверить связь</button>
     </div>
+    {#if network && !network.pending}<small class="note">Показано время запроса к сервису, включая установку соединения.</small>{/if}
     <div class="netres" id="net-res">
       {#if network?.pending}
         <div class="nr"><span class="spin"></span>Проверяю…</div>
@@ -70,7 +133,8 @@
         {/each}
       {/if}
     </div>
-    <h3>Что идёт через VPN</h3>
+    <h3>Через VPN</h3>
+    <small class="note">Выключенные сервисы подключаются напрямую.</small>
     <div class="vpn-list">
       {#each VPN_NAMES as [serviceId, label] (serviceId)}
         <VpnSwitch id={serviceId} {label} state={snapshot} {action} describe={false} />
@@ -103,3 +167,11 @@
 {:else if id === "yandex-music" && snapshot.yandex_music?.configured}
   {@render drop("ym-clear", "Выйти")}
 {/if}
+
+<style>
+  .vpn-choices { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 14px; }
+  .vpn-choices .btn { flex: 1 1 auto; padding: 8px; font-size: 13px; }
+  .vpn-choices .btn[aria-pressed="true"] { border-color: var(--accent, currentColor); background: color-mix(in srgb, var(--accent, currentColor) 14%, transparent); }
+  #wg-file { width: 100%; max-width: 100%; min-width: 0; padding: 10px; height: auto; }
+  .vpn { overflow-wrap: anywhere; }
+</style>

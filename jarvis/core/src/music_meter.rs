@@ -142,6 +142,7 @@ pub struct Meter {
     since_beat: f64,
     /// Секунд звука после тишины: в начале трека не бьём «удар» и не вспыхиваем.
     warm: f64,
+    quiet_for: f64,
     out: Sound,
     last: Option<Instant>,
 }
@@ -161,6 +162,7 @@ impl Default for Meter {
             hats_prev: 0.0,
             since_beat: 1.0,
             warm: 0.0,
+            quiet_for: 0.0,
             out: Sound::default(),
             last: None,
         }
@@ -190,7 +192,15 @@ impl Meter {
         let all_db = db(all / BANDS as f64);
         let loudest = power.iter().cloned().fold(0.0, f64::max);
         let silent = db(loudest) <= QUIET_DB;
-        self.warm = if silent { 0.0 } else { self.warm + dt };
+        // Короткие паузы между нотами не должны заново запускать разгорание.
+        // Сами полосы в паузе гаснут сразу, как и при остановке плеера.
+        self.quiet_for = if silent { self.quiet_for + dt } else { 0.0 };
+        // Даже на 70 BPM между короткими ударами бывает ~0,8 с тишины.
+        if self.quiet_for > 0.85 {
+            self.warm = 0.0;
+        } else if !silent || self.warm > 0.0 {
+            self.warm += dt;
+        }
         let warm = (self.warm / 0.8).clamp(0.0, 1.0);
         let warm = warm * warm * (3.0 - 2.0 * warm);
         for b in 0..BANDS {
@@ -235,7 +245,9 @@ impl Meter {
         if !silent {
             self.loud_top = (self.loud_top - 3.0 * dt).max(all_db).max(QUIET_DB);
         }
-        let loud = warm * ((all_db - (self.loud_top - 30.0)) / 30.0).clamp(0.0, 1.0).powf(1.4);
+        let loud = if silent { 0.0 } else {
+            warm * ((all_db - (self.loud_top - 30.0)) / 30.0).clamp(0.0, 1.0).powf(1.4)
+        };
         out.loud = ease(out.loud, loud, dt, 0.03, 0.22);
         if total > 0.05 {
             let centre = weighted / total / (BANDS - 1) as f64;
@@ -249,9 +261,9 @@ impl Meter {
             self.bass_avg = bass;
             self.hats_avg = power[BANDS - 3] + power[BANDS - 2] + power[BANDS - 1];
         }
-        if !silent {
-            self.bass_avg += (bass - self.bass_avg) * (1.0 - (-dt / 0.45).exp());
-        }
+        // Учитываем и паузы между ударами. Иначе при одинаковых раздельных
+        // ударах среднее останется равным пику и следующий удар не обнаружится.
+        self.bass_avg += (bass - self.bass_avg) * (1.0 - (-dt / 0.45).exp());
         let ratio = bass / (self.bass_avg + 1e-9);
         self.since_beat += dt;
         out.beat = ratio > 1.45 && bass > self.bass_prev * 1.08 && self.since_beat > 0.16 && db(bass) > QUIET_DB + 6.0
@@ -264,9 +276,7 @@ impl Meter {
         self.bass_prev = bass;
 
         let hats = power[BANDS - 3] + power[BANDS - 2] + power[BANDS - 1];
-        if !silent {
-            self.hats_avg += (hats - self.hats_avg) * (1.0 - (-dt / 0.35).exp());
-        }
+        self.hats_avg += (hats - self.hats_avg) * (1.0 - (-dt / 0.35).exp());
         out.hats *= (-dt / 0.09).exp();
         let lift = hats / (self.hats_avg + 1e-12);
         if lift > 1.6 && hats > self.hats_prev * 1.15 && db(hats) > QUIET_DB + 4.0 && self.warm > 0.3 {
@@ -436,6 +446,30 @@ mod tests {
         }
         assert!(last.bands.iter().all(|&b| b < 0.01));
         assert!(last.kick < 0.01 && !last.beat);
+    }
+
+    #[test]
+    fn staccato_keeps_the_beat_but_a_new_track_starts_softly() {
+        for fps in [30, 60] {
+            for bpm in [70, 80, 100, 120, 180] {
+                let mut m = Meter::default();
+                let kick = band_power(&tone(70.0, 0.4));
+                let period = (60.0 * fps as f64 / bpm as f64).round() as i32;
+                let mut hits = 0;
+                for frame in 0..period * 12 {
+                    let pulse = frame % period < fps / 10;
+                    let s = m.step(pulse.then_some(kick), 1.0 / fps as f64);
+                    if s.beat {
+                        assert_eq!(frame % period, 0, "удар опоздал");
+                        hits += 1;
+                    }
+                }
+                assert!(hits >= 9, "{fps} кадров/с, {bpm} ударов/мин: {hits}");
+                for _ in 0..fps { m.step(None, 1.0 / fps as f64); }
+                let first = m.step(Some(kick), 1.0 / fps as f64);
+                assert!(!first.beat && first.loud < 0.05);
+            }
+        }
     }
 
     #[test]

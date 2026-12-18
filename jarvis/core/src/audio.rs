@@ -414,7 +414,7 @@ impl Player {
     }
 
     /// Дождаться завершения фоново закрываемых процессов вывода (SIGINT → SIGKILL) до открытия следующего PCM.
-    pub fn wait_released(&self, timeout: Duration) {
+    pub fn wait_released(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &*self.closing;
         let start = Instant::now();
         let mut count = lock.lock().unwrap();
@@ -428,6 +428,7 @@ impl Player {
                 break;
             }
         }
+        *count == 0
     }
 
     /// Открыть плеер; rate — частота PCM (моно s16le).

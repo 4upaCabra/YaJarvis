@@ -798,6 +798,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn scenario_calls_only_the_selected_running_plugin() {
+        let (host, dir) = fixture(r#"
+            return { command = function(text)
+                if text == "включи мою волну" then return "Включаю" end
+            end }
+        "#, vec!["commands"]).await;
+        assert_eq!(host.scenario_targets(), [json!({"id":"demo", "name":"Lua demo"})]);
+        assert!(host.scenario_command("demo", "Включи мою волну!").await.is_ok());
+        assert!(host.scenario_command("other", "Включи мою волну!").await.is_err());
+        assert!(host.scenario_command("demo", "Другое").await.is_err());
+        host.set_enabled("demo", false).await.unwrap();
+        assert!(host.scenario_targets().is_empty());
+        assert!(host.scenario_command("demo", "Включи мою волну!").await.is_err());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn lifecycle_tools_commands_and_settings() {
         let (host,dir)=fixture(r#"
             assert(os == nil and io == nil and package == nil and debug == nil and loadfile == nil and load == nil)

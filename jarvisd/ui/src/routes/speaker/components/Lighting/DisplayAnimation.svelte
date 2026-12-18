@@ -38,6 +38,7 @@
 
   let frames = $state.raw([blank()]);
   let selected = $state(0);
+  let editing = $state(false);
   let brightness = $state(100);
   let repeating = $state(false);
   let smooth = $state(true);
@@ -48,7 +49,7 @@
   let dragSegment = null;
   let frameRequest;
   let expiry;
-  let picker;
+  let picker = $state();
   let streaming = $state(false);
   let events = $state.raw([]);
   let eventBusy = $state("");
@@ -127,6 +128,7 @@
   }
 
   function newClip() {
+    editing = true;
     let n = clips.length + 1;
     while (clips.some(clip => clip.name === `Анимация ${n}`)) n++;
     addClip(`Анимация ${n}`, [blank()]);
@@ -318,6 +320,7 @@
 
   function applyPreset(preset) {
     // готовая анимация открывается копией — свои анимации она не трогает
+    editing = true;
     addClip(preset.name, preset.make(), preset.repeat);
     if (streaming) playLocal(true);
   }
@@ -338,6 +341,7 @@
       } else if (action === "load") {
         const clip = await api("GET", `/api/leds/display/events/${id}`);
         if (!valid({ fps, frames: clip.frames })) throw new Error("Сохранённая анимация повреждена");
+        editing = true;
         addClip(events.find(item => item.id === id)?.label || "Событие", clip.frames, !!clip.repeat, clip.smooth !== false);
       } else if (action === "play") {
         await api("POST", `/api/leds/display/events/${id}/play`, {});
@@ -370,6 +374,7 @@
       if (file.size > 256 * 1024) throw new Error("Слишком большой файл");
       const clip = JSON.parse(await file.text());
       if (!valid(clip)) throw new Error("Нужен клип на 30 кадрах/с с 45 сегментами в каждом кадре");
+      editing = true;
       addClip(file.name.replace(/\.json$/i, "") || "Из файла", clip.frames);
     } catch (error) {
       toast(error.message, true);
@@ -385,7 +390,7 @@
     <div class="f">
       <label for="anim-live">Трансляция на колонку</label>
       <SettingSelect id="anim-live" label="Трансляция на колонку" value={streaming}
-        onchange={(next) => next ? startStream() : stopStream()} />
+        onchange={(next) => { if (next) { editing = true; startStream(); } else stopStream(); }} />
       <small>{streaming ? "Дисплей повторяет редактор: рисуйте, листайте кадры, жмите предпросмотр." : "Каждое изменение сразу видно на колонке."}</small>
     </div>
     <div class="f">
@@ -397,9 +402,16 @@
           </select>
         {/if}
         <button class="btn" type="button" onclick={newClip}>Новая</button>
+        <button class="btn" type="button" aria-expanded={editing} onclick={() => {
+          editing = !editing;
+          if (!editing) {
+            stopLocal();
+            if (streaming) stopStream();
+          }
+        }}>{editing ? "Свернуть" : "Изменить"}</button>
       </span>
     </div>
-    {#if active}
+    {#if editing && active}
       <div class="f">
         <label for="anim-name">Название</label>
         <span class="ctl">
@@ -421,6 +433,7 @@
   </div>
 </section>
 
+{#if editing}
 <section class="sec">
   <div class="sec-h"><h2>Кадр {selected + 1} из {frames.length}</h2></div>
   <div class="sec-b">
@@ -513,6 +526,8 @@
     </div>
   </div>
 </section>
+
+{/if}
 
 {#if events.length}
   <section class="sec">

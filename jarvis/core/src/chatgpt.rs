@@ -91,6 +91,7 @@ pub struct ChatGptSession {
     provider: Mutex<Option<Runtime>>,
     started: Mutex<Option<Receiver<Result<(), String>>>>,
     cancelled: AtomicBool,
+    interrupted: AtomicBool,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     created:Instant,
@@ -147,6 +148,7 @@ impl ChatGptSession {
             provider: Mutex::default(),
             started: Mutex::new(Some(srx)),
             cancelled: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
@@ -304,8 +306,8 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
-    fn voice_barge_in(&self) -> bool {
-        false
+    fn interrupted(&self) -> bool {
+        self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
         if !self.first_audio.load(Ordering::Relaxed)
@@ -371,7 +373,12 @@ pub fn module_voice_event(p: Value) {
     }
     let text = value.as_str().unwrap_or("");
     match kind {
-        "speech_started" => s.dialog.heard_input(Instant::now()),
+        "speech_started" => {
+            s.dialog.confirmed_speech(Instant::now());
+            if s.first_audio.load(Ordering::Acquire) {
+                s.interrupted.store(true, Ordering::Release);
+            }
+        }
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
             *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
             s.dialog.on_user_final(text)
@@ -522,7 +529,7 @@ pub async fn warm_loop(host: Arc<Host>, store: crate::settings::Store) {
 pub fn effort(model: &str, effort: &str) -> String {
     let e = effort.trim().to_lowercase();
     let allowed: &[&str] = match model.trim().to_lowercase().as_str() {
-        "gpt-6.2-sol" | "gpt-6.2-astra" => &["low", "medium", "high", "xhigh", "max"],
+        "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" => &["low", "medium", "high", "xhigh", "max"],
         "gpt-6.1-sol" | "gpt-6-astra" => &["low", "medium", "high"],
         _ => &["none", "low", "medium", "high"],
     };
@@ -674,6 +681,8 @@ mod tests {
     }
     #[test]
     fn efforts_and_ids() {
+        assert_eq!(super::effort("gpt-6.3-astra", "max"), "max");
+        assert_eq!(super::effort("gpt-6.3-astra", "none"), "low");
         assert_eq!(super::effort("gpt-6.1-sol", "none"), "low");
         assert_eq!(super::effort("gpt-6-luna", " High "), "high");
         let id = super::new_id();

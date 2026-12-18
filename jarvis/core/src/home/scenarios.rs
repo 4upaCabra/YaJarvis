@@ -65,6 +65,7 @@ pub enum Action {
     Delay { seconds: f64 },
     /// Команда другим источникам умного дома так, как её сказали бы голосом.
     Command { text: String },
+    Plugin { id: String, text: String },
     Scenario { id: String },
     Volume { level: i64 },
 }
@@ -137,6 +138,15 @@ impl Scenario {
             }
         }
         for a in &mut self.actions {
+            if let Action::Plugin { id, text } = a {
+                *text = text.trim().to_owned();
+                if !crate::plugins::valid_id(id) {
+                    return Err("Выберите плагин для команды.".into());
+                }
+                if text.is_empty() || text.chars().count() > 300 {
+                    return Err("Введите команду плагина от 1 до 300 символов.".into());
+                }
+            }
             if let Action::Delay { seconds } = a {
                 *seconds = seconds.clamp(0.0, 3600.0);
             }
@@ -329,6 +339,9 @@ fn act(h: &Arc<Home>, a: &Action, depth: u8) -> Result<(), String> {
             std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0)));
             Ok(())
         }
+        Action::Plugin { id, text } => {
+            hooks.rt.block_on((hooks.plugin)(id.clone(), text.clone()))
+        }
         Action::Command { text } => {
             if phrase_match(&h.scenarios(), text).is_some() {
                 return Err(format!("команда «{text}» запускает сценарий — так нельзя, будет петля"));
@@ -383,6 +396,20 @@ mod tests {
         let mut bad = s.clone();
         bad.actions.clear();
         assert!(bad.normalize().is_err());
+    }
+
+    #[test]
+    fn plugin_target_is_required_and_command_is_literal() {
+        let mut s: Scenario = serde_json::from_value(json!({
+            "name":"Радио", "triggers":[],
+            "actions":[{"type":"plugin","id":"my-radio","text":"  Включи мою волну  "}]
+        })).unwrap();
+        s.normalize().unwrap();
+        assert_eq!(s.actions[0], Action::Plugin { id:"my-radio".into(), text:"Включи мою волну".into() });
+        for (id, text) in [("", "пуск"), ("../bad", "пуск"), ("my-radio", "   ")] {
+            s.actions[0] = Action::Plugin { id:id.into(), text:text.into() };
+            assert!(s.normalize().is_err());
+        }
     }
 
     #[test]

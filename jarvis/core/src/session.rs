@@ -33,8 +33,7 @@ pub trait Session: Send + Sync {
     fn interrupted(&self) -> bool {
         false
     }
-    /// Слать модели живой микрофон, пока она говорит (перебивание голосом). ChatGPT по подписке
-    /// слышит в нём остаток своего голоса, сбивается и тормозит; его перебивает слово «Джарвис».
+    /// Передавать провайдеру речь, прошедшую подавление эха во время ответа.
     fn voice_barge_in(&self) -> bool {
         true
     }
@@ -52,6 +51,7 @@ const REPLY_WAIT_S: f64 = 8.0;
 struct DState {
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
+    last_speech: Option<Instant>,
     delegations: i32,
     turn: i64,
     turn_user: String,
@@ -570,12 +570,19 @@ impl Dialog {
             (_, input) => input,
         };
         st.delegations == 0
-            && st.last_activity.max(last_input).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
+            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
     }
 
     /// Local microphone activity can arrive well before the provider's transcription.
     pub fn heard_input(&self, at: Instant) {
         self.st.lock().unwrap().last_input = Some(at);
+    }
+
+    /// Only confirmed speech can extend a completed turn past the noise grace period.
+    pub fn confirmed_speech(&self, at: Instant) {
+        let mut st = self.st.lock().unwrap();
+        st.last_input = Some(at);
+        st.last_speech = Some(at);
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -752,6 +759,21 @@ mod tests {
         assert!(dialog.idle_at(8.0, start + Duration::from_secs(16)));
         assert_eq!(dialog.user_turns(), 0);
         assert_eq!(dialog.utterance().0, 0);
+    }
+
+    #[test]
+    fn long_spoken_followup_survives_until_the_speaker_stops() {
+        let dialog = Dialog::new(Arc::new(Journal::default()), "Gemini", "");
+        dialog.on_user("Время");
+        dialog.on_bot("Шесть утра.");
+        dialog.provider_turn_complete();
+        let start = dialog.st.lock().unwrap().last_activity.unwrap();
+        for sec in 1..=90 {
+            let now = start + Duration::from_secs(sec);
+            dialog.confirmed_speech(now);
+            assert!(!dialog.idle_at(2.0, now));
+        }
+        assert!(dialog.idle_at(2.0, start + Duration::from_secs(93)));
     }
 
     #[test]

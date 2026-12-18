@@ -54,11 +54,6 @@ export const ageRanges = [
   { id: "old", label: "старше 60", min: 61, max: 200 },
 ];
 
-export const paces = [
-  { id: "fast", label: "Быстрый", test: /fast/ },
-  { id: "calm", label: "Неторопливый", test: /(unhurried|slow|laid-back|relaxed|chill|calm)/ },
-];
-
 export function voiceAge(item) {
   const match = /(\d{2})-year-old/.exec(item.description || "");
   return match ? Number(match[1]) : null;
@@ -102,8 +97,6 @@ export function searchVoices(voices, query, filters) {
     if (filters.lang && item.lang !== filters.lang) continue;
     if (gender && item.gender !== gender) continue;
     if (pitch && item.pitch !== pitch) continue;
-    const pace = paces.find((p) => p.id === filters.pace);
-    if (pace && !pace.test.test((item.description || "").toLowerCase())) continue;
     const age = voiceAge(item);
     if (range && (age === null || age < range.min || age > range.max)) continue;
     if (parsed.age === "young" && (age === null || age >= 32)) continue;

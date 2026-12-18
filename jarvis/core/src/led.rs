@@ -4,7 +4,7 @@
 //! Кольцо живое: «слушаю» — белый свет загорается сразу и дышит; «думаю» — бирюзовый огонёк бежит
 //! по кругу; «говорю» — фиолетовый свет вспыхивает в такт голосу.
 
-use crate::settings::LedSettings;
+use crate::settings::{LedSettings, MusicLedMode};
 use std::{
     collections::{BTreeMap, HashMap},
     f64::consts::PI,
@@ -685,12 +685,23 @@ fn read_int(p: &Path) -> i64 {
     std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(-1)
 }
 
-fn write(p: &Path, v: i64) {
+fn write(p: &Path, v: i64) -> bool {
     let mut buf = [0u8; 24];
     let mut cur = std::io::Cursor::new(&mut buf[..]);
-    if write!(cur, "{v}").is_ok() {
-        let len = cur.position() as usize;
-        let _ = std::fs::write(p, &buf[..len]);
+    if write!(cur, "{v}").is_err() { return false; }
+    let len = cur.position() as usize;
+    std::fs::write(p, &buf[..len]).is_ok()
+}
+
+impl Chan {
+    // -1 means the cache was invalidated. Keep a failed write distinct, so
+    // diagnostics can report it and the very next frame retries this segment.
+    const FAILED: i64 = -2;
+
+    fn write_segment(&mut self, value: i64, force: bool) {
+        if force || self.last != value {
+            self.last = if write(&self.path, value) { value } else { Self::FAILED };
+        }
     }
 }
 
@@ -974,10 +985,9 @@ impl St {
         self.mode == Mode::Off && self.alice_active_until.is_some_and(|until| now < until)
     }
 
-    /// Свет музыки на кольце и кнопке Алисы: ничего не бегает по кругу, всё живёт на месте в такт.
-    /// Палитра обложки дискретная. Плавно меняется только яркость каждой капли.
+    /// Музыкальная подсветка кольца и логотипа Миди.
     fn midi_music_frame(&mut self, sound: &crate::music_meter::Sound) {
-        use crate::led_midi::{blend, vivid};
+        use crate::led_midi::{blend, frequency_color};
         if self.midi.ring.is_none() && self.midi.logo.is_none() {
             return;
         }
@@ -1001,8 +1011,9 @@ impl St {
             [r, g, b]
         };
         let cover = look.filter(|l| l.count > 0);
-        let rainbow = look.is_some_and(|l| l.rainbow);
-        if rainbow {
+        let rainbow = look.is_some_and(|l| l.mode == MusicLedMode::Rgb);
+        let gradient = cover.is_some_and(|l| l.mode == MusicLedMode::Gradient);
+        if rainbow || gradient {
             self.midi.rhythm.advance(sound);
         } else if let Some(l) = look.filter(|l| l.count == 0) {
             let mix = 1.0 - (-dt / 0.40).exp();
@@ -1012,20 +1023,24 @@ impl St {
         let phase = self.midi.rhythm.phase;
         let color = move |pos: f64, around: f64| {
             calibrated(if let Some(look) = cover {
-                look.cover_color(pos)
+                if gradient {
+                    crate::led_midi::gradient(look.colors[0], phase, around, pos)
+                } else {
+                    look.cover_color(pos)
+                }
             } else if rainbow {
-                vivid((phase + around) * 360.0)
+                frequency_color(pos, phase, around)
             } else {
                 custom
             })
         };
         let brightness = self.midi.brightness;
-        let (mut pixels, mut logo_pixels) = match look.and_then(|look| look.alice) {
-            Some(preset) => {
-                let (ring, logo) = self.midi.spectrum.frame(preset, sound);
+        let (mut pixels, mut logo_pixels) = match look.filter(|l| l.mode == MusicLedMode::Alice) {
+            Some(look) => {
+                let (ring, logo) = self.midi.spectrum.frame(look.alice_preset, sound);
                 (ring.map(calibrated), logo.map(calibrated))
             }
-            None => (self.midi.lights.ring(sound, &color), self.midi.lights.logo(sound, &color)),
+            None => (self.midi.lights.ring(sound, gradient, &color), self.midi.lights.logo(sound, &color)),
         };
         // Пауза или тишина: последний кадр не обрывается, а медленно тает.
         let silent = sound.loud < 0.02 && sound.bands.iter().all(|&b| b < 0.03);
@@ -1521,19 +1536,13 @@ impl St {
         self.frames += 1;
         let rewrite = self.frames % 60 == 0;
         for c in &mut self.clock {
-            if rewrite {
-                c.last = -1;
-            }
             // двоеточие между часами и минутами — средние точки p3 и q3
             let colon = c.color == "p3" || c.color == "q3";
             let lit = dot.is_some_and(|i| crate::led_midi::SEGMENTS[i] == c.color) || colon || clock_seg_lit(&c.color, self.clock_one_based, &mask).unwrap_or(false);
             // в тёмной комнате часы тише
             let base = f64::from(brightness) / 100.0;
             let v = if lit { clock_brightness(base, c.max, self.dim) } else { 0 };
-            if v != c.last {
-                write(&c.path, v);
-                c.last = v;
-            }
+            c.write_segment(v, rewrite);
         }
     }
 
@@ -1556,10 +1565,7 @@ impl St {
                 }
                 None => 0,
             };
-            if v != c.last || self.frames % 60 == 0 {
-                write(&c.path, v);
-                c.last = v;
-            }
+            c.write_segment(v, self.frames % 60 == 0);
         }
     }
 
@@ -1571,15 +1577,9 @@ impl St {
         let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
         let rewrite = self.frames % 12 == 0;
         for c in self.clock.iter_mut() {
-            if rewrite {
-                c.last = -1;
-            }
             let s = Self::clock_shape_at(mode, one_based, level, hear, &c.color, t);
             let v = clock_brightness(k * s, c.max, self.dim);
-            if v != c.last {
-                write(&c.path, v);
-                c.last = v;
-            }
+            c.write_segment(v, rewrite);
         }
     }
 
@@ -2022,13 +2022,21 @@ impl Leds {
 
     pub fn hardware_status(&self) -> serde_json::Value {
         let st = self.inner.st.lock().unwrap();
+        let mut cover_rgb = Vec::new();
+        if let Some(look) = st.midi.music.filter(|look| look.ring_enabled) {
+            for rgb in look.colors.iter().take(look.count) {
+                cover_rgb.push(rgb.map(|v| (v * 255.0).round() as u8));
+            }
+        }
         serde_json::json!({
             "available": st.available(),
             "chans": st.chans.len(),
             "clock": st.clock.len(),
+            "clock_write_errors": st.clock.iter().filter(|c| c.last == Chan::FAILED).count(),
             "clock_one_based": st.clock_one_based,
             "mini2_display": st.mini2_display(),
             "midi_ring": st.midi.ring.is_some(),
+            "music_cover_rgb": cover_rgb,
             "midi_display": st.midi.display.is_some(),
             "color_matrix": !st.matrix.is_identity(),
             "mini1_ring": st.mini1.is_some(),
@@ -2065,8 +2073,8 @@ impl Leds {
             return;
         }
         let started = st.midi.music.is_none() && effect.is_some();
-        if effect.is_some_and(|next| next.count > 0
-            && st.midi.music.is_none_or(|old| old.colors != next.colors || old.count != next.count)) {
+        if effect.is_some_and(|next| st.midi.music.is_none_or(|old| old.mode != next.mode
+            || (next.count > 0 && (old.colors != next.colors || old.count != next.count)))) {
             st.midi.music_last = None;
         }
         st.midi.music = effect;
@@ -2225,20 +2233,21 @@ impl Leds {
             st.eyes = s.eyes;
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
-            if let Some(count) = s.music_mode.cover_count()
-                && st.midi.music.is_some_and(|look| look.count > count)
-            {
+            if st.midi.music.is_some_and(|look| look.mode != s.music_mode) {
                 st.midi.music_last = None;
             }
             if let Some(look) = &mut st.midi.music {
                 look.display = s.music_display;
+                look.mode = s.music_mode;
+                look.alice_preset = s.alice_preset;
                 if let Some(count) = s.music_mode.cover_count() {
                     // При переключении RGB → обложка не оставляем радугу до следующего тика.
                     look.count = look.count.min(count);
-                    look.rainbow = false;
-                    look.alice = None;
                     look.ring_enabled = s.music && look.count != 0;
                 } else {
+                    look.count = 0;
+                    let (r, g, b) = parse_hex(&s.music_color);
+                    look.colors = [[r, g, b]; 3];
                     look.ring_enabled = s.music;
                 }
                 look.brightness = s.music_brightness.clamp(5, 100);
@@ -3469,6 +3478,30 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("other:red:ring0").join("trigger")).unwrap(), "[none] ledfb-ring");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_retries_failed_writes_without_waiting_for_a_new_minute() {
+        let dir = std::env::temp_dir().join(format!("jarvis-segment-{}", crate::settings::rand_hex(8)));
+        let mut segment = Chan {
+            path: dir.join("brightness"), color: "a1".into(), color_idx: 3,
+            max: 255, group: 0, last: -1, trig: String::new(),
+        };
+        segment.write_segment(150, false);
+        assert_eq!(segment.last, Chan::FAILED);
+        std::fs::create_dir(&dir).unwrap();
+        segment.write_segment(150, false);
+        assert_eq!(std::fs::read_to_string(&segment.path).unwrap(), "150");
+        assert_eq!(segment.last, 150);
+        std::fs::remove_file(&segment.path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        segment.write_segment(150, true);
+        assert_eq!(segment.last, Chan::FAILED);
+        std::fs::create_dir(&dir).unwrap();
+        segment.write_segment(0, false);
+        assert_eq!(std::fs::read_to_string(&segment.path).unwrap(), "0");
+        std::fs::remove_file(&segment.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

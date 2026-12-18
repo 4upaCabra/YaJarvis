@@ -61,6 +61,7 @@ pub struct LikedVoice {
 #[serde(rename_all = "snake_case")]
 pub enum MusicLedMode {
     CoverOne,
+    Gradient,
     #[default]
     CoverTwo,
     CoverThree,
@@ -84,7 +85,7 @@ pub enum AliceSpectrum {
 impl MusicLedMode {
     pub fn cover_count(self) -> Option<usize> {
         match self {
-            Self::CoverOne => Some(1),
+            Self::CoverOne | Self::Gradient => Some(1),
             Self::CoverTwo => Some(2),
             Self::CoverThree => Some(3),
             Self::Custom | Self::Rgb | Self::Alice => None,
@@ -308,7 +309,7 @@ pub struct Profile {
     pub extra: Map<String, Value>,
 }
 
-pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna"];
+pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna"];
 pub const ELEVEN_DEFAULT_MODEL: &str = "eleven_flash_v2_5";
 
 impl Profile {

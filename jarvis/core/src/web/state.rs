@@ -73,6 +73,9 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
 pub(crate) fn vless_view(link: &str) -> Value {
     let trimmed = link.trim();
     let mut v = json!({"set": !trimmed.is_empty(), "error": Value::Null});
+    if trimmed.lines().any(|s| s.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case("[Interface]")) {
+        return json!({"set":true,"name":"WireGuard","network":"udp","security":"WireGuard"});
+    }
     let Some((scheme, rest)) = trimmed.split_once("://") else { return v };
     let scheme = scheme.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "vless" | "socks5" | "socks5h" | "http" | "https") {
@@ -251,7 +254,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         vless["error"] = verr.into();
     }
     if let Some(Value::Object(i)) = info {
-        for k in ["name", "host", "port", "network", "security", "sni", "tcp_tunnel_health"] {
+        for k in ["name", "host", "port", "network", "security", "sni", "tcp_tunnel_health", "handshake"] {
             if let Some(v) = i.get(k) {
                 vless[k] = v.clone();
             }
@@ -375,6 +378,14 @@ mod tests {
         assert_eq!(mask(""), "");
         assert_eq!(mask("short"), "задан");
         assert_eq!(mask("key-1234567890abcd"), "задан, …abcd");
+    }
+
+    #[test]
+    fn wireguard_snapshot_does_not_expose_config() {
+        let v = vless_view("# client\n[Interface]\nPrivateKey = private-value\n[Peer]\nEndpoint = hidden.example:555");
+        assert_eq!(v["security"], "WireGuard");
+        let text = v.to_string();
+        assert!(!text.contains("private-value") && !text.contains("hidden.example"));
     }
 
     #[test]

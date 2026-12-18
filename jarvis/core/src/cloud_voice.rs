@@ -867,7 +867,7 @@ impl Voice {
                     }
                     if kind == "input_audio_buffer.speech_started" {
                         diag.speech_started += 1;
-                        self.dialog.heard_input(std::time::Instant::now());
+                        self.dialog.confirmed_speech(std::time::Instant::now());
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
                         log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });

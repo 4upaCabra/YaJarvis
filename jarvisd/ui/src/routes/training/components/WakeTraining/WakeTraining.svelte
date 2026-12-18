@@ -82,14 +82,22 @@
     select.value = data.selected;
     void run("select", async () => {
       await selectWakeProfile(id);
+      results.clear();
       if (signal.aborted) return;
       data = { ...data, selected: id };
       await reload();
     });
   }
 
-  function removeProfile(profile) {
-    if (!confirm(`Удалить модель «${profile.phrase}»?`)) return;
+  function removeProfile(profile, owner) {
+    const steps = [];
+    if (profile.id === data.selected) steps.push("Выберите другую активную фразу.");
+    if (owner) steps.push("Уберите её в разделе «Слова активации» у ассистента «" + owner.name + "» и сохраните профиль.");
+    if (steps.length) {
+      results.set(profile.id, "Пока нельзя удалить фразу. " + steps.join(" "));
+      return;
+    }
+    if (!confirm(`Удалить фразу «${profile.phrase}»?`)) return;
     void run("remove", async () => {
       await api("DELETE", PROFILES + "/" + encodeURIComponent(profile.id));
       if (signal.aborted) return;
@@ -209,9 +217,7 @@
             {#if data.training}
               <button id={"wake-test-" + profile.id} class="btn" type="button" disabled={!!busy} onclick={() => testProfile(profile)}>Проверить</button>
             {/if}
-            {#if profile.id !== data.selected && !owner}
-              <button class="btn ghost danger" type="button" disabled={!!busy} onclick={() => removeProfile(profile)}>Удалить</button>
-            {/if}
+            <button class="btn ghost danger" type="button" disabled={!!busy} onclick={() => removeProfile(profile, owner)}>Удалить</button>
           </span>
           {#if results.get(profile.id) || owner}
             <small role="status">{[owner && "У ассистента " + owner.name, results.get(profile.id)].filter(Boolean).join(" · ")}</small>

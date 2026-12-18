@@ -104,7 +104,7 @@
 <section class="sec" aria-labelledby="memory-archive-title">
   <div class="sec-h">
     <h2 id="memory-archive-title">Архив разговоров</h2>
-    <p>Дословно, последние 5000 реплик. На «как я рассказывал» Джарвис ищет здесь сам.</p>
+    <p>Последние 5000 реплик. Джарвис ищет здесь, когда вы просите вспомнить разговор.</p>
   </div>
   <div class="sec-b">
   <div class={styles.tools}>
@@ -123,7 +123,7 @@
       {#each turns as turn, index (turn.n)}
         {@const event = !turn.user && /^\[.*\]$/.test(turn.bot || "")}
         {#if turn.day && turns[index - 1]?.day !== turn.day}
-          <div class={styles.day}>{turn.day}</div>
+          <div class={styles.day} role="heading" aria-level="3">{turn.day}</div>
         {/if}
         <div class={[styles.turn, { [styles.selected]: selected.has(turn.n), [styles.event]: event }]}>
           <label class={styles.check}>

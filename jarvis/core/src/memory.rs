@@ -26,7 +26,9 @@ use std::{
 pub const KEEP_CHARS: usize = 10000;
 const COMPACT_AT: usize = 9000;
 const COMPACT_KEEP: usize = 4500;
-const COMPACT_MAX: usize = 24000;
+// Many short exchanges can be expensive even when they fit the character budget.
+const COMPACT_MAX: usize = 8_000;
+const COMPACT_TURNS: usize = 32;
 const PROFILE_MAX: usize = 4000;
 const SUMMARY_MAX: usize = 2500;
 const CHRONICLE_MAX: usize = 1500;
@@ -986,7 +988,7 @@ impl Memory {
             let mut n = 0;
             for (i, t) in old.iter().enumerate() {
                 n += t.size();
-                if n > COMPACT_MAX && i > 0 {
+                if (n > COMPACT_MAX || i >= COMPACT_TURNS) && i > 0 {
                     old = &old[..i];
                     break;
                 }
@@ -1001,7 +1003,11 @@ impl Memory {
         };
         let deadline = tokio::time::Instant::now() + COMPACT_BUDGET;
         let mut out = self.ask(&COMPACT_INSTRUCTIONS, text).await;
-        if out.as_ref().is_err_and(|e| summary_timeout(e)) {
+        // The last attempt leaves room for a slow response within the panel timeout.
+        for attempt in 1..=2 {
+            if !out.as_ref().is_err_and(|e| summary_timeout(e))
+                || (attempt > 1 && old.len() <= 1)
+                || tokio::time::Instant::now() >= deadline { break; }
             // Only retry a prefix of complete turns. Never resubmit a deleted conversation.
             let retry = {
                 let st = self.st.lock().unwrap();
@@ -1013,9 +1019,11 @@ impl Memory {
                 }
             };
             if let Some(text) = retry {
-                log::info!("память: таймаут конспекта, повторяю для {} реплик", old.len());
+                log::info!("память: таймаут конспекта, повтор {attempt} для {} реплик", old.len());
                 out = tokio::time::timeout_at(deadline, self.ask(&COMPACT_INSTRUCTIONS, text))
-                    .await.unwrap_or_else(|_| Err("истекло время повторного запроса конспекта".into()));
+                    .await.unwrap_or_else(|_| Err("таймаут повторного запроса конспекта".into()));
+            } else {
+                break;
             }
         }
         let mut st = self.st.lock().unwrap();
@@ -1028,6 +1036,7 @@ impl Memory {
             Ok(o) => o,
             Err(e) => {
                 self.fail(&mut st, "сжать разговор в конспект", &e);
+                if summary_timeout(&e) { self.schedule(&mut st); }
                 return Err(e);
             }
         };
@@ -1754,6 +1763,28 @@ mod tests {
         }
         assert_eq!(m.compact_now().await.unwrap(), 2);
         assert_eq!(m.st.lock().unwrap().pending()[0].user, "последний");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_history_retries_in_small_batches_and_keeps_unsent_turns() {
+        let dir = std::env::temp_dir().join(format!("jmem-long-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        for n in 1..=209 { m.add(&format!("turn-{n:03}"), "ok"); }
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        m.set_summarizer(Some(Arc::new(move |_, text| {
+            let count = text.matches("turn-").count();
+            seen.lock().unwrap().push(count);
+            Box::pin(async move {
+                if count > 8 { Err("Провайдер не ответил вовремя".into()) }
+                else { Ok("ДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- разговор".into()) }
+            })
+        })));
+        assert_eq!(m.compact_now().await.unwrap(), 8);
+        assert_eq!(*sizes.lock().unwrap(), vec![32, 16, 8]);
+        assert_eq!(m.st.lock().unwrap().pending().len(), 201);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
