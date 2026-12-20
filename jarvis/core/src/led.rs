@@ -723,6 +723,7 @@ impl Chan {
 /// а на Мини 2 синий индикатор на /sys/class/leds/* может оставаться включённым и попасть в st.saved.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn clear_boot_ring() {
+    STANDALONE_RING.store(true, std::sync::atomic::Ordering::Release);
     let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"));
     let sys = clear_sysfs_boot_leds(Path::new("/sys/class/leds"));
     if let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) {
@@ -758,8 +759,7 @@ fn clear_sysfs_boot_leds(sys: &Path) -> usize {
             let cur = current_trigger(&raw);
             if cur.starts_with("ledfb")
                 || cur == "led_ring_fb"
-                || raw.contains("ledfb")
-                || raw.contains("led_ring_fb")
+                || (name.starts_with("cucumber:") && raw.contains("ledfb"))
             {
                 continue;
             }
@@ -980,7 +980,12 @@ impl St {
     fn finish_idle_overlay(&mut self) {
         if let Some(saved) = self.idle_overlay.take() {
             for (c, value) in self.chans.iter_mut().zip(saved) {
-                write(&c.path, if c.trig.is_empty() { value.max(0) } else { 0 });
+                let val = if c.trig.is_empty() && !STANDALONE_RING.load(std::sync::atomic::Ordering::Acquire) {
+                    value.max(0)
+                } else {
+                    0
+                };
+                write(&c.path, val);
                 c.last = -1;
             }
             self.restore_triggers();
@@ -2449,6 +2454,7 @@ impl Leds {
 }
 
 static GLOBAL: std::sync::OnceLock<std::sync::Weak<Inner>> = std::sync::OnceLock::new();
+static STANDALONE_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Событие для анимации дисплея Миди («home_on», «home_off»…). Без дисплея — ничего не делает.
 pub fn fire_event(event: &str) {
@@ -2687,7 +2693,7 @@ impl Inner {
                 // Для каналов со штатным триггером ядра (ledfb-logo на Мини 3, led_ring_fb на Лайт 2)
                 // чтение brightness до захвата может вернуть 255 — гасим в 0 перед возвратом триггера,
                 // иначе при возврате триггера кольцо может остаться гореть белым.
-                let val = if !c.trig.is_empty() {
+                let val = if !c.trig.is_empty() || STANDALONE_RING.load(std::sync::atomic::Ordering::Acquire) {
                     0
                 } else {
                     saved.get(&c.path).copied().unwrap_or(0).max(0)
@@ -3494,13 +3500,15 @@ mod tests {
             ("cucumber_red_ring0", "none [ledfb-ring] ledfb-logo", "120"),
             ("cucumber_blue_logo0", "none [ledfb-logo]", "90"),
             ("lite2_red_ring0", "none [led_ring_fb]", "75"),
+            ("micro_blue_ring1", "[none] led_ring_fb timer", "12"),
+            ("micro_blue_ring2", "none [led_ring_fb] timer", "12"),
         ] {
             let p = dir.join(name);
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("trigger"), trig).unwrap();
             std::fs::write(p.join("brightness"), val).unwrap();
         }
-        assert_eq!(super::clear_sysfs_boot_leds(&dir), 1);
+        assert_eq!(super::clear_sysfs_boot_leds(&dir), 2);
         assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("trigger")).unwrap(), "none");
         assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("brightness")).unwrap(), "0");
         assert_eq!(std::fs::read_to_string(dir.join("mini2_white_clock-a1").join("brightness")).unwrap(), "180");
@@ -3511,6 +3519,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("cucumber_blue_logo0").join("brightness")).unwrap(), "90");
         assert_eq!(std::fs::read_to_string(dir.join("lite2_red_ring0").join("trigger")).unwrap(), "none [led_ring_fb]");
         assert_eq!(std::fs::read_to_string(dir.join("lite2_red_ring0").join("brightness")).unwrap(), "75");
+        assert_eq!(std::fs::read_to_string(dir.join("micro_blue_ring1").join("brightness")).unwrap(), "0");
+        assert_eq!(std::fs::read_to_string(dir.join("micro_blue_ring2").join("brightness")).unwrap(), "12");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -14,8 +14,8 @@
 <br>
 
 <p align="center">
-  <a href="https://docs.neewfpv.com/yajarvis/changelog/v0.11.0/">
-    <img src="docs/readme/whats-new.png" alt="Новое в YaJarvis 0.11.0: мультирум и стереопара, Zigbee в Миди без хаба, светомузыка и анимации на часах, перебивание Джарвиса во время ответа" width="100%">
+  <a href="https://docs.neewfpv.com/yajarvis/changelog/v0.11.1/">
+    <img src="docs/readme/whats-new.png" alt="Новое в YaJarvis 0.11.1: мультирум и стереопара, Zigbee в Миди без хаба, светомузыка и анимации на часах, перебивание Джарвиса во время ответа" width="100%">
   </a>
 </p>
 
@@ -77,7 +77,7 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 <details>
 <summary><sub>Как работает счётчик и как его отключить</sub></summary>
 
-<sub>Основной счётчик использует скачивания служебных файлов GitHub по модели и версии. С 0.11.0 есть вторая, независимая <a href="https://github.com/newfpv/YaJarvis/blob/stats-data/hardware.md">оценка уникальных колонок</a>: колонка локально выбирает общую группу по аппаратному идентификатору и скачивает один файл этой группы. Серийный номер и хеш в запросах не передаются. Оба счётчика отключаются в <strong>Настройки → Обновления → Счётчик установок</strong>.</sub>
+<sub>При первом запуске и смене версии колонка один раз запрашивает пустой файл из служебного релиза <a href="https://github.com/newfpv/YaJarvis/releases/tag/stats">stats</a>, передавая только модель Станции и версию YaJarvis — без IP-адресов, ключей и идентификаторов. Отключается в панели в один клик: <strong>Настройки → Обновления → Счётчик установок</strong>.</sub>
 
 </details>
 
