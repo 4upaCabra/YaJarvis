@@ -627,7 +627,8 @@ fn parse_master(s: &str) -> Option<(i64, Option<f64>)> {
 // Убавляем Master, а Джарвис на это время играет мимо softvol (в его slave) и сам
 // умножает голос на прежний уровень Master: музыка тише, голос как был.
 
-const DUCK_DB: f64 = 14.0;
+/// Глубина приглушения по умолчанию, дБ; в настройках `alice_duck_db`.
+pub const DEFAULT_DUCK_DB: f64 = 14.0;
 // softvol по умолчанию: −51…0 дБ линейно по 256 шагам
 const SOFTVOL_MIN_DB: f64 = -51.0;
 
@@ -640,10 +641,20 @@ struct Duck {
 
 static DUCK: Mutex<Option<Duck>> = Mutex::new(None);
 static DUCK_WANTED: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+static DUCK_DEPTH: OnceLock<Box<dyn Fn() -> f64 + Send + Sync>> = OnceLock::new();
 
 /// Когда музыку надо приглушить (играет Алиса, а не плеер Джарвиса).
 pub fn set_duck_wanted(f: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = DUCK_WANTED.set(Box::new(f));
+}
+
+/// Насколько убавлять Master (дБ). Читается при каждом приглушении, перезапуск не нужен.
+pub fn set_duck_depth(f: impl Fn() -> f64 + Send + Sync + 'static) {
+    let _ = DUCK_DEPTH.set(Box::new(f));
+}
+
+fn duck_db() -> f64 {
+    DUCK_DEPTH.get().map_or(DEFAULT_DUCK_DB, |depth| depth())
 }
 
 pub fn is_ducked() -> bool {
@@ -731,14 +742,16 @@ pub fn duck_begin() -> bool {
     }
     let Some((pct, db)) = master_state() else { return false };
     let db = db.unwrap_or_else(|| softvol_db(pct));
-    let ducked_pct = softvol_pct(db - DUCK_DB).max(1);
+    let ducked_pct = softvol_pct(db - duck_db()).max(1);
     if ducked_pct >= pct {
         return false;
     }
     let pre_level = speaker_level();
     *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0) });
+    save_duck_marker(pct, ducked_pct);
     if amixer_set(&[&format!("{ducked_pct}%")]).is_err() {
         *DUCK.lock().unwrap() = None;
+        clear_duck_marker();
         return false;
     }
     if let Some((now, _)) = master_state()
@@ -749,9 +762,46 @@ pub fn duck_begin() -> bool {
     true
 }
 
+// Метка «Master приглушён» в /tmp: если Джарвис упал посреди разговора, при старте вернём громкость.
+fn duck_marker_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("jarvisd-duck-master")
+}
+
+fn save_duck_marker(pre_pct: i64, ducked_pct: i64) {
+    let _ = std::fs::write(duck_marker_path(), format!("{pre_pct} {ducked_pct}"));
+}
+
+fn clear_duck_marker() {
+    let _ = std::fs::remove_file(duck_marker_path());
+}
+
+/// Что вернуть в Master по метке: прежний процент, если сейчас там всё ещё приглушённый.
+/// Если за это время громкость меняли руками, оставляем как есть.
+fn stale_duck_restore(marker: &str, now_pct: i64) -> Option<i64> {
+    let mut it = marker.split_whitespace().map(|v| v.parse::<i64>().ok());
+    let (pre, ducked) = (it.next()??, it.next()??);
+    ((now_pct - ducked).abs() <= 1 && pre > now_pct).then_some(pre.clamp(0, 100))
+}
+
+/// При старте: если прошлый запуск упал приглушённым, не оставлять музыку тихой.
+pub fn recover_stale_duck() {
+    let path = duck_marker_path();
+    let Ok(marker) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    if is_ducked() {
+        return;
+    }
+    let Some((now, _)) = master_state() else { return };
+    if let Some(pre) = stale_duck_restore(&marker, now) {
+        let _ = amixer_set(&[&format!("{pre}%")]);
+        log::info!("громкость колонки возвращена после прерванного разговора: {now}% → {pre}%");
+    }
+}
+
 /// Вернуть Master. Если громкость за разговор меняли («громче», панель) — оставляем новую.
 pub fn duck_end() {
     let Some(d) = DUCK.lock().unwrap().take() else { return };
+    clear_duck_marker();
     if master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
         let _ = amixer_set(&[&format!("{}%", d.pre_pct)]);
     }
@@ -1512,7 +1562,18 @@ pcm.dmix_spk {
         assert_eq!(softvol_pct(-51.0), 0);
         assert!((softvol_db(55) + 22.95).abs() < 0.01);
         // приглушение на 14 дБ с уровня 5 (55%)
-        assert_eq!(softvol_pct(softvol_db(55) - DUCK_DB), 28);
+        assert_eq!(softvol_pct(softvol_db(55) - DEFAULT_DUCK_DB), 28);
+    }
+
+    #[test]
+    fn stale_duck_marker_restores_only_untouched_master() {
+        assert_eq!(stale_duck_restore("55 28", 28), Some(55));
+        assert_eq!(stale_duck_restore("55 28", 29), Some(55));
+        // громкость успели поменять руками — не трогаем
+        assert_eq!(stale_duck_restore("55 28", 40), None);
+        assert_eq!(stale_duck_restore("55 28", 55), None);
+        assert_eq!(stale_duck_restore("мусор", 28), None);
+        assert_eq!(stale_duck_restore("", 28), None);
     }
 
     #[test]

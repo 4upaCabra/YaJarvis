@@ -59,6 +59,16 @@
     message: "Громкость музыки сохранена",
   };
 
+  const aliceDuckRange = {
+    key: "alice_duck_db",
+    label: "Насколько приглушать",
+    min: 6,
+    max: 30,
+    step: 2,
+    format: (value) => `−${value} дБ`,
+    message: "Глубина приглушения сохранена",
+  };
+
   const nightDefaults = { enabled: false, from: "23:00", to: "08:00", voice: 20, bright: 10, speaker: 3 };
 </script>
 
@@ -484,6 +494,15 @@
       value={settings[musicVolumeRange.key] ?? 50} format={musicVolumeRange.format} disabled={pending.has(musicVolumeRange.key)}
       onchange={(value) => saveRange(musicVolumeRange, value)} />
     {#if musicVolumeRange.hint}<small>{musicVolumeRange.hint}</small>{/if}
+  </div>
+  {@render toggle("Приглушать музыку Алисы при разговоре", "alice_duck", settings.alice_duck !== false,
+    (value) => saveToggle("alice_duck", value, "Музыка Алисы будет приглушаться при разговоре", "Музыка Алисы больше не приглушается"),
+    "Когда играет музыка Алисы и вы зовёте Джарвиса, громкость колонки на время разговора уменьшается. Голос Джарвиса остаётся прежним.")}
+  <div class="f">
+    <label for={"speaker-" + aliceDuckRange.key}>{aliceDuckRange.label}</label>
+    <SettingRange id={"speaker-" + aliceDuckRange.key} label={aliceDuckRange.label} min={aliceDuckRange.min} max={aliceDuckRange.max} step={aliceDuckRange.step}
+      value={settings[aliceDuckRange.key] ?? 14} format={aliceDuckRange.format} disabled={settings.alice_duck === false || pending.has(aliceDuckRange.key)}
+      onchange={(value) => saveRange(aliceDuckRange, value)} />
   </div>
   <div class="f">
     <label for="volume-mode">Автогромкость</label>
