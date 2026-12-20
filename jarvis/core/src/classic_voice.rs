@@ -260,7 +260,7 @@ impl Classic {
                         command,
                         crate::music::allow_alice_music(
                             &context.host.music_providers(),
-                            context.settings.use_home("yandexmusic"),
+                            context.settings.alice_music_enabled(),
                             command,
                         ),
                         !context.settings.native_timers,

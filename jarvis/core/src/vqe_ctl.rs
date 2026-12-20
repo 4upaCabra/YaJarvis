@@ -430,6 +430,7 @@ struct CaptureWatch {
     checked: bool,
     down_since: Option<u64>,
     last_attempt: Option<u64>,
+    down_retries: u8,
     saw_signal: bool,
     flat_since: Option<u64>,
     flat_retries: u8,
@@ -469,6 +470,7 @@ impl CaptureWatch {
         }
         if online {
             self.down_since = None;
+            self.down_retries = 0;
         } else {
             self.down_since.get_or_insert(now);
         }
@@ -478,13 +480,25 @@ impl CaptureWatch {
             return Some("refresh");
         }
         // Allow time for the isolated probe, ALSA negotiation, and in-process reopen.
-        // A single burst before a crash must not reset the retry limit.
+        // Back off and cap consecutive restarts so a dead ALSA driver is not hammered every 30 s.
         let since_attempt = self.last_attempt.map_or(u64::MAX, |t| now.saturating_sub(t));
-        if now.saturating_sub(self.down_since?) < 18 || since_attempt < 30 {
+        if now.saturating_sub(self.down_since?) < 18 {
+            return None;
+        }
+        let (min_wait, cmd) = match self.down_retries {
+            // A single burst before a crash must not switch raw back to restart within 60 s.
+            0 => (30, if since_attempt < 60 { "raw" } else { "restart" }),
+            1 => (30, "raw"),
+            2 => (120, "restart"),
+            3 => (300, "raw"),
+            _ => return None,
+        };
+        if since_attempt < min_wait {
             return None;
         }
         self.last_attempt = Some(now);
-        Some(if since_attempt < 60 { "raw" } else { "restart" })
+        self.down_retries = self.down_retries.saturating_add(1);
+        Some(cmd)
     }
 }
 
@@ -606,13 +620,24 @@ mod tests {
         assert_eq!(w.action(3, true, false), Some("refresh"));
         assert_eq!(w.action(18, true, false), None);
         assert_eq!(w.action(21, true, false), Some("restart"));
-        assert_eq!(w.action(24, true, true), None);
-        assert_eq!(w.action(27, true, false), None);
         assert_eq!(w.action(48, true, false), None);
         assert_eq!(w.action(51, true, false), Some("raw"));
-        assert_eq!(w.action(54, true, true), None);
-        assert_eq!(w.action(114, true, false), None);
-        assert_eq!(w.action(132, true, false), Some("restart"));
+        assert_eq!(w.action(168, true, false), None);
+        assert_eq!(w.action(171, true, false), Some("restart"));
+        assert_eq!(w.action(468, true, false), None);
+        assert_eq!(w.action(471, true, false), Some("raw"));
+        assert_eq!(w.action(900, true, false), None);
+        assert_eq!(w.action(1200, true, false), None);
+        // Recovery resets retry count.
+        assert_eq!(w.action(1203, true, true), None);
+        assert_eq!(w.down_retries, 0);
+        assert_eq!(w.action(1206, true, false), None);
+        assert_eq!(w.action(1224, true, false), Some("restart"));
+        // A single burst right after restart still falls back to raw within 60 s.
+        assert_eq!(w.action(1227, true, true), None);
+        assert_eq!(w.action(1230, true, false), None);
+        assert_eq!(w.action(1251, true, false), None);
+        assert_eq!(w.action(1254, true, false), Some("raw"));
     }
 
     #[test]

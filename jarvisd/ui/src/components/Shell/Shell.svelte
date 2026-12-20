@@ -18,14 +18,25 @@
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
-  import { plLoad } from "#state/plugins.js";
+  import { plCatalog, plLoad, pluginUpdates } from "#state/plugins.js";
   // каталог плагинов, затем вкладки установленных — сразу после него
   let destinations = $derived.by(() => {
     const at = staticDestinations.findIndex(d => d[2] === "/plugins") + 1;
     return [...staticDestinations.slice(0, at), ...$pluginNav, ...staticDestinations.slice(at)];
   });
+  let hasPluginUpdates = $derived($pluginUpdates.length > 0);
   let pluginsLoaded = false;
-  $effect(() => { if (active && !pluginsLoaded) { pluginsLoaded = true; void plLoad(); } });
+  $effect(() => {
+    if (active && !pluginsLoaded) {
+      pluginsLoaded = true;
+      void plLoad().then((data) => {
+        void plCatalog(false);
+        if ((data?.installed || []).some((p) => !p.official)) {
+          void plCatalog(false, "community");
+        }
+      });
+    }
+  });
 
   let desktop=$state(false), filter=$state(""), previous=$state("/"), backdrop, panel=$state();
   let current=$derived(settingFor(route.url));
@@ -220,7 +231,7 @@
         {#each pins as url (url)}
           {@const entry=destinations.find(d=>d[2]===url)}
           {#if entry && (url!=="/training"||sidebar?.training)}
-            <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}</a>
+            <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
           {/if}
         {/each}
       {/if}
@@ -238,7 +249,7 @@
       </div>
       <a href={profilePath("new")} class="navbtn" id="add-profile"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>Новый ассистент</a>
       <div class="nav-sep"></div>
-      <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable}<span class="dot"></span>{/if}</a>
+      <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
 
     </nav>
     <div class="spacer"></div>
@@ -274,10 +285,10 @@
   {#snippet preferences()}
       <nav class="preferences" aria-label="Разделы настроек">
         <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
-        {#each links as [group,title,url,glyph],i}
+        {#each links as [group,title,url,glyph,,hasUpdate],i}
           {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
           <div class="pref-row" class:chosen={selected===url}>
-            <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span></a>
+            <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
             {#if desktop}
             <button type="button" class="pin-section" aria-pressed={pins.includes(url)}
               aria-label={(pins.includes(url)?"Убрать из меню — ":"Добавить в меню — ")+title}
@@ -316,6 +327,7 @@
 
 <style>
   .phone-dock {display:none}
+  :global(.preferences .pref-row .dot) {width:7px;height:7px;border-radius:50%;background:var(--acc);margin-left:auto;box-shadow:0 0 0 3px var(--acc-soft);flex:none}
   @media(max-width:860px) {
     .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:rgb(37 37 44 / .64);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid #ffffff20;box-shadow:0 8px 26px #0004,inset 0 1px #ffffff0a;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}

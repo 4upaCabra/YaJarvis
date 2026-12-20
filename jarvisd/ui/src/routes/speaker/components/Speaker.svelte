@@ -492,12 +492,13 @@
       <option value="off">Выключена</option><option value="voice">Только голос</option><option value="speaker">Вся колонка</option>
     </select>
   </div>
-  {#if (state.music_providers || []).length > 1}
+  {#if (state.music_providers || []).length + (!settings.standalone_no_alice ? 1 : 0) > 1 || settings.music_source === "alice"}
   <div class="f">
     <label for="music-source">Основной источник музыки</label>
-    <select id="music-source" value={settings.music_source || ""} disabled={pending.has("music_source")}
+    <select id="music-source" value={settings.standalone_no_alice && settings.music_source === "alice" ? "" : (settings.music_source || "")} disabled={pending.has("music_source")}
       onchange={e=>{const v=e.currentTarget.value; void save("music_source",()=>({music_source:v}),"Источник музыки сохранён").then(()=>musicData())}}>
       <option value="">Автоматически</option>
+      {#if !settings.standalone_no_alice}<option value="alice">Алиса (Яндекс Музыка)</option>{/if}
       {#each state.music_providers as p (p.id)}<option value={p.id}>{p.name}{p.ready ? "" : " (не подключено)"}</option>{/each}
     </select>
   </div>

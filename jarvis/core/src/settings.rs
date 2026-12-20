@@ -744,7 +744,7 @@ pub struct Settings {
     pub native_timers: bool,
     #[serde(default)]
     pub alarm_button_only: bool,
-    /// Основной источник музыки: id музыкального плагина. Пусто — выбрать подключённый сам.
+    /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1109,6 +1109,17 @@ impl Settings {
             return self.home_via != "jarvis";
         }
         true
+    }
+
+    pub fn alice_music_enabled(&self) -> bool {
+        if self.standalone_no_alice {
+            return false;
+        }
+        match self.music_source.trim() {
+            "alice" => true,
+            "" => self.use_home("yandexmusic"),
+            _ => false,
+        }
     }
 
     pub fn home_use_state(&self) -> BTreeMap<String, bool> {
@@ -1854,6 +1865,24 @@ mod tests {
         s.profiles[0].gemini_agent_id = "deep-research-pro-preview-12-2025".into();
         s.normalize();
         assert_eq!(s.profiles[0].gemini_agent_id, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn alice_music_enabled_follows_music_source_and_standalone() {
+        let mut s = Settings::default();
+        assert!(s.alice_music_enabled());
+        s.home_use.insert("yandexmusic".into(), false);
+        assert!(!s.alice_music_enabled());
+        s.music_source = "alice".into();
+        assert!(s.alice_music_enabled());
+        s.standalone_no_alice = true;
+        assert!(!s.alice_music_enabled());
+        s.standalone_no_alice = false;
+        s.home_use.insert("yandexmusic".into(), true);
+        s.music_source = "youtube".into();
+        assert!(!s.alice_music_enabled());
+        s.music_source.clear();
+        assert!(s.alice_music_enabled());
     }
 }
 

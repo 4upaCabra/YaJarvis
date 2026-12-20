@@ -50,7 +50,7 @@
     const file = input.files?.[0];
     input.value = "";
     if (!file || busy) return;
-    if (!confirm("Восстановить настройки, память и данные плагинов из бэкапа? Текущие настройки будут заменены, а Джарвис перезапустится.")) {
+    if (!confirm("Восстановить настройки, память и данные плагинов из бэкапа? Версия ядра при этом не меняется (для отката версии загрузите файл в «Обновления → Файлом…»). Текущие настройки будут заменены, а Джарвис перезапустится.")) {
       return;
     }
     busy = "restore";
@@ -60,7 +60,12 @@
       const msg = res.pending_plugins?.length
         ? "Бэкап восстановлен — Джарвис перезапускается и доустановит плагины"
         : "Бэкап восстановлен — Джарвис перезапускается";
-      await waitRestart(msg);
+      if (res.restarting === false) {
+        toast("Бэкап восстановлен. Перезапустите Джарвис вручную, чтобы применить все настройки.");
+        location.reload();
+      } else {
+        await waitRestart(msg);
+      }
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
@@ -82,5 +87,5 @@
     {busy === "restore" ? "Восстанавливаю…" : "Выбрать .zip"}
   </button>
   <input bind:this={picker} type="file" accept=".zip,application/zip" hidden disabled={!!busy} onchange={restoreBackup}>
-  <small>Текущие настройки заменятся, Джарвис перезапустится.</small>
+  <small>Текущие настройки заменятся, Джарвис перезапустится. Бэкап не меняет версию ядра — для отката загрузите нужный файл в «Обновления → Файлом…».</small>
 </div>

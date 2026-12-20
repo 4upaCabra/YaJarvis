@@ -1916,14 +1916,17 @@ int main(int argc, char **argv) {
 
         char dt[1024];
         read_device_tree(dt, sizeof(dt));
+        int mini_board = is_mini_board(dt);
         int direct_mics = str_contains_ci(dt, "cucumber") || str_contains_ci(dt, "pickle") ||
-                          str_contains_ci(dt, "bergamot") || is_mini_board(dt);
+                          str_contains_ci(dt, "bergamot") || mini_board;
+        // On Mini 1 (axg_s420_v03, Linux 4.9.68), reopening dmicarray (ALSA loopback)
+        // can hit "invalid toddr src" and hang the kernel. Try direct mics before dmicarray.
         const char *raw_devs[] = {
             dev_explicit ? device : NULL,
-            direct_mics ? "dmicarray" : NULL,
-            direct_mics ? "mics" : device,
-            direct_mics ? "plughw:0,1" : "mics",
-            direct_mics ? "hw:0,1" : "dmicarray",
+            mini_board ? "mics" : (direct_mics ? "dmicarray" : NULL),
+            mini_board ? "plughw:0,1" : (direct_mics ? "mics" : device),
+            mini_board ? "hw:0,1" : (direct_mics ? "plughw:0,1" : "mics"),
+            mini_board ? "dmicarray" : (direct_mics ? "hw:0,1" : "dmicarray"),
             direct_mics ? device : "default",
             direct_mics ? "default" : "plughw:0,1",
             "hw:0,1", "plughw:0,0", "hw:0,0"

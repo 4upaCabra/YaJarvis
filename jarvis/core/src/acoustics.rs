@@ -86,7 +86,12 @@ pub async fn measure(State(app): State<App>) -> Response {
     let start = e.raw_mic.count();
     tokio::time::sleep(Duration::from_millis(480)).await;
     if e.raw_mic.count().saturating_sub(start) < 6400 {
-        return bad("Нет прямого сигнала микрофона. На этой колонке доступна ручная настройка.");
+        let msg = if app.store.with(|s| s.standalone_no_alice) {
+            "Нет прямого сигнала микрофона. На этой колонке доступна ручная настройка."
+        } else {
+            "Нет прямого сигнала микрофона. Если вы только что обновились, перезагрузите колонку — или настройте эквалайзер вручную."
+        };
+        return bad(msg);
     }
     let noise = e.raw_mic.recent(6400);
     if busy() || e.mic.is_muted() {

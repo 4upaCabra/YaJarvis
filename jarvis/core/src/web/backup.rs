@@ -388,15 +388,19 @@ pub async fn restore(State(app): State<App>, body: Bytes) -> Response {
                     report.app_version,
                     report.pending_plugins.len()
                 );
-                if std::env::var_os("JARVIS_READY_PATH").is_some() {
+                let will_restart = app.updater.can_self_update();
+                if will_restart {
                     tokio::spawn(async move {
                         let _guard = guard;
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         std::process::exit(0);
                     });
+                } else {
+                    for id in running { app.plugins.start(&id).await; }
                 }
                 reply(StatusCode::OK, json!({
                     "ok": true,
+                    "restarting": will_restart,
                     "schema_version": report.schema_version,
                     "app_version": report.app_version,
                     "files": report.files,

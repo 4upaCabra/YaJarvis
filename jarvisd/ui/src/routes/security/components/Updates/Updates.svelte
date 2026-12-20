@@ -144,6 +144,7 @@
             {/if}
             {#if update.checked}<span>· проверено {update.checked}</span>{/if}
           </small>
+          <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
         </div>
 
         {#if update.error}

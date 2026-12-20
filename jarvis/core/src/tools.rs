@@ -784,7 +784,7 @@ impl Tools {
                 } else {
                     "Режим без Алисы: любую музыку, песню или радио включай только инструментом play_music.".to_string()
                 }
-            } else if self.use_ch("yandexmusic") {
+            } else if self.store.with(|s| s.alice_music_enabled()) {
                 if only_youtube {
                     "Обычную музыку по названию включает Алиса. Но если просят YouTube, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command.".to_string()
                 } else {
@@ -853,9 +853,15 @@ impl Tools {
         if cfg!(unix) || self.store.with(|s| s.standalone_no_alice) {
             defs.push(def("bluetooth"));
         }
-        if !self.store.with(|s| s.standalone_no_alice) && self.use_ch("alice") {
+        let alice_home = self.use_ch("alice");
+        let alice_music = self.store.with(|s| s.alice_music_enabled());
+        if !self.store.with(|s| s.standalone_no_alice) && (alice_home || alice_music) {
             let mut alice_tool = def("alice_command");
-            if local_timers {
+            if !alice_home {
+                alice_tool["description"] = Value::String(
+                    "Передать музыкальную команду штатной Алисе на этой колонке (например, «включи музыку» или название песни). Умный дом, таймеры и будильники сюда НЕ передавай.".to_string(),
+                );
+            } else if local_timers {
                 alice_tool["description"] = Value::String(
                     "Передать команду штатной Алисе на этой колонке — она выполнит то, что подключено к Яндексу: свет, шторы, розетки, сценарии. Таймеры, будильники и напоминания сюда НЕ передавай — они работают локально через инструмент schedule. Пиши команду коротко, как её сказали бы Алисе: «закрой шторы».".to_string(),
                 );
@@ -1328,7 +1334,10 @@ impl Tools {
                 _ => "Неизвестное действие bluetooth.".into(),
             };
         }
-        if name == "alice_command" && self.use_ch("alice") && !self.store.with(|s| s.standalone_no_alice) {
+        if name == "alice_command"
+            && !self.store.with(|s| s.standalone_no_alice)
+            && (self.use_ch("alice") || self.store.with(|s| s.alice_music_enabled()))
+        {
             let cmd = field("command");
             if cmd.is_empty() {
                 return "Не понял команду для Алисы.".into();
@@ -1346,13 +1355,15 @@ impl Tools {
             let music = fastcmd::alice_music_request(&fastcmd::strip_lead(&fastcmd::norm_text(&cmd)));
             if music {
                 let providers = self.host.music_providers();
-                if !crate::music::allow_alice_music(&providers, self.use_ch("yandexmusic"), &cmd) {
+                if !crate::music::allow_alice_music(&providers, self.store.with(|s| s.alice_music_enabled()), &cmd) {
                     return if self.music.is_some() && !providers.is_empty() {
                         "Для этого запроса используй play_music с нужным источником.".into()
                     } else {
                         "Для музыки подключите музыкальный плагин или включите Яндекс Музыку в настройках.".into()
                     };
                 }
+            } else if !self.use_ch("alice") {
+                return "Управление умным домом через Алису выключено.".into();
             }
             let schedule = fastcmd::alice_schedule(&cmd);
             if self.timers.is_some()

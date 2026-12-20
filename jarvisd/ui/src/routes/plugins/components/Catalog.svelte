@@ -1,6 +1,6 @@
 <script>
   // Каталог плагинов: всё бесплатно, ставится в одно нажатие.
-  import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
+  import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
@@ -97,11 +97,18 @@
       <div class="cat-row">
         <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon)}</span>
         <div class="cat-t">
-          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span></b>
+          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
           <small>{plugin.about || "Без описания"}</small>
           <small class="cat-meta">{[x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
         </div>
-        {#if x.inst}
+        {#if x.inst && plugin.hasUpdate}
+          <div class="cat-actions">
+            <button class="btn primary" type="button" disabled={!!busy} onclick={() => run("upd:" + x.inst.id, () => updateConnectionPlugin(x.inst.id))}>
+              {busy === "upd:" + x.inst.id ? "Обновляю…" : "Обновить"}
+            </button>
+            <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
+          </div>
+        {:else if x.inst}
           <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
         {:else}
           <button class="btn cat-install" type="button" disabled={!!busy} onclick={() => run(plugin.key, () => installConnectionPlugin(x))}>
@@ -126,7 +133,7 @@
       <div class="f">
         <label for="cat-update">Обновления</label>
         <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
-        <small>Для установленных плагинов вышли новые версии.</small>
+        <small>{#if catalog?.updates?.length}Обновятся: {catalog.updates.map((u) => u.to ? `${u.name} (${u.from} → ${u.to})` : u.name).join(", ")}.{:else}Для установленных плагинов вышли новые версии.{/if}</small>
       </div>
     {/if}
     <div class="f">
@@ -161,6 +168,8 @@
   .cat-t small {font-size:12.5px;line-height:1.45;color:var(--fg2)}
   .cat-t .cat-meta {font-size:12px;color:var(--fg3)}
   .cat-badge {font-size:11px;font-weight:550;color:var(--fg3);border:1px solid var(--line2);border-radius:999px;padding:0 7px}
+  .cat-upd {color:var(--acc-ink);border-color:var(--acc);background:var(--acc-soft)}
+  .cat-actions {display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
   .cat-row .btn {min-width:112px;min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px;justify-content:center}
   .cat-install:hover:not(:disabled) {border-color:var(--acc);color:var(--acc-ink)}
   @media (min-width:861px) {
@@ -173,6 +182,6 @@
     .cat-search {grid-column:1/-1}
     .cat-tools select {width:100%}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
-    .cat-row .btn {grid-column:2;justify-self:start}
+    .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}
   }
 </style>

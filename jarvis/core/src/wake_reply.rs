@@ -33,7 +33,7 @@ pub(super) enum WakeCue {
 
 pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(150);
 const MAX_REPLY: Duration = Duration::from_millis(1400);
-const CACHE_BUDGET: u64 = 2 << 20;
+const CACHE_BUDGET: u64 = 4 << 20;
 
 #[derive(Default)]
 struct ManagerState {
@@ -85,11 +85,21 @@ fn profile_by_id(settings: &Settings, id: &str) -> Profile {
 }
 
 fn identity_key(profile: &Profile) -> String {
-    let (engine, voice, model, tts_model) = identity(profile);
-    format!("{engine}|{voice}|{model}|{tts_model}")
+    let (engine, voice, _, tts_model) = identity(profile);
+    let model_key = if profile.is_classic() { tts_model } else { "" };
+    format!("{engine}|{voice}|{model_key}")
 }
 
-fn reply_name(profile: &Profile, phrase: &str) -> String {
+fn canonical_reply_name(profile: &Profile, phrase: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let (engine, voice, _, tts_model) = identity(profile);
+    let model_key = if profile.is_classic() { tts_model } else { "" };
+    let data = serde_json::to_vec(&(engine, voice, model_key, "wake-reply/v2", phrase))
+        .expect("wake reply key");
+    format!("{}.pcm", hex::encode(Sha256::digest(data)))
+}
+
+fn legacy_reply_name(profile: &Profile, phrase: &str) -> String {
     let mut voice = profile.clone();
     let (_, v, model, _) = identity(profile);
     voice.voice = v.into();
@@ -120,7 +130,13 @@ impl ReplySet {
 
     pub(super) fn name(self, profile: &Profile, phrase: &str) -> String {
         match self {
-            Self::Wake => reply_name(profile, phrase),
+            Self::Wake => canonical_reply_name(profile, phrase),
+        }
+    }
+
+    fn legacy_name(self, profile: &Profile, phrase: &str) -> String {
+        match self {
+            Self::Wake => legacy_reply_name(profile, phrase),
         }
     }
 
@@ -140,9 +156,14 @@ impl ReplySet {
         voice_preview::Sample::read(path).filter(|s| self.valid(s))
     }
 
+    fn read_phrase(self, directory: &Path, profile: &Profile, phrase: &str) -> Option<voice_preview::Sample> {
+        self.read(&directory.join(self.name(profile, phrase)))
+            .or_else(|| self.read(&directory.join(self.legacy_name(profile, phrase))))
+    }
+
     fn count(self, directory: &Path, profile: &Profile) -> usize {
         self.phrases().iter().filter(|phrase| {
-            self.read(&directory.join(self.name(profile, phrase))).is_some()
+            self.read_phrase(directory, profile, phrase).is_some()
         }).count()
     }
 }
@@ -223,9 +244,8 @@ impl Engine {
         let pending: Vec<(&'static str, std::path::PathBuf)> = set.phrases()
             .iter()
             .filter_map(|&phrase| {
-                let path = directory.join(set.name(&profile, phrase));
-                let ok = set.read(&path).is_some();
-                (!ok).then_some((phrase, path))
+                let ok = set.read_phrase(&directory, &profile, phrase).is_some();
+                (!ok).then(|| (phrase, directory.join(set.name(&profile, phrase))))
             })
             .collect();
         if pending.is_empty() {
@@ -346,8 +366,10 @@ impl Engine {
         let dir = set.directory(&self.data);
         let mut removed = 0;
         for phrase in set.phrases() {
-            let path = dir.join(set.name(&profile, phrase));
-            if fs::remove_file(path).is_ok() {
+            let mut hit = false;
+            hit |= fs::remove_file(dir.join(set.name(&profile, phrase))).is_ok();
+            hit |= fs::remove_file(dir.join(set.legacy_name(&profile, phrase))).is_ok();
+            if hit {
                 removed += 1;
             }
         }
@@ -492,8 +514,14 @@ impl Engine {
                     recorded += 1;
                     crate::settings::write_atomic(path, &sample.encode(), 0o600)
                         .map_err(|error| ("io".into(), error.to_string()))?;
-                    let budget = CACHE_BUDGET;
-                    voice_preview::prune(directory, path, budget);
+                    let mut keep = std::collections::HashSet::new();
+                    for p in &settings.profiles {
+                        for phrase in set.phrases() {
+                            keep.insert(std::ffi::OsString::from(set.name(p, phrase)));
+                            keep.insert(std::ffi::OsString::from(set.legacy_name(p, phrase)));
+                        }
+                    }
+                    voice_preview::prune_keeping(directory, path, &keep, CACHE_BUDGET);
                     let mut st = self.wake_replies.state.lock().unwrap();
                     st.done = initial_ready + recorded;
                 } else {
@@ -523,11 +551,11 @@ impl Engine {
         if start == last { start = (start + 1) % PHRASES.len(); }
         self.wake_reply_sequence.store(start as _, Ordering::Relaxed);
         (0..PHRASES.len()).find_map(|offset| {
-            let path = directory.join(reply_name(
+            ReplySet::Wake.read_phrase(
+                &directory,
                 profile,
                 PHRASES[start.wrapping_add(offset) % PHRASES.len()],
-            ));
-            voice_preview::Sample::read(&path).filter(short_enough)
+            )
         })
     }
 
@@ -606,16 +634,85 @@ mod tests {
             live_model: "gemini-3.8-live".into(),
             ..Default::default()
         };
-        let original = reply_name(&profile, PHRASES[0]);
+        let original = legacy_reply_name(&profile, PHRASES[0]);
         // Стабильное имя не зависит от crate::version(), поэтому отличается от sample_name с версией.
         assert_ne!(original, voice_preview::sample_name(&profile, &format!("wake-reply/v1/{}", PHRASES[0])));
-        assert_ne!(reply_name(&profile, PHRASES[1]), original);
+        assert_ne!(legacy_reply_name(&profile, PHRASES[1]), original);
         profile.voice = "Fenrir".into();
-        assert_ne!(reply_name(&profile, PHRASES[0]), original);
+        assert_ne!(legacy_reply_name(&profile, PHRASES[0]), original);
         profile.voice = "Kore".into();
         // Для Gemini отклики переиспользуются при переключении на запасную модель.
         profile.live_model = "gemini-2.5-flash-native-audio-preview-12-2025".into();
-        assert_eq!(reply_name(&profile, PHRASES[0]), original);
+        assert_eq!(legacy_reply_name(&profile, PHRASES[0]), original);
+    }
+
+    #[test]
+    fn canonical_reply_name_ignores_live_model_and_unused_tts_model() {
+        let mut live = Profile {
+            engine: "openai".into(),
+            voice: "alloy".into(),
+            live_model: "gpt-realtime-v1".into(),
+            tts_model: "tts-1".into(),
+            ..Default::default()
+        };
+        let base = canonical_reply_name(&live, PHRASES[0]);
+        live.live_model = "gpt-realtime-v2".into();
+        live.tts_model = "gpt-4o-mini-tts".into();
+        assert_eq!(canonical_reply_name(&live, PHRASES[0]), base);
+        assert_eq!(identity_key(&live), "openai|alloy|");
+
+        live.voice = "verse".into();
+        assert_ne!(canonical_reply_name(&live, PHRASES[0]), base);
+        live.voice = "alloy".into();
+        live.engine = "gemini".into();
+        assert_ne!(canonical_reply_name(&live, PHRASES[0]), base);
+
+        let mut classic = Profile {
+            mode: "classic".into(),
+            engine: "openai".into(),
+            tts_engine: "openai".into(),
+            tts_voice: "alloy".into(),
+            tts_model: "tts-1".into(),
+            live_model: "unused-1".into(),
+            ..Default::default()
+        };
+        let classic_base = canonical_reply_name(&classic, PHRASES[0]);
+        classic.live_model = "unused-2".into();
+        assert_eq!(canonical_reply_name(&classic, PHRASES[0]), classic_base);
+        classic.tts_model = "gpt-4o-mini-tts".into();
+        assert_ne!(canonical_reply_name(&classic, PHRASES[0]), classic_base);
+    }
+
+    #[test]
+    fn reply_set_reads_legacy_cache_and_clears_both() {
+        let dir = std::env::temp_dir().join(format!("wake-reply-test-{}", crate::settings::rand_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = Profile {
+            engine: "gemini".into(),
+            voice: "Kore".into(),
+            live_model: "gemini-3.8-live".into(),
+            ..Default::default()
+        };
+        let sample = voice_preview::Sample {
+            rate: 16_000,
+            boost: 1.0,
+            pcm: vec![100; 1600],
+        };
+        let legacy_path = dir.join(ReplySet::Wake.legacy_name(&profile, PHRASES[0]));
+        let canon_path = dir.join(ReplySet::Wake.name(&profile, PHRASES[0]));
+        fs::write(&legacy_path, sample.encode()).unwrap();
+        assert!(ReplySet::Wake.read_phrase(&dir, &profile, PHRASES[0]).is_some());
+        assert_eq!(ReplySet::Wake.count(&dir, &profile), 1);
+
+        fs::write(&canon_path, sample.encode()).unwrap();
+        let mut hit = false;
+        hit |= fs::remove_file(&canon_path).is_ok();
+        hit |= fs::remove_file(&legacy_path).is_ok();
+        assert!(hit);
+        assert!(!canon_path.exists());
+        assert!(!legacy_path.exists());
+        assert_eq!(ReplySet::Wake.count(&dir, &profile), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

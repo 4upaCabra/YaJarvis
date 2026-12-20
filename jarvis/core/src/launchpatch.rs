@@ -3,6 +3,13 @@
 use serde_json::{Value, json};
 use std::path::Path;
 
+fn raw_socket_for(socket: &str) -> String {
+    match socket.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/raw_mic.sock"),
+        None => "raw_mic.sock".into(),
+    }
+}
+
 fn rewrite(value: &mut Value, lib: &str, socket: &str, channel: Option<&str>) -> usize {
     match value {
         Value::Object(object) => {
@@ -16,12 +23,13 @@ fn rewrite(value: &mut Value, lib: &str, socket: &str, channel: Option<&str>) ->
                         for path in paths.split(':').filter(|p| !p.is_empty() && !p.ends_with("/vqe_tap.so")) {
                             preload.push(':'); preload.push_str(path);
                         }
-                    } else if !["JARVIS_MIC_SOCKET=", "ALICE_CAPTURE_SOCKET=", "JARVIS_MIC_CHANNEL="].iter().any(|p| text.starts_with(p)) {
+                    } else if !["JARVIS_MIC_SOCKET=", "JARVIS_RAW_MIC_SOCKET=", "ALICE_CAPTURE_SOCKET=", "JARVIS_MIC_CHANNEL="].iter().any(|p| text.starts_with(p)) {
                         env.push(entry.clone());
                     }
                 }
                 env.push(json!(format!("LD_PRELOAD={preload}")));
                 env.push(json!(format!("JARVIS_MIC_SOCKET={socket}")));
+                env.push(json!(format!("JARVIS_RAW_MIC_SOCKET={}", raw_socket_for(socket))));
                 if let Some(channel) = channel { env.push(json!(format!("JARVIS_MIC_CHANNEL={channel}"))); }
                 object.insert("envs".into(), Value::Array(env));
             }
@@ -63,7 +71,7 @@ mod tests {
         let stock = profile.clone();
         assert_eq!(rewrite(&mut profile, "/data/vqe_tap.so", "/tmp/mic.sock", None), 1);
         assert_eq!(profile["tasks"][1]["arg"], stock["tasks"][1]["arg"]);
-        assert_eq!(profile["tasks"][1]["envs"], json!(["B=2", "LD_PRELOAD=/data/vqe_tap.so", "JARVIS_MIC_SOCKET=/tmp/mic.sock"]));
+        assert_eq!(profile["tasks"][1]["envs"], json!(["B=2", "LD_PRELOAD=/data/vqe_tap.so", "JARVIS_MIC_SOCKET=/tmp/mic.sock", "JARVIS_RAW_MIC_SOCKET=/tmp/raw_mic.sock"]));
         for i in [0, 2, 3] {
             assert_eq!(profile["tasks"][i], stock["tasks"][i]);
         }
@@ -79,7 +87,7 @@ mod tests {
         assert_eq!(rewrite(&mut doc, "/new/vqe_tap.so", "/tmp/mic.sock", Some("6:0")), 1);
         assert_eq!(doc, expected);
         assert_eq!(doc["nodes"][0]["tasks"][0]["envs"], json!(["A=1"]));
-        assert_eq!(doc["nodes"][0]["tasks"][1]["envs"], json!(["MALLOC_ARENA_MAX=2","LD_PRELOAD=/new/vqe_tap.so:/x/other.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_MIC_CHANNEL=6:0"]));
+        assert_eq!(doc["nodes"][0]["tasks"][1]["envs"], json!(["MALLOC_ARENA_MAX=2","LD_PRELOAD=/new/vqe_tap.so:/x/other.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_RAW_MIC_SOCKET=/tmp/raw_mic.sock","JARVIS_MIC_CHANNEL=6:0"]));
         assert_eq!(rewrite(&mut json!({}), "x", "y", None), 0);
         assert!(valid_channel("alsa:6"));
         assert!(valid_channel("6:0"));
@@ -87,6 +95,6 @@ mod tests {
         assert!(!valid_channel("alsa:100"));
         let mut street = json!({"tasks":[{"path":"/system/vendor/quasar/maind","arg":["--platformd"],"envs":[]}]});
         assert_eq!(rewrite(&mut street, "/new/vqe_tap.so", "/tmp/mic.sock", Some("alsa:6")), 1);
-        assert_eq!(street["tasks"][0]["envs"], json!(["LD_PRELOAD=/new/vqe_tap.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_MIC_CHANNEL=alsa:6"]));
+        assert_eq!(street["tasks"][0]["envs"], json!(["LD_PRELOAD=/new/vqe_tap.so","JARVIS_MIC_SOCKET=/tmp/mic.sock","JARVIS_RAW_MIC_SOCKET=/tmp/raw_mic.sock","JARVIS_MIC_CHANNEL=alsa:6"]));
     }
 }

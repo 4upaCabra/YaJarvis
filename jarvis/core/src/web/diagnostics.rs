@@ -36,6 +36,43 @@ fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     }
 }
 
+fn sysfs_led_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/sys/class/leds")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.truncate(120);
+    names
+}
+
+fn sysfs_framebuffers() -> Vec<Value> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir("/sys/class/graphics")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.starts_with("fb").then(|| (name, e.path()))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(dev, path)| {
+            json!({
+                "dev": dev,
+                "name": read(path.join("name")),
+                "virtual_size": read(path.join("virtual_size")),
+                "stride": read(path.join("stride")),
+            })
+        })
+        .collect()
+}
+
 /// Deliberately separate from the log tail and crash report. The panel samples
 /// this only on request. No transcript, audio, device address or account data.
 pub async fn hardware(State(app): State<App>) -> Response {
@@ -77,7 +114,8 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
                       "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
-                      "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status()},
+                      "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),
+                      "sysfs_leds":sysfs_led_names(), "framebuffers":sysfs_framebuffers()},
             "volume":crate::speakervol::hardware_status()
         })
     }).await;
@@ -868,6 +906,21 @@ fn environment_section(data_dir: &Path) -> String {
     let vqe_pid = read("/tmp/jarvisd/vqe.pid");
     let vqe_alive = !vqe_pid.is_empty() && Path::new("/proc").join(&vqe_pid).exists();
     let _ = writeln!(out, "jarvis_vqe_pid: {} alive={}", if vqe_pid.is_empty() { "(нет)" } else { &vqe_pid }, vqe_alive);
+    let leds = sysfs_led_names();
+    let _ = writeln!(out, "leds_sysfs: {}", if leds.is_empty() { "(нет)".into() } else { leds.join(", ") });
+    let fbs: Vec<String> = sysfs_framebuffers()
+        .into_iter()
+        .map(|fb| {
+            format!(
+                "{}(name={},size={},stride={})",
+                fb["dev"].as_str().unwrap_or(""),
+                fb["name"].as_str().unwrap_or(""),
+                fb["virtual_size"].as_str().unwrap_or(""),
+                fb["stride"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let _ = writeln!(out, "framebuffers: {}", if fbs.is_empty() { "(нет)".into() } else { fbs.join(", ") });
     if crate::vqe_ctl::is_standalone_vqe() {
         let vs = match crate::vqe_ctl::status() {
             Some(st) => format!(

@@ -272,7 +272,7 @@ fn rgb_pwm(rgb: Rgb) -> [u8; 3] {
 
 impl<const PIXELS: usize> Strip<PIXELS> {
     pub fn discover(device: &str, name: &str) -> Option<Self> {
-        if !matches!(crate::hardware::station_model().id, "midi" | "mini3pro") {
+        if !matches!(crate::hardware::station_model().id, "midi" | "mini3pro" | "station3") {
             return None;
         }
         let sys = Path::new("/sys/class/graphics").join(device);
@@ -872,7 +872,7 @@ pub struct Display {
 impl Display {
     pub fn discover() -> Option<Self> {
         let base = Path::new("/sys/class/leds");
-        let prefix = ["cucumber", "pickle", "mini3pro"].into_iter()
+        let prefix = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
             .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
         let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
         let channels = SEGMENTS.map(|segment| base.join(format!("{prefix}:white:clock-{segment}/brightness")));

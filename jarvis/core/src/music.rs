@@ -138,7 +138,7 @@ impl Default for Music {
 /// (Яндекс Музыка первой), и лишь затем любой.
 fn default_provider(providers: Vec<MusicProvider>, preferred: &str) -> MusicProvider {
     let pick = |want: &dyn Fn(&MusicProvider) -> bool| providers.iter().find(|p| want(p)).cloned();
-    pick(&|p| !preferred.is_empty() && p.id == preferred)
+    pick(&|p| !preferred.is_empty() && preferred != "alice" && p.id == preferred)
         .or_else(|| pick(&|p| p.ready && p.id == "yandex-music"))
         .or_else(|| pick(&|p| p.ready))
         .or_else(|| pick(&|p| p.id == "yandex-music"))
@@ -642,6 +642,12 @@ impl Music {
             return self.transport_with_source(host, None, "resume", Value::Null).await;
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        if preferred == "alice" {
+            tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
+                .await
+                .map_err(|e| format!("Алиса недоступна: {e}"))??;
+            return Ok(());
+        }
         let mut providers = host.music_providers();
         providers.sort_by_key(|provider| {
             if !preferred.is_empty() && provider.id == preferred {
@@ -3656,6 +3662,7 @@ mod tests {
         let mut providers = host.music_providers();
         assert_eq!(default_provider(providers.clone(), "youtube").id, "youtube");
         assert_eq!(default_provider(providers.clone(), "").id, "yandex-music");
+        assert_eq!(default_provider(providers.clone(), "alice").id, "yandex-music");
         // Без явного выбора неподключённый источник пропускается, но явный выбор пользователя (например ВК) всегда уважается.
         providers.iter_mut().filter(|p| p.id == "yandex-music").for_each(|p| p.ready = false);
         assert_eq!(default_provider(providers.clone(), "").id, "youtube");

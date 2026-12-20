@@ -86,12 +86,8 @@ pub fn device_hwid() -> Option<String> {
 }
 
 // Exclude software IDs and randomized MACs from the reset-resistant estimate.
+// Do NOT read /sys/class/efuse/usid: on Amlogic Linux 4.9.68 (Lite / Mini 1) it can hang the SoC.
 fn board_hwid() -> Option<String> {
-    if let Ok(usid) = std::fs::read_to_string("/sys/class/efuse/usid")
-        && let Some(seed) = clean_hw_seed(&usid)
-    {
-        return Some(hash_hwid_seed(&seed));
-    }
     if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline")
         && let Some(seed) = serial_from_cmdline(&cmdline)
     {
@@ -500,6 +496,20 @@ mod tests {
         };
         save_state(&missing_primary, Some(&fallback), &st);
         assert_eq!(load_state(&missing_primary, Some(&fallback)), st);
+    }
+
+    #[test]
+    fn never_reads_amlogic_efuse_sysfs() {
+        let src = include_str!("counter.rs");
+        let code_lines: Vec<&str> = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//") && !l.contains("efuse_sysfs"))
+            .collect();
+        let needle = concat!("/sys/class/", "efuse");
+        assert!(
+            code_lines.iter().all(|l| !l.contains(needle)),
+            "counter.rs must not access Amlogic efuse sysfs"
+        );
     }
 
     #[tokio::test]

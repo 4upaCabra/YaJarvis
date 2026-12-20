@@ -222,8 +222,22 @@ static void setup(void) {
         float v = strtof(g, NULL);
         if (v > 0.05f && v < 20.0f) gain = v;
     }
-    /* Опциональный сырой микрофон (kind=1, index=0) для будущей локальной контрактивации. */
-    raw_sock = open_dgram(getenv("JARVIS_RAW_MIC_SOCKET"), &raw_dest, &raw_dest_len);
+    /* Опциональный сырой микрофон (kind=1, index=0) для контрактивации и акустической калибровки. */
+    const char *raw_path = getenv("JARVIS_RAW_MIC_SOCKET");
+    char raw_buf[sizeof raw_dest.sun_path];
+    if ((!raw_path || !*raw_path) && path && *path) {
+        const char *slash = strrchr(path, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - path);
+            static const char raw_name[] = "/raw_mic.sock";
+            if (dir_len + sizeof raw_name <= sizeof raw_buf) {
+                memcpy(raw_buf, path, dir_len);
+                memcpy(raw_buf + dir_len, raw_name, sizeof raw_name);
+                raw_path = raw_buf;
+            }
+        }
+    }
+    raw_sock = open_dgram(raw_path, &raw_dest, &raw_dest_len);
 }
 
 static void ensure_setup(void) {
@@ -490,6 +504,11 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
         if (autopick_len) append_seen_line(autopick_line, autopick_len);
         for (size_t p = 0; p < out_pkt_cnt; p++) {
             send_s16_pkt(out_pkts[p], out_pkt_lens[p]);
+            if (raw_sock >= 0) {
+                (void)sendto(raw_sock, out_pkts[p], out_pkt_lens[p] * sizeof(short),
+                             MSG_DONTWAIT | MSG_NOSIGNAL,
+                             (const struct sockaddr *)&raw_dest, raw_dest_len);
+            }
         }
 
         off += chunk;
@@ -514,7 +533,8 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
             note_channel(kind, index, *frames);
             if (kind == want_kind && index == want_index) {
                 send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
-            } else if (raw_sock >= 0 && kind == 1 && index == 0) {
+            }
+            if (raw_sock >= 0 && kind == 1 && index == 0) {
                 send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
             }
         }

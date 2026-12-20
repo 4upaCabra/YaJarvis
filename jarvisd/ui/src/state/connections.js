@@ -5,7 +5,7 @@
 import { tick } from "svelte";
 import { act, api, plural, toast } from "#helpers/core.js";
 import { S, reload } from "./panelState.js";
-import { PL, plCatalog, plEnable, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
+import { PL, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
   plRemove, plRepo, plSave, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload, plWarned } from "./plugins.js";
 
 const CONN = { open: "", net: {}, tab: "svc" };
@@ -165,20 +165,35 @@ function drawConns() {
   if (!view) return;
   const items = connItems();
   const services = items.filter((it) => it.kind === "svc");
+  const updates = plUpdateCandidates().map((p) => {
+    const cat = plCatItem(p);
+    return {
+      id: p.id,
+      name: p.name || p.id,
+      from: p.version || "",
+      to: cat?.version || cat?.release_tag || "",
+    };
+  });
   view.render({
     tab: CONN.tab,
     services: services.map((service) => ({
       key: service.key, name: service.name, about: service.about, on: service.on,
       group: service.group, mono: service.mono, icon: service.icon, status: tileState(service),
     })),
-    plugins: items.filter((it) => it.kind === "pl").map((plugin) => ({ ...plugin, status: tileState(plugin) })),
+    plugins: items.filter((it) => it.kind === "pl").map((plugin) => ({
+      ...plugin,
+      status: tileState(plugin),
+      hasUpdate: Boolean(plugin.x.inst && plHasUpdate(plugin.x.inst, plugin.x)),
+      nextVersion: plugin.x.version || plugin.x.release_tag || "",
+    })),
     officialReady: plOfficialItems().length > 0,
     officialError: PL.official.request ? "" : PL.official.error,
     communityEmpty: Boolean(PL.community.items && !PL.community.request && !PL.community.error),
     communityError: PL.community.request ? "" : PL.community.error,
     freeSpace: PL.data?.free_mb,
     repo: plRepo(),
-    canUpdate: plUpdateCandidates().length > 0,
+    updates,
+    canUpdate: updates.length > 0,
   });
   if (CONN.open && !connBody(CONN.open, items)) connClose();
 

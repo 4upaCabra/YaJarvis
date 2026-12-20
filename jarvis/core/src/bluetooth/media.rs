@@ -461,9 +461,11 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
     let mut last = None;
     let mut last_pause = None;
     let mut last_link = None;
+    let mut last_monitor_poll: Option<Instant> = None;
     let mut idle = super::adapter::IdleTimer::default();
     loop {
         let Some(e) = engine.upgrade() else { break };
+        let standalone = e.store.with(|s| s.standalone_no_alice);
         let mut idle_sink = false;
         let next = if super::is_source_mode() {
             last_link = None;
@@ -513,7 +515,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                 e.mic.bluetooth_changed();
             }
             if let Some((was_connected, was_playing)) = previous
-                && e.store.with(|s| s.standalone_no_alice)
+                && standalone
                 && !super::is_source_mode()
                 && !e.talking()
                 && !e.player.playing()
@@ -539,7 +541,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         }
         super::adapter::check_idle(
             &mut idle,
-            idle_sink && e.store.with(|s| s.standalone_no_alice),
+            idle_sink && standalone,
             &e.store,
         )
         .await;
@@ -553,12 +555,14 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
             last_pause = Some(Instant::now());
             e.music.pause_for_phone(&e.host).await;
         }
-        let delay = if conflict
-            || monitor.is_none() && (e.music.playing() || last.is_some_and(|(c, _)| c))
-        {
+        let local_playing = e.music.local_playing();
+        let phone_connected = last.is_some_and(|(c, _)| c);
+        let delay = if conflict || (monitor.is_none() && (e.music.playing() || phone_connected)) {
             Duration::from_millis(350)
-        } else if e.music.local_playing() {
+        } else if local_playing {
             Duration::from_secs(1)
+        } else if monitor.is_some() && !standalone && !phone_connected {
+            Duration::from_secs(5)
         } else {
             Duration::from_secs(3)
         };
@@ -576,8 +580,30 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                 }
                 false
             } => {
-                if !live { monitor = None; }
-                tokio::time::sleep(Duration::from_millis(35)).await;
+                if !live {
+                    monitor = None;
+                    continue;
+                }
+                // Coalesce bursts of BlueZ signals and enforce a minimum 500 ms interval
+                // between monitor-triggered GetManagedObjects forks.
+                let min_wait = Duration::from_millis(100).max(
+                    last_monitor_poll
+                        .map_or(Duration::ZERO, |at| Duration::from_millis(500).saturating_sub(at.elapsed())),
+                );
+                tokio::time::sleep(min_wait).await;
+                if let Some((_, lines)) = &mut monitor {
+                    for _ in 0..64 {
+                        match tokio::time::timeout(Duration::from_millis(20), lines.next_line()).await {
+                            Ok(Ok(Some(_))) => continue,
+                            Ok(Ok(None)) => {
+                                monitor = None;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                last_monitor_poll = Some(Instant::now());
             }
         }
     }

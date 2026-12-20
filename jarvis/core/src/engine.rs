@@ -4802,7 +4802,7 @@ impl Engine {
                 &cmd,
                 crate::music::allow_alice_music(
                     &self.host.music_providers(),
-                    s_snap.use_home("yandexmusic"),
+                    s_snap.alice_music_enabled(),
                     &cmd,
                 ),
                 !s_snap.native_timers,

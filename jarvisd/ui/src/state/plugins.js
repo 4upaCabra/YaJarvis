@@ -1,8 +1,11 @@
 // Плагины: данные и действия (поставить, обновить, включить, настроить, удалить).
 // Своей страницы у плагинов больше нет — они живут на странице «Подключения» рядом с сервисами (connections.js).
+import { writable } from "svelte/store";
 import { ICONS, act, api, icon, toast, upload } from "#helpers/core.js";
 import { S } from "./panelState.js";
 import { pluginNav } from "#helpers/preferences.js";
+
+export const pluginUpdates = writable([]);
 
 export const PL = {
   data: null,
@@ -21,8 +24,22 @@ export async function plLoad() {
 
 // Каждый установленный плагин — своя вкладка в группе «Плагины».
 function syncNav() {
-  pluginNav.set((PL.data?.installed || []).map((p) => [
-    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), ICONS[p.icon] ? p.icon : "puzzle", (p.description || "") + " " + p.id,
+  const installed = PL.data?.installed || [];
+  pluginUpdates.set(
+    installed
+      .filter((p) => plHasUpdate(p))
+      .map((p) => {
+        const cat = plCatItem(p);
+        return {
+          id: p.id,
+          name: p.name || p.id,
+          from: p.version || "",
+          to: cat?.version || cat?.release_tag || "",
+        };
+      }),
+  );
+  pluginNav.set(installed.map((p) => [
+    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), ICONS[p.icon] ? p.icon : "puzzle", (p.description || "") + " " + p.id, plHasUpdate(p),
   ]).sort((a, b) => a[1].localeCompare(b[1], "ru")));
 }
 
@@ -42,6 +59,7 @@ export function plCatalog(fresh, scope = "official") {
     catalog.error = error.message;
   }).finally(() => {
     catalog.request = null;
+    syncNav();
   });
   return catalog.request;
 }
