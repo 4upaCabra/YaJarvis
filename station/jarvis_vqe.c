@@ -503,6 +503,7 @@ static void drain_ref_sock(int fd, ref_ring_t *r) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0) break;
         size_t samples = (size_t)n / sizeof(int16_t);
+        if (samples > sizeof(buf) / sizeof(buf[0])) samples = sizeof(buf) / sizeof(buf[0]);
         if (samples == 0) continue;
         r->packets++;
         r->last_rx_ms = monotonic_ms();

@@ -1250,12 +1250,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jarvis-pcm-rel-{}", crate::settings::rand_hex(6)));
         fs::create_dir(&dir).unwrap();
         let helper = dir.join("mini1-pcm");
-        fs::write(&helper, "#!/bin/sh\ntrap '' INT\nsleep 0.18\nexit 0\n").unwrap();
+        // The helper marks itself ready only after the trap is set: SIGINT sent earlier would kill the shell at once.
+        let ready = dir.join("ready");
+        fs::write(&helper, format!("#!/bin/sh\ntrap '' INT\n: > '{}'\nsleep 0.18\nexit 0\n", ready.display())).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
 
         let player = super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0));
         player.start(48000).unwrap();
         assert!(player.playing());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "helper never became ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let t0 = Instant::now();
         player.interrupt_now();
         assert!(!player.playing());
