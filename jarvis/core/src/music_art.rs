@@ -20,13 +20,19 @@ type Palette = Vec<Rgb>;
 fn expand(palette: &[Rgb], count: usize) -> ([Rgb; 3], usize) {
     let used = palette.len().min(count.clamp(1, 3));
     if used == 0 {
-        // Пока нет обложки, нет и цвета. Эквалайзер работает независимо от кольца.
+        // Резервный цвет пользователя не входит в палитру обложки.
         return ([[0.0; 3]; 3], 0);
     }
     (std::array::from_fn(|i| palette[i.min(used - 1)]), used)
 }
 
 fn look(settings: &LedSettings, colors: [Rgb; 3], count: usize) -> MusicLook {
+    let colors = if count == 0 {
+        let (r, g, b) = parse_hex(&settings.music_color);
+        [[r, g, b]; 3]
+    } else {
+        colors
+    };
     MusicLook {
         colors,
         count,
@@ -70,12 +76,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 leds.set_music(None);
                 continue;
             }
-            let (r, g, b) = parse_hex(&settings.music_color);
-            leds.set_music(Some(look(
-                &settings,
-                [[r, g, b]; 3],
-                0,
-            )));
+            leds.set_music(Some(look(&settings, [[0.; 3]; 3], 0)));
             continue;
         };
         let playing = music.playing_cover();
@@ -107,9 +108,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             palette = None;
         }
         let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
-        let mut effect = look(&settings, colors, used);
-        effect.ring_enabled = used != 0;
-        leds.set_music(Some(effect));
+        leds.set_music(Some(look(&settings, colors, used)));
     }
 }
 
@@ -313,7 +312,26 @@ mod tests {
     use crate::led_midi::{hue_gap, vivid};
 
     #[test]
-    fn close_shades_keep_pixel_ratios_and_missing_art_has_no_blue() {
+    fn missing_art_uses_only_the_configured_colour_until_the_cover_arrives() {
+        for mode in [MusicLedMode::CoverOne, MusicLedMode::CoverTwo, MusicLedMode::CoverThree, MusicLedMode::Gradient] {
+            let mut s = LedSettings { music: true, music_color: "#ff8800".into(), music_mode: mode, ..Default::default() };
+            let n = mode.cover_count().unwrap();
+            let (colors, used) = expand(&[], n);
+            let fallback = look(&s, colors, used);
+            assert!(fallback.ring_enabled);
+            assert_eq!(fallback.count, 0);
+            assert_eq!(fallback.colors, [[1.0, 136.0/255.0, 0.0]; 3]);
+            let (colors, used) = expand(&[[0., 1., 0.]], n);
+            let art = look(&s, colors, used);
+            assert_eq!(art.count, 1);
+            assert_eq!(art.colors, [[0., 1., 0.]; 3]);
+            s.music = false;
+            assert!(!look(&s, colors, 0).ring_enabled);
+        }
+    }
+
+    #[test]
+    fn close_shades_keep_pixel_ratios() {
         let pixels = [[200, 80, 40, 255], [200, 80, 40, 255], [200, 90, 40, 255]];
         let palette = cover_palette(pixels.into_iter()).unwrap();
         assert_eq!(palette, [[1.0, 0.4, 0.2], [1.0, 0.45, 0.2]]);

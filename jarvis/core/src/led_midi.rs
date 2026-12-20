@@ -272,7 +272,7 @@ fn rgb_pwm(rgb: Rgb) -> [u8; 3] {
 
 impl<const PIXELS: usize> Strip<PIXELS> {
     pub fn discover(device: &str, name: &str) -> Option<Self> {
-        if !fs::read("/proc/device-tree/model").ok()?.starts_with(b"Yandex Cucumber") {
+        if !matches!(crate::hardware::station_model().id, "midi" | "mini3pro") {
             return None;
         }
         let sys = Path::new("/sys/class/graphics").join(device);
@@ -730,6 +730,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn eye_preview(small: bool, brightness: f64) -> Self {
+        use crate::led_face::{Expression, Face};
+        let mut face = Face::default();
+        face.small = small;
+        let dt = 1.0 / f64::from(FPS);
+        let frames = (0..3 * FPS).map(|i| {
+            face.frame(Expression::Mode(crate::led::Mode::Listening), f64::from(i) * dt, dt, None, 0.0, brightness)
+        }).collect();
+        Self { frames, rate: FPS }
+    }
+
     pub fn from_frames(frames: Vec<Vec<u8>>) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES {
             return None;
@@ -861,8 +872,10 @@ pub struct Display {
 impl Display {
     pub fn discover() -> Option<Self> {
         let base = Path::new("/sys/class/leds");
-        let sync = [0, 1].map(|i| base.join(format!("cucumber:sync:clock-{i}/brightness")));
-        let channels = SEGMENTS.map(|segment| base.join(format!("cucumber:white:clock-{segment}/brightness")));
+        let prefix = ["cucumber", "pickle", "mini3pro"].into_iter()
+            .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
+        let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
+        let channels = SEGMENTS.map(|segment| base.join(format!("{prefix}:white:clock-{segment}/brightness")));
         sync.iter().chain(&channels).all(|p| p.is_file()).then_some(Self {
             sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0,
         })
@@ -1262,6 +1275,18 @@ mod tests {
         sound.kick = 1.0;
         loud.advance(&sound);
         assert!(loud.phase > quiet.phase && quiet.phase > 0.0);
+    }
+
+    #[test]
+    fn eye_preview_uses_selected_face_and_returns_after_three_seconds() {
+        let small = Clip::eye_preview(true, 1.0);
+        let big = Clip::eye_preview(false, 1.0);
+        for clip in [&small, &big] {
+            assert_eq!(clip.duration(), Duration::from_secs(3));
+            assert!(clip.frames.windows(2).any(|p| p[0] != p[1]));
+        }
+        assert!(small.frames[FPS as usize][7..21].iter().any(|&v| v > 40));
+        assert!(big.frames[FPS as usize][7..21].iter().all(|&v| v == 0));
     }
 
     fn settle(style: MusicDisplayStyle, sound: &Sound) -> Frame {

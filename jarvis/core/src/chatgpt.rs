@@ -20,11 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const VOICES: &[&str] = &[
-    "cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol",
-    "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
-    "miko", "sonna", "rio", "viola", "tinta",
-];
+use jarvis_chatgpt::CHATGPT_VOICES as VOICES;
 const LIVE_MODEL: &str = "GPT-Live по подписке";
 
 /// Пауза перед следующим голосовым звонком после HTTP 429.
@@ -86,6 +82,7 @@ pub struct ChatGptSession {
     brain: Option<Brain>,
     pending: Mutex<Vec<i16>>,
     overflow_samples: AtomicUsize,
+    output_overflow: AtomicUsize,
     out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
     provider: Mutex<Option<Runtime>>,
@@ -143,6 +140,7 @@ impl ChatGptSession {
             brain: o.brain,
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
+            output_overflow: AtomicUsize::default(),
             out_tx: Mutex::new(Some(tx)),
             out_rx: Mutex::new(Some(rx)),
             provider: Mutex::default(),
@@ -258,6 +256,8 @@ impl ChatGptSession {
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
         let dropped = self.overflow_samples.load(Ordering::Relaxed);
         if dropped > 0 { log::warn!("ChatGPT: переполнение очереди ядра, пропущено {dropped} отсчётов микрофона"); }
+        let lost = self.output_overflow.load(Ordering::Relaxed);
+        if lost > 0 { log::warn!("ChatGPT: очередь ответа переполнилась, пропущено кадров звука за сеанс — {lost}"); }
         self.finish();
         if ok {
             tokio::spawn(async move {
@@ -360,6 +360,7 @@ struct TurnTiming {
     user_at: Option<Instant>,
     bot_at: Option<Instant>,
     voice_logged: bool,
+    receiving_user: bool,
 }
 
 /// Событие голосовой сессии от плагина chatgpt.
@@ -374,16 +375,24 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => {
+            // Some RTC sessions only send transcript deltas. A new VAD onset
+            // must also delimit replies when the previous final never arrived.
+            *s.turn.lock().unwrap() = TurnTiming::default();
             s.dialog.confirmed_speech(Instant::now());
             if s.first_audio.load(Ordering::Acquire) {
                 s.interrupted.store(true, Ordering::Release);
             }
         }
-        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
-            *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
-            s.dialog.on_user_final(text)
+        "user" => {
+            let finished = p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true);
+            {
+                let mut turn = s.turn.lock().unwrap();
+                if !turn.receiving_user { *turn = TurnTiming::default(); }
+                turn.receiving_user = !finished;
+                if turn.bot_at.is_none() && !turn.voice_logged { turn.user_at = Some(Instant::now()); }
+            }
+            if finished { s.dialog.on_streamed_user_final(text); } else { s.dialog.on_user(text); }
         }
-        "user" => s.dialog.on_user(text),
         "bot" => {
             {
                 let mut turn = s.turn.lock().unwrap();
@@ -459,8 +468,11 @@ pub fn module_voice_event(p: Value) {
                 return;
             }
             let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            if let Some(tx) = s.out_tx.lock().unwrap().as_ref() {
-                let _ = tx.try_send(pcm);
+            if let Some(tx) = s.out_tx.lock().unwrap().as_ref()
+                && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
+                && s.output_overflow.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                log::warn!("ChatGPT: переполнена очередь от голосового модуля к плееру");
             }
         }
         _ => {}
@@ -536,6 +548,13 @@ pub fn effort(model: &str, effort: &str) -> String {
     if allowed.contains(&e.as_str()) { e } else { "low".into() }
 }
 
+// Модели подписки в каталоге Codex начинают с low. В старых профилях
+// может остаться none из общих с OpenAI API настроек.
+fn subscription_effort(model: &str, requested: &str) -> String {
+    let level = effort(model, requested);
+    if level == "none" { "low".into() } else { level }
+}
+
 /// Текстовый запрос к модели подписки через плагин (Codex) с инструментами колонки.
 /// defs — инструменты (список готовит вызывающий: заодно с контекстом, параллельно).
 pub async fn ask_codex(host: &Host, auth: Value, p: &Profile, instructions: &str, text: &str, tools: Option<&Tools>, defs: Vec<Value>) -> Result<String, String> {
@@ -567,7 +586,7 @@ fn recover_after_tools(
 
 pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, mut defs: Vec<Value>) -> Result<BrainReply, String> {
     let model = if p.effective_llm_model().is_empty() { BACKEND_MODELS[0].to_string() } else { p.effective_llm_model().to_string() };
-    let effort = effort(&model, &p.effort);
+    let effort = subscription_effort(&model, &p.effort);
     if p.web_search {
         defs.push(json!({"type": "web_search"}));
     }
@@ -698,6 +717,16 @@ mod tests {
         }
         assert_eq!(super::voice("porto"), None);
         assert_eq!(super::voice("selva"), None);
+    }
+
+    #[test]
+    fn subscription_effort_handles_legacy_profiles_without_changing_api() {
+        for model in super::BACKEND_MODELS {
+            assert_eq!(super::subscription_effort(model, "none"), "low");
+            assert_eq!(super::subscription_effort(model, "medium"), "medium");
+        }
+        assert_eq!(super::subscription_effort("gpt-6.3-astra", "xhigh"), "xhigh");
+        assert_eq!(super::effort("gpt-6-luna", "none"), "none");
     }
 
     #[test]

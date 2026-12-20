@@ -6,7 +6,19 @@
 #include <string.h>
 #include <unistd.h>
 
-static float samples[160];
+#ifdef TEST_VQE_MIDI
+#define MICS 4
+#define SPEAKERS 4
+#define RATE 96000
+#define FRAMES 480
+#else
+#define MICS 1
+#define SPEAKERS 0
+#define RATE 16000
+#define FRAMES 160
+#endif
+#define CHUNK (FRAMES * (RATE / 16000))
+static float samples[FRAMES];
 
 void *YandexVqeC_Config_CreateFromPreset(const char *preset, void **out) {
     (void)preset;
@@ -14,12 +26,12 @@ void *YandexVqeC_Config_CreateFromPreset(const char *preset, void **out) {
     return NULL;
 }
 void YandexVqeC_Config_Free(void *cfg) {}
-uint32_t YandexVqeC_Config_GetMicsCount(void *cfg) { return 1; }
-int32_t YandexVqeC_Config_GetSpeakersCount(void *cfg) { return 0; }
-uint32_t YandexVqeC_Config_GetInputSamplingRate(void *cfg) { return 16000; }
+uint32_t YandexVqeC_Config_GetMicsCount(void *cfg) { return MICS; }
+int32_t YandexVqeC_Config_GetSpeakersCount(void *cfg) { return SPEAKERS; }
+uint32_t YandexVqeC_Config_GetInputSamplingRate(void *cfg) { return RATE; }
 uint32_t YandexVqeC_Config_GetOutputSamplingRate(void *cfg) { return 16000; }
-int32_t YandexVqeC_Config_GetInputChunkSize(void *cfg) { return 160; }
-uint32_t YandexVqeC_Config_GetProcessingFrame(void *cfg) { return 160; }
+int32_t YandexVqeC_Config_GetInputChunkSize(void *cfg) { return CHUNK; }
+uint32_t YandexVqeC_Config_GetProcessingFrame(void *cfg) { return FRAMES; }
 
 #if defined(TEST_VQE_LEGACY2)
 void *YandexVqeC_Create(void *cfg, void **out) {
@@ -51,13 +63,13 @@ void *YandexVqeC_Create(void *cfg, const char *models, size_t count, const void 
 #endif
 void YandexVqeC_Free(void *vqe) {}
 void *YandexVqeC_Process(void *vqe, const float *mic, size_t n, const float *spk, size_t ns) {
-    if (n != 160) abort();
-    memcpy(samples, mic, sizeof(samples));
+    if (n != CHUNK * MICS) abort();
+    for (size_t i = 0; i < FRAMES; ++i) samples[i] = mic[i * MICS * (RATE / 16000)];
     return NULL;
 }
 void *YandexVqeC_GetOutputChannelData(void *vqe, unsigned kind, unsigned idx, const float **p, size_t *n) {
     *p = samples;
-    *n = 160;
+    *n = FRAMES;
     return NULL;
 }
 const char *YandexVqeC_Error_GetMessage(void *error) { return "test error"; }

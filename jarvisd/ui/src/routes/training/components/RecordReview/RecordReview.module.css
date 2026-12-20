@@ -1,12 +1,14 @@
+/* Плеер лежит прямо в группе раздела: своя рамка появляется только на миг — вспышкой ответа. */
 .player {
   position: relative;
   display: grid;
   gap: 12px;
   min-width: 0;
-  padding: 14px 16px 16px;
-  border: 1px solid var(--line2);
-  border-radius: 14px;
-  background: var(--card);
+  margin-inline: -10px;
+  padding: 14px 10px 16px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: none;
   transition: border-color .16s ease, box-shadow .22s ease;
 }
 
@@ -461,9 +463,9 @@
 }
 
 .question {
-  font-size: 18px;
-  line-height: 24px;
-  font-weight: 500;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 640;
 }
 
 .answers {
@@ -534,8 +536,20 @@
 }
 
 @media (max-width: 560px) {
-  .hudRow {
+  .hudRow, .metaRow, .metaLeft {
+    flex-wrap: wrap;
+    height: auto;
+    overflow: visible;
+    white-space: normal;
     gap: 6px;
+  }
+
+  .metaLeft {
+    flex-basis: 100%;
+    line-height: 1.4;
+  }
+  .metaBtnHidden {
+    display: none;
   }
 
   .rankPill, .comboPill, .goalPill, .hudBtn {

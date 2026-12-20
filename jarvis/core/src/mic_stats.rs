@@ -53,13 +53,21 @@ fn power_mean_db(levels: &[f32]) -> f64 {
     10.0 * p.max(1e-14).log10()
 }
 
+// All channels at the digital floor means a muted or unavailable source.
+// Such a block is not a measurement of room noise or relative mic health.
+fn measurable(b: &Block) -> bool {
+    b.spk.is_finite() && b.spk < SPEAKER_SILENT_DBFS
+        && b.mics.iter().all(|v| v.is_finite())
+        && b.mics.iter().any(|&v| v > -110.0)
+}
+
 /// Шум в комнате, дБ SPL: пока динамик молчал, без последних `skip_recent` блоков (там слово активации).
 /// Берём нижнюю треть уровней — фон, а не голос.
 pub fn ambient_spl(blocks: &[Block], skip_recent: usize) -> Option<f64> {
     let usable = blocks.len().checked_sub(skip_recent)?;
     let mut levels: Vec<f64> = blocks[..usable]
         .iter()
-        .filter(|b| b.spk < SPEAKER_SILENT_DBFS && !b.mics.is_empty())
+        .filter(|b| measurable(b))
         .map(|b| power_mean_db(&b.mics))
         .collect();
     if levels.len() < 4 {
@@ -195,8 +203,13 @@ pub fn suspicious(levels: &[f64]) -> Vec<bool> {
 
 fn check_health() {
     let blocks = read_blocks();
-    let quiet: Vec<&Block> = blocks.iter().filter(|b| b.spk < SPEAKER_SILENT_DBFS).collect();
+    let quiet: Vec<&Block> = blocks.iter().filter(|b| measurable(b)).collect();
     let mut h = HEALTH.lock().unwrap();
+    if blocks.is_empty() || blocks.iter().rev().take(4).all(|b| !b.mics.iter().any(|&v| v > -110.0)) {
+        h.0 = MicHealth { levels: vec![], broken: vec![], ambient_spl: None };
+        h.1.clear();
+        return;
+    }
     if quiet.len() < 8 {
         h.0.ambient_spl = ambient_spl(&blocks, 0).or(h.0.ambient_spl);
         return;
@@ -288,6 +301,14 @@ mod tests {
         assert_eq!(choose_percent(10, 30.0), None);
         // громко и шумно — оставить
         assert_eq!(choose_percent(100, 75.0), None);
+    }
+
+    #[test]
+    fn silent_capture_is_not_a_room_at_minus_eighteen_db() {
+        for n in [3, 4] {
+            let mute = Block { mics: vec![-140.0; n], spk: -140.0 };
+            assert_eq!(ambient_spl(&vec![mute; 20], 0), None);
+        }
     }
 
     #[test]

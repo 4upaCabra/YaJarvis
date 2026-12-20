@@ -550,7 +550,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             if prof.is_empty() {
                 return bad("Укажите profile (id или название)");
             }
-            match app.engine.tools.switch_profile(prof) {
+            match app.engine.tools.select_profile_from_ha(prof) {
                 Ok(msg) => reply(StatusCode::OK, json!({"ok": true, "message": msg})),
                 Err(e) => bad(e),
             }
@@ -1136,6 +1136,45 @@ mod tests {
         );
         let app = super::super::Web::new(store, host, proxy, dir.clone(), engine, timers, bio);
         (app, dir)
+    }
+
+    #[tokio::test]
+    async fn phrases_do_not_select_an_assistant_but_wake_words_and_explicit_ha_actions_still_do() {
+        let (app, dir) = test_app();
+        app.store.update(|s| -> std::io::Result<()> {
+            s.standalone_no_alice = true;
+            s.profiles[0].mode = "classic".into();
+            s.profiles[0].llm_engine = "local".into();
+            s.profiles.push(Profile {
+                id: "p2".into(),
+                name: "Алиса".into(),
+                wake_words: vec!["alice".into()],
+                mode: "classic".into(),
+                llm_engine: "local".into(),
+                ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+
+        for phrase in [
+            "переключи на Алису",
+            "Джарвис, переключи ассистента на Алису",
+            "переключи профиль на Алису",
+            "включи профиль Алиса",
+            "смени профиль на Алису",
+        ] {
+            app.engine.clone().text_turn_reply(phrase.to_owned(), false, None).await.unwrap();
+            let s = app.store.get();
+            assert_eq!(s.active, "p1", "{phrase}");
+            assert_eq!(s.profile_for_wake("jarvis").unwrap().id, "p1");
+            assert_eq!(s.profile_for_wake("alice").unwrap().id, "p2");
+        }
+
+        let response = action(State(app.clone()), Json(json!({"action":"profile", "profile":"p2"}))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(app.store.get().active, "p2");
+        assert_eq!(app.store.get().profile_for_wake("jarvis").unwrap().id, "p1");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

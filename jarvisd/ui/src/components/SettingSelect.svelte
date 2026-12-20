@@ -5,11 +5,36 @@
   let { label, options = [[true, "Включено"], [false, "Выключено"]], value, onchange, disabled = false, id = undefined, description = undefined } = $props();
   let binary = $derived(options.length === 2 && options.every(([key]) => typeof key === "boolean"));
 
-  function select(event) {
-    const field = event.currentTarget;
+  // Some browsers fire change for every arrow press in a closed select.
+  // Expand the same field for keyboard navigation and defer the write.
+  let draft = $state(null);
+
+  function commit(field) {
     const choice = options.find(([key]) => String(key) === field.value);
+    draft = null;
     field.value = String(value);
     if (choice && !choice[2] && choice[0] !== value) onchange(choice[0], choice[1]);
+  }
+
+  function keydown(event) {
+    const field = event.currentTarget;
+    if (event.key === "Escape" && draft !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      draft = null;
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (event.repeat) return;
+      if (draft === null) draft = field.value;
+      else commit(field);
+    } else if (!event.altKey && ["ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
+      draft ??= field.value;
+    }
+  }
+
+  function select(event) {
+    if (draft === null) commit(event.currentTarget);
+    else draft = event.currentTarget.value;
   }
 
   function flip(event) {
@@ -27,7 +52,11 @@
     <span class="tr"></span>
   </label>
 {:else}
-  <select {id} aria-label={label} aria-describedby={description} value={String(value)} {disabled} onchange={select}>
+  <select {id} aria-label={label} aria-describedby={description} value={draft ?? String(value)}
+    size={draft === null ? undefined : Math.max(2, Math.min(options.length, 6))}
+    style:height={draft === null ? undefined : "auto"}
+    {disabled} onchange={select} onkeydown={keydown} onblur={() => draft = null}
+    onclick={event => { if (draft !== null && event.target instanceof HTMLOptionElement) commit(event.currentTarget); }}>
     {#each options as [key, title, unavailable] (key)}
       <option value={String(key)} disabled={!!unavailable}>{title}</option>
     {/each}

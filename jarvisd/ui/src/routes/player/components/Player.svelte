@@ -845,6 +845,12 @@
     .dj-mtabs {
       display: none;
     }
+    .dj-detail .dj-pane:not(#player-queue) {
+      height: 100%;
+      overflow: hidden auto;
+      overscroll-behavior: contain;
+    }
+    .dj-detail { overflow: hidden; }
     .dj-detail.is-queue {
       overflow: hidden;
       display: flex;

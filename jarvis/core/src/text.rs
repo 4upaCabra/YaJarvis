@@ -65,6 +65,13 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
+            if let Some(reply) = crate::hardware::battery_reply(command) { return Ok(reply); }
+            if fastcmd::no_schedule_action(command) {
+                return Ok("Ничего не менял.".into());
+            }
+            if crate::bluetooth::asks_status(command) {
+                return Ok(crate::bluetooth::status_reply().await);
+            }
             if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
@@ -96,13 +103,6 @@ impl Engine {
             }
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
-            }
-            if s.profiles.len() > 1
-                && let Some(target) = fastcmd::profile_switch_target(command)
-            {
-                return Ok(match self.tools.switch_profile(&target) {
-                    Ok(answer) | Err(answer) => answer,
-                });
             }
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
@@ -156,7 +156,12 @@ impl Engine {
                         self.leds.flash_volume(lvl);
                         format!("Громкость {lvl}.")
                     }
-                    crate::speakervol::VolumeAction::Step(d) => {
+                    crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
+                        if matches!(va, crate::speakervol::VolumeAction::Step(_))
+                            && let Some(step) = self.music.phone.volume_step(d).await {
+                            step.flash(&self.leds);
+                            return Ok(step.reply());
+                        }
                         let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
                         let _ = crate::speakervol::set_alice_volume(next);
                         self.leds.flash_volume(next);

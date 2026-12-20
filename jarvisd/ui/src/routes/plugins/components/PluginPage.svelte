@@ -2,6 +2,7 @@
   import { goto } from "$app/navigation";
   import SettingSelect from "#components/SettingSelect.svelte";
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
+  import VpnPage from "#components/ServiceEditor/VpnPage.svelte";
   import { reload } from "#state/panelState.js";
   import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin } from "#state/connections.js";
   import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
@@ -82,12 +83,16 @@
 {/if}
 
 {#each services as service (service.item.id)}
+  {#if service.item.id === "vpn"}
+    <VpnPage state={panel} refresh={reload} />
+  {:else}
   <section class="sec">
     <div class="sec-h"><h2>{service.item.name}</h2><p class:err={service.status.cls === "bad"}>{service.status.text}</p></div>
     <div class="sec-b svc-inline">
       <ServiceEditor service={service.item} state={panel} refresh={reload} />
     </div>
   </section>
+  {/if}
 {/each}
 
 <section class="sec">

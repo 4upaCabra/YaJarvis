@@ -12,9 +12,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME = struct.pack("<hh", 1337, -1337) * 80
+# The file PCM runs without real-time pacing and can fill the kernel queue
+# before the reader is scheduled (512 datagrams on some Linux systems).
+QUEUE_LIMIT = int(Path("/proc/sys/net/unix/max_dgram_qlen").read_text()) + 8
 
 
-def check_capture(command, env, folder, mode, raw_only=False):
+def check_capture(command, env, folder, mode, raw_only=False, midi=False, playback=False):
     log = folder / "capture.log"
     log.write_text("")
     env = dict(env, TEST_VQE_MODE=mode)
@@ -34,7 +37,8 @@ def check_capture(command, env, folder, mode, raw_only=False):
         control.settimeout(2)
         proc = subprocess.Popen(args, cwd=folder, env=env, stderr=stderr)
         try:
-            trailer = b"RAW1" if raw_only or mode != "healthy" else b""
+            direct = midi and not playback
+            trailer = b"RAW1" if raw_only or mode != "healthy" or direct else b""
             for _ in range(3):
                 assert mic.recv(1024) == FRAME
                 data = multi.recv(1024)
@@ -43,23 +47,25 @@ def check_capture(command, env, folder, mode, raw_only=False):
                 assert len(packet) == 160
                 assert b"".join(struct.pack("<h", a) for a, _, _ in packet) == FRAME
                 assert all(a == c for a, _, c in packet)
-                if mode == "healthy" and not raw_only:
+                if mode == "healthy" and not raw_only and not direct:
                     assert all(a == b for a, b, _ in packet)
                 else:
                     assert all(0 < abs(a) < abs(b) < 4000 for a, b, _ in packet)
             control.sendto(b"STATUS", str(folder / "ctl"))
             status = json.loads(control.recv(1024))
             assert status["frames"] > 0
+            assert status["direct_wake"] is direct, status
             assert status["fallback_raw"] is (raw_only or mode != "healthy"), status
             for muted in (True, False):
                 control.sendto(b"MUTE 1" if muted else b"MUTE 0", str(folder / "ctl"))
                 assert json.loads(control.recv(1024))["ok"]
                 # Discard packets queued before the state change. Check the audio separately from metadata.
                 for stream, size in ((mic, 320), (multi, 960)):
-                    for _ in range(64):
+                    for _ in range(QUEUE_LIMIT):
                         data = stream.recv(1024)
                         assert len(data) >= size
-                        assert data[size:] == (trailer if stream is multi else b"")
+                        tag = b"" if direct and not any(data[:size]) else trailer
+                        assert data[size:] == (tag if stream is multi else b"")
                         if (not any(data[:size])) == muted:
                             break
                     else:
@@ -81,13 +87,27 @@ def check_capture(command, env, folder, mode, raw_only=False):
     elif mode != "healthy":
         code = {"crash": 139, "hang": 124, "missing": 2}[mode]
         assert f"(код {code})" in log.read_text(), log.read_text()
-    print(f"{mode}, raw_only={raw_only}: PCM and status OK", flush=True)
+    print(f"{mode}, raw_only={raw_only}, midi={midi}, playback={playback}: PCM and status OK", flush=True)
+
+
+def check_midi(command, env, folder, firmware):
+    env = dict(env, JARVIS_EVIL_LIB=str(firmware.resolve()), TEST_VQE_MODE="healthy")
+    probe = subprocess.run([*command, "--selftest"], env=env, cwd=folder, capture_output=True, text=True, timeout=8)
+    assert probe.returncode == 0 and json.loads(probe.stdout)["abi"] == "v4", probe
+    assert "сбой самотеста" not in probe.stderr, probe.stderr
+    for playback in (False, True):
+        # 4 mic and 4 speaker channels, 6 samples per 16 kHz output sample.
+        pair = b"".join(struct.pack("<8h", *([v] * 4 + [v if playback else 0] * 4)) * 6
+                        for v in (1337, -1337))
+        (folder / "test.raw").write_bytes(pair * 80 * 1500)
+        check_capture(command, env, folder, "healthy", midi=True, playback=playback)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helper", type=Path)
     parser.add_argument("--firmware", type=Path)
+    parser.add_argument("--midi-firmware", type=Path)
     parser.add_argument("--runner", default="", help="Optional QEMU command with target sysroot")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vqe-test-") as tmp:
@@ -126,6 +146,15 @@ def main():
                 info = json.loads(st.stdout.strip().splitlines()[-1])
                 assert info["ok"] is True and info["abi"] == expected_abi, info
                 check_capture(command, fw_env, folder, "healthy")
+        if args.midi_firmware or not args.firmware:
+            midi = folder / "midi" / "libyandex_vqe.so"
+            midi.parent.mkdir()
+            if args.midi_firmware:
+                midi.write_bytes(args.midi_firmware.read_bytes())
+            else:
+                subprocess.run(["cc", "-shared", "-fPIC", "-DTEST_VQE_LEGACY4", "-DTEST_VQE_MIDI",
+                                ROOT / "scripts/fixtures/vqe.c", "-o", midi], check=True)
+            check_midi(command, env, folder, midi)
 
 
 if __name__ == "__main__":

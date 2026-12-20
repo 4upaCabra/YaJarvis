@@ -54,6 +54,28 @@ static int failed(const char *what, P err) {
     return 1;
 }
 
+/* Ошибка открытия модели: путь и имена файлов в папке — по ним видно устройство модели
+ * на незнакомой прошивке (обычная flags.txt или составная multiflags.txt из частей). */
+static int failed_model(const char *model, P err) {
+    if (!err) return 0;
+    const char *m = err_msg ? err_msg(err) : NULL;
+    fprintf(stderr, "spotcmd: модель %s: %s; файлы:", model, m && *m ? m : "(библиотека не дала текст ошибки)");
+    DIR *d = opendir(model);
+    int shown = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && shown < 12) {
+            if (e->d_name[0] == '.') continue;
+            fprintf(stderr, " %s", e->d_name);
+            shown++;
+        }
+        closedir(d);
+    }
+    fprintf(stderr, shown ? "\n" : " (нет)\n");
+    if (err_free) err_free(err);
+    return 1;
+}
+
 /* Где прошивки держат библиотеки Quasar. На Мини 3 Про и Станции 3 раскладка другая:
  * libtflite.so может не быть, а spotter_* лежат не в libyandex_evil.so. */
 static const char *const LIB_DIRS[] = {
@@ -202,6 +224,8 @@ static const char *find_updated_model(char *out, size_t out_sz) {
                         char probe[1024];
                         snprintf(probe, sizeof(probe), "%s/flags.txt", out);
                         if (access(probe, R_OK) == 0) return out;
+                        snprintf(probe, sizeof(probe), "%s/multiflags.txt", out);
+                        if (access(probe, R_OK) == 0) return out;
                     }
                 }
             }
@@ -246,12 +270,15 @@ int main(int argc, char **argv) {
 
     P err = NULL;
     P conf = conf_read(model, &err);
-    if ((failed("модель", err) || !conf) && argc <= 1 && strcmp(model, MODEL) != 0) {
+    int bad = failed_model(model, err) || !conf;
+    if (bad && argc <= 1 && strcmp(model, MODEL) != 0) {
         model = MODEL;
         err = NULL;
         conf = conf_read(model, &err);
+        bad = failed_model(model, err) || !conf;
     }
-    if (failed("модель", err) || !conf) return 3;
+    /* Код 3 — модель не подошла библиотеке: ядро попробует следующую. */
+    if (bad) return 3;
     err = NULL;
     int rate = conf_rate(conf, &err);
     failed("частота", err);

@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod media;
+mod adapter;
+pub(crate) use adapter::{asks_status, status_reply};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioRole {
     Voice,
@@ -60,6 +64,10 @@ pub struct BtStatus {
     pub pairable: bool,
     pub alias: String,
     pub connected: Vec<String>,
+    #[serde(default)]
+    pub connections_known: bool,
+    #[serde(default)]
+    pub idle_timeout_s: u64,
     pub mode: String,
     pub codec_quality: String,
     pub auto_connect: bool,
@@ -739,6 +747,9 @@ fn norm(s: &str) -> String {
 /// `Some(true)` -> включить видимость/сопряжение, `Some(false)` -> выключить Bluetooth/видимость.
 pub fn parse_bt_command(text: &str) -> Option<bool> {
     let norm_s = norm(text).replace("блю туз", "блютуз").replace("блю тус", "блютус");
+    if adapter::status_words(&norm_s) {
+        return None;
+    }
     let mut words: Vec<&str> = norm_s.split_whitespace().collect();
     while words
         .first()
@@ -782,6 +793,7 @@ fn dbus_prop_set(prop: &str, typ: &str, val: &str) -> bool {
         .args([
             "--system",
             "--print-reply",
+            "--reply-timeout=1500",
             "--dest=org.bluez",
             "/org/bluez/hci0",
             "org.freedesktop.DBus.Properties.Set",
@@ -795,49 +807,7 @@ fn dbus_prop_set(prop: &str, typ: &str, val: &str) -> bool {
 
 #[cfg(unix)]
 fn dbus_prop_get_all() -> Option<String> {
-    let out = Command::new("dbus-send")
-        .args([
-            "--system",
-            "--print-reply",
-            "--dest=org.bluez",
-            "/org/bluez/hci0",
-            "org.freedesktop.DBus.Properties.GetAll",
-            "string:org.bluez.Adapter1",
-        ])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub fn parse_dbus_adapter_props(raw: &str) -> BtStatus {
-    let mut st = BtStatus {
-        supported: true,
-        ..Default::default()
-    };
-    let bool_of = |key: &str| -> bool {
-        if let Some(i) = raw.find(&format!("\"{key}\"")) {
-            let slice = &raw[i..raw.len().min(i + 120)];
-            if let Some(b) = slice.find("boolean ") {
-                return slice[b + 8..].trim_start().starts_with("true");
-            }
-        }
-        false
-    };
-    st.powered = bool_of("Powered");
-    st.discoverable = bool_of("Discoverable");
-    st.pairable = bool_of("Pairable");
-    if let Some(i) = raw.find("\"Alias\"").or_else(|| raw.find("\"Name\"")) {
-        let slice = &raw[i..raw.len().min(i + 160)];
-        if let Some(q1) = slice.find("string \"") {
-            let rest = &slice[q1 + 8..];
-            if let Some(q2) = rest.find('"') {
-                st.alias = rest[..q2].to_string();
-            }
-        }
-    }
-    st
+    dbus(&["/org/bluez/hci0", "org.freedesktop.DBus.Properties.GetAll", "string:org.bluez.Adapter1"])
 }
 
 /// Имя для Bluetooth: без управляющих символов, 1–32 символа.
@@ -902,106 +872,10 @@ pub fn keep_name(store: crate::settings::Store) {
     });
 }
 
-/// Плееры подключённых по Bluetooth устройств (AVRCP): пути вида `/org/bluez/hci0/dev_…/player0`.
-pub fn parse_media_players(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = raw
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let path = line.strip_prefix("object path \"")?.strip_suffix('"')?;
-            let (_, tail) = path.rsplit_once('/')?;
-            (path.starts_with("/org/bluez/") && path.contains("/dev_") && tail.starts_with("player")).then(|| path.to_string())
-        })
-        .collect();
-    out.dedup();
-    out
-}
-
 #[cfg(unix)]
 fn dbus(args: &[&str]) -> Option<String> {
-    let out = Command::new("dbus-send").args(["--system", "--print-reply", "--dest=org.bluez"]).args(args).output().ok()?;
+    let out = Command::new("dbus-send").args(["--system", "--print-reply", "--reply-timeout=1500", "--dest=org.bluez"]).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-#[cfg(unix)]
-fn media_players() -> Vec<String> {
-    dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"])
-        .map(|raw| parse_media_players(&raw))
-        .unwrap_or_default()
-}
-
-#[cfg(unix)]
-fn player_status(path: &str) -> String {
-    dbus(&[path, "org.freedesktop.DBus.Properties.Get", "string:org.bluez.MediaPlayer1", "string:Status"])
-        .and_then(|raw| {
-            let i = raw.find("string \"")?;
-            let rest = &raw[i + 8..];
-            Some(rest[..rest.find('"')?].to_string())
-        })
-        .unwrap_or_default()
-}
-
-/// Отслеживаем только AVRCP. Ошибка D-Bus не означает отключение телефона.
-#[cfg(unix)]
-pub fn watch_media(engine: std::sync::Weak<crate::engine::Engine>) {
-    std::thread::spawn(move || {
-        let mut last = None;
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(4));
-            let Some(e) = engine.upgrade() else { break };
-            if !e.store.with(|s| s.standalone_no_alice) || is_source_mode() {
-                last = None;
-                continue;
-            }
-            let Some(raw) = dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]) else { continue };
-            let players = parse_media_players(&raw);
-            let connected = !players.is_empty();
-            let playing = players.iter().any(|p| player_status(p) == "playing");
-            let Some((was_connected, was_playing)) = last.replace((connected, playing)) else { continue };
-            if e.talking() || e.player.playing() || e.timers.is_ringing() { continue; }
-            if connected != was_connected {
-                crate::led::station_event(if connected { "bluetooth_connected" } else { "bluetooth_disconnected" });
-                if !playing && !e.music.playing() {
-                    e.system_cue(if connected { crate::sounds::Sound::BtOn } else { crate::sounds::Sound::BtOff });
-                }
-            } else if playing && !was_playing {
-                crate::led::station_event("bluetooth_playing");
-            }
-        }
-    });
-}
-
-/// Кнопка паузы колонки для телефона, подключённого по Bluetooth, как на наушниках.
-/// Играет телефон — ставим его на паузу. Иначе, если Джарвис сам ничего не играет и не ставил
-/// музыку на паузу только что, продолжаем телефон. `None` — Bluetooth тут ни при чём.
-pub fn media_button(jarvis_busy: bool) -> Option<&'static str> {
-    #[cfg(unix)]
-    {
-        let players: Vec<(String, String)> = media_players().into_iter().map(|p| {
-            let st = player_status(&p);
-            (p, st)
-        }).collect();
-        if players.is_empty() {
-            return None;
-        }
-        let playing: Vec<&String> = players.iter().filter(|(_, st)| st == "playing").map(|(p, _)| p).collect();
-        if !playing.is_empty() {
-            for p in playing {
-                let _ = dbus(&[p, "org.bluez.MediaPlayer1.Pause"]);
-            }
-            return Some("pause");
-        }
-        if jarvis_busy {
-            return None;
-        }
-        let (p, _) = players.iter().find(|(_, st)| st == "paused").or_else(|| players.first())?;
-        dbus(&[p, "org.bluez.MediaPlayer1.Play"]).map(|_| "play")
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = jarvis_busy;
-        None
-    }
 }
 
 #[cfg(unix)]
@@ -1219,10 +1093,13 @@ fn live_managed_devices() -> Vec<DeviceInfo> {
 
 pub fn list_devices(saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
     #[cfg(unix)]
-    let mut devices = live_managed_devices();
+    let devices = live_managed_devices();
     #[cfg(not(unix))]
-    let mut devices: Vec<DeviceInfo> = Vec::new();
+    let devices: Vec<DeviceInfo> = Vec::new();
+    with_saved_devices(devices, saved)
+}
 
+fn with_saved_devices(mut devices: Vec<DeviceInfo>, saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
     if let Ok(rt) = RUNTIME.read()
         && rt.last_scan_at.is_some_and(|at| at.elapsed() < Duration::from_secs(300))
     {
@@ -1633,7 +1510,6 @@ pub fn forget_device(mac: &str) -> Result<String, String> {
 struct ScoMicBridge {
     mac: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    child_pid: Arc<std::sync::atomic::AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1641,11 +1517,9 @@ struct ScoMicBridge {
 impl ScoMicBridge {
     fn stop_and_join(&mut self, mic: &crate::audio::Mic) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        let pid = self.child_pid.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if pid > 0 {
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
-        }
+        mic.set_external_override(false);
         if let Some(th) = self.thread.take() {
+            th.thread().unpark();
             let _ = th.join();
         }
         mic.set_external_override(false);
@@ -1656,11 +1530,10 @@ impl ScoMicBridge {
 
     fn start(mac: String, mic: Arc<crate::audio::Mic>) -> Self {
         use std::io::Read;
+        use std::os::fd::AsRawFd;
         use std::process::Stdio;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let stop_th = stop.clone();
-        let pid_th = child_pid.clone();
         let mac_th = mac.clone();
         let th = std::thread::Builder::new()
             .name("bt-sco-mic".into())
@@ -1677,25 +1550,45 @@ impl ScoMicBridge {
                     {
                         Ok(c) => c,
                         Err(_) => {
-                            std::thread::sleep(Duration::from_secs(2));
+                            std::thread::park_timeout(Duration::from_secs(2));
                             continue;
                         }
                     };
-                    pid_th.store(child.id(), std::sync::atomic::Ordering::Release);
                     let mut out = child.stdout.take();
                     let mut buf = [0u8; 320]; // 10 мс @ 16 кГц моно
                     let mut activated = false;
                     if let Some(ref mut stdout) = out {
+                        let mut fd = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        let mut last = Instant::now();
+                        let mut filled = 0;
                         while !stop_th.load(std::sync::atomic::Ordering::Acquire) {
-                            match stdout.read_exact(&mut buf) {
-                                Ok(()) => {
+                            // BlueALSA может оставить pipe открытым без единого
+                            // байта. read_exact не годится и для оборванного кадра.
+                            if last.elapsed() > Duration::from_millis(if activated { 500 } else { 3500 }) { break; }
+                            match unsafe { libc::poll(&mut fd, 1, 100) } {
+                                0 => continue,
+                                n if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
+                                n if n < 0 || fd.revents & libc::POLLIN == 0 => break,
+                                _ => {}
+                            }
+                            match stdout.read(&mut buf[filled..]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    filled += n;
+                                    if filled < buf.len() { continue; }
+                                    filled = 0;
+                                    last = Instant::now();
+                                    if stop_th.load(Ordering::Acquire) || mic.is_muted() { break; }
                                     if !activated {
+                                        let mut rt = RUNTIME.write().unwrap();
+                                        if rt.mode != "source" || !rt.route_mic
+                                            || rt.connected_mac.as_deref() != Some(&mac_th) { break; }
                                         activated = true;
                                         mic.set_external_override(true);
-                                        if let Ok(mut rt) = RUNTIME.write() {
-                                            rt.mic_active = true;
-                                        }
-                                        log::info!("bluetooth: микрофон гарнитуры {mac_th} активен (SCO)");
+                                        rt.mic_active = true;
+                                        log::info!("bluetooth: микрофон гарнитуры активен (SCO)");
+                                    } else if !mic.is_external_override() {
+                                        break;
                                     }
                                     let pcm: Vec<i16> = buf
                                         .chunks_exact(2)
@@ -1707,24 +1600,23 @@ impl ScoMicBridge {
                             }
                         }
                     }
-                    pid_th.store(0, std::sync::atomic::Ordering::Release);
-                    let _ = child.kill();
-                    let _ = child.wait();
                     if activated {
                         mic.set_external_override(false);
                         if let Ok(mut rt) = RUNTIME.write() {
                             rt.mic_active = false;
                         }
-                        log::info!("bluetooth: микрофон гарнитуры {mac_th} отключён, возврат микрофонов колонки");
+                        log::info!("bluetooth: микрофон гарнитуры отключён, возврат микрофонов колонки");
                     }
+                    let _ = child.kill();
+                    let _ = child.wait();
                     if stop_th.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(2));
+                    std::thread::park_timeout(Duration::from_secs(2));
                 }
             })
             .ok();
-        Self { mac, stop, child_pid, thread: th }
+        Self { mac, stop, thread: th }
     }
 }
 
@@ -1818,6 +1710,9 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
 pub fn status_for(s: &Settings) -> BtStatus {
     let mut st = status();
     st.mode = if s.bt_mode == "source" { "source".into() } else { "sink".into() };
+    if s.standalone_no_alice && st.mode == "sink" {
+        st.idle_timeout_s = adapter::IDLE.as_secs();
+    }
     st.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
     st.auto_connect = s.bt_auto_connect;
     st.saved = s.bt_devices.clone();
@@ -1828,12 +1723,12 @@ pub fn status_for(s: &Settings) -> BtStatus {
         music: s.bt_route_music,
         sounds: s.bt_route_sounds,
     };
-    st.devices = list_devices(&s.bt_devices);
+    st.devices = with_saved_devices(st.devices, &s.bt_devices);
     st.active_mac = normalize_mac(&s.bt_active_mac).unwrap_or_default();
     if st.mode == "source" {
         st.connected.clear();
         let pcms = audio_pcms();
-        if let Some(pcm) = select_output(&pcms, &st.active_mac) {
+        if st.powered && let Some(pcm) = select_output(&pcms, &st.active_mac) {
             st.active_mac = pcm.mac.clone();
             st.active_profile = pcm.profile().into();
             st.active_codec = pcm.codec.clone();
@@ -1844,11 +1739,8 @@ pub fn status_for(s: &Settings) -> BtStatus {
             let rt = RUNTIME.read().unwrap();
             st.mic_active = pcm.mic && rt.mic_active && rt.connected_mac.as_ref() == Some(&pcm.mac);
         }
-    } else if let Some(dev) = st.devices.iter().find(|d| d.connected) {
-        st.active_mac = dev.mac.clone();
-        if st.connected.is_empty() {
-            st.connected = st.devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
-        }
+    } else {
+        st.active_mac = st.devices.iter().find(|d| d.connected).map(|d| d.mac.clone()).unwrap_or_default();
     }
     st.scanning = SCANNING.load(Ordering::Acquire);
     st
@@ -1857,82 +1749,20 @@ pub fn status_for(s: &Settings) -> BtStatus {
 pub fn status() -> BtStatus {
     #[cfg(unix)]
     {
-        if let Some(raw) = dbus_prop_get_all() {
-            let mut st = parse_dbus_adapter_props(&raw);
-            if let Ok(out) = Command::new("bluetoothctl").args(["devices", "Connected"]).output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    for line in s.lines() {
-                        if let Some(rest) = line.strip_prefix("Device ") {
-                            let name = rest.splitn(2, ' ').nth(1).unwrap_or("").trim();
-                            if !name.is_empty() {
-                                st.connected.push(name.to_string());
-                            }
-                        }
-                    }
-                }
+        if let Some(raw) = dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]) {
+            let state = adapter::snapshot(&raw);
+            if state.supported {
+                return state;
             }
-            return st;
         }
+        // A failed object listing is not evidence that the radio is off or idle.
+        adapter::properties()
     }
+    #[cfg(not(unix))]
     BtStatus::default()
 }
 
-pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        let p_ok = dbus_prop_set("Powered", "boolean", "true");
-        let _ = dbus_prop_set("PairableTimeout", "uint32", "120");
-        let _ = dbus_prop_set("DiscoverableTimeout", "uint32", "120");
-        let pr_ok = dbus_prop_set("Pairable", "boolean", "true");
-        let d_ok = dbus_prop_set("Discoverable", "boolean", "true");
-        if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) {
-            let _ = dbus_prop_set("Alias", "string", name);
-        }
-        if p_ok && (pr_ok || d_ok) {
-            let name = status().alias;
-            return Ok(if name.is_empty() {
-                "Bluetooth включён и открыт для подключения на 2 минуты.".into()
-            } else {
-                format!("Bluetooth включён: подключайтесь к «{name}» в течение 2 минут.")
-            });
-        }
-        let bt = Command::new("bluetoothctl")
-            .args(["--timeout", "3", "discoverable", "on"])
-            .output();
-        if bt.is_ok_and(|o| o.status.success()) {
-            let _ = Command::new("bluetoothctl").args(["--timeout", "3", "pairable", "on"]).output();
-            return Ok("Bluetooth включён для сопряжения.".into());
-        }
-        Err("Не удалось включить Bluetooth на этой колонке.".into())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = alias;
-        Err("Bluetooth управляется только на колонке.".into())
-    }
-}
-
-pub fn disable() -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        let d_ok = dbus_prop_set("Discoverable", "boolean", "false");
-        let _ = dbus_prop_set("Pairable", "boolean", "false");
-        let p_ok = dbus_prop_set("Powered", "boolean", "false");
-        if d_ok || p_ok {
-            return Ok("Bluetooth выключен.".into());
-        }
-        let bt = Command::new("bluetoothctl").args(["--timeout", "3", "power", "off"]).output();
-        if bt.is_ok_and(|o| o.status.success()) {
-            return Ok("Bluetooth выключен.".into());
-        }
-        Err("Не удалось выключить Bluetooth.".into())
-    }
-    #[cfg(not(unix))]
-    {
-        Err("Bluetooth управляется только на колонке.".into())
-    }
-}
+pub use adapter::{disable, enable_pairing};
 
 #[cfg(test)]
 mod tests {
@@ -1955,20 +1785,6 @@ mod tests {
         assert_eq!(parse_bt_command("включен ли блютуз"), None);
         assert_eq!(parse_bt_command("что такое блютуз"), None);
         assert_eq!(parse_bt_command("подключи телефон к свету"), None);
-    }
-
-    #[test]
-    fn finds_bluetooth_media_players() {
-        let raw = r#"
-         object path "/org/bluez"
-         object path "/org/bluez/hci0"
-         object path "/org/bluez/hci0/dev_F4_00_00_00_00_01"
-                     variant                         object path "/org/bluez/hci0/dev_F4_00_00_00_00_01/player0"
-         object path "/org/bluez/hci0/dev_F4_00_00_00_00_01/player0"
-         object path "/org/bluez/hci0/dev_F4_00_00_00_00_01/sep55"
-"#;
-        assert_eq!(parse_media_players(raw), vec!["/org/bluez/hci0/dev_F4_00_00_00_00_01/player0".to_string()]);
-        assert!(parse_media_players("").is_empty());
     }
 
     #[test]
@@ -2002,7 +1818,7 @@ mod tests {
       )
    ]
 "#;
-        let st = parse_dbus_adapter_props(sample);
+        let st = adapter::parse_properties(sample);
         assert!(st.supported);
         assert!(st.powered);
         assert!(st.discoverable);

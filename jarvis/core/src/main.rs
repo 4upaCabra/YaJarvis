@@ -490,9 +490,10 @@ async fn run(f: Flags, store: settings::Store) {
     };
     if cfg!(unix) {
         // Check the physical latch before the first frame can reach wake recognition.
-        let muted = buttons::mic_switch().unwrap_or_else(|| {
-            std::fs::read(f.data.join("mic-muted")).is_ok_and(|v| v == b"1")
-        });
+        let hardware = buttons::mic_switch();
+        let saved = std::fs::read(f.data.join("mic-muted")).is_ok_and(|v| v == b"1");
+        let muted = buttons::boot_muted(hardware::station_model().id, hardware, saved);
+        if muted && !saved { buttons::persist_mic_muted(&f.data, hardware, true); }
         mic.set_muted(muted);
         mic.clone().run();
         audio::MultiMic::run(f.mic.with_file_name("multi.sock"));
@@ -539,7 +540,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
         let (t, st_clock) = (timers.clone(), store.clone());
-        let own_display = leds.display_available() || leds.has_mini2_display();
+        let own_display = leds.display_available() && hardware::station_model().id == "midi";
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
             if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
@@ -654,10 +655,26 @@ async fn run(f: Flags, store: settings::Store) {
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Чтобы выключить, передай command «стоп»; пауза — «пауза»; дальше — «продолжи».".into()) })
+            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Для паузы передай «пауза», для возобновления «продолжи», для следующего трека «дальше».".into()) })
         })
     });
-    tools.music_fast=Some({let (music,host)=(music.clone(),host.clone());Arc::new(move|text|{let (music,host)=(music.clone(),host.clone());Box::pin(async move{music.control(&host,&text).await})})});
+    tools.music_fast = Some({
+        let (music, host) = (music.clone(), host.clone());
+        Arc::new(move |text| {
+            let (music, host) = (music.clone(), host.clone());
+            Box::pin(async move {
+                if music.phone.playing()
+                    && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
+                {
+                    if !speakervol::claim_step(d) { return Some(String::new()); }
+                    if let Some(step) = music.phone.volume_step(d).await {
+                        return Some(step.reply());
+                    }
+                }
+                music.control(&host, &text).await
+            })
+        })
+    });
     tools.set_default_alarm_music = Some({
         let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), f.data.clone());
         Arc::new(move || {
@@ -709,7 +726,7 @@ async fn run(f: Flags, store: settings::Store) {
     #[cfg(unix)]
     bluetooth::keep_name(store.clone());
     #[cfg(unix)]
-    bluetooth::watch_media(Arc::downgrade(&engine));
+    tokio::spawn(bluetooth::media::watch(Arc::downgrade(&engine)));
     #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());
@@ -876,6 +893,33 @@ async fn run(f: Flags, store: settings::Store) {
     log::info!("запуск: готовлю веб-панель");
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
+    #[cfg(target_os = "linux")]
+    if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
+        let device = app.clone();
+        let _ = std::thread::Builder::new().name("mic-switch".into()).spawn(move || {
+            let mut latch = buttons::CaptureLatch::default();
+            let cut = device.data_dir.join("mic-adc-cut");
+            let mut prev = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if !vqe_ctl::is_standalone_vqe() || device.engine.mic.is_external_override() { continue; }
+                let Some(status) = vqe_ctl::status() else { continue };
+                if status.frames == prev { continue; }
+                if status.frames < prev { latch = buttons::CaptureLatch::default(); }
+                prev = status.frames;
+                let mic = &device.engine.mic;
+                let muted = mic.is_muted();
+                if muted && status.silent_ms >= 250 && cut.is_file() { latch.restore_cut(); }
+                if let Some(next) = latch.observe(status.silent_ms, muted) {
+                    if !next && (!cut.is_file() || buttons::mic_switch() == Some(true) || !status.muted) { continue; }
+                    device.engine.set_mic_muted(next);
+                    buttons::persist_mic_muted(&device.data_dir, None, next);
+                    if next { let _ = crate::settings::write_atomic(&cut, b"1", 0o600); }
+                    log::info!("Микрофон: аппаратное отключение входа {next}");
+                }
+            }
+        });
+    }
     #[cfg(unix)]
     {
         let app = app.clone();
@@ -922,10 +966,8 @@ async fn run(f: Flags, store: settings::Store) {
                 rt.spawn(async move {
                     // Телефон по Bluetooth — как на наушниках; иначе музыка Джарвиса.
                     if multiroom::house::in_call(){return;}
-                    let busy = app.engine.music_playing() || app.engine.music.paused_recently();
-                    let bt = tokio::task::spawn_blocking(move || bluetooth::media_button(busy)).await.ok().flatten();
-                    if let Some(op) = bt {
-                        log::info!("кнопка: Bluetooth-устройство — {}", if op == "pause" { "пауза" } else { "продолжить" });
+                    if let Some(result) = app.engine.music.phone_command("toggle").await {
+                        log::info!("кнопка: Bluetooth — {}", result.unwrap_or_else(|_| "команда не принята"));
                         return;
                     }
                     if !multiroom::house::in_call(){app.engine.music.pause_button(&app.plugins).await;}
@@ -934,6 +976,17 @@ async fn run(f: Flags, store: settings::Store) {
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
                 if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
+                    if app.engine.music.phone.playing() {
+                        let e = app.engine.clone();
+                        app.engine.rt.spawn(async move {
+                            if let Some(step) = e.music.phone.volume_step(delta).await {
+                                step.flash(&e.leds);
+                            } else {
+                                e.volume_step_feedback(speakervol::step_volume_fine(delta), delta);
+                            }
+                        });
+                        return;
+                    }
                     let next = speakervol::step_volume_fine(delta);
                     app.engine.volume_step_feedback(next, delta);
                 }
@@ -943,7 +996,7 @@ async fn run(f: Flags, store: settings::Store) {
                 let app = app.clone();
                 let rt = app.engine.rt.clone();
                 rt.spawn(async move {
-                    let (op, args) = if forward { ("related", serde_json::json!({"expected": ""})) } else { ("prev", serde_json::Value::Null) };
+                    let (op, args) = if forward { ("next", serde_json::Value::Null) } else { ("prev", serde_json::Value::Null) };
                     match app.engine.music.transport(&app.plugins, op, args).await {
                         Ok(()) => {
                             log::info!("кнопки: смах — {} трек", if forward { "следующий" } else { "предыдущий" })

@@ -1,5 +1,5 @@
 <script>
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { api, icon, toast } from "#helpers/core.js";
@@ -98,7 +98,7 @@
     const initial = Number.isInteger(request.step) ? request.step : 0;
     const clamped = Math.max(0, Math.min(TOTAL_STEPS - 1, initial));
     collapsed = false;
-    void openStep(clamped);
+    untrack(() => void openStep(clamped));
   });
 
   $effect(() => {
@@ -149,15 +149,23 @@
     }
   });
 
-  onMount(() => {
+  // Let the first screen and navigation settle before loading optional modules.
+  let loadedPlugins = false;
+  $effect(() => {
+    if (collapsed || navigatingByWizard || loadedPlugins || (step !== 1 && step !== 7)) return;
+    loadedPlugins = true;
     void plLoad().finally(() => { rev += 1; });
     void plCatalog(false).finally(() => { rev += 1; });
-    void checkHardware();
+  });
+
+  onMount(() => {
     const update = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(measureSpotlight);
     };
-    const observer = new MutationObserver(update);
+    const observer = new MutationObserver(records => {
+      if (records.some(r => !r.target.closest?.("[data-wizard-tour]"))) update();
+    });
     observer.observe(document.body, { childList: true, subtree: true });
     window.visualViewport?.addEventListener("resize", update);
     addEventListener("resize", update);
@@ -218,7 +226,9 @@
   function measureSpotlight() {
     const target = !collapsed && !needsReturn && card && stepMeta[step].targets
       .map(selector => document.querySelector(selector))
-      .find(node => node instanceof HTMLElement && node.offsetWidth && node.offsetHeight);
+      .find(node => node instanceof HTMLElement && node.offsetWidth && node.offsetHeight
+        && getComputedStyle(node).visibility !== "hidden"
+        && (step !== 0 || (node.getBoundingClientRect().right > 0 && node.getBoundingClientRect().left < innerWidth)));
     if (!target) { position = spotlight = null; return; }
     const width = document.documentElement.clientWidth;
     const height = Math.min(innerHeight, window.visualViewport?.height || innerHeight);
@@ -257,9 +267,8 @@
           arrow: onRight ? "left" : "right",
         };
       } else {
-        collapsed = true;
-        spotlight = null;
-        return;
+        // Keep the controls accessible even with the mobile keyboard open.
+        nextPos = { bottom: 8, left: 8, maxHeight: Math.max(100, height * .48), arrow: "bottom" };
       }
     }
     position = nextPos;
@@ -343,6 +352,7 @@
   }
 
   let vqeStatus = $derived.by(() => {
+    if (!hw && !hwError && !hwLoading && snap?.mic?.muted) return { cls: "kvWarn", text: "Микрофон отключён" };
     if (!hw) return hwError ? { cls: "kvWarn", text: hwError } : { cls: "", text: hwLoading ? "Проверяю…" : "Не проверено" };
     if (hw.vqe?.fallback_raw) return { cls: "kvWarn", text: "Резервный RAW (без шумоподавления)" };
     if (hw.mic?.muted) return { cls: "kvWarn", text: "Микрофон отключён кнопкой" };
@@ -443,7 +453,7 @@
 
         {#if step === 0}
           <p class={styles.desc}>
-            Откройте «Настройки» в меню, чтобы перейти к параметрам колонки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Повторить проверку».
+            Откройте «Настройки» в меню, чтобы перейти к параметрам колонки. Если микрофоны отключены, проверьте кнопку на корпусе и нажмите «Проверить микрофоны».
           </p>
           <div class={styles.panel}>
             <div class={styles.kvRow}>
@@ -461,7 +471,7 @@
           </div>
           <div class={styles.inlineActions}>
             <button type="button" class="btn sm" disabled={hwLoading} onclick={() => void checkHardware()}>
-              {@html icon("refresh")}{hwLoading ? "Проверяю…" : "Повторить проверку"}
+              {@html icon("refresh")}{hwLoading ? "Проверяю…" : "Проверить микрофоны"}
             </button>
           </div>
         {:else if step === 1}

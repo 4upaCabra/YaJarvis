@@ -1167,6 +1167,7 @@ pub fn alarm_vol_end() {
 pub enum VolumeAction {
     Set(i64),
     Step(i64),
+    StationStep(i64),
     Mute(bool),
 }
 
@@ -1181,6 +1182,8 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
         .iter()
         .find_map(|suffix| t.strip_suffix(suffix))
         .unwrap_or(t);
+    // An explicit destination overrides the active Bluetooth source.
+    let step = |d| if bare == t { VolumeAction::Step(d) } else { VolumeAction::StationStep(d) };
     if [
         "выключи звук",
         "выруби звук",
@@ -1208,7 +1211,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(1));
+        return Some(step(1));
     }
     if [
         "тише",
@@ -1221,7 +1224,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(-1));
+        return Some(step(-1));
     }
     let t = ["поставь ", "установи ", "выставь ", "сделай ", "измени ", "поменяй ",
         "увеличь ", "уменьши ", "прибавь ", "убавь "]
@@ -1532,6 +1535,9 @@ pcm.dmix_spk {
         assert_eq!(master_level_from_pct(55), 5.0);
         assert_eq!(parse_volume_command("сделай погромче"), Some(VolumeAction::Step(1)));
         assert_eq!(parse_volume_command("тише"), Some(VolumeAction::Step(-1)));
+        assert_eq!(parse_volume_command("Джарвис, громче на колонке"), Some(VolumeAction::StationStep(1)));
+        assert_eq!(parse_volume_command("убавь громкость колонки"), Some(VolumeAction::StationStep(-1)));
+        assert_eq!(parse_volume_command("тише на колонке, пожалуйста"), Some(VolumeAction::StationStep(-1)));
         assert_eq!(parse_volume_command("громкость на 7"), Some(VolumeAction::Set(7)));
         assert_eq!(parse_volume_command("громкость пять"), Some(VolumeAction::Set(5)));
         assert_eq!(parse_volume_command("поставь громкость на пять процентов"), Some(VolumeAction::Set(1)));

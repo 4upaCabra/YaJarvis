@@ -68,7 +68,7 @@ pub struct Tools {
     pub music_queue: Option<MusicPlayFn>,
     /// Отменить незавершённый запуск музыки (например, по тайм-ауту инструмента).
     pub music_cancel: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<()> + Send + Sync>>,
-    /// Вызывается после переключения профиля голосом (например, для обновления подсветки).
+    /// Обновляет подсветку после явного выбора ассистента в Home Assistant.
     pub on_profile_switch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Общая память: «вспомни», «забудь/запомни».
     pub memory: Option<Arc<crate::memory::Memory>>,
@@ -388,7 +388,8 @@ impl Tools {
         }
     }
 
-    pub fn switch_profile(&self, query: &str) -> Result<String, String> {
+    /// Только для явного действия profile в /api/ha/action.
+    pub(crate) fn select_profile_from_ha(&self, query: &str) -> Result<String, String> {
         let (target_id, target_name, already_active) = self.store.with(|s| {
             if s.profiles.len() <= 1 {
                 return Err(String::from("На колонке настроен только один профиль."));
@@ -411,7 +412,7 @@ impl Tools {
             cb();
         }
         self.request_close_after_reply();
-        log::info!("профиль переключён голосом: «{target_name}» ({target_id})");
+        log::info!("Home Assistant выбрал профиль «{target_name}» ({target_id})");
         Ok(format!("Переключил на профиль «{target_name}»."))
     }
 
@@ -728,35 +729,17 @@ impl Tools {
         if let Some(home) = crate::home::get() {
             b += &home.context();
         }
-        let profile_line = self.store.with(|s| {
-            if s.profiles.len() > 1 {
-                let list = s
-                    .profiles
-                    .iter()
-                    .map(|p| {
-                        if p.id == s.active {
-                            format!("«{}» (id={}, активен)", p.name, p.id)
-                        } else {
-                            format!("«{}» (id={})", p.name, p.id)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("\nПрофили ассистента (переключение через switch_profile): {list}.")
-            } else {
-                String::new()
-            }
-        });
-        if !self.use_ch("yandex") {
+        if self.use_ch("yandex") {
+            b += &yandex;
+        } else {
             let room = self.room();
             if !room.is_empty() {
                 b += &room_line(&room);
             }
-            b += &profile_line;
-            return b;
         }
-        b+=&yandex;
-        b += &profile_line;
+        if self.store.with(|s| s.profiles.len() > 1) {
+            b += "\nДругого ассистента вызывают его словом активации или выбирают в панели. Не обещай переключить ассистента по просьбе в разговоре.";
+        }
         b
     }
 
@@ -845,12 +828,18 @@ impl Tools {
                 "parameters": {"type": "object", "properties": props, "required": ["query"]}
             }));
         }
-        if self.music_ctl.is_some() && has_music {
-            let desc = if only_youtube {
+        let phone_controls = cfg!(unix) && self.store.with(|s| s.bt_mode != "source");
+        if self.music_ctl.is_some() && (has_music || phone_controls) {
+            let desc = if !has_music {
+                ""
+            } else if only_youtube {
                 "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             } else {
                 "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             };
+            let desc = if phone_controls {
+                format!("Управлять плеером телефона по Bluetooth: «пауза», «продолжи», «дальше» (следующий трек), «предыдущий». {desc}")
+            } else { desc.to_owned() };
             defs.push(json!({"type": "function", "name": "music_control",
                 "description": desc,
                 "parameters": {"type": "object", "properties": {
@@ -887,9 +876,6 @@ impl Tools {
         if self.memory.as_ref().is_some_and(|m| m.enabled()) {
             defs.push(def("recall_conversation"));
             defs.push(def("edit_memory"));
-        }
-        if self.store.with(|s| s.profiles.len() > 1) {
-            defs.push(def("switch_profile"));
         }
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
@@ -1188,14 +1174,6 @@ impl Tools {
             );
             return DENIED.into();
         }
-        if name == "switch_profile" {
-            return match self.switch_profile(&field("profile")) {
-                Ok(msg) => format!(
-                    "{msg} Коротко подтверди — следующий разговор пойдёт уже с новым профилем."
-                ),
-                Err(e) => e,
-            };
-        }
         if name == "review_current_wake" {
             if !self.store.train_voice_review() {
                 return "Голосовая разметка срабатываний отключена в настройках обучения.".into();
@@ -1254,6 +1232,20 @@ impl Tools {
             };
         }
         if name == "schedule" {
+            // A model can translate "не ставь" to cancel. A negative request
+            // must leave existing alarms and reminders untouched.
+            let ctx = self.session_ctx.lock().unwrap().clone();
+            if let Some(ctx) = ctx {
+                let mut turn = (ctx.user_turn)();
+                for _ in 0..6 {
+                    if turn.user_finalized || turn.turn_complete { break; }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    turn = (ctx.user_turn)();
+                }
+                if fastcmd::no_schedule_action(&turn.text) || fastcmd::wake_confusion(&turn.text) {
+                    return "Ничего не менял. События остались как были.".into();
+                }
+            }
             if field("action") == "set_default_alarm_music" {
                 return match &self.set_default_alarm_music {
                     Some(f) => f().await,
@@ -1332,7 +1324,7 @@ impl Tools {
                     crate::bluetooth::enable_pairing(name.as_deref()).unwrap_or_else(|e| format!("Bluetooth: {e}"))
                 }
                 "off" => crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}")),
-                "status" => serde_json::to_string(&crate::bluetooth::status()).unwrap_or_default(),
+                "status" => crate::bluetooth::status_reply().await,
                 _ => "Неизвестное действие bluetooth.".into(),
             };
         }
@@ -1385,7 +1377,14 @@ impl Tools {
             };
         }
         if name != "smart_home" {
-            if let Some(res) = self.host.call_tool(name, args).await {
+            let mut weather_args;
+            let args = if name == "get_weather" && self.session_ctx.lock().unwrap().as_ref()
+                .is_some_and(|ctx| fastcmd::home_weather(&(ctx.user_turn)().text).is_some()) {
+                weather_args = a.clone();
+                if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
+                weather_args.to_string()
+            } else { args.to_owned() };
+            if let Some(res) = self.host.call_tool(name, &args).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
@@ -1645,7 +1644,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
@@ -1670,16 +1669,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switch_profile_matches_name_id_declension_and_triggers_callbacks() {
+    async fn only_explicit_ha_selection_can_change_the_default_through_tools() {
         let dir = std::env::temp_dir().join(format!("jarvis-prof-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(dir.join("settings.json")).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
 
-        // With a single profile, switch_profile stays hidden from definitions and refuses gracefully.
         let mut tools = Tools::new(host.clone(), store.clone());
-        assert!(!tools.definitions().await.iter().any(|d| d["name"] == "switch_profile"));
-        assert!(tools.switch_profile("детский").is_err());
+        assert!(tools.select_profile_from_ha("детский").is_err());
 
         // Add second profile ("Детский", id="p2").
         store
@@ -1708,18 +1705,27 @@ mod tests {
             None,
         ));
 
-        assert!(tools.definitions().await.iter().any(|d| d["name"] == "switch_profile"));
-        assert!(tools.context().await.contains("Детский"));
+        // A stale model session must not change the default or end the current turn.
+        assert!(super::def("switch_profile").is_null());
+        assert!(!crate::plugins::valid_tool_name("switch_profile"));
+        assert!(!tools.definitions().await.iter().any(|d| d["name"] == "switch_profile"));
+        let context = tools.context().await;
+        assert!(!context.contains("switch_profile") && !context.contains("Детский"));
+        let reply = tools.call("switch_profile", r#"{"profile":"p2"}"#).await;
+        assert_eq!(reply, "Нет такого инструмента.");
+        assert_eq!(store.with(|s| s.active.clone()), "p1");
+        assert!(!switched_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!close_flag.load(std::sync::atomic::Ordering::SeqCst));
 
         // Switch via inflected Russian query ("на детский профиль").
-        let msg = tools.switch_profile("на детский профиль").unwrap();
+        let msg = tools.select_profile_from_ha("на детский профиль").unwrap();
         assert!(msg.contains("Детский"));
         assert_eq!(store.with(|s| s.active.clone()), "p2");
         assert!(switched_flag.load(std::sync::atomic::Ordering::SeqCst));
         assert!(close_flag.load(std::sync::atomic::Ordering::SeqCst));
 
         // Switch back by exact profile id ("p1").
-        let msg_back = tools.call("switch_profile", r#"{"profile":"p1"}"#).await;
+        let msg_back = tools.select_profile_from_ha("p1").unwrap();
         assert!(msg_back.contains("Джарвис"));
         assert_eq!(store.with(|s| s.active.clone()), "p1");
 
@@ -1739,7 +1745,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let err = tools.switch_profile("взрослый").unwrap_err();
+        let err = tools.select_profile_from_ha("взрослый").unwrap_err();
         assert!(err.contains("Взрослый 1") && err.contains("Взрослый 2"));
 
         let _ = std::fs::remove_dir_all(dir);
@@ -2067,6 +2073,15 @@ mod tests {
     }
 
     #[test]
+    fn timer_deadline_overrides_model_alarm_and_duration_guesses() {
+        let now: jiff::Zoned = "2026-12-18T20:25:00+03:00[Europe/Minsk]".parse().unwrap();
+        for mut args in [json!({"action":"set_alarm","time":"20:30"}), json!({"action":"set_timer","hours":20,"minutes":30})] {
+            normalize_timer_shift(&mut args, Some("Таймер до 20:30"), &now);
+            assert_eq!(args, json!({"action":"set_timer","seconds":300,"label":""}));
+        }
+    }
+
+    #[test]
     fn normalize_schedule_args_coerces_wakeup_timer_into_alarm() {
         let mut wake = json!({"action": "set_timer", "hours": 10});
         assert!(normalize_schedule_args(&mut wake, Some("Jarvis, разбуди меня через 10 часов.")));
@@ -2083,6 +2098,14 @@ mod tests {
 }
 
 fn normalize_timer_shift(args: &mut Value, text: Option<&str>, now: &jiff::Zoned) {
+    if matches!(args["action"].as_str(), Some("set_timer" | "set_alarm"))
+        && let Some(t) = text
+        && fastcmd::norm_text(t).split_whitespace().any(|w| w == "до")
+        && let Some(crate::timers::TimerCmd::SetTimer { secs, label }) = crate::timers::parse_voice_command(t, now)
+    {
+        *args = json!({"action":"set_timer", "seconds":secs, "label":label});
+        return;
+    }
     if matches!(args["action"].as_str(), Some("resume" | "set_timer" | "snooze" | "restart" | "extend" | "pause"))
         && let Some(crate::timers::TimerCmd::ShiftTimer { seconds, label }) =
             text.and_then(|t| crate::timers::parse_voice_command(t, now))

@@ -85,7 +85,7 @@
 <header class="ph ph-row overview-heading">
   <div>
     <h1>Главная</h1>
-    <p class="sub" id="home-sub">{#if $household?.name && $household.name!=="Колонка"}{$household.name} · {/if}{overview.summary}</p>
+    <p class="sub" id="home-sub">{[$household?.name !== "Колонка" && $household?.name, overview.summary].filter(Boolean).join(" · ")}</p>
   </div>
   <a class="device-status" href="/speaker">
     <i class:online={overview.micOnline && !overview.micMuted}></i>

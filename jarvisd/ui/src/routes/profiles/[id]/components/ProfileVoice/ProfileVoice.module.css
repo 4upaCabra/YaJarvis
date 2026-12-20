@@ -32,6 +32,35 @@
   position: relative;
 }
 
+.controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.controls select {
+  width: auto;
+  max-width: min(100%, 360px);
+  min-width: 0;
+  flex: 0 1 auto;
+  text-overflow: ellipsis;
+}
+
+.controls :global(.row) {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.controls .action {
+  flex: none;
+}
+
+.currentVoice {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
 .spinner {
   display: inline-block;
   width: 18px;
@@ -85,6 +114,7 @@
 }
 
 .more {
+  width: min(100%, 216px);
   justify-content: space-between;
   border-style: dashed;
   color: var(--fg2, inherit);
@@ -200,6 +230,7 @@
 
 .filterPanel {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   padding: 14px;
   border: 1px solid var(--line);
@@ -323,5 +354,38 @@
   .row {
     gap: 10px;
     padding: 10px;
+  }
+
+  .info b {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 480px) {
+  .filterPanel {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 6px;
+    padding: 10px;
+  }
+
+  .filterGroup:first-child,
+  .filterPanel > :last-child:not(.filterGroup) {
+    grid-column: 1 / -1;
+  }
+
+  .filterGroup select {
+    padding: 0 6px;
+    font-size: 13px;
+    text-overflow: ellipsis;
+  }
+
+  .controls select {
+    flex: 1;
+    width: 0;
+  }
+
+  .more {
+    width: 100%;
   }
 }

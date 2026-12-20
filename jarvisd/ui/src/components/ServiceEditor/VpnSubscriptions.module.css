@@ -267,3 +267,68 @@
   line-height: 1.45;
   color: var(--fg2);
 }
+
+/* Строка «название слева — переключатель или выбор справа», как в остальных настройках. */
+.opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.opt > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.opt:has(> [role="tablist"]) {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.opt:has(> [role="tablist"]) > span {
+  flex: none;
+  white-space: nowrap;
+}
+.opt > [role="tablist"] {
+  max-width: 100%;
+}
+
+.opt small {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--fg2);
+}
+
+/* На странице плагина группа уже нарисована снаружи: без второй рамки внутри. */
+.flat .addForm {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.flat .list {
+  gap: 0;
+}
+
+.flat .sub {
+  padding: 14px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--soft-line);
+  border-radius: 0;
+  background: none;
+}
+
+.flat .node {
+  border-radius: var(--pref-r, 8px);
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+  border-color: transparent;
+}
+
+.flat .pickAlert {
+  border-radius: var(--pref-r, 8px);
+}

@@ -2,6 +2,28 @@ use super::*;
 use tokio::io::{AsyncReadExt,AsyncWriteExt};
 
 #[test]
+fn v3_user_transcripts_keep_boundaries_and_ignore_assistant_and_repeats() {
+    let mut input = UserTranscripts::default();
+    for part in ["вклю", "чи", " свет"] {
+        assert_eq!(input.read("input_transcript.added", &json!({"item":{"text":part}})), Some(UserText::Part(part)));
+    }
+    let user = json!({"turn":{"role":"user","id":"u","transcript":"Включи свет."}});
+    let assistant = json!({"turn":{"role":"assistant","id":"a","transcript":"Включаю."}});
+    assert_eq!(input.read("turn.done", &user), Some(UserText::Final("Включи свет.")));
+    assert_eq!(input.read("turn.done", &assistant), None);
+    assert_eq!(input.read("turn.done", &user), None);
+    assert_eq!(input.read("turn.done", &json!({"turn":{"role":"user","transcript":" "}})), None);
+    assert_eq!(input.read("turn.done", &json!({"turn":{"role":"user","id":"u2","transcript":"Ещё."}})), Some(UserText::Final("Ещё.")));
+}
+
+#[test]
+fn legacy_user_transcripts_with_deltas_are_still_finalized_by_added() {
+    let mut input = UserTranscripts::default();
+    assert_eq!(input.read("session.input_transcript.delta", &json!({"delta":"вклю"})), Some(UserText::Part("вклю")));
+    assert_eq!(input.read("session.input_transcript.added", &json!({"item":{"text":"Включи"}})), Some(UserText::Final("Включи")));
+}
+
+#[test]
 fn uses_the_high_quality_bitrate_but_respects_the_remote_limit() {
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 useinbandfec=1"), 64_000);
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 minptime=10; maxaveragebitrate = 32000\r\n"), 32_000);
@@ -528,6 +550,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let actual = "gpt-live-1.1-codex-test";
         channel.send_text(&json!({"type":"session.started","session":{"model":actual}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"hello"}}).to_string()).await.unwrap();
+        channel.send_text(&json!({"type":"turn.done","turn":{"role":"user","id":"u1","transcript":"Hello!"}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"delegation.created","item":{"id":"d1","content":[{"text":"test task"}]}}).to_string()).await.unwrap();
         loop{if let Some(DataChannelEvent::OnMessage(message))=channel.poll().await{let result:Value=serde_json::from_slice(&message.data).unwrap();if result["type"]=="delegation.context.append"{assert_eq!(result["content"][0]["text"],"done");break;}}}
         let mut confirmed = false;
@@ -535,6 +558,10 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             if event["kind"]=="model" { assert_eq!(event["value"], actual); confirmed = true; }
             if event["kind"]=="user" && event["value"]=="hello"{assert!(event.get("final").is_none(), "кусок added без дельт — не итог (#66)");heard=true;break;}
         }assert!(heard && confirmed);
+        let final_event = event_rx.recv().await.unwrap();
+        assert_eq!(final_event["kind"], "user");
+        assert_eq!(final_event["value"], "Hello!");
+        assert_eq!(final_event["final"], true);
         provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();let packet=audio_rx.recv().await.unwrap();assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet),false,5760).unwrap().len(),960);
         let text="Проверка голоса. ".repeat(40);provider.request("voice.say",json!({"id":"local-call","text":text})).await.unwrap();
         let mut spoken=String::new();while spoken.len()<text.len(){if let Some(DataChannelEvent::OnMessage(message))=channel.poll().await{let event:Value=serde_json::from_slice(&message.data).unwrap();assert_eq!(event["type"],"session.context.append");assert_eq!(event["channel"],"speakable");let part=event["content"][0]["text"].as_str().unwrap();assert!(part.len()<=500);spoken.push_str(part);}}assert_eq!(spoken,text);
@@ -958,8 +985,12 @@ async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
             for _ in 0..20 {
                 assert!(audio_rx.recv().await.is_some());
             }
-            channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"включи свет в спальне"}}).to_string()).await.unwrap();
+            for part in ["вклю", "чи свет", " в спальне"] {
+                channel.send_text(&json!({"type":"input_transcript.added","item":{"text":part}}).to_string()).await.unwrap();
+            }
             channel.send_text(&json!({"type":"session.output_transcript.delta","delta":"ок"}).to_string()).await.unwrap();
+            channel.send_text(&json!({"type":"turn.done","turn":{"role":"user","id":"u1","transcript":"Включи свет в спальне."}}).to_string()).await.unwrap();
+            channel.send_text(&json!({"type":"turn.done","turn":{"role":"assistant","id":"a1","transcript":"Ок."}}).to_string()).await.unwrap();
             channel
         });
 
@@ -967,7 +998,7 @@ async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
             .request("voice.transcribe", json!({"audio": B64.encode(ogg), "format": "ogg", "language": "ru", "voice": "cove"}))
             .await
             .unwrap();
-        assert_eq!(res["text"], "включи свет в спальне");
+        assert_eq!(res["text"], "Включи свет в спальне.");
         server.await.unwrap();
         let _ch = peer_responder.await.unwrap();
         provider.shutdown().await;

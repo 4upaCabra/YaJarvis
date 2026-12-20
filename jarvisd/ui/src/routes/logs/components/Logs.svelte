@@ -24,6 +24,7 @@
   let emptyText = $state("Загружаю…");
   let downloading = $state(false);
   let logbox = $state();
+  let unfiltered = [];
   let request;
   let reportController;
   let searchTimer;
@@ -59,6 +60,7 @@
       if (signal.aborted) return;
 
       const nextLines = data.lines || [];
+      if (!query) unfiltered = nextLines;
       const nextEmptyText = data.error || (query ? "Ничего не нашлось" : "Пока пусто");
       const sameLines = nextLines.length === lines.length && nextLines.every((line, index) => line === lines[index]);
       const sameEmptyState = nextLines.length > 0 || nextEmptyText === emptyText;
@@ -83,6 +85,7 @@
 
   function selectSource(nextSource) {
     source = preferences.source = nextSource;
+    unfiltered = lines = [];
     clearTimeout(searchTimer);
     searchTimer = undefined;
     void refresh(true);
@@ -91,11 +94,14 @@
   function search(event) {
     query = preferences.query = event.currentTarget.value;
     request?.abort();
+    const needle = query.trim().toLowerCase();
+    lines = needle ? unfiltered.filter(line => line.toLowerCase().includes(needle)) : unfiltered;
+    emptyText = "Ищу…";
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       searchTimer = undefined;
       void refresh(true);
-    }, 250);
+    }, 120);
   }
 
   function changeAutoRefresh(event) {

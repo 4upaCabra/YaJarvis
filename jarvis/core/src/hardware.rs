@@ -27,3 +27,46 @@ pub fn station_model() -> &'static Model {
         )
     })
 }
+
+/// Use only a percentage actually published by the battery driver. Never
+/// infer charge from voltage, attached Bluetooth devices or previous readings.
+pub fn battery_percent(model: &str) -> Option<u8> {
+    if model != "mini3pro" { return None; }
+    read_capacity(std::path::Path::new("/sys/class/power_supply"))
+}
+
+fn read_capacity(root: &std::path::Path) -> Option<u8> {
+    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        let attr = |name| std::fs::read_to_string(path.join(name)).ok().map(|s| s.trim().to_owned());
+        if attr("type")? != "Battery" || attr("scope").as_deref() == Some("Device")
+            || attr("present").as_deref() == Some("0") { return None; }
+        attr("capacity")?.parse::<u8>().ok().filter(|v| *v <= 100)
+    })
+}
+
+pub fn battery_reply(text: &str) -> Option<String> {
+    let cmd = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(text));
+    if station_model().id != "mini3pro" || !matches!(cmd.as_str(),
+        "сколько заряда" | "сколько осталось заряда" | "какой заряд" | "заряд батареи" |
+        "какой заряд батареи" | "сколько заряда осталось" | "какой заряд аккумулятора" |
+        "уровень заряда" | "уровень заряда аккумулятора" | "заряд аккумулятора") { return None; }
+    Some(battery_percent("mini3pro").map_or_else(
+        || "Колонка сейчас не сообщает заряд аккумулятора.".into(),
+        |v| format!("Заряд аккумулятора {v}%.")))
+}
+
+#[test]
+fn battery_is_present_and_in_range() {
+    let root = std::env::temp_dir().join(crate::settings::rand_hex(10));
+    let bat = root.join("battery");
+    std::fs::create_dir_all(&bat).unwrap();
+    std::fs::write(bat.join("type"), "Battery").unwrap();
+    for (val, expected) in [("101",None), ("-1",None), ("73",Some(73))] {
+        std::fs::write(bat.join("capacity"), val).unwrap();
+        assert_eq!(read_capacity(&root),expected);
+    }
+    std::fs::write(bat.join("present"), "0").unwrap();
+    assert_eq!(read_capacity(&root),None);
+    std::fs::remove_dir_all(root).unwrap();
+}

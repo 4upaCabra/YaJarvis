@@ -150,35 +150,29 @@
   </div>
   <div class="sec-b">
     {#if result?.connected}
-      <div class="cn-ok">
-        {@html icon("done")}
-        <span>
-          Яндекс Диск подключён · <b>{accountTitle}</b>
-          {#if accountMeta}<small>{accountMeta}</small>{/if}
-        </span>
+      <div class="f">
+        <label for="bg-logout" class="bg-ok">{@html icon("done")}<span>Яндекс Диск · {accountTitle}</span></label>
+        {#if !result.running}
+          <button id="bg-logout" type="button" class="btn ghost" disabled={pending} onclick={disconnect}>Выйти</button>
+        {/if}
+        {#if accountMeta}<small>{accountMeta}</small>{/if}
       </div>
-      {#if !result.running}
-        <div class="row">
-          <button type="button" class="btn ghost" disabled={pending} onclick={disconnect}>Выйти</button>
-        </div>
-      {/if}
-      <form class={styles.form} onsubmit={start}>
-        <div class="f">
-          <label for="bg-length">Длительная запись фона (минутные порции без записи во флешку)</label>
+      <form class="f" onsubmit={start}>
+        <label for="bg-length">Длительная запись фона</label>
+        <span class="ctl">
           <select id="bg-length" bind:value={minutes} disabled={pending || result.running}>
             <option value={15}>15 минут</option>
             <option value={60}>1 час</option>
             <option value={240}>4 часа</option>
             <option value={480}>8 часов</option>
           </select>
-        </div>
-        <div class="row">
           {#if result.running}
             <button type="button" class="btn" disabled={pending} onclick={() => change("DELETE", backgroundUrl)}>Остановить</button>
           {:else}
-            <button type="submit" class="btn primary" disabled={pending}>Записать фон</button>
+            <button type="submit" class="btn primary" disabled={pending}>Записать</button>
           {/if}
-        </div>
+        </span>
+        <small>Минутные порции сразу уходят на Диск, флешка колонки не изнашивается.</small>
       </form>
     {:else if login?.code}
       <div class={styles.activation}>
@@ -202,12 +196,14 @@
       </div>
     {:else if result}
       {#if login?.error}<p class="note err" role="status">{login.error}</p>{/if}
-      <p class="note">Если вы ещё не пользовались Диском, откройте его, войдите с Яндекс ID и пройдите шаги первого входа, которые покажет Яндекс. Когда откроется список файлов, вернитесь и нажмите «Подключить Яндекс Диск». Если Диск уже открывается, можно подключить его сразу.</p>
-      <div class="row">
-        <a class="btn" href="https://disk.yandex.ru/" target="_blank" rel="noopener noreferrer">Открыть Яндекс Диск</a>
-        <button type="button" class="btn primary" disabled={pending} onclick={connect}>Подключить Яндекс Диск</button>
+      <div class="f">
+        <label for="bg-connect">Яндекс Диск не подключён</label>
+        <span class="ctl">
+          <a class="btn ghost" href="https://disk.yandex.ru/" target="_blank" rel="noopener noreferrer">Открыть Диск</a>
+          <button id="bg-connect" type="button" class="btn primary" disabled={pending} onclick={connect}>Подключить</button>
+        </span>
+        <small>Колонка получит доступ только к папке «Приложения / YaJarvis». Если вы ещё не пользовались Диском, сначала откройте его и пройдите первый вход.</small>
       </div>
-      <p class="note">Колонка получит доступ только к папке «Приложения / YaJarvis». Папка появится автоматически после подключения.</p>
     {:else if !error}
       <p class="note" role="status">Проверяю подключение…</p>
     {/if}
@@ -219,3 +215,8 @@
     {/if}
   </div>
 </section>
+
+<style>
+  .bg-ok { display: inline-flex; align-items: center; gap: 8px; }
+  .bg-ok :global(svg) { flex: none; width: 16px; height: 16px; color: var(--ok, #3ccf7a); }
+</style>

@@ -9,10 +9,12 @@
   let failed = $state(false);
   let name = $state("");
   let nameTouched = false;
+  let revision = 0;
 
   let current = $derived(bt?.name || bt?.alias || "");
   let mode = $derived(bt?.mode === "source" ? "source" : "sink");
   let connected = $derived(bt?.connected || []);
+  let pairing = $derived(bt?.powered && bt?.discoverable && bt?.pairable);
   let devices = $derived(bt?.devices || []);
   let savedMacs = $derived(new Set((bt?.saved || []).map((d) => String(d.mac || "").toUpperCase())));
   let savedDevices = $derived(devices.filter((d) => savedMacs.has(d.mac) || d.connected || d.paired));
@@ -35,30 +37,35 @@
         ],
   );
   let headline = $derived(
-    !bt ? (failed ? "Не удалось узнать состояние" : "Проверяю…")
-      : !bt.supported ? "На этой колонке Bluetooth недоступен"
+    failed ? "Не удалось обновить состояние Bluetooth"
+      : !bt ? "Проверяю…"
+      : !bt.supported ? "Не удалось проверить состояние Bluetooth"
       : mode === "source"
         ? activeDevice
           ? musicReady ? "Подключено: " + activeDevice.name : activeDevice.name + " · доступна только гарнитура"
           : linked ? linked.name + " · нет аудиовыхода" : "Устройство не подключено"
+      : !bt.powered ? "Bluetooth выключен"
       : connected.length ? `Подключено: ${connected.join(", ")}`
-      : bt.discoverable ? `Выберите «${bt.alias || "колонку"}» в настройках Bluetooth`
-      : bt.powered ? "Нет подключённых устройств"
-      : "Выключен",
+      : bt.connections_known === false ? "Bluetooth включён. Список подключений недоступен"
+      : "Bluetooth включён. Устройств нет",
   );
 
   async function refresh() {
+    const request = ++revision;
     try {
-      bt = await api("GET", "/api/bluetooth");
+      const state = await api("GET", "/api/bluetooth");
+      if (request !== revision) return;
+      bt = state;
       failed = false;
       if (!nameTouched) name = bt.name || bt.alias || "";
     } catch {
-      failed = true;
+      if (request === revision) failed = true;
     }
   }
 
   async function act(action, extra = {}) {
     if (busy || scanning) return;
+    revision++;
     busy = true;
     try {
       const reply = await api("POST", "/api/bluetooth", { action, ...extra });
@@ -67,11 +74,14 @@
         bt = { ...bt, name: extra.name };
       }
       scanHint = "";
-      if (reply.status) bt = reply.status;
+      if (reply.status) {
+        bt = reply.status;
+        failed = false;
+      }
       toast(reply.message || "Готово");
     } catch (error) {
       toast(error.message, true);
-      if (action === "connect") await refresh();
+      await refresh();
     } finally {
       busy = false;
     }
@@ -79,6 +89,7 @@
 
   async function scan() {
     if (busy || scanning) return;
+    revision++;
     scanning = true;
     scanHint = "";
     try {
@@ -144,7 +155,7 @@
 
     {#if mode === "sink"}
       <div class="f">
-        <label for="bt-power">Подключение устройств</label>
+        <label for="bt-power">Приём по Bluetooth</label>
         {#if bt?.supported}
           <label class="sw">
             <input id="bt-power" type="checkbox" role="switch" aria-label="Bluetooth" disabled={busy} checked={bt.powered}
@@ -152,10 +163,24 @@
             <span class="tr"></span>
           </label>
         {/if}
-        <small aria-live="polite">{headline}</small>
+        <small id="bt-summary" aria-live="polite">{headline}</small>
+        {#if bt?.powered && !failed}
+          <small id="bt-visibility">
+            {#if pairing}
+              Выберите «{bt.alias || bt.name || "колонку"}» на телефоне. Сопряжение открыто на 2 минуты.
+            {:else if bt.discoverable}
+              Колонка видна при поиске. Сопряжение закрыто.
+            {:else}
+              Колонка скрыта для поиска.
+            {/if}
+            {#if bt.idle_timeout_s && !connected.length && bt.connections_known !== false}
+              Без подключённых устройств Bluetooth выключится через 2 минуты.
+            {/if}
+          </small>
+        {/if}
       </div>
       {#if bt?.supported}
-        {#if bt.powered && (connected.length || !bt.discoverable)}
+        {#if bt.powered && !pairing}
           <div class="f">
             <label for="bt-pair">{connected.length ? "Другое устройство" : "Сопряжение"}</label>
             <button id="bt-pair" class="btn" type="button" disabled={busy} onclick={() => act("pair")}>{connected.length ? "Подключить" : "Начать"}</button>

@@ -148,7 +148,7 @@
     {/each}
   </nav>
 {/snippet}
-<ProfileBasics {tabs} visible={tab==="main"} bind:this={basics}
+<ProfileBasics {tabs} dot={profile.engine === "chatgpt" && profile.chatgpt_dot} visible={tab==="main"} bind:this={basics}
   initial={{ name: initial.name, color: initial.color, prompt: initial.prompt, wake_words: profileWakeWords(initial) }}
   prompts={S.prompts} wakeProfiles={S.wake_profiles || []} allProfiles={S.profiles || []}
   profileId={isNew ? "" : initial.id} standalone={S.standalone || {}}

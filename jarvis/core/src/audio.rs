@@ -31,7 +31,9 @@ pub struct Mic {
     next: AtomicU64,
     seen: AtomicU64,
     muted: AtomicBool,
-    external_override: AtomicBool,
+    external_until: AtomicU64,
+    bt_changed: AtomicU64,
+    last_signal: AtomicU64,
     /// Общее усиление (дБ) для всех подписчиков: слово, ИИ, записи для обучения.
     pub gain_db: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -44,7 +46,9 @@ impl Mic {
             next: AtomicU64::new(0),
             seen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
-            external_override: AtomicBool::new(false),
+            external_until: AtomicU64::new(0),
+            bt_changed: AtomicU64::new(0),
+            last_signal: AtomicU64::new(0),
             gain_db,
         })
     }
@@ -59,11 +63,34 @@ impl Mic {
     }
 
     pub fn set_external_override(&self, on: bool) {
-        self.external_override.store(on, Ordering::Release);
+        let was = self.external_until.swap(if on { now_ms() + 600 } else { 0 }, Ordering::AcqRel);
+        if (was != 0) != on { self.bluetooth_changed(); }
     }
 
     pub fn is_external_override(&self) -> bool {
-        self.external_override.load(Ordering::Acquire)
+        self.external_until.load(Ordering::Acquire) > now_ms()
+    }
+
+    pub(crate) fn bluetooth_changed(&self) {
+        self.bt_changed.store(now_ms(), Ordering::Release);
+    }
+
+    // Учитываем даже изменение на один отсчёт. Это проверка доставки
+    // сигнала до усиления, а не детектор речи.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn signal_recent(&self) -> bool {
+        let last = self.last_signal.load(Ordering::Relaxed);
+        last != 0 && now_ms().saturating_sub(last) < 3000
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn bluetooth_capture_stalled(&self) -> bool {
+        let changed = self.bt_changed.load(Ordering::Acquire);
+        let now = now_ms();
+        let signal = self.last_signal.load(Ordering::Relaxed);
+        changed != 0 && !self.is_muted() && !self.is_external_override()
+            && now.saturating_sub(changed) <= 30_000
+            && now.saturating_sub(changed.max(signal)) >= 6000
     }
 
     /// Подписаться: кадры по ~10 мс; медленный подписчик теряет кадры, а не тормозит остальных.
@@ -142,14 +169,21 @@ impl Mic {
 
     /// Раздать кадр (из сокета или для тестов).
     pub fn publish(&self, pcm: Vec<i16>) {
-        if self.external_override.load(Ordering::Acquire) {
+        if self.is_external_override() {
             return;
+        }
+        if !self.is_muted() && pcm.windows(2).any(|s| s[0] != s[1]) {
+            self.last_signal.store(now_ms(), Ordering::Relaxed);
         }
         self.publish_inner(pcm);
     }
 
     /// Раздать кадр с внешнего источника (микрофон Bluetooth-гарнитуры).
     pub fn publish_external(&self, pcm: Vec<i16>) {
+        // Только живой поток SCO удерживает вход. Зависший arecord не может
+        // навсегда отключить встроенные микрофоны и watchdog.
+        if self.external_until.fetch_update(Ordering::AcqRel, Ordering::Acquire, |until|
+            (until != 0).then(|| now_ms() + 600)).is_err() { return; }
         self.publish_inner(pcm);
     }
 
@@ -221,9 +255,10 @@ struct MultiQueue {
     raw_alsa: bool,
 }
 
-/// Отставание от основного микрофона держим в пределах пары датаграмм (по 10 мс).
-const MULTI_LAG_MAX: usize = 4 * 160;
-const MULTI_LAG_KEEP: usize = 2 * 160;
+/// VQE Миди отдаёт сразу три пакета по 10 мс. Два соседних блока
+/// могут попасть в очередь до пробуждения основного потока.
+const MULTI_LAG_MAX: usize = 6 * 160;
+const MULTI_LAG_KEEP: usize = 3 * 160;
 
 pub fn multi() -> &'static MultiMic {
     static MULTI: OnceLock<MultiMic> = OnceLock::new();
@@ -307,7 +342,7 @@ impl MultiMic {
     }
 }
 
-// Только при прямом захвате после всех шестибайтных кадров идёт метка RAW1.
+// Метка RAW1 относится ко второму каналу детектора, в том числе на Миди v4.
 fn raw_multi_packet(bytes: &[u8]) -> bool {
     bytes.len() % 6 == 4 && bytes.ends_with(b"RAW1")
 }
@@ -627,6 +662,27 @@ impl Player {
         Ok(())
     }
 
+    /// ChatGPT sends a clocked track including continuous Opus silence between
+    /// replies. Keep only a short lead on the device clock. A skipped frame
+    /// must not extend the echo guard or the "speaking" animation.
+    pub fn write_rtc(&self, pcm: &[i16], onset: bool) -> Result<bool, &'static str> {
+        {
+            let mut cur = self.cur.lock().unwrap();
+            let p = cur.as_mut().ok_or("плеер не запущен")?;
+            let queued = p.queued.load(Ordering::Acquire);
+            let delay_ms = queued.saturating_mul(1000) / p.out_bps;
+            if onset {
+                log::info!("ChatGPT: очередь перед динамиком {delay_ms} мс, сокращено пауз {:.0} мс", p.skipped * 1000.0);
+                p.skipped = 0.0;
+            }
+            if skip_rtc_pause(delay_ms, pcm) {
+                p.skipped += pcm.len() as f64 / p.in_rate as f64;
+                return Ok(false);
+            }
+        }
+        self.write(pcm).map(|()| true)
+    }
+
     /// Синхронный поток интеркома. Для ответа модели, пришедшего с опережением,
     /// используем write — паузы и тихие согласные являются частью ответа.
     pub fn write_live(&self, pcm: &[i16]) -> Result<(), &'static str> {
@@ -890,17 +946,23 @@ fn pump(
 }
 
 /// Тихий кусок (пауза между словами/фразами) — его можно выкинуть, догоняя отставание.
+fn skip_rtc_pause(delay_ms: usize, pcm: &[i16]) -> bool {
+    // Much stricter than the intercom threshold. Never discard an entire
+    // mixed speech/silence packet or retime burst-based TTS providers.
+    delay_ms >= 100 && !pcm.is_empty() && pcm.iter().all(|v| v.unsigned_abs() < 96)
+}
+
 fn quiet_chunk(pcm: &[i16]) -> bool {
     !pcm.is_empty() && pcm.iter().all(|v| v.unsigned_abs() < 300)
 }
 
 /// Pipe к aplay по умолчанию 64 КБ (~0.7 с при 48 кГц моно): отставание в нём не видно и не
-/// догоняется. Ужимаем до 16 КБ, остальное ждёт в нашей очереди, где мы его видим.
+/// догоняется. Ужимаем до одной страницы (обычно 4 КБ), остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::io::AsRawFd;
-        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 16 * 1024);
+        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = stdin;
@@ -1060,10 +1122,13 @@ mod tests {
         for k in 2..=7 {
             m.push(&packet(k), false);
         }
-        // отстали больше чем на 4 датаграммы — старое выброшено, отставание снова 2–3 датаграммы
-        assert_eq!(m.take(160).unwrap(), (packet(5), false));
-        assert_eq!(m.take(160).unwrap(), (packet(6), false));
+        // Два блока Миди подряд сохраняются полностью, при переполнении остаётся один.
+        assert_eq!(m.take(160).unwrap(), (packet(2), false));
+        m.push(&packet(8), false);
+        m.push(&packet(9), false);
         assert_eq!(m.take(160).unwrap(), (packet(7), false));
+        assert_eq!(m.take(160).unwrap(), (packet(8), false));
+        assert_eq!(m.take(160).unwrap(), (packet(9), false));
         assert!(m.take(160).is_none());
     }
 
@@ -1125,6 +1190,27 @@ mod tests {
         drop(r);
         player.take_render(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rtc_clock_drift_is_bounded_and_quiet_consonants_survive() {
+        let mut queued = 0usize;
+        let mut spoken = 0;
+        // Six minutes. A slow sink loses 1 ms every frame, with a large
+        // scheduling stall at each turn boundary.
+        for n in 0..18_000 {
+            let frame = if n % 150 < 100 { [0, -100, 25] } else { [1, 0, -1] };
+            if n % 150 == 100 { queued += 350; }
+            if !super::skip_rtc_pause(queued, &frame) {
+                queued += 20;
+                if frame[1] == -100 { spoken += 1; }
+            }
+            queued = queued.saturating_sub(19);
+            if n % 150 == 149 { assert!(queued < 120, "{queued}"); }
+        }
+        assert_eq!(spoken, 12_000);
+        assert!(!super::skip_rtc_pause(5000, &[0, i16::MIN]));
+        assert!(!super::skip_rtc_pause(40, &[0; 320]));
     }
 
     #[test]
@@ -1240,6 +1326,41 @@ mod tests {
             why_from_state(false, true, &[], "midi", false),
             "автономный микрофон jarvis-vqe не передаёт звук, проверьте вкладку «Логи»"
         );
+    }
+
+    #[test]
+    fn receiving_packets_is_not_proof_of_live_audio_at_boot() {
+        let mic = super::Mic::new("unused.sock".into(), Box::new(|| 0));
+        for value in [0, 7, -7] {
+            mic.publish(vec![value; 160]);
+            assert!(mic.online());
+            assert!(!mic.signal_recent());
+        }
+        mic.publish(vec![0, 1, 0]);
+        assert!(mic.signal_recent());
+    }
+
+    #[test]
+    fn stalled_bluetooth_input_cannot_hold_station_mics_or_bypass_mute() {
+        let mic = super::Mic::new("unused.sock".into(), Box::new(|| 0));
+        let (_, rx) = mic.subscribe(8);
+        mic.set_external_override(true);
+        mic.publish(vec![10; 160]);
+        assert!(rx.try_recv().is_err());
+        mic.publish_external(vec![20; 160]);
+        assert_eq!(rx.try_recv().unwrap()[0], 20);
+        // Имитируем оборванный поток без EOF и без stop_and_join.
+        mic.external_until.store(super::now_ms(), super::Ordering::Release);
+        mic.publish(vec![30; 160]);
+        assert_eq!(rx.try_recv().unwrap()[0], 30);
+        assert!(!mic.is_external_override());
+        mic.set_external_override(false);
+        mic.publish_external(vec![40; 160]);
+        assert!(rx.try_recv().is_err());
+        mic.muted.store(true, super::Ordering::Release);
+        mic.publish(vec![50; 160]);
+        assert_eq!(rx.try_recv().unwrap()[0], 0);
+        assert!(!mic.bluetooth_capture_stalled());
     }
 
     #[test]

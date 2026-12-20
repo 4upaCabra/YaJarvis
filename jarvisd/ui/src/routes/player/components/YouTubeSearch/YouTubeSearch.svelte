@@ -82,6 +82,7 @@
   let activeSourceId = $derived(source?.id || "");
   let activeSourceName = $derived(source?.name || activeSourceId);
   let isYoutubeSource = $derived(activeSourceId === "youtube");
+  let musicOnly = $derived(isYoutubeSource && sort === "music");
   let isYandexMusicSource = $derived(activeSourceId === "yandex-music");
 
   let youtubeSigned = $derived(
@@ -159,6 +160,44 @@
     }
   }
 
+  // YouTube repeats the local result types as localized filter chips.
+  function extraChips(list) {
+    const seen = new Set(["все", "видео", "shorts", "шортс", "плейлисты", "музыка",
+      "только музыка", "all", "video", "videos", "playlists", "music"]);
+    return list.filter((chip) => {
+      const key = chip?.label?.trim().toLowerCase().replaceAll("ё", "е").replace(/\s+/g, " ");
+      if (!key || seen.has(key) || (!chip.params && !chip.continuation)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  function uniqueResults(rows, existing = []) {
+    const key = (it) => `${itemSource(it)}:${itemKind(it)}:${it.ID}`;
+    const seen = new Set(existing.map(key));
+    return rows.filter((it) => {
+      const id = key(it);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+
+  function changeSort(value) {
+    const switchingMusic = musicOnly !== (value === "music");
+    sort = value;
+    activeChipContinuation = "";
+    activeChipParams = "";
+    if (switchingMusic) {
+      ytKind = "all";
+      chips = [];
+      correction = null;
+      items = [];
+      nextContinuation = "";
+    }
+    onFilterChange();
+  }
+
   async function runSearch(raw = query, { chipContinuation = "", chipParams = "" } = {}) {
     const q = String(raw || "").trim();
     const sourceId = activeSourceId;
@@ -187,8 +226,8 @@
           return [];
         });
         // Interleave by rank so one catalogue never hides the others.
-        items = Array.from({ length: Math.max(0, ...groups.map(g => g.length)) },
-          (_, i) => groups.map(g => g[i]).filter(Boolean)).flat();
+        items = uniqueResults(Array.from({ length: Math.max(0, ...groups.map(g => g.length)) },
+          (_, i) => groups.map(g => g[i]).filter(Boolean)).flat());
         if (failed.length) error = "Не удалось выполнить поиск в " + failed.join(", ");
         return;
       }
@@ -196,8 +235,8 @@
         {
           source: sourceId,
           q,
-          type: isYoutubeSource ? ytKind : isYandexMusicSource ? ymKind : "",
-          ...(isYoutubeSource ? {
+          type: musicOnly ? "music" : isYoutubeSource ? ytKind : isYandexMusicSource ? ymKind : "",
+          ...(musicOnly ? { sort: "music" } : isYoutubeSource ? {
             sort,
             date,
             duration,
@@ -211,11 +250,11 @@
         { signal: ctrl.signal },
       );
       if (seq !== searchSeq) return;
-      items = data.items;
+      items = uniqueResults(data.items);
       nextContinuation = isYoutubeSource ? (data.continuation || "") : "";
       if (isYoutubeSource) {
         if (Array.isArray(data.chips) && (data.chips.length > 0 || !chipContinuation)) {
-          chips = data.chips;
+          chips = extraChips(data.chips);
         }
         correction = data.correction || null;
       } else {
@@ -241,16 +280,15 @@
         {
           source: "youtube",
           q: lastQuery,
-          type: ytKind,
+          type: musicOnly ? "music" : ytKind,
+          sort,
           continuation: nextContinuation,
         },
         { signal: ctrl.signal },
       );
       if (seq !== searchSeq || ctrl.signal.aborted) return;
-      const seen = new Set(items.map((it) => `${itemKind(it)}:${it.ID}`));
-      const extra = data.items.filter((it) => !seen.has(`${itemKind(it)}:${it.ID}`));
-      items = [...items, ...extra];
-      nextContinuation = data.continuation || "";
+      items = [...items, ...uniqueResults(data.items, items)];
+      nextContinuation = data.continuation === nextContinuation ? "" : data.continuation || "";
     } catch (failure) {
       if (!ctrl.signal.aborted && seq === searchSeq) {
         error = failure?.message || "Не удалось загрузить ещё результаты";
@@ -263,7 +301,7 @@
   function clickChip(chip) {
     const activeQuery = query.trim() || lastQuery;
     if (!activeQuery) return;
-    if (chip.continuation) {
+    if (chip.continuation && activeChipContinuation !== chip.continuation) {
       activeChipContinuation = chip.continuation;
       activeChipParams = "";
       void runSearch(activeQuery, { chipContinuation: chip.continuation });
@@ -520,10 +558,11 @@
           {#each [["all", "Всё"], ["video", "Видео"], ["shorts", "Shorts"], ["playlist", "Плейлисты"]] as [value, label] (value)}
             <button
               type="button"
-              class={{ on: ytKind === value }}
-              aria-pressed={ytKind === value}
+              class={{ on: !musicOnly && ytKind === value && !activeChipContinuation && !activeChipParams }}
+              aria-pressed={!musicOnly && ytKind === value && !activeChipContinuation && !activeChipParams}
               onclick={() => {
-                if (ytKind === value) return;
+                if (!musicOnly && ytKind === value && !activeChipContinuation && !activeChipParams) return;
+                if (musicOnly) sort = "relevance";
                 ytKind = value;
                 activeChipContinuation = "";
                 activeChipParams = "";
@@ -542,22 +581,22 @@
         </div>
 
         <div class={styles.tools}>
-          <button type="button" class={[styles.toggleChip, { [styles.on]: filterCount > 0 }]}
-            aria-haspopup="dialog" onclick={openFilters}>
-            {@html icon("tune")} Фильтры
-            {#if filterCount}<span>{filterCount}</span>{/if}
-          </button>
-          <label class={[styles.toggleChip, styles.sort, { [styles.on]: sort !== "relevance" }]} data-tip="Сортировка">
+          {#if !musicOnly}
+            <button type="button" class={[styles.toggleChip, { [styles.on]: filterCount > 0 }]}
+              aria-haspopup="dialog" onclick={openFilters}>
+              {@html icon("tune")} Фильтры
+              {#if filterCount}<span>{filterCount}</span>{/if}
+            </button>
+          {/if}
+          <label class={[styles.toggleChip, styles.sort, { [styles.on]: sort !== "relevance", [styles.musicSort]: musicOnly }]} data-tip="Сортировка">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4"/>
             </svg>
-            <select aria-label="Сортировка" bind:value={sort} onchange={() => {
-              activeChipContinuation = "";
-              activeChipParams = "";
-              onFilterChange();
-            }}>
+            {#if musicOnly}Только музыка{/if}
+            <select aria-label="Сортировка" value={sort} onchange={(e) => changeSort(e.currentTarget.value)}>
               <option value="relevance">По релевантности</option>
+              <option value="music">Только музыка</option>
               <option value="date">По дате</option>
               <option value="views">По просмотрам</option>
               <option value="rating">По рейтингу</option>
@@ -566,15 +605,15 @@
         </div>
       </div>
 
-      {#if chips.length}
+      {#if !musicOnly && chips.length}
         <div class={styles.chipsRow} role="group" aria-label="Фильтры YouTube">
           {#each chips as chip (chip.label)}
+            {@const selected = !!(chip.selected || (chip.params && activeChipParams === chip.params)
+              || (chip.continuation && activeChipContinuation === chip.continuation))}
             <button
               type="button"
-              class={[styles.ytChip, {
-                [styles.on]: chip.selected || (chip.params && activeChipParams === chip.params),
-              }]}
-              aria-pressed={chip.selected || (chip.params && activeChipParams === chip.params)}
+              class={[styles.ytChip, { [styles.on]: selected }]}
+              aria-pressed={selected}
               onclick={() => clickChip(chip)}
             >
               {chip.label}

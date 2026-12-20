@@ -96,6 +96,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "speaker-home.json",
     "speaker-sync",
     "mic-muted",
+    "mic-adc-cut",
     "settings.json.bak",
     "seed.json",
     "chatgpt-chat.json",

@@ -89,6 +89,7 @@ struct RecentLedger {
 
 pub struct Music {
     state: Mutex<Remote>,
+    pub(crate) phone: crate::bluetooth::media::Phone,
     start_lock: tokio::sync::Mutex<()>,
     paused_at: Mutex<Option<Instant>>,
     active_provider: Mutex<Option<String>>,
@@ -114,6 +115,7 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            phone: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
             paused_at: Mutex::default(),
             active_provider: Mutex::default(),
@@ -408,7 +410,16 @@ impl Music {
     }
 
     pub fn playing(&self) -> bool {
+        self.local_playing() || self.phone.playing()
+    }
+
+    pub(crate) fn local_playing(&self) -> bool {
         self.state.lock().unwrap().playing || self.alice.lock().unwrap().playing()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn playback_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.playing_tx.subscribe()
     }
 
     pub(crate) fn playing_title(&self) -> String {
@@ -484,6 +495,7 @@ impl Music {
 
     /// Возобновить музыку только по валидному токену голосовой паузы (если пользователь сам не менял состояние).
     pub async fn resume_if_voice_paused(&self, host: &Host, token: &VoicePauseToken) -> bool {
+        if self.phone.playing() { return false; }
         let valid = {
             let mut vp = self.voice_pause.lock().unwrap();
             if vp.as_ref() == Some(token) && self.transport_seq.load(Ordering::Acquire) == token.seq {
@@ -550,6 +562,10 @@ impl Music {
     }
 
     pub fn paused_recently(&self) -> bool {
+        self.phone.paused_recently() || self.local_paused_recently()
+    }
+
+    fn local_paused_recently(&self) -> bool {
         let local_recent = self.state.lock().unwrap().paused
             && self
                 .paused_at
@@ -619,11 +635,11 @@ impl Music {
         let _guard = self.start_lock.try_lock().map_err(|_| "Музыка уже запускается")?;
         crate::multiroom::house::local_start("start", false).await?;
         // Между отрисовкой кнопки и нажатием состояние могло измениться.
-        if self.playing() {
+        if self.local_playing() {
             return Ok(());
         }
         if self.state().paused || self.use_alice() {
-            return self.transport(host, "resume", Value::Null).await;
+            return self.transport_with_source(host, None, "resume", Value::Null).await;
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         let mut providers = host.music_providers();
@@ -662,7 +678,24 @@ impl Music {
     }
 
     pub async fn transport(&self, host: &Host, op: &str, args: Value) -> Result<(), String> {
+        if let Some(result) = self.phone_command(op).await {
+            return result.map(|_| ());
+        }
         self.transport_with_source(host, None, op, args).await
+    }
+
+    pub(crate) async fn phone_command(&self, op: &str) -> Option<Result<&'static str, String>> {
+        if self.phone.selected() {
+            match op {
+                "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
+                "like" | "dislike" | "repeat" | "seek" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                _ => {}
+            }
+        }
+        let busy = self.local_playing() || self.local_paused_recently() || self.state.lock().unwrap().paused;
+        let result = self.phone.control(op, busy).await?;
+        if result.is_ok() { self.cancel_voice_resume(); }
+        Some(result)
     }
 
     pub async fn transport_with_source(
@@ -676,6 +709,9 @@ impl Music {
             && self.use_alice()
             && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related" | "like" | "dislike")
         {
+            if matches!(op, "resume" | "next" | "prev" | "related") {
+                self.phone.yield_to_local().await?;
+            }
             if !matches!(op, "like" | "dislike") {
                 self.bump_transport_seq();
             }
@@ -713,6 +749,21 @@ impl Music {
 
     /// Ставит на паузу активный провайдер и музыку Алисы, сохраняя активный трек для продолжения.
     pub async fn pause_all(&self, host: &Host) {
+        if self.phone.playing() {
+            let _ = self.phone.control("pause", false).await;
+        }
+        self.pause_local(host).await;
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) async fn pause_for_phone(&self, host: &Host) {
+        if self.phone.playing() && self.local_playing() {
+            log::info!("Bluetooth: телефон начал воспроизведение, ставлю музыку колонки на паузу");
+            self.pause_local(host).await;
+        }
+    }
+
+    async fn pause_local(&self, host: &Host) {
         self.bump_transport_seq();
         let pause_alice = self.alice.lock().unwrap().playing();
         let active_target = self.active_provider_id().and_then(|id| host.music_provider(&id));
@@ -736,6 +787,9 @@ impl Music {
     }
 
     pub async fn stop_all(&self, host: &Host) {
+        if self.phone.playing() {
+            let _ = self.phone.control("pause", false).await;
+        }
         self.bump_transport_seq();
         let stop_alice = self.alice.lock().unwrap().active();
         let providers = host.music_providers();
@@ -780,6 +834,7 @@ impl Music {
     }
 
     pub async fn pause_button(&self, host: &Host) {
+        if self.phone.selected() { return; }
         let next = {
             let youtube = self.state.lock().unwrap();
             let alice = self.alice.lock().unwrap();
@@ -1024,6 +1079,10 @@ impl Music {
         }
         let switch_active = switch_active && !enqueue;
         crate::multiroom::house::local_start(op, args["queue"] == true || op == "play" && !switch_active).await?;
+        if !enqueue && ((switch_active && op != "propose") || matches!(op, "resume" | "next" | "prev")
+            || (op == "related" && args["play"] == true)) {
+            self.phone.yield_to_local().await?;
+        }
         self.init_history(&host.data_dir, std::slice::from_ref(&target));
         if op == "stop" {
             self.cancel.send_modify(|n| *n = n.wrapping_add(1));
@@ -1166,6 +1225,9 @@ impl Music {
             }
         };
         let Some(st) = st.filter(|st| st.active || st.playing) else { return };
+        if st.playing {
+            let _ = self.phone.yield_to_local().await;
+        }
         let prev = self.active_provider_id();
         if let Some(prev) = prev.filter(|p| p != provider_id)
             && let Some(old) = host.music_provider(&prev)
@@ -1532,6 +1594,21 @@ impl Music {
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
         let command = command(text);
+        let normalized = fastcmd::norm_text(text);
+        let phone_only = [" по блютуз", " по блютусу", " по блютузу", " по bluetooth", " на телефоне", " с телефона"]
+            .into_iter().find_map(|s| normalized.strip_suffix(s));
+        if let Some((op, _, _)) = phone_only.and_then(self::command) {
+            return Some(match self.phone_command(op).await {
+                Some(Ok(s)) => s.into(),
+                Some(Err(e)) => e,
+                None => "Нет активного плеера телефона по Bluetooth.".into(),
+            });
+        }
+        if let Some((op, _, _)) = &command
+            && match_source_hint(&host.music_providers(), text).is_none()
+            && let Some(result) = self.phone_command(op).await {
+            return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+        }
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
             return Some(match self.alice_control(op, args).await {
@@ -2000,7 +2077,10 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     match t.as_str() {
         "pause" | "пауза" => return simple("pause", "Пауза."),
         "resume" | "play" | "продолжить" => return simple("resume", "Продолжаю."),
-        "next" | "skip" => return Some(("related", json!({"expected":""}), "")),
+        "next" | "skip" => return Some(("next", Value::Null, "Переключаю трек.")),
+        "prev" | "previous" | "предыдущий" | "предыдущая" | "предыдущую" | "предыдущее"
+            | "предыдущий трек" | "предыдущую песню" | "предыдущее видео" | "предыдущий ролик" =>
+            return simple("prev", "Переключаю назад."),
         _ => {}
     }
     if starts(&[
@@ -2059,6 +2139,12 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "дальше трек",
         "дальше песню",
         "дальше музыку",
+        "пропусти трек",
+        "пропусти песню",
+    ]) {
+        return Some(("next", Value::Null, "Переключаю трек."));
+    }
+    if starts(&[
         "включи похож",
         "поставь похож",
     ]) {
@@ -3167,7 +3253,8 @@ mod tests {
         assert_eq!(command("выключи повтор").unwrap().0, "repeat");
         assert_eq!(command("pause").unwrap().0, "pause");
         assert_eq!(command("resume").unwrap().0, "resume");
-        assert_eq!(command("next").unwrap().0, "related");
+        assert_eq!(command("next").unwrap().0, "next");
+        assert_eq!(command("включи похожее").unwrap().0, "related");
     }
 
     #[test]
@@ -3626,8 +3713,10 @@ mod tests {
             "дальше",
             "следующий",
             "следующий трек",
+            "следующее",
+            "пропусти трек",
         ] {
-            assert_eq!(command(phrase).map(|(op, _, _)| op), Some("related"), "{phrase}");
+            assert_eq!(command(phrase).map(|(op, _, _)| op), Some("next"), "{phrase}");
         }
         assert_eq!(command("сначала").map(|(op, _, _)| op), Some("seek"));
         assert_eq!(command("продолжи").map(|(op, _, _)| op), Some("resume"));
@@ -3841,7 +3930,7 @@ mod tests {
         assert_eq!(command("перемотай назад на 10 секунд").unwrap().1, json!({"delta": -10.0, "abs": false}));
         assert_eq!(command("отмотай на 15 секунд").unwrap().1, json!({"delta": -15.0, "abs": false}));
         // «пропусти» без длительности не уходит в seek
-        assert!(command("пропусти трек").is_none());
+        assert_eq!(command("пропусти трек").unwrap().0, "next");
     }
 
     #[test]

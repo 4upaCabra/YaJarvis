@@ -26,7 +26,14 @@ struct St {
     fail_streak: u32,
     /// Запущенный распознаватель ждёт три канала (основной, BNR, сырой), а не один.
     ch3: bool,
+    /// Какую из моделей-кандидатов сейчас пробуем.
+    model_idx: usize,
+    /// Библиотека отвергла все модели: больше не запускаем, пока ядро не перезапустят.
+    exhausted: bool,
 }
+
+/// spotcmd завершается с кодом 3, если библиотека прошивки не открыла модель.
+const EXIT_MODEL_REJECTED: i32 = 3;
 
 const QUASAR_LIBS: &str = "/system/vendor/quasar/libs";
 #[cfg(any(target_os = "linux", test))]
@@ -77,8 +84,8 @@ fn format_spotcmd_stderr(raw: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" | ");
-    let mut out: String = joined.chars().take(400).collect();
-    if joined.chars().count() > 400 {
+    let mut out: String = joined.chars().take(600).collect();
+    if joined.chars().count() > 600 {
         out.push('…');
     }
     out
@@ -142,9 +149,9 @@ mod tests {
         assert_eq!(retry_delay(10), Duration::from_secs(1800));
 
         assert_eq!(format_spotcmd_stderr("\n  spotcmd: err1 \n\n  err2  \n"), "spotcmd: err1 | err2");
-        let long = "x".repeat(450);
+        let long = "x".repeat(650);
         let clipped = format_spotcmd_stderr(&long);
-        assert_eq!(clipped.chars().count(), 401);
+        assert_eq!(clipped.chars().count(), 601);
         assert!(clipped.ends_with('…'));
 
         let sample = serde_json::json!({
@@ -215,6 +222,40 @@ mod tests {
     }
 
     #[test]
+    fn composite_multiflags_model_beats_its_numbered_parts() {
+        // Новая Миди (libyandex_spotter.so): alisa/multiflags.txt собирает части 0/ и 1/.
+        // Часть 0 сама по себе библиотека не открывает — раньше брали именно её.
+        let root = std::env::temp_dir().join(format!("jarvis-multiflags-{}", crate::settings::rand_hex(6)));
+        let alisa = root.join("activation/alisa");
+        for part in ["0", "1", "10"] {
+            std::fs::create_dir_all(alisa.join(part)).unwrap();
+            std::fs::write(alisa.join(part).join("flags.txt"), "ok").unwrap();
+        }
+        std::fs::create_dir_all(alisa.join("verifier-model")).unwrap();
+        std::fs::write(alisa.join("verifier-model/flags.txt"), "ok").unwrap();
+        // без multiflags — по порядку номеров, вспомогательные сети не берём
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[], &[&root]),
+            vec![alisa.join("0"), alisa.join("1"), alisa.join("10")]
+        );
+        std::fs::write(alisa.join("multiflags.txt"), "ok").unwrap();
+        assert!(model_ready(&alisa));
+        assert_eq!(activation_model_dir_in("alisa", &[], &[&root]), Some(alisa.clone()));
+        assert_eq!(
+            activation_model_dirs_in("alice", &[], &[&root]),
+            vec![alisa.clone(), alisa.join("0"), alisa.join("1"), alisa.join("10")]
+        );
+        // spotter.json Яндекса указывает на папку — тоже берём её целиком первой, без повторов
+        let cfg = root.join("spotter.json");
+        std::fs::write(&cfg, serde_json::json!({"models":[{"type":"activation/alisa","path":alisa}]}).to_string()).unwrap();
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[&cfg], &[&root]),
+            vec![alisa.clone(), alisa.join("0"), alisa.join("1"), alisa.join("10")]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detects_userland_arch_across_quasar_fallbacks() {
         let dir = std::env::temp_dir().join(format!("jarvis-spot-arch-{}", crate::settings::rand_hex(6)));
         let libs = dir.join("libs");
@@ -262,7 +303,10 @@ const IDLE_STOP: Duration = Duration::from_secs(120);
 
 pub struct CmdSpotter {
     path: PathBuf,
-    model: Option<PathBuf>,
+    /// Кандидаты по порядку; пусто — штатная модель команд.
+    models: Arc<Vec<PathBuf>>,
+    /// Для журнала: «команды», «активация «Алиса»» и т. п.
+    label: &'static str,
     words: Option<std::collections::BTreeSet<String>>,
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
@@ -408,7 +452,8 @@ impl CmdSpotter {
         }
         path.exists().then(|| CmdSpotter {
             path,
-            model: None,
+            models: Arc::default(),
+            label: "команды",
             words: station_words(),
             on_hit,
             st: Arc::default(),
@@ -417,17 +462,29 @@ impl CmdSpotter {
         })
     }
 
-    pub fn new_with_model(data: &Path, model: PathBuf, on_hit: OnHit) -> Option<CmdSpotter> {
+    /// `models` — кандидаты по порядку: если библиотека откажется от первой, берём следующую.
+    pub fn new_with_model(
+        data: &Path,
+        models: Vec<PathBuf>,
+        label: &'static str,
+        on_hit: OnHit,
+    ) -> Option<CmdSpotter> {
+        let models: Vec<PathBuf> = models.into_iter().filter(|m| model_ready(m)).collect();
+        if models.is_empty() {
+            return None;
+        }
         let path = data.join("spotcmd");
         #[cfg(target_os = "linux")]
         if let Err(reason) = prepare_spotcmd(&path) {
-            log::info!("активация: распознаватель недоступен: {reason}");
+            log::info!("{label}: распознаватель недоступен: {reason}");
             return None;
         }
-        (path.exists() && model.join("flags.txt").is_file()).then(|| CmdSpotter {
+        log::info!("{label}: модель {}", models[0].display());
+        path.exists().then(|| CmdSpotter {
             ch3: spotcmd_knows_ch3(&path),
             path,
-            model: Some(model),
+            models: Arc::new(models),
+            label,
             words: None,
             on_hit,
             st: Arc::default(),
@@ -445,6 +502,11 @@ impl CmdSpotter {
         self.active.store(false, Ordering::Release);
     }
 
+    /// false — библиотека прошивки отвергла все модели, распознаватель не работает.
+    pub fn usable(&self) -> bool {
+        !self.st.lock().unwrap().exhausted
+    }
+
     pub fn recognizes(&self, phrase: &str) -> Option<bool> {
         self.words.as_ref().map(|words| words.contains(phrase))
     }
@@ -457,6 +519,9 @@ impl CmdSpotter {
     /// То же с тремя каналами Яндекса (основной, BNR, сырой), если они есть.
     pub fn feed_multi(&self, pcm: &[i16], multi: Option<&[[i16; 3]]>) {
         let mut st = self.st.lock().unwrap();
+        if st.exhausted {
+            return;
+        }
         st.last_on = Some(Instant::now());
         if st.child.is_none()
             && st.broken.is_none_or(|t| t.elapsed() > retry_delay(st.fail_streak))
@@ -484,8 +549,9 @@ impl CmdSpotter {
     }
 
     fn start(&self, st: &mut St) {
+        let label = self.label;
         let mut cmd = Command::new(&self.path);
-        if let Some(model) = &self.model {
+        if let Some(model) = self.models.get(st.model_idx) {
             cmd.arg(model);
         }
         if self.ch3 {
@@ -515,7 +581,7 @@ impl CmdSpotter {
             Err(e) => {
                 st.fail_streak = st.fail_streak.saturating_add(1);
                 let next_s = retry_delay(st.fail_streak).as_secs();
-                log::info!("команды: распознаватель не запустился: {e} — попробую через {next_s} с");
+                log::info!("{label}: распознаватель не запустился: {e} — попробую через {next_s} с");
                 st.broken = Some(Instant::now());
                 return;
             }
@@ -572,7 +638,8 @@ impl CmdSpotter {
                 }
             }
         });
-        let (on_hit, shared, active) = (self.on_hit.clone(), self.st.clone(), self.active.clone());
+        let (on_hit, shared, active, models) =
+            (self.on_hit.clone(), self.st.clone(), self.active.clone(), self.models.clone());
         let _ = std::thread::Builder::new().name("spotcmd-out".into()).stack_size(128 * 1024).spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(p) = line.strip_prefix("HIT ") {
@@ -587,13 +654,30 @@ impl CmdSpotter {
                 st.child = None;
                 st.feed = None;
                 active.store(false, Ordering::Release);
-                if started.elapsed() < Duration::from_secs(5) {
+                let rejected = matches!(status.as_ref().ok().and_then(|s| s.code()), Some(EXIT_MODEL_REJECTED | 4));
+                if started.elapsed() < Duration::from_secs(5) && rejected && !models.is_empty() {
+                    let failed_model = models.get(st.model_idx).map(|m| m.display().to_string()).unwrap_or_default();
+                    log::info!("{label}: библиотека прошивки не открыла модель {failed_model}: {detail}");
+                    st.model_idx += 1;
+                    if let Some(next) = models.get(st.model_idx) {
+                        // следующую модель пробуем сразу, без паузы
+                        log::info!("{label}: пробую модель {}", next.display());
+                        st.broken = None;
+                    } else {
+                        log::warn!(
+                            "{label}: ни одна из моделей ({}) не подошла библиотеке прошивки — распознаватель выключен",
+                            models.len()
+                        );
+                        st.exhausted = true;
+                        st.broken = Some(Instant::now());
+                    }
+                } else if started.elapsed() < Duration::from_secs(5) {
                     st.fail_streak = st.fail_streak.saturating_add(1);
                     let next_s = retry_delay(st.fail_streak).as_secs();
                     if detail.is_empty() {
-                        log::info!("команды: распознаватель сразу завершился ({status:?}) — попробую через {next_s} с");
+                        log::info!("{label}: распознаватель сразу завершился ({status:?}) — попробую через {next_s} с");
                     } else {
-                        log::info!("команды: распознаватель сразу завершился ({status:?}): {detail} — попробую через {next_s} с");
+                        log::info!("{label}: распознаватель сразу завершился ({status:?}): {detail} — попробую через {next_s} с");
                     }
                     st.broken = Some(Instant::now());
                 } else {
@@ -619,11 +703,38 @@ fn model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {
     }
 }
 
+/// Модель, которую библиотека Яндекса может открыть: обычная (flags.txt) или составная
+/// (multiflags.txt — новые прошивки с libyandex_spotter.so собирают «Алису» из частей 0/1/…).
+pub(crate) fn model_ready(dir: &Path) -> bool {
+    dir.join("multiflags.txt").is_file() || dir.join("flags.txt").is_file()
+}
+
 // Some firmware stores the actual models under activation/{alisa,yandex}/{0,1}.
 // Do not accept verifier-model or counteractivation-features as wake detectors.
+// The directory itself goes first: with multiflags.txt its numbered parts are not
+// standalone models, and the library refuses them.
+fn activation_variants(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if model_ready(dir) {
+        out.push(dir.to_path_buf());
+    }
+    let mut numbered: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_str()?.parse::<u32>().ok()?;
+            let p = e.path();
+            model_ready(&p).then_some((n, p))
+        })
+        .collect();
+    numbered.sort();
+    out.extend(numbered.into_iter().map(|(_, p)| p));
+    out
+}
+
 fn activation_variant(dir: &Path) -> Option<PathBuf> {
-    [dir.to_path_buf(), dir.join("0"), dir.join("1")]
-        .into_iter().find(|candidate| candidate.join("flags.txt").is_file())
+    activation_variants(dir).into_iter().next()
 }
 
 fn valid_model_by_type(v: &serde_json::Value, kind: &str) -> Option<PathBuf> {
@@ -651,45 +762,50 @@ fn kind_aliases(kind: &str) -> &[&str] {
     }
 }
 
-fn find_activation_dir_bfs(root: &Path, aliases: &[&str], depth: u8) -> Option<PathBuf> {
-    if depth > 2 || !root.is_dir() {
-        return None;
-    }
-    let mut subdirs = Vec::new();
-    let rd = std::fs::read_dir(root).ok()?;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.contains("verifier") || name.contains("command") || name == "vad" || name.starts_with("intonation") || name.starts_with("counter") {
-            continue;
-        }
-        if aliases.iter().any(|a| name == *a) && let Some(model) = activation_variant(&path) {
-            return Some(model);
-        }
-        subdirs.push(path);
-    }
-    subdirs.sort();
-    for sub in subdirs {
-        if let Some(found) = find_activation_dir_bfs(&sub, aliases, depth + 1) {
-            return Some(found);
+fn collect_activation_dirs(root: &Path, aliases: &[&str], depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 4 { return; }
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let mut dirs: Vec<_> = rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path()).collect();
+    dirs.sort();
+    for path in dirs {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if name.contains("verifier") || name.contains("command") || name == "vad"
+            || name.starts_with("intonation") || name.starts_with("counter") { continue; }
+        if aliases.contains(&name.as_str()) {
+            for model in activation_variants(&path) {
+                if !out.contains(&model) { out.push(model); }
+            }
+        } else {
+            collect_activation_dirs(&path, aliases, depth + 1, out);
         }
     }
-    None
 }
 
-fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Option<PathBuf> {
+/// Все подходящие модели слова по порядку: что указал Яндекс в spotter.json, потом штатные
+/// папки. Если библиотека откажется от первой, распознаватель перейдёт к следующей.
+fn activation_model_dirs_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Vec<PathBuf> {
     let aliases = kind_aliases(kind);
+    let mut out: Vec<PathBuf> = Vec::new();
+    fn add(out: &mut Vec<PathBuf>, dirs: Vec<PathBuf>) {
+        for d in dirs {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
     for cfg in configs {
         let Some(v) = std::fs::read(cfg).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
             continue;
         };
         for alias in aliases {
             for model_type in [format!("activation/{alias}"), (*alias).to_string()] {
+                if let Some(path) = model_by_type(&v, &model_type) {
+                    add(&mut out, activation_variants(path));
+                }
                 if let Some(dir) = valid_model_by_type(&v, &model_type) {
-                    return Some(dir);
+                    add(&mut out, vec![dir]);
                 }
             }
         }
@@ -697,32 +813,37 @@ fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Op
     for root in roots {
         for alias in aliases {
             for cand in [root.join("activation").join(alias), root.join(alias)] {
-                if let Some(model) = activation_variant(&cand) {
-                    return Some(model);
-                }
+                add(&mut out, activation_variants(&cand));
             }
         }
     }
+    // A rejected path from spotter.json must not hide a second model in
+    // a locale/version subfolder (notably on Mini 3 Pro).
     for root in roots {
-        if let Some(found) = find_activation_dir_bfs(root, aliases, 0) {
-            return Some(found);
-        }
+        collect_activation_dirs(root, aliases, 0, &mut out);
     }
-    None
+    out
+}
+
+fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Option<PathBuf> {
+    activation_model_dirs_in(kind, configs, roots).into_iter().next()
+}
+
+const SPOTTER_CONFIGS: [&str; 2] = ["/data/quasar/data/spotter.json", "/data/quasar/spotter.json"];
+const SPOTTER_ROOTS: [&str; 5] = [
+    "/system/vendor/quasar/spotter_models", "/data/quasar/data/spotter_model",
+    "/data/quasar/data/spotter_models", "/system/vendor/quasar/spotter_model",
+    "/data/quasar/spotter_models",
+];
+
+pub fn activation_model_dirs_for(kind: &str) -> Vec<PathBuf> {
+    let configs: Vec<&Path> = SPOTTER_CONFIGS.iter().map(Path::new).collect();
+    let roots: Vec<&Path> = SPOTTER_ROOTS.iter().map(Path::new).collect();
+    activation_model_dirs_in(kind, &configs, &roots)
 }
 
 pub fn activation_model_dir_for(kind: &str) -> Option<PathBuf> {
-    activation_model_dir_in(
-        kind,
-        &[
-            Path::new("/data/quasar/data/spotter.json"),
-            Path::new("/data/quasar/spotter.json"),
-        ],
-        &[
-            Path::new("/system/vendor/quasar/spotter_models"),
-            Path::new("/data/quasar/data/spotter_model"),
-        ],
-    )
+    activation_model_dirs_for(kind).into_iter().next()
 }
 
 pub fn activation_model_dir() -> Option<PathBuf> {
@@ -733,7 +854,7 @@ fn station_words() -> Option<std::collections::BTreeSet<String>> {
     let config = std::fs::read("/data/quasar/data/spotter.json").ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     let dir = config.as_ref().and_then(|v| model_by_type(v, "command"))
-        .filter(|p| p.join("flags.txt").is_file())
+        .filter(|p| model_ready(p))
         .unwrap_or(Path::new("/system/vendor/quasar/spotter_models/command"));
     let text = std::fs::read_to_string(dir.join("words.txt")).ok()?;
     let words: std::collections::BTreeSet<_> = text.lines().filter_map(|line| {

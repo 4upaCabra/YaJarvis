@@ -365,13 +365,18 @@ export function jelly(root, o) {
   const X = Motion.S(toX(o.value ?? min), 900, 50), DX = Motion.S(X.x, 260, 18), DY = Motion.S(CY, 420, 22), DS = Motion.S(REST, 420, 22), PS = Motion.S(1, 520, 16);
   const tune = (s, k, c) => { s.k = k; s.c = Motion.reduce ? 2 * Math.sqrt(k) : c; };
   const rubber = (x, a, b, d = 18) => x < a ? a - (1 - 1 / ((a - x) * 0.55 / d + 1)) * d : x > b ? b + (1 - 1 / ((x - b) * 0.55 / d + 1)) * d : x;
-  const localX = (e) => e.clientX - root.getBoundingClientRect().left;
+  const localX = (e) => {
+    const rect = root.getBoundingClientRect();
+    W = root.clientWidth || W;
+    return (e.clientX - rect.left) * W / (rect.width || W || 1);
+  };
   let dragging = false, hover = false, lifted = false, lastSent = null;
   const sync = () => { const up = dragging || lifted; DY.t = up ? CY + RISE : CY; DS.t = up ? 1 : REST; PS.t = dragging ? 1.18 : hover ? 1.1 : 1; Motion.add(anim); };
   const value = () => snap(toV(Motion.clamp(X.t, R, W - R)));
 
   root.addEventListener("pointerdown", (e) => {
-    if (o.disabled?.()) return;
+    if (o.disabled?.() || !e.isPrimary || e.button !== 0 || !root.clientWidth) return;
+    lastSent = null;
     dragging = true; try { root.setPointerCapture(e.pointerId); } catch { /* */ }
     tune(X, 900, 50); X.t = rubber(localX(e), R, W - R); sync();
   });
@@ -380,11 +385,16 @@ export function jelly(root, o) {
     X.t = rubber(localX(e), R, W - R);
     const v = value(); if (v !== lastSent) { lastSent = v; o.onInput?.(v); }
   });
-  const end = () => {
-    if (!dragging) return;
-    dragging = false; tune(X, 300, 14); X.t = Motion.clamp(X.t, R, W - R);
-    if (o.step) X.t = toX(value());
-    sync(); o.onChange?.(value());
+  const end = (e) => {
+    if (!dragging || !e.isPrimary) return;
+    // A playback tick can replace X.t as soon as the handle is released.
+    const v = e.type === "pointercancel" ? value() : snap(toV(localX(e)));
+    dragging = false;
+    tune(X, 300, 14);
+    X.t = toX(v);
+    if (e.type === "pointercancel") o.onCancel?.();
+    else o.onChange?.(v);
+    sync();
   };
   root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
   root.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") { hover = true; sync(); } });

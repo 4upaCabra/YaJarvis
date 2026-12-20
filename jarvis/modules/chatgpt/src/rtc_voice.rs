@@ -15,7 +15,9 @@ const STREAM_RESET_GAP: Duration = Duration::from_millis(500);
 const MAX_SEQ_JUMP: u16 = 8;
 const AUDIO_PAYLOAD: u8 = 111;
 const AUDIO_SSRC: u32 = 0x4a415256;
-const CHATGPT_VOICES: &[&str] = &[
+// Общие для каталога аккаунта ChatGPT и звонков Codex V3. Голоса
+// Realtime API (V2) нельзя автоматически переносить в этот список.
+pub const CHATGPT_VOICES: &[&str] = &[
     "cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol",
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
@@ -110,6 +112,57 @@ impl Drop for StandbyPeer{
 }
 async fn emit(services:&Callback,id:&str,kind:&str,value:Value){let _=services("voice.event".into(),json!({"id":id,"kind":kind,"value":value})).await;}
 async fn emit_user_final(services:&Callback,id:&str,text:&str){let _=services("voice.event".into(),json!({"id":id,"kind":"user","value":text,"final":true})).await;}
+// GPT-Live V3 дробит даже отдельные слова между событиями added. Только
+// turn.done содержит окончательный текст. Старые сессии присылают delta
+// и затем итоговый added или completed.
+#[derive(Default)]
+struct UserTranscripts {
+    has_deltas: bool,
+    last_turn: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum UserText<'a> {
+    Part(&'a str),
+    Final(&'a str),
+}
+
+impl UserTranscripts {
+    fn read<'a>(&mut self, kind: &str, event: &'a Value) -> Option<UserText<'a>> {
+        let part = || event["item"]["text"].as_str()
+            .or_else(|| event["transcript"].as_str())
+            .or_else(|| event["delta"].as_str());
+        match kind {
+            "session.input_transcript.delta" | "input_transcript.delta"
+            | "conversation.item.input_audio_transcription.delta" => {
+                let text = part()?;
+                self.has_deltas = true;
+                Some(UserText::Part(text))
+            }
+            "session.input_transcript.added" | "input_transcript.added" => {
+                let text = part()?;
+                Some(if std::mem::take(&mut self.has_deltas) { UserText::Final(text) } else { UserText::Part(text) })
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                self.has_deltas = false;
+                Some(UserText::Final(part()?))
+            }
+            "turn.done" if event["turn"]["role"] == "user" => {
+                let turn = &event["turn"];
+                let text = turn["transcript"].as_str()?.trim();
+                if text.is_empty() { return None; }
+                if let Some(id) = turn["id"].as_str().filter(|id| !id.is_empty()) {
+                    if self.last_turn.as_deref() == Some(id) { return None; }
+                    self.last_turn = Some(id.to_owned());
+                }
+                self.has_deltas = false;
+                Some(UserText::Final(text))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn selected_voice(value: &Value) -> Result<&str, String> {
     let voice = value.as_str().filter(|voice| !voice.is_empty()).unwrap_or("cove");
     CHATGPT_VOICES
@@ -165,6 +218,12 @@ async fn forward_audio(
 ) {
     let mut last_heard = None::<Instant>;
     while let Some(pcm) = audio.recv().await {
+        // Avoid spending another IPC roundtrip on queued digital silence
+        // after a scheduler stall. Keep a little headroom and all speech.
+        if audio.len() >= 4 && pcm.iter().all(|v| v.unsigned_abs() < 96) {
+            if *stop.borrow() { break; }
+            continue;
+        }
         let send = async {
             let now = Instant::now();
             if last_heard.is_none_or(|time| now.duration_since(time) >= Duration::from_millis(200))
@@ -787,6 +846,8 @@ impl RtcVoice {
             tokio::pin!(dc_deadline);
             let mut check = tokio::time::interval(Duration::from_millis(100));
             let mut transcript = String::new();
+            let mut input = UserTranscripts::default();
+            let mut committed = 0;
             let mut transcript_completed = false;
             let mut last_transcript_at: Option<Instant> = None;
             let mut response_started_at: Option<Instant> = None;
@@ -835,41 +896,33 @@ impl RtcVoice {
                                 continue;
                             };
                             let kind = ev["type"].as_str().unwrap_or("");
+                            if let Some(piece) = input.read(kind, &ev) {
+                                let text = match piece {
+                                    UserText::Part(text) => text,
+                                    UserText::Final(text) => {
+                                        if !text.trim().is_empty() { transcript.truncate(committed); }
+                                        text.trim()
+                                    }
+                                };
+                                if !text.is_empty() {
+                                    if committed > 0 && transcript.len() == committed
+                                        && !text.starts_with(char::is_whitespace) && !transcript.ends_with(char::is_whitespace)
+                                    {
+                                        transcript.push(' ');
+                                    }
+                                    transcript.push_str(text);
+                                    last_transcript_at = Some(Instant::now());
+                                }
+                                // Файл может содержать несколько реплик. turn.done завершает
+                                // одну из них, а completed — расшифровку всей записи.
+                                transcript_completed = kind.ends_with(".completed");
+                                if matches!(piece, UserText::Final(_)) {
+                                    committed = transcript.len();
+                                    if transcript_completed && audio_done.load(Ordering::Acquire) && !transcript.trim().is_empty() { break; }
+                                }
+                                continue;
+                            }
                             match kind {
-                                "session.input_transcript.delta"
-                                | "input_transcript.delta"
-                                | "conversation.item.input_audio_transcription.delta" => {
-                                    let part = ev["delta"].as_str().or_else(|| ev["item"]["text"].as_str()).unwrap_or("");
-                                    if !part.is_empty() {
-                                        transcript.push_str(part);
-                                        last_transcript_at = Some(Instant::now());
-                                    }
-                                }
-                                "session.input_transcript.added"
-                                | "input_transcript.added"
-                                | "conversation.item.input_audio_transcription.completed" => {
-                                    let text = ev["item"]["text"]
-                                        .as_str()
-                                        .or_else(|| ev["transcript"].as_str())
-                                        .or_else(|| ev["delta"].as_str())
-                                        .unwrap_or("")
-                                        .trim();
-                                    if !text.is_empty() {
-                                        let cur = transcript.trim();
-                                        if cur.is_empty() || text.starts_with(cur) {
-                                            transcript = text.to_string();
-                                        } else if !cur.ends_with(text) {
-                                            transcript = format!("{cur} {text}");
-                                        }
-                                        last_transcript_at = Some(Instant::now());
-                                    }
-                                    if kind.ends_with(".completed") {
-                                        transcript_completed = true;
-                                        if audio_done.load(Ordering::Acquire) && !transcript.trim().is_empty() {
-                                            break;
-                                        }
-                                    }
-                                }
                                 "session.output_transcript.delta"
                                 | "output_transcript.delta"
                                 | "session.output_transcript.added"
@@ -995,7 +1048,7 @@ impl RtcVoice {
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
             let mut dc_opened=is_dot;
             let mut logged_ready=false;
-            let mut user_deltas=false;
+            let mut input = UserTranscripts::default();
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
             loop{tokio::select!{
@@ -1016,6 +1069,14 @@ impl RtcVoice {
                             let _=dc_tx.send_replace(1);
                         }
                         if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        if let Some(piece) = input.read(kind, &event) {
+                            match piece {
+                                UserText::Part(text) if !text.is_empty() => emit(&services, &event_id, "user", text.into()).await,
+                                UserText::Final(text) => emit_user_final(&services, &event_id, text).await,
+                                _ => {}
+                            }
+                            continue;
+                        }
                         match kind {
                             "session.started"|"session.created"|"session.updated"=>{
                                 if !logged_ready && matches!(kind, "session.started" | "session.created") {
@@ -1027,17 +1088,6 @@ impl RtcVoice {
                                 }
                             },
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
-                            "session.input_transcript.delta"|"input_transcript.delta"=>{user_deltas=true;emit(&services,&event_id,"user",text.into()).await},
-                            "session.input_transcript.added"|"input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>{
-                                let final_text = event["item"]["text"].as_str().or_else(||event["transcript"].as_str()).or_else(||event["delta"].as_str()).unwrap_or("");
-                                // GPT-Live присылает речь только кусками `added` по ~200 мс, слово может
-                                // разорваться между ними. Без дельт это не итог, а очередной кусок: склеиваем как есть (#66).
-                                if user_deltas || kind.starts_with("conversation.") {
-                                    emit_user_final(&services,&event_id,final_text).await;
-                                } else if !final_text.is_empty() {
-                                    emit(&services,&event_id,"user",final_text.into()).await;
-                                }
-                            },
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
                                 if is_dot { continue; }

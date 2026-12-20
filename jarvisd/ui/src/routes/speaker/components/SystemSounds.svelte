@@ -81,7 +81,7 @@
           <div class="cue">
             <button type="button" class="listen" disabled={!!busy} aria-label={"Послушать на колонке — " + item.name}
               onclick={() => action(item, "play")}>
-              {#if playing}<span class="playing">•••</span>{:else}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 2.4a.7.7 0 0 1 1-.6l9 5.6a.7.7 0 0 1 0 1.2l-9 5.6a.7.7 0 0 1-1-.6z"/></svg>{/if}
+              {#if playing}<span class="playing" aria-hidden="true"><i></i><i></i><i></i></span>{:else}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 2.4a.7.7 0 0 1 1-.6l9 5.6a.7.7 0 0 1 0 1.2l-9 5.6a.7.7 0 0 1-1-.6z"/></svg>{/if}
               <span class="about">
                 <strong>{item.name}</strong>
                 <small class:custom={item.custom}>{item.custom ? "Свой · " + item.format.toUpperCase() : "Стандартный"} · до {(item.max_ms / 1000).toLocaleString("ru-RU")} с</small>
@@ -121,8 +121,15 @@
   .cue { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; align-items:center; padding:14px 0; }
   .cue + .cue { border-top:1px solid var(--soft-line); }
   .listen { display:grid; grid-template-columns:38px minmax(0,1fr); gap:12px; align-items:center; min-height:48px; text-align:left; color:var(--acc); background:none; padding:0; border:0; border-radius:12px; cursor:pointer; font:inherit; }
-  .listen svg, .playing { box-sizing:border-box; width:38px; height:38px; background:color-mix(in srgb,var(--acc) 12%,transparent); border-radius:50%; padding:11px; }
-  .listen:hover { background:var(--raise); }
+  .listen svg, .playing { box-sizing:border-box; width:38px; height:38px; background:color-mix(in srgb,var(--acc) 12%,transparent); border-radius:50%; padding:11px; transition:background .15s; }
+  .listen:hover :is(svg,.playing) { background:color-mix(in srgb,var(--acc) 22%,transparent); }
+  /* Три полоски в кружке, пока звук играет на колонке. */
+  .playing { display:flex; align-items:center; justify-content:center; gap:3px; padding:0; }
+  .playing i { width:3px; height:12px; border-radius:2px; background:currentColor; animation:cue-eq .9s ease-in-out infinite; }
+  .playing i:nth-child(2) { animation-delay:.15s; }
+  .playing i:nth-child(3) { animation-delay:.3s; }
+  @keyframes cue-eq { 0%,100% { transform:scaleY(.4); } 50% { transform:scaleY(1); } }
+  @media (prefers-reduced-motion:reduce) { .playing i { animation:none; } }
   .about { display:grid; gap:4px; color:var(--fg); overflow-wrap:anywhere; }
   .about strong { font-size:14px; font-weight:550; }
   .about small, .note { font-size:12px; color:var(--fg3); line-height:1.55; }

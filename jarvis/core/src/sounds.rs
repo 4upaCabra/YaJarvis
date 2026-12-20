@@ -43,7 +43,7 @@ impl Sound {
     pub fn for_volume_action(action: crate::speakervol::VolumeAction) -> Self {
         use crate::speakervol::VolumeAction::*;
         Self::volume_step(match action {
-            Step(delta) => delta,
+            Step(delta) | StationStep(delta) => delta,
             Set(level) => level - crate::speakervol::speaker_volume().unwrap_or(level),
             Mute(true) => -1,
             Mute(false) => 1,

@@ -468,15 +468,27 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                 Ok(slot) => slot,
                 Err(_) => return link.answer(Err(BUSY.into())).await,
             };
+            if !home().is_some_and(|v| v.key == h.key) {
+                return link.answer(Err(LOST.into())).await;
+            }
+            // Говорим потоком: раньше вся фраза сначала записывалась целиком и только
+            // потом звучала — это несколько секунд тишины на каждое сообщение.
             let phrase = note_phrase(&link.peer.name, &text);
             let speaker = app.clone();
-            let rendered = tokio::task::spawn_blocking(move || speaker.engine.outgoing_note(&phrase)).await;
-            match rendered {
-                Ok(Ok(bytes)) if home().is_some_and(|v| v.key == h.key) => play_note(app, bytes).await,
-                Ok(Ok(_)) => Err(LOST.into()),
-                // Only this explicit pre-playback refusal permits a second attempt.
-                Ok(Err(_)) => Err(NEED_AUDIO.into()),
-                Err(_) => Err(BUSY.into()),
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let spoken = tokio::task::spawn_blocking(move || {
+                let _slot = _slot;
+                speaker.engine.speak_note(&phrase, started)
+            });
+            match ready.await {
+                Ok(()) => Ok("Воспроизведение начато".into()),
+                Err(_) => match spoken.await {
+                    Ok(Ok(())) => Ok("Сообщение воспроизведено".into()),
+                    Ok(Err(e)) if e == "Колонка занята" => Err(BUSY.into()),
+                    // Only this explicit pre-playback refusal permits a second attempt.
+                    Ok(Err(_)) => Err(NEED_AUDIO.into()),
+                    Err(_) => Err(BUSY.into()),
+                },
             }
         }
         Request::Note(size) => {
@@ -737,22 +749,33 @@ fn voice_decision(text: &str, wake: &str) -> Option<u8> {
         .find_map(|prefix| spoken.strip_prefix(prefix))
         .unwrap_or(&spoken);
     match rest.strip_suffix(" пожалуйста").unwrap_or(rest) {
-        "ответь" | "ответить" | "прими вызов" | "прими звонок" => {
+        "ответь" | "ответить" | "ответь на звонок" | "ответь на вызов" | "прими вызов" | "прими звонок" => {
             Some(ACCEPT)
         }
-        "отклони" | "отклонить" | "сбрось" | "не отвечай" => {
+        "отклони" | "отклонить" | "сбрось" | "не отвечай" | "отклони звонок" | "отклони вызов"
+        | "сбрось звонок" | "сбрось вызов" | "заверши звонок" | "заверши вызов"
+        | "закончи звонок" | "положи трубку" | "отбой" => {
             Some(END)
         }
         _ => None,
     }
 }
+fn call_decision(phase: u8, text: &str, wake: &str) -> Option<u8> {
+    match (phase, voice_decision(text, wake)?) {
+        (RING, ACCEPT) => Some(CONFIRM),
+        (RING | LIVE | WAIT, END) => Some(END),
+        _ => None,
+    }
+}
+
 // Run only on an ordinary wake-word event. Never open a turn just because
 // a remote peer called, or while our own spoken invitation contains the word.
 pub fn wake_answer(wake: &str, tail: Vec<i16>) {
     let (Some(app), Some(c)) = (app(), call()) else {
         return;
     };
-    if c.phase.load(Acquire) != RING
+    let phase = c.phase.load(Acquire);
+    if !matches!(phase, RING | WAIT | LIVE)
         || c.announcing.load(Acquire)
         || app.engine.mic.is_muted()
         || c.listening.swap(true, AcqRel)
@@ -762,14 +785,14 @@ pub fn wake_answer(wake: &str, tail: Vec<i16>) {
     let wake = wake.to_string();
     let rt = app.engine.rt.clone();
     rt.spawn(async move {
-        listen_answer(app, c.clone(), wake, tail).await;
+        listen_answer(app, c.clone(), phase, wake, tail).await;
         c.listening.store(false, Release);
     });
 }
-async fn listen_answer(app: App, c: Arc<Call>, wake: String, tail: Vec<i16>) {
+async fn listen_answer(app: App, c: Arc<Call>, phase: u8, wake: String, tail: Vec<i16>) {
     let e = &app.engine;
     let active = || {
-        c.phase.load(Acquire) == RING
+        c.phase.load(Acquire) == phase
             && !e.mic.is_muted()
             && !e.timers.is_ringing()
             && !e.actively_talking()
@@ -777,12 +800,13 @@ async fn listen_answer(app: App, c: Arc<Call>, wake: String, tail: Vec<i16>) {
     if !active() || c.announcing.load(Acquire) {
         return;
     }
-    let mut vad = crate::classic_voice::Capture::local(0.35, 0., app.store.mic_boost_db());
-    let (sub, rx) = e.mic.subscribe(12);
+    // Keep a short pause between the name and the verb in one utterance.
+    // A delayed detector may already have the complete command in pre-roll.
+    let mut vad = crate::classic_voice::Capture::local(0.70, 0., app.store.mic_boost_db());
+    let (sub, rx) = e.mic.subscribe(40);
     let start = Instant::now();
-    let mut said = None;
-    let _ = vad.feed_chunks(&tail);
-    while active() && start.elapsed() < Duration::from_secs(4) {
+    let mut said = vad.feed_chunks(&tail).1.into_iter().last();
+    while said.is_none() && active() && start.elapsed() < Duration::from_secs(4) {
         if let Ok(frame) = rx.try_recv() {
             if let Some(pcm) = vad.feed_chunks(&frame).1.into_iter().next() {
                 said = Some(pcm);
@@ -796,7 +820,7 @@ async fn listen_answer(app: App, c: Arc<Call>, wake: String, tail: Vec<i16>) {
     let Some(pcm) = said.filter(|b| active() && b.len() <= 16_000 * 3) else {
         return;
     };
-    let text = if app.store.with(|s| s.modes.offline_speech) && crate::rnnt::available() {
+    let text = if crate::rnnt::available() && (phase == LIVE || app.store.with(|s| s.modes.offline_speech)) {
         crate::rnnt::recognize(&app.data_dir, &pcm).await
     } else {
         use base64::Engine;
@@ -810,20 +834,10 @@ async fn listen_answer(app: App, c: Arc<Call>, wake: String, tail: Vec<i16>) {
         .and_then(Result::ok)
     };
     if active()
-        && let Some(decision) = text.as_deref().and_then(|t| voice_decision(t, &wake))
-        && c.phase
-            .compare_exchange(
-                RING,
-                if decision == ACCEPT {
-                    CONFIRM
-                } else {
-                    decision
-                },
-                AcqRel,
-                Acquire,
-            )
-            .is_ok()
-        && decision == ACCEPT
+        && let Some(decision) = text.as_deref().and_then(|t| call_decision(phase, t, &wake))
+        // Do not let a delayed transcription answer or cancel a different phase.
+        && c.phase.compare_exchange(phase, decision, AcqRel, Acquire).is_ok()
+        && decision == CONFIRM
     {
         let owner = app.clone();
         let guard = c.clone();
@@ -1029,6 +1043,68 @@ impl Drop for CallAudio {
         }
     }
 }
+/// Голос в звонок: как в живом разговоре с ассистентом — эхо динамика (голос собеседника)
+/// вычитается AEC3 по референсу плеера, фон убирает шумодав, затем речь подтягивается
+/// к ровной громкости. Работает в своём потоке, чтобы не тормозить сеть.
+fn call_voice(app: App, mic: std::sync::mpsc::Receiver<crate::audio::Frame>) -> std::sync::mpsc::Receiver<Vec<i16>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(24);
+    let spawned = std::thread::Builder::new()
+        .name("call-voice".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let e = &app.engine;
+            let mut vp = jarvis_dsp::echo::VoiceProcessor::new();
+            let mut agc = jarvis_dsp::agc::Agc::new();
+            let mut render = Vec::with_capacity(1024);
+            let mut clean = Vec::with_capacity(320);
+            let mut out = Vec::with_capacity(320);
+            let mut last_gen = 0;
+            let mut stats = (0u32, 0.0f32, 0.0f32);
+            // старый хвост референса (сигналы вызова) к звонку не относится
+            let _ = e.player.take_render(&mut render);
+            loop {
+                let frame = match mic.recv_timeout(Duration::from_millis(300)) {
+                    Ok(f) => f,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if tx.try_send(Vec::new()).is_err_and(|e| matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let (generation, playing) = e.player.take_render(&mut render);
+                if generation != last_gen {
+                    vp.reset_playback();
+                    last_gen = generation;
+                }
+                if !render.is_empty() {
+                    vp.feed_render(&render);
+                }
+                let st = vp.process_capture(&frame, &mut clean, playing);
+                agc.process(&clean, &mut out);
+                stats.0 += 1;
+                stats.1 += st.erle_db;
+                stats.2 += agc.gain();
+                match tx.try_send(std::mem::take(&mut out)) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+            if stats.0 > 0 {
+                let n = stats.0 as f32;
+                log::info!(
+                    "Колонки: звонок — эхоподавление ERLE ~{:.1} дБ, усиление речи ~{:.1} дБ",
+                    stats.1 / n,
+                    20.0 * (stats.2 / n).max(1.0).log10()
+                );
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("Колонки: обработка голоса звонка не запустилась: {err}");
+    }
+    rx
+}
 async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
     // Allow a short spoken confirmation of a voice-initiated call to finish.
     for _ in 0..60 {
@@ -1059,9 +1135,12 @@ async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
         return Ok(());
     }
     e.player.start(16000)?;
+    // голос собеседника чуть громче обычной речи ассистента (дальше лимитер плеера)
+    e.player.set_boost(1.25);
     e.leds.set(crate::led::Mode::Listening);
-    let (sub, rx) = e.mic.subscribe(6);
+    let (sub, mic_rx) = e.mic.subscribe(12);
     let _audio = CallAudio(app.clone(), sub);
+    let rx = call_voice(app.clone(), mic_rx);
     let (mut r, mut w) = link.socket.split();
     let send = async move {
         let mut last = Instant::now();
@@ -1070,7 +1149,7 @@ async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
                 return Ok::<(), io::Error>(());
             }
             let data = match rx.try_recv() {
-                Ok(frame) if !e.mic.is_muted() => {
+                Ok(frame) if !e.mic.is_muted() && !frame.is_empty() => {
                     frame.iter().flat_map(|x| x.to_le_bytes()).collect()
                 }
                 Ok(_) => vec![],
@@ -1798,6 +1877,14 @@ fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     }
     for (prefix, op) in [
         ("позвони ", "call"),
+        ("позвонить ", "call"),
+        ("звони ", "call"),
+        ("набери ", "call"),
+        ("вызови ", "call"),
+        ("соедини меня с ", "call"),
+        ("соедини с ", "call"),
+        ("свяжи меня с ", "call"),
+        ("свяжись с ", "call"),
         ("играй вместе с ", "both"),
         ("включи музыку вместе с ", "play"),
     ] {
@@ -1806,6 +1893,11 @@ fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
         };
         let tail = tail
             .strip_prefix("на колонку ")
+            .or_else(|| tail.strip_prefix("колонке "))
+            .or_else(|| tail.strip_prefix("колонкой "))
+            .or_else(|| tail.strip_prefix("станцией "))
+            .or_else(|| tail.strip_prefix("на станцию "))
+            .or_else(|| tail.strip_prefix("станции "))
             .or_else(|| tail.strip_prefix("к "))
             .or_else(|| tail.strip_prefix("в "))
             .or_else(|| tail.strip_prefix("на "))
@@ -1927,7 +2019,9 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
             || play_tail(cmd).and_then(speaker_first).is_some()
             || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
             || cmd.starts_with("перенеси музыку ")
-            || cmd.starts_with("позвони на колонку ")
+            || ["позвони", "звони", "набери", "позвонить"]
+                .iter()
+                .any(|verb| cmd.starts_with(&format!("{verb} на колонку ")))
             || (h.key.is_some() && cmd.starts_with("передай ") && !explicit_messenger(cmd)))
     {
         return Some(Err("Не нашёл такую колонку в доме.".into()));
@@ -2275,6 +2369,9 @@ mod tests {
                 "напомни через 5 минут снять чайник",
             ),
             ("Позвони на колонку Лайт", "call", ""),
+            ("Звони на колонку, Лайт", "call", ""),
+            ("Набери Лайт", "call", ""),
+            ("Соедини меня с колонкой Лайт", "call", ""),
             ("Включи стереопару", "left", ""),
             ("Перенеси музыку на вторую колонку", "move", ""),
             ("Включи джаз на обеих колонках", "play", "джаз"),
@@ -2425,6 +2522,18 @@ mod tests {
         );
         let (to, _, _) = intent("Передай на кухню: обед готов").unwrap().unwrap();
         assert_eq!(to.who.name, "Кухня");
+    }
+
+    #[test]
+    fn call_commands_cannot_accept_a_live_or_already_closed_line() {
+        for cmd in ["Джарвис, заверши звонок", "Сбрось звонок!", "положи трубку"] {
+            assert_eq!(call_decision(LIVE, cmd, "Джарвис"), Some(END));
+            assert_eq!(call_decision(RING, cmd, "Джарвис"), Some(END));
+            assert_eq!(call_decision(END, cmd, "Джарвис"), None);
+        }
+        assert_eq!(call_decision(RING, "Атлас, ответь на звонок", "Атлас"), Some(CONFIRM));
+        assert_eq!(call_decision(LIVE, "ответь", "Джарвис"), None);
+        assert_eq!(call_decision(RING, "да", "Джарвис"), None);
     }
 
     #[test]

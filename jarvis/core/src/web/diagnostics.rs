@@ -44,6 +44,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
         let s = app.store.get();
         let eng = &app.engine;
         let muted = eng.mic.is_muted();
+        let bt = crate::bluetooth::status();
         let vqe = crate::vqe_ctl::status();
         let levels = if muted || vqe.as_ref().is_some_and(|v| v.muted) {
             Vec::new()
@@ -54,16 +55,23 @@ pub async fn hardware(State(app): State<App>) -> Response {
         let model = crate::hardware::station_model();
         json!({
             "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
-            "device_id": crate::counter::device_hwid(),
             "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
             "no_alice_marker":app.data_dir.join("no-alice").exists(),
             "alice_running":crate::alice::voice_daemon_running(),
+            "bluetooth":{"mode":s.bt_mode, "powered":bt.supported.then_some(bt.powered),
+                         "discoverable":bt.supported.then_some(bt.discoverable),
+                         "pairable":bt.supported.then_some(bt.pairable),
+                         "connected_count":bt.connections_known.then_some(bt.connected.len()),
+                         "phone_playing":eng.music.phone.playing(),
+                         "phone_volume_pct":eng.music.phone.volume_percent()},
             "mic":{"online":eng.mic.online(), "muted":muted, "external":eng.mic.is_external_override(),
                    "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
             "vqe":vqe,
             "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
                     "ready":eng.listener.ready.load(Ordering::Relaxed),
                     "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),
+                    "secondary_probability":f32::from_bits(eng.listener.secondary_prob.load(Ordering::Relaxed)),
+                    "secondary_online":!muted && !eng.mic.is_external_override() && crate::audio::multi().online(),
                     "last_peak":eng.listener.peaks().into_iter().max_by_key(|peak| peak.at_ms)},
             "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
@@ -675,6 +683,17 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     let _ = writeln!(out, "перебивание_голосом: {}", s.voice_barge_in);
     let _ = writeln!(out, "быстрый_отклик: {}", serde_json::to_string(&app.engine.wake_reply_status()).unwrap_or_default());
     let _ = writeln!(out, "таймеров: {}", app.timers.list().len());
+    if app.engine.music.phone.playing() {
+        let level = app.engine.music.phone.volume_percent()
+            .map(|v| format!("{v}%")).unwrap_or_else(|| "не передаётся".into());
+        let _ = writeln!(out, "Bluetooth: громкость телефона {level}, приглушение колонки {}", crate::speakervol::is_ducked());
+    }
+    let _ = writeln!(
+        out,
+        "штатные_слова_работают: алиса={} яндекс={}",
+        app.engine.alice_wake_available(),
+        app.engine.yandex_wake_available()
+    );
     out
 }
 
@@ -812,13 +831,40 @@ fn environment_section(data_dir: &Path) -> String {
         }
     }
     let _ = writeln!(out, "quasar_libs: {}", if qlibs.is_empty() { "(нет)".into() } else { qlibs.join("; ") });
-    let spot_alisa = crate::cmdspot::activation_model_dir_for("alisa")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(нет)".into());
-    let spot_yandex = crate::cmdspot::activation_model_dir_for("yandex")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(нет)".into());
-    let _ = writeln!(out, "spotter_models: alisa={spot_alisa} yandex={spot_yandex}");
+    let models = |kind: &str| {
+        let all = crate::cmdspot::activation_model_dirs_for(kind);
+        if all.is_empty() {
+            "(нет)".to_string()
+        } else {
+            all.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(",")
+        }
+    };
+    let _ = writeln!(out, "spotter_models: alisa=[{}] yandex=[{}]", models("alisa"), models("yandex"));
+    // только имена файлов: какое устройство моделей у этой прошивки (flags/multiflags, части 0/1)
+    for kind in ["alisa", "yandex"] {
+        let dir = Path::new("/system/vendor/quasar/spotter_models/activation").join(kind);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut names: Vec<String> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                let mut sub: Vec<String> = std::fs::read_dir(e.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|s| s.file_name().to_string_lossy().into_owned())
+                    .collect();
+                sub.sort();
+                sub.truncate(10);
+                names.push(format!("{name}/{{{}}}", sub.join(",")));
+            } else {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names.truncate(16);
+        let _ = writeln!(out, "spotter_layout {kind}: {}", names.join(" "));
+    }
     let vqe_pid = read("/tmp/jarvisd/vqe.pid");
     let vqe_alive = !vqe_pid.is_empty() && Path::new("/proc").join(&vqe_pid).exists();
     let _ = writeln!(out, "jarvis_vqe_pid: {} alive={}", if vqe_pid.is_empty() { "(нет)" } else { &vqe_pid }, vqe_alive);

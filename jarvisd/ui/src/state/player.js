@@ -254,6 +254,10 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
       seekHeld = v;
       Motion.add(anim);
     },
+    onCancel() {
+      seekHeld = null;
+      Motion.add(anim);
+    },
     onChange(v) {
       seekHeld = null;
       if (!M?.dur) return;
@@ -465,9 +469,14 @@ export async function musicSearch({
   if (continuation) params.set("continuation", continuation);
   const data = await api("GET", `/api/music/search?${params.toString()}`, undefined, { signal });
   const result = data?.value ?? data;
+  const songs = source === "youtube" && type === "music";
+  if (songs && result?.music_only !== true) {
+    throw new Error("Для поиска по трекам обновите плагин YouTube до версии 1.1.16 или новее.");
+  }
+  const items = mediaList(result?.items ?? result?.tracks ?? result, source);
   return {
     ...data,
-    items: mediaList(result?.items ?? result?.tracks ?? result, source),
+    items: songs ? items.filter((item) => item.kind === "track" && !item.is_short) : items,
     continuation: typeof result?.continuation === "string" ? result.continuation : "",
     chips: Array.isArray(result?.chips) ? result.chips : [],
     correction: result?.correction ?? null,

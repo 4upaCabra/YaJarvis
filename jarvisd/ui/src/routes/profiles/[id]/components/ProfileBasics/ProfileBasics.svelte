@@ -12,6 +12,7 @@
     visible,
     initial,
     prompts,
+    dot = false,
     wakeProfiles = [],
     allProfiles = [],
     profileId = "",
@@ -161,11 +162,14 @@
     </div>
     <div class="f">
       <label for="p-prompt">Характер {@html tip("Системный промпт: кто такой Джарвис и как он общается. Характеры редактируются в разделе «Характеры».")}</label>
-      <select id="p-prompt" value={draft.prompt} onchange={(event) => edit("prompt", event.currentTarget.value)}>
+      <select id="p-prompt" disabled={dot} aria-describedby={dot ? "dot-prompt-note" : undefined} value={draft.prompt} onchange={(event) => edit("prompt", event.currentTarget.value)}>
         {#each prompts as prompt (prompt.id)}
           <option value={prompt.id}>{prompt.name}</option>
         {/each}
       </select>
+      {#if dot}
+        <p id="dot-prompt-note" class="muted">У Dot свой характер в ChatGPT. Чтобы использовать выбранный здесь характер, откройте вкладку «Модель» и выберите GPT-Live.</p>
+      {/if}
     </div>
     <div class="f">
       <span class="lbl">Слова активации {@html tip("Отметьте одно или несколько слов для этого ассистента. Одно слово нельзя назначить сразу двум ассистентам.")}</span>

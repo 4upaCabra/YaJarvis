@@ -75,6 +75,7 @@ pub fn categories_json() -> Value {
 /// Инструменты ядра: плагин не может их подменить.
 pub const CORE_TOOLS: &[&str] = &[
     "smart_home", "play_music", "music_control", "alice_command", "recall_conversation", "edit_memory",
+    // Старое имя остаётся зарезервированным для запросов из уже открытых сессий.
     "switch_profile", "review_current_wake",
     "home_assistant", "xiaomi_home", "smart_life",
 ];
@@ -1426,7 +1427,10 @@ impl Host {
         };
         let mut passthrough = false;
         for (id, rt) in running {
-            match rt.command_outcome_state(text).await {
+            let request = if id == "weather" {
+                crate::fastcmd::home_weather(text).unwrap_or(text)
+            } else { text };
+            match rt.command_outcome_state(request).await {
                 (CommandOutcome::Handled(a), state) => {
                     if id == "weather" {
                         crate::led::show_weather_text(&a);

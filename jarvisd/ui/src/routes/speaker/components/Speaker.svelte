@@ -589,6 +589,11 @@
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
+  {#if state.speaker.model_id === "mini3pro"}
+    <p class="note">{state.speaker.battery_percent != null
+      ? "Заряд аккумулятора " + state.speaker.battery_percent + "%"
+      : "Колонка не передаёт уровень заряда аккумулятора."}</p>
+  {/if}
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}
   {@render settingSection("Умный дом и музыка", "", homeFields)}

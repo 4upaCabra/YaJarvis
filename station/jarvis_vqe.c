@@ -660,6 +660,7 @@ typedef struct {
     const char *device;
     const char *reason;
     unsigned int channels, mic_channels, speaker_channels, rate, pick;
+    int direct_wake;
     uint64_t silent_ms;
     uint64_t reopens;
     int volume;
@@ -770,7 +771,7 @@ static void build_status_json(const vqe_state_t *st, char *buf, size_t sz, int l
                  "\"muted\":%s,\"fallback_raw\":%s,\"ref_active\":%s,\"ref_packets\":%llu,"
                  "\"frames\":%llu,\"xruns\":%llu,\"preset\":\"%s\","
                  "\"device\":\"%s\",\"channels\":%u,\"mic_channels\":%u,\"speaker_channels\":%u,"
-                 "\"rate\":%u,\"pick\":%u,\"silent_ms\":%llu,\"reopens\":%llu,\"reason\":\"%s\"}",
+                 "\"rate\":%u,\"pick\":%u,\"direct_wake\":%s,\"silent_ms\":%llu,\"reopens\":%llu,\"reason\":\"%s\"}",
                  doa_s, zone_s, omni_s, health_s, degraded ? "true" : "false",
                  shift_s, st->volume, st->asr_mode ? "true" : "false",
                  st->muted ? "true" : "false", st->fallback_raw ? "true" : "false",
@@ -779,6 +780,7 @@ static void build_status_json(const vqe_state_t *st, char *buf, size_t sz, int l
                  valid_audio_name(st->preset) ? st->preset : "unknown",
                  valid_audio_name(st->device) ? st->device : "custom",
                  st->channels, st->mic_channels, st->speaker_channels, st->rate, st->pick,
+                 st->direct_wake ? "true" : "false",
                  (unsigned long long)st->silent_ms, (unsigned long long)st->reopens, reason);
     }
 }
@@ -1499,16 +1501,42 @@ static int probe_vqe_one(const char *preset, const char *models, vqe_create_abi_
     return 124;
 }
 
+/* The older libyandex_vqe.so on Midi takes four arguments. Avoid two
+ * crashing child probes at boot. This is only an ordering hint: still
+ * isolate the calls and try all ABIs if the firmware differs. */
+static int prefer_vqe_v4(void) {
+    const char *override = getenv("JARVIS_EVIL_LIB");
+    if (override && *override) {
+        const char *base = strrchr(override, '/');
+        return !strcmp(base ? base + 1 : override, "libyandex_vqe.so");
+    }
+    const char *env_dir = getenv("JARVIS_QUASAR_LIBS");
+    for (int i = -1; i < 0 || LIB_DIRS[i]; ++i) {
+        const char *dir = i < 0 ? env_dir : LIB_DIRS[i];
+        if (!dir || !*dir) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/libyandex_evil.so", dir);
+        if (!access(path, R_OK)) return 0;
+        snprintf(path, sizeof(path), "%s/libyandex_vqe.so", dir);
+        if (!access(path, R_OK)) return 1;
+    }
+    return 0;
+}
+
 static int probe_vqe(const char *preset, const char *models, int report, vqe_create_abi_t *out_abi) {
     int first_rc = -1;
     if (out_abi) *out_abi = VQE_ABI_5;
+    int v4_first = prefer_vqe_v4();
     for (int i = 0; i < VQE_ABI_COUNT && g_running; i++) {
-        int rc = probe_vqe_one(preset, models, (vqe_create_abi_t)i, report);
+        vqe_create_abi_t abi = (vqe_create_abi_t)i;
+        if (v4_first && i <= VQE_ABI_4)
+            abi = i == 0 ? VQE_ABI_4 : (vqe_create_abi_t)(i - 1);
+        int rc = probe_vqe_one(preset, models, abi, report);
         if (rc == 0) {
-            if (out_abi) *out_abi = (vqe_create_abi_t)i;
-            if (i != VQE_ABI_5) {
+            if (out_abi) *out_abi = abi;
+            if (abi != VQE_ABI_5) {
                 fprintf(stderr, "jarvis-vqe: выбран ABI YandexVqeC_Create (%s)\n",
-                        vqe_abi_name((vqe_create_abi_t)i));
+                        vqe_abi_name(abi));
             }
             return 0;
         }
@@ -1557,6 +1585,19 @@ static float raw_wake_sample(raw_wake_filter_t *state, float x) {
     // Boost quiet input by at most 18 dB. Loud speech needs no extra gain.
     float gain = 0.1f / fmaxf(state->peak, 0.0125f);
     return state->high * fmaxf(1.0f, gain);
+}
+
+/* On legacy Midi both normal channels pass through the same firmware
+ * filter. Give the second detector an independent 16 kHz mic signal in
+ * quiet playback gaps. The primary channel always keeps echo cancellation. */
+static void midi_wake_samples(raw_wake_filter_t *filter, const float *mic, size_t mics,
+                              unsigned int ratio, float *out, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        float sum = 0;
+        for (unsigned int j = 0; j < ratio; ++j)
+            sum += mic[(i * ratio + j) * mics];
+        out[i] = raw_wake_sample(filter, sum / (float)ratio);
+    }
 }
 
 static void send_raw_wake(int fd, const struct sockaddr_un *dst, socklen_t len,
@@ -2031,6 +2072,10 @@ int main(int argc, char **argv) {
     uint32_t raw_peaks[16] = {0};
     uint32_t raw_probe_frames = 0;
     raw_wake_filter_t raw_wake = {0};
+    int legacy_midi = vqe && vqe_abi == VQE_ABI_4 && !strcmp(chosen_preset, "cucumber")
+        && in_rate == 96000 && mics == 4;
+    uint64_t echo_until = 0;
+    float wake_buf[480]; /* 30 ms at 16 kHz */
     unsigned int consecutive_read_errs = 0;
     uint64_t last_reopen_ms = 0;
 
@@ -2090,13 +2135,16 @@ int main(int argc, char **argv) {
         }
         st.frames++;
 
+        /* Measure the ADC before the software mute. No audio leaves a muted
+         * capture. This counter lets Mini report the physical button release. */
+        if (chunk_mics_flat(alsa_buf, alsa_fmt, got_frames, total_ch, mic_stat_ch)) {
+            uint64_t add_ms = ((uint64_t)got_frames * 1000u) / (in_rate ? in_rate : 16000u);
+            st.silent_ms += add_ms ? add_ms : 1u;
+        } else {
+            st.silent_ms = 0;
+        }
         if (st.vqe) {
-            if (st.muted) {
-                st.silent_ms = 0;
-            } else if (chunk_mics_flat(alsa_buf, alsa_fmt, chunk, total_ch, mics)) {
-                uint64_t add_ms = ((uint64_t)chunk * 1000u) / (in_rate ? in_rate : 16000u);
-                st.silent_ms += add_ms ? add_ms : 1u;
-                if (st.silent_ms >= 5000) {
+            if (!st.muted && st.silent_ms >= 5000) {
                     uint64_t now = monotonic_ms();
                     if (last_reopen_ms == 0 || now - last_reopen_ms >= 15000) {
                         fprintf(stderr, "jarvis-vqe: микрофоны дают постоянный уровень %llu мс\n",
@@ -2110,9 +2158,6 @@ int main(int argc, char **argv) {
                         }
                         continue;
                     }
-                }
-            } else {
-                st.silent_ms = 0;
             }
             const float inv16 = 1.0f / 32768.0f;
             const float inv32 = 1.0f / 2147483648.0f;
@@ -2139,8 +2184,8 @@ int main(int argc, char **argv) {
             uint64_t now_ref_ms = monotonic_ms();
             st.ref_packets = ref_ring->packets;
             st.ref_active = ref_ring->last_rx_ms > 0 && now_ref_ms >= ref_ring->last_rx_ms && (now_ref_ms - ref_ring->last_rx_ms) < 1000u;
+            int hw_spk_active = 0;
             if (spks > 0 && spk_buf) {
-                int hw_spk_active = 0;
                 if (total_ch > mics) {
                     double sum = 0.0, sq = 0.0;
                     size_t n_spk = (size_t)chunk * spks;
@@ -2165,6 +2210,16 @@ int main(int argc, char **argv) {
 
             mic_stat_feed(&g_mic_stat, mic_buf, mics, spk_buf, spks, chunk, in_rate);
 
+            if (hw_spk_active || st.ref_active || ref_samples || st.asr_mode)
+                echo_until = now_ref_ms + 600;
+            st.direct_wake = legacy_midi && !st.muted && now_ref_ms >= echo_until
+                && chunk % ratio == 0 && chunk / ratio <= sizeof(wake_buf) / sizeof(*wake_buf);
+            if (st.direct_wake) {
+                midi_wake_samples(&raw_wake, mic_buf, mics, ratio, wake_buf, chunk / ratio);
+            } else {
+                raw_wake = (raw_wake_filter_t){0};
+            }
+
             void *err = vqe_process(st.vqe, mic_buf, (size_t)mics * chunk,
                                     spk_buf ? spk_buf : mic_buf, (size_t)spks * chunk);
             if (err) {
@@ -2176,9 +2231,7 @@ int main(int argc, char **argv) {
             size_t vqe0_n = 0;
             err = vqe_get_out(st.vqe, 6, 0, &vqe0, &vqe0_n);
             if (!err && vqe0 && vqe0_n > 0 && vqe0_n <= 4096) {
-                if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted)) {
-                    mark_seen_once(&seen_written, seen_path, chosen_preset, used_dev, total_ch, in_rate, fallback_raw, 0);
-                }
+                if (vqe0_n != chunk / ratio) st.direct_wake = 0;
                 if (multi_fd >= 0) {
                     const float *bnr = NULL, *sync = NULL;
                     size_t bnr_n = 0, sync_n = 0;
@@ -2193,8 +2246,12 @@ int main(int argc, char **argv) {
                         sync = NULL;
                     }
                     send_multi_f32(multi_fd, &multi_dst, multi_len, vqe0,
-                                   bnr && bnr_n == vqe0_n ? bnr : vqe0,
-                                   sync && sync_n == vqe0_n ? sync : vqe0, vqe0_n, st.muted, 0);
+                                   st.direct_wake ? wake_buf : (bnr && bnr_n == vqe0_n ? bnr : vqe0),
+                                   sync && sync_n == vqe0_n ? sync : vqe0, vqe0_n, st.muted, st.direct_wake);
+                }
+                /* The main packet wakes the consumer of both queues. */
+                if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted)) {
+                    mark_seen_once(&seen_written, seen_path, chosen_preset, used_dev, total_ch, in_rate, fallback_raw, 0);
                 }
             } else if (err && vqe_err_free) vqe_err_free(err);
 

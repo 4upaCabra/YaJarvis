@@ -348,6 +348,19 @@ impl Face {
         self.show(target, dt, brightness)
     }
 
+    pub fn music_frame(&mut self, since: f64, dt: f64, beat: f64, brightness: f64) -> Frame {
+        let level = brightness * (0.65 + 0.35 * beat.clamp(0.0, 1.0));
+        let mut frame = self.frame(Expression::Mode(Mode::Off), since, dt, None, 0.0, level);
+        if self.small {
+            let hand = if beat > 0.65 { 'a' } else if beat > 0.25 { 'g' } else { 'd' };
+            for digit in [0, 3] {
+                frame[seg(digit, 'd')] = 0;
+                frame[seg(digit, hand)] = (90.0 * level).round() as u8;
+            }
+        }
+        frame
+    }
+
     /// Плавно, но быстро: моргание за ~3 кадра, без рывков.
     fn show(&mut self, target: [f64; SEGMENTS.len()], dt: f64, brightness: f64) -> Frame {
         let ease = 1.0 - (-dt / 0.03).exp();
@@ -583,6 +596,22 @@ mod tests {
         assert_eq!(Mood::parse("добрый"), Some(Mood::Kind));
         assert_eq!(Mood::parse("влюблён"), Some(Mood::Love));
         assert_eq!(Mood::parse("xyz"), None);
+    }
+
+    #[test]
+    fn music_face_moves_on_beats_for_both_styles() {
+        for small in [false, true] {
+            let mut face = Face::default();
+            face.small = small;
+            let soft = face.music_frame(0.7, 0.05, 0.0, 1.0);
+            let kick = face.music_frame(0.8, 0.05, 1.0, 1.0);
+            assert_ne!(soft, kick);
+            assert!(kick.iter().any(|&v| v > 50));
+            if small {
+                assert!(soft[seg(0, 'd')] > 0 && soft[seg(0, 'a')] == 0);
+                assert!(kick[seg(0, 'd')] == 0 && kick[seg(0, 'a')] > 0);
+            }
+        }
     }
 
     #[test]

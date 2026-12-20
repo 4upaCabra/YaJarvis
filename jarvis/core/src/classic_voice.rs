@@ -121,13 +121,9 @@ impl Classic {
             return Ok(());
         }
         crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
-        if context.tools.store.with(|s| s.profiles.len() > 1)
-            && let Some(target) = crate::fastcmd::profile_switch_target(command)
-        {
-            let answer = match context.tools.switch_profile(&target) {
-                Ok(answer) | Err(answer) => answer,
-            };
-            self.dialog.on_bot(&answer);
+        if crate::bluetooth::asks_status(command) {
+            let answer = crate::bluetooth::status_reply().await;
+            self.dialog.annotate("Bluetooth", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
             return Ok(());
@@ -185,7 +181,14 @@ impl Classic {
         }
         if let Some(control)=&context.tools.music_fast {
             let answer=control(command.to_string()).await;
-            if let Some(answer)=answer{self.dialog.on_bot(&answer);self.speak(context,&answer,generation).await?;self.dialog.finish_turn("");return Ok(());}
+            if let Some(answer) = answer {
+                if !answer.is_empty() {
+                    self.dialog.on_bot(&answer);
+                    self.speak(context, &answer, generation).await?;
+                }
+                self.dialog.finish_turn("");
+                return Ok(());
+            }
         }
         let mut close_after = false;
         let outcome = context.host.command_outcome(command, None).await;
@@ -239,7 +242,7 @@ impl Classic {
                             let _ = crate::speakervol::set_alice_volume(lvl);
                             format!("Громкость {lvl}.")
                         }
-                        crate::speakervol::VolumeAction::Step(d) => {
+                        crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
                             let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
                             let _ = crate::speakervol::set_alice_volume(next);
                             format!("Громкость {next}.")

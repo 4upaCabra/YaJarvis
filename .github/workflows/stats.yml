@@ -1,6 +1,6 @@
 name: Install counter
 # Раз в 3 часа собирает счётчик установок (скачивания файлов релиза «stats») в картинку для README.
-# Результат лежит в ветке stats-data: stats.svg, badge.json, stats.json.
+# Ветка stats-data содержит stats.svg, badge.json, stats.json и отдельные hardware.md, hardware.json.
 on:
   schedule:
     - cron: '17 */3 * * *'
@@ -14,15 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Count
+        id: legacy
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: node scripts/stats.mjs out
+      - name: Test hardware counter
+        run: node --test scripts/hardware-stats.test.mjs
+      - name: Count distinct hardware separately
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: node scripts/hardware-stats.mjs out
       - name: Publish to stats-data
+        # A failed hardware test or upload must not block the original counter.
+        if: ${{ !cancelled() && steps.legacy.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd out
+          if [ ! -s hardware.md ] || [ ! -s hardware.json ]; then
+            printf '%s\n' '# Уникальные колонки с YaJarvis 0.11.0 и новее' '' 'Оценка временно недоступна. Дождитесь следующего обновления.' > hardware.md
+            printf '%s\n' '{"state":"unavailable"}' > hardware.json
+          fi
           git init -q -b stats-data
           git add .
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Счётчик установок"

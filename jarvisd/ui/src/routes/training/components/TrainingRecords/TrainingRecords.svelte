@@ -9,7 +9,6 @@
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
-  import ReviewGuide from "../RecordReview/ReviewGuide.svelte";
   import {
     BADGES,
     applyReviewAnswer,
@@ -656,17 +655,16 @@
         <span class="tr"></span>Разметка голосом («тебе послышалось» / «правильно услышал»)
       </label>
       <div class="f">
-        <label for="train-limit">Лимит на колонке <b class="val">{(data.used_kb / 1024).toFixed(1)} МБ занято</b></label>
+        <label for="train-limit">Лимит на колонке</label>
         <select id="train-limit" value={data.limit_mb} disabled={busy}
           onchange={(event) => changeSettings(event, "limit_mb", Number(event.currentTarget.value))}>
           {#each limitOptions as megabytes (megabytes)}
             <option value={megabytes}>{megabytes} МБ</option>
           {/each}
         </select>
+        <small>Занято {(data.used_kb / 1024).toFixed(1)} МБ{data.max_limit_mb && data.max_limit_mb < 100
+          ? ` · доступно до ${data.max_limit_mb} МБ: 5 МБ всегда остаются свободными` : ""}</small>
       </div>
-      {#if data.max_limit_mb && data.max_limit_mb < 100}
-        <p class="note">Доступно до {data.max_limit_mb} МБ из 100 МБ — минимум 5 МБ всегда остаётся свободно на диске.</p>
-      {/if}
       <p class="note">
         {hasCloud
           ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 100 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
@@ -797,9 +795,6 @@
           <button class="btn sm ghost danger" type="button" disabled={busy} onclick={clearRecords}>Удалить все</button>
         {/if}
       </div>
-      {#if clips.length}
-        <ReviewGuide />
-      {/if}
       <div class={styles.list}>
         {#each visibleClips.slice(0, view.limit) as clip (clipKey(clip))}
           {@const playing = selectedKey === clipKey(clip) && archivePlaying}

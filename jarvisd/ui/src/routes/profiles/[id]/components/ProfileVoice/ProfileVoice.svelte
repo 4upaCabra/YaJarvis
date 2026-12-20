@@ -10,6 +10,7 @@
   let languageNames;
   try { languageNames = new Intl.DisplayNames(["ru"], { type: "language" }); } catch { /* старый браузер */ }
   function languageName(code) {
+    if (code === "mul") return "Многоязычные";
     if (!code) return "Другие";
     try { return languageNames?.of(code) || code; } catch { return code; }
   }
@@ -19,6 +20,26 @@
 
   function voiceGroups(state, engine) {
     return state[groupKeys[engine] || "voice_groups"] || [];
+  }
+
+  // Встроенные голоса остаются доступны и без ответа Gemini. Для старых
+  // моделей сохраняем регистр ID из локального списка (например, Charon).
+  function geminiCatalog(groups, remote) {
+    const voices = new Map();
+    for (const { items } of groups) {
+      for (const { id, name, note } of items) {
+        voices.set(id.toLowerCase(), { id, name, description: note, lang: isCatalogVoice(id) ? "ru-RU" : "mul" });
+      }
+    }
+    for (const item of remote) {
+      const key = item.id.toLowerCase();
+      const local = voices.get(key);
+      voices.set(key, {
+        ...item, id: local?.id || item.id, name: item.name || local?.name || item.id,
+        lang: item.lang || local?.lang || "mul", description: item.description || local?.description,
+      });
+    }
+    return [...voices.values()];
   }
 </script>
 
@@ -90,6 +111,9 @@
     name: group.name,
     items: group.voices.map((item) => ({ id: item.ID, name: item.name || item.ID, note: item.Note })),
   })));
+  let subscriptionVoices = $derived(engine === "chatgpt" ? groups.flatMap(group => group.items).map(item => ({
+    ...item, name: item.id === "rindo" ? "Rindō" : item.name.charAt(0).toUpperCase() + item.name.slice(1),
+  })) : []);
   let gemini = $derived(engine === "gemini");
   let fallbackVoices = $derived(gemini
     ? voiceGroups(S, "gemini").flatMap((group) => group.voices).filter((item) => !isCatalogVoice(item.ID))
@@ -109,13 +133,13 @@
   let activeFilters = $derived([catalogLang, catalogGender, catalogAge, catalogPitch].filter(Boolean).length);
   let likedIds = $derived(new Set(likes.map((item) => item.id)));
   let likedItems = $derived(likes.map((item) => ({ id: item.id, name: item.name || item.id, note: item.note, liked: true })));
-  // Голос, выбранный в каталоге, показываем в общей сетке, даже если его нет в коротком списке.
+  // Текущий голос показываем один раз — в избранном или рядом с каталогом.
   let catalogPick = $derived.by(() => {
-    if (!gemini || !isCatalogVoice(draft.voice)) return null;
-    if (voiceGroups(S, "gemini").some((group) => group.voices.some((item) => item.ID === draft.voice))) return null;
-    if (likedIds.has(draft.voice)) return null;
+    if (!gemini || !draft.voice || likedIds.has(draft.voice)) return null;
+    const local = groups.flatMap(group => group.items).find(item => item.id === draft.voice);
+    if (local) return local;
     const meta = catalog?.find((item) => item.id === draft.voice);
-    return { id: draft.voice, name: meta?.name || draft.voice, note: meta ? catalogNote(meta) : "из каталога Gemini 4" };
+    return { id: draft.voice, name: meta?.name || draft.voice };
   });
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
@@ -328,14 +352,20 @@
     catalogError = "";
     try {
       const { voices } = await api("GET", "/api/gemini/voices", undefined, { signal: request.signal });
-      // Голоса без дефиса — те же классические, они уже есть в общем списке.
-      catalog = (voices || []).filter((item) => isCatalogVoice(item.id));
-      if (catalogLang && !catalog.some((item) => item.lang === catalogLang)) catalogLang = "";
-      catalogLimit = 60;
+      if (request.signal.aborted) return;
+      catalog = geminiCatalog(groups, voices || []);
     } catch (error) {
-      if (!request.signal.aborted) catalogError = error.message;
+      if (request.signal.aborted) return;
+      catalogError = error.message;
+      catalog = geminiCatalog(groups, []);
+      catalogQuery = "";
+      resetFilters();
     } finally {
-      if (catalogRequest === request) catalogLoading = false;
+      if (catalogRequest === request) {
+        if (catalogLang && !catalog?.some((item) => item.lang === catalogLang)) catalogLang = "";
+        catalogLimit = 60;
+        catalogLoading = false;
+      }
     }
   }
 
@@ -433,8 +463,8 @@
 </script>
 
 {#snippet options(items, more = false)}
-  <div class="voices">
-    {#if items.length}
+  <div class={["voices", (gemini || engine === "chatgpt") && styles.controls]}>
+    {#if items.length && !more}
     <select aria-label="Голос" value={items.some(item => item.id === selected) ? selected : ""}
       onchange={ev => choose(ev.currentTarget.value)}>
       {#if !items.some(item => item.id === selected)}<option value="" disabled>Выберите голос</option>{/if}
@@ -445,6 +475,7 @@
     {/if}
     {#each items.filter(item => item.id === selected) as item (item.id)}
       <div class="row">
+        {#if more}<span class={styles.currentVoice}>{item.name}</span>{/if}
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
@@ -473,7 +504,7 @@
     {/each}
     {#if more}
       <button class="voice {styles.more}" type="button" onclick={openCatalog}>
-        <span class="vn"><b>Другие голоса</b><small>весь каталог Gemini 4, с пробой</small></span>
+        <span class="vn"><b>Другие голоса</b><small>Найти и послушать</small></span>
         {@html icon("right")}
       </button>
     {/if}
@@ -483,7 +514,13 @@
 <section class="sec" id="profile-voice">
   <div class="sec-h">
     <h2>Голос</h2>
-    <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {#if engine === "chatgpt"}
+      <p>Первую пробу колонка запрашивает у GPT-Live в рамках лимитов подписки. Повторно она воспроизводит сохранённый образец.</p>
+    {:else if gemini}
+      <p>Послушайте голос на колонке. Пробу выбранного голоса колонка сохраняет для повторного воспроизведения.</p>
+    {:else}
+      <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {/if}
   </div>
   <div class="sec-b">
     <div id="voices" class="vgroups">
@@ -499,6 +536,8 @@
         {:else}
           <p class="note">В аккаунте нет доступных голосов.</p>
         {/if}
+      {:else if engine === "chatgpt"}
+        {@render options(subscriptionVoices)}
       {:else if noneTts}
         <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
       {:else if pluginTts}
@@ -522,13 +561,13 @@
           <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>
             {@render options(catalogPick ? [catalogPick] : [], true)}
           </div>
+        {:else}
+          {#each groups as group}
+            {#if group.items.length}
+              <div class="vgroup"><div class="gh">{group.name}</div>{@render options(group.items)}</div>
+            {/if}
+          {/each}
         {/if}
-        {#each groups as group}
-          {@const items = gemini ? group.items.filter(item => !likedIds.has(item.id)) : group.items}
-          {#if items.length}
-            <div class="vgroup"><div class="gh">{group.name}</div>{@render options(items)}</div>
-          {/if}
-        {/each}
       {/if}
     </div>
     {#if ready && gemini}
@@ -659,7 +698,7 @@
       <h2 id="gemini-catalog-title">Голоса Gemini 4</h2>
       <button class="ib" type="button" onclick={() => catalogDialog.close()} aria-label="Закрыть" title="Закрыть">{@html icon("x")}</button>
     </div>
-    <p class="note">Список приходит прямо из Gemini при каждом открытии. По-русски без акцента говорят только русские голоса, остальные с акцентом своего языка. Проба отсюда не кешируется: каждая — запрос к Gemini 4 Live.</p>
+    <p class="note">Здесь собраны встроенные голоса и каталог Gemini. Каждое прослушивание в каталоге отправляет новый запрос в Gemini 4 Live.</p>
     {#if catalog}
     <div class={styles.search}>
       <input type="text" placeholder="Опишите голос: жизнерадостный мужской…" bind:value={catalogQuery}
@@ -687,9 +726,10 @@
     {#if catalogLoading}
       <p class="note" role="status">Спрашиваю у Gemini список голосов…</p>
     {:else if catalogError}
-      <p class="err" role="alert">{catalogError}</p>
+      <p class="err" role="alert">{catalogError} Доступны встроенные голоса.</p>
       <div><button class="btn sm" type="button" onclick={loadCatalog}>Повторить</button></div>
-    {:else if catalog}
+    {/if}
+    {#if catalog && !catalogLoading}
       <p class="meta">{`Найдено: ${catalogShown.length}`}{catalogSearch.understood.length
         ? ` · понял: ${catalogSearch.understood.join(", ")} · сверху самые похожие` : ""}</p>
       <div class={styles.list}>

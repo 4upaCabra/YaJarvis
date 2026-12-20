@@ -26,6 +26,7 @@ pub struct VqeStatus {
     pub xruns: u64,
     pub muted: bool,
     pub fallback_raw: bool,
+    pub direct_wake: bool,
     pub ref_active: bool,
     pub ref_packets: u64,
     pub device: String,
@@ -429,10 +430,38 @@ struct CaptureWatch {
     checked: bool,
     down_since: Option<u64>,
     last_attempt: Option<u64>,
+    saw_signal: bool,
+    flat_since: Option<u64>,
+    flat_retries: u8,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl CaptureWatch {
+    // A live socket can carry only zeros, including from the very first packet.
+    // One restart per outage. Only bypass VQE if the hardware also confirms
+    // a stuck input or there is sound on the mics that never reaches KWS.
+    fn check_signal(&mut self, now: u64, signal: bool, after_bt: bool,
+                    confirmed: impl FnOnce() -> bool) -> Option<&'static str> {
+        if signal {
+            self.saw_signal = true;
+            self.flat_since = None;
+            self.flat_retries = 0;
+            return None;
+        }
+        let flat_for = now.saturating_sub(*self.flat_since.get_or_insert(now));
+        if (!after_bt && flat_for < 12) || self.flat_retries >= 2
+            || self.last_attempt.is_some_and(|at| now.saturating_sub(at) < 30) {
+            return None;
+        }
+        if (self.flat_retries > 0 || (self.saw_signal && !after_bt)) && !confirmed() {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        self.down_since = None;
+        self.flat_retries += 1;
+        Some(if self.flat_retries == 1 { "restart" } else { "raw" })
+    }
+
     fn action(&mut self, now: u64, enabled: bool, online: bool) -> Option<&'static str> {
         if !enabled {
             *self = Self::default();
@@ -457,6 +486,16 @@ impl CaptureWatch {
         self.last_attempt = Some(now);
         Some(if since_attempt < 60 { "raw" } else { "restart" })
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn input_confirms_failure(vqe: &VqeStatus, blocks: &[crate::mic_stats::Block]) -> bool {
+    if vqe.muted || vqe.fallback_raw {
+        return false;
+    }
+    // A silent room or the echo canceller suppressing the speaker is normal.
+    vqe.silent_ms >= 3000 || blocks.iter().rev().take(6)
+        .any(|b| b.spk < -70.0 && b.mics.iter().any(|&db| db > -65.0))
 }
 
 #[cfg(target_os = "linux")]
@@ -485,12 +524,22 @@ pub fn spawn_watchdog(
                     && data_dir.join("no-alice").is_file()
                     && !data_dir.join("no-mic").exists()
                     && !crate::alice::voice_daemon_running();
-                // Only received PCM proves delivery. A dead process leaves vqe.ctl behind.
-                let Some(action) = watch.action(start.elapsed().as_secs(), enabled, mic.online()) else {
+                let now = start.elapsed().as_secs();
+                let online = mic.online();
+                let after_bt = enabled && mic.bluetooth_capture_stalled();
+                let Some(action) = watch.action(now, enabled, online).or_else(|| {
+                    if !enabled || (!online && !after_bt) { return None; }
+                    watch.check_signal(now, mic.signal_recent(), after_bt, || {
+                        status().is_some_and(|vqe| input_confirms_failure(&vqe, &crate::mic_stats::read_blocks()))
+                    })
+                }) else {
                     continue;
                 };
                 if action != "refresh" {
-                    log::warn!("автономный режим: нет кадров микрофона, jarvisd.sh ensure-vqe {action}");
+                    if mic.is_muted() || mic.is_external_override() { continue; }
+                    let reason = if online { "постоянный уровень PCM" } else { "нет кадров" };
+                    let context = if after_bt { " после смены Bluetooth" } else { "" };
+                    log::warn!("микрофон{context}: {reason}, jarvisd.sh ensure-vqe {action}");
                 }
                 match std::process::Command::new("sh").arg(&script).args(["ensure-vqe", action]).status() {
                     Ok(s) if s.success() => {
@@ -518,6 +567,38 @@ pub fn spawn_watchdog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_pcm_at_boot_retries_once_then_requires_evidence_to_bypass_vqe() {
+        let mut w = CaptureWatch::default();
+        assert_eq!(w.action(3, true, true), Some("refresh"));
+        assert_eq!(w.check_signal(6, false, false, || false), None);
+        assert_eq!(w.check_signal(15, false, false, || false), None);
+        assert_eq!(w.check_signal(18, false, false, || false), Some("restart"));
+        assert_eq!(w.check_signal(24, false, true, || true), None);
+        assert_eq!(w.check_signal(48, false, false, || false), None);
+        assert_eq!(w.check_signal(51, false, false, || true), Some("raw"));
+        assert_eq!(w.check_signal(100, false, false, || true), None);
+        assert_eq!(w.check_signal(103, true, false, || true), None);
+        assert_eq!(w.check_signal(109, false, true, || false), Some("restart"));
+        assert_eq!(w.action(112, false, true), None);
+        assert_eq!(w.flat_retries, 0);
+    }
+
+    #[test]
+    fn silence_echo_and_mute_do_not_confirm_a_stuck_filter() {
+        let mut vqe = VqeStatus::default();
+        let mic = crate::mic_stats::parse("-53 -60 -96");
+        assert!(input_confirms_failure(&vqe, &mic));
+        assert!(!input_confirms_failure(&vqe, &crate::mic_stats::parse("-87 -83 -99\n-40 -39 -37")));
+        vqe.silent_ms = 4000;
+        assert!(input_confirms_failure(&vqe, &[]));
+        vqe.muted = true;
+        assert!(!input_confirms_failure(&vqe, &mic));
+        vqe.muted = false;
+        vqe.fallback_raw = true;
+        assert!(!input_confirms_failure(&vqe, &mic));
+    }
 
     #[test]
     fn capture_watch_retries_stalled_audio_then_bypasses_vqe() {

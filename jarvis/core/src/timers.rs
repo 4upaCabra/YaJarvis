@@ -903,12 +903,13 @@ impl Timers {
                 "Отменено.".into()
             }
             "set_timer" => {
-                let secs = duration_arg(args);
-                if !(1..=86400).contains(&secs) {
-                    return "Укажи длительность таймера от 1 секунды до 24 часов.".into();
-                }
-                self.try_add(Kind::Timer, now_u + secs, secs, label, vec![])
-                    .map(|item| timer_set_reply(secs, &item.label)).unwrap_or_else(|e| e)
+                let secs = if let Some(time) = args["time"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let Some((h, m)) = parse_hhmm(time) else { return "Уточните время окончания таймера.".into() };
+                    let Some(secs) = timer_until(now, h, m) else { return "Не удалось вычислить время таймера.".into() };
+                    secs
+                } else { duration_arg(args) };
+                self.create_command(TimerCmd::SetTimer { secs, label }, now, default_alarm_dismiss)
+                    .unwrap_or_else(|e| e)
             }
             "set_alarm" => {
                 let days: Vec<u8> = args["repeat_days"]
@@ -1242,6 +1243,36 @@ fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
     (i > 0).then_some((total, i))
 }
 
+fn timer_until(now: &jiff::Zoned, hour: u8, minute: u8) -> Option<i64> {
+    let fire = next_clock_fire(now, hour, minute, &[])?;
+    // В день перевода часов указанная минута может не существовать.
+    (item_clock_hm(fire, now.time_zone()) == Some((hour, minute)))
+        .then(|| fire - now.timestamp().as_second())
+}
+
+fn timer_clock(words: &[&str]) -> Option<(u8, u8, usize)> {
+    // «До восьми тридцати вечера», в том числе после удаления двоеточия
+    // распознавателем. Не меняем падежи в названии таймера.
+    let clock: Vec<_> = words.iter().map(|&w| match w {
+        "нуля" | "ноля" => "ноль", "одного" | "часу" => "один", "двух" => "два",
+        "трех" => "три", "четырех" => "четыре", "пяти" => "пять", "шести" => "шесть",
+        "семи" => "семь", "восьми" => "восемь", "девяти" => "девять", "десяти" => "десять",
+        "одиннадцати" => "одиннадцать", "двенадцати" => "двенадцать", "тринадцати" => "тринадцать",
+        "четырнадцати" => "четырнадцать", "пятнадцати" => "пятнадцать", "шестнадцати" => "шестнадцать",
+        "семнадцати" => "семнадцать", "восемнадцати" => "восемнадцать", "девятнадцати" => "девятнадцать",
+        "двадцати" => "двадцать", "тридцати" => "тридцать", "сорока" => "сорок", "пятидесяти" => "пятьдесят",
+        _ => w,
+    }).collect();
+    if let [h, m, ..] = clock.as_slice()
+        && h.bytes().all(|c| c.is_ascii_digit()) && m.len() == 2 && m.bytes().all(|c| c.is_ascii_digit()) {
+        let hhmm = format!("{h}:{m}");
+        let mut parts = vec![hhmm.as_str()];
+        parts.extend_from_slice(&clock[2..]);
+        return parse_clock_slice(&parts).map(|(h, m, n)| (h, m, n + 1));
+    }
+    parse_clock_slice(&clock)
+}
+
 fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     if words.is_empty() {
         return None;
@@ -1442,6 +1473,18 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     // Таймер: "поставь таймер на ...", "засеки ...", "таймер на ..."
     if let ["таймер" | "засеки", rest @ ..] = object {
         let rest = rest.strip_prefix(&["мне"]).unwrap_or(rest);
+        if let Some(pos) = rest.iter().position(|&w| w == "до")
+            && !(0..pos).any(|i| parse_duration_slice(&rest[i..pos]).is_some()) {
+            let tail = &rest[pos + 1..];
+            let Some((h, m, used)) = timer_clock(tail) else {
+                return Some(TimerCmd::Clarify("До какого времени поставить таймер?"));
+            };
+            let Some(secs) = timer_until(now, h, m) else {
+                return Some(TimerCmd::Clarify("Уточните время окончания таймера."));
+            };
+            let label = rest[..pos].iter().chain(&tail[used..]).copied().collect::<Vec<_>>().join(" ");
+            return Some(TimerCmd::SetTimer { secs, label });
+        }
         let Some((start, (secs, used))) = (0..rest.len()).find_map(|i| {
             parse_duration_slice(&rest[i..]).map(|span| (i, span))
         }) else { return Some(TimerCmd::Clarify("На сколько поставить таймер?")); };
@@ -1512,6 +1555,57 @@ mod tests {
 
     fn test_now() -> jiff::Zoned {
         "2026-11-28T10:00:00+03:00[Europe/Moscow]".parse().unwrap()
+    }
+
+    #[test]
+    fn timer_until_clock_counts_down_on_display_and_survives_restart() {
+        let now: jiff::Zoned = "2026-12-18T19:20:17+03:00[Europe/Minsk]".parse().unwrap();
+        let t0 = now.timestamp().as_second();
+        let path = std::env::temp_dir().join(format!("timer-until-{}.json", rand_hex(6)));
+        let cmd = crate::fastcmd::command_for_phrase("Джарвис, таймер до 20:30.", "Джарвис");
+        assert!(crate::fastcmd::clarification(&cmd).is_none());
+        let t = Timers::open(&path);
+        assert!(t.handle_voice(&cmd, &now).unwrap().contains("отсчёт пошёл"));
+        let preview = t.preview().unwrap();
+        assert_eq!(preview.kind, Kind::Timer);
+        assert_eq!(preview.duration_s, 4183);
+        assert_eq!(preview.fire_at, t0 + 4183);
+        assert_eq!(item_clock_hm(preview.fire_at, now.time_zone()), Some((20, 30)));
+        let t = Timers::open(&path);
+        let (items, _) = t.display_items();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].enabled);
+        for (elapsed, digits) in [(0, (1, 9)), (583, (1, 0)), (584, (59, 59)),
+            (585, (59, 58)), (4182, (0, 1)), (4183, (0, 0))] {
+            assert_eq!(crate::timer_digits(items[0].remaining(t0 + elapsed) as f64), digits);
+        }
+        assert!(t.check_due(t0 + 4182, &now).is_none());
+        assert_eq!(t.check_due(t0 + 4183, &now).unwrap().kind, Kind::Timer);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn timer_until_clock_understands_spoken_time_midnight_and_bad_values() {
+        let now: jiff::Zoned = "2026-12-18T20:29:50+03:00[Europe/Minsk]".parse().unwrap();
+        for command in ["таймер до 20:30", "засеки до 20 30", "поставь таймер до восьми тридцати вечера",
+            "таймер до двадцати часов тридцати минут", "таймер до двадцать тридцать"] {
+            assert_eq!(parse_voice_command(command, &now), Some(TimerCmd::SetTimer { secs: 10, label: String::new() }), "{command}");
+        }
+        for (cmd, secs, name) in [("таймер чай до 00:05", 12910, "чай"), ("таймер до 20:15 суп", 85510, "суп"),
+            ("таймер до 20 03", 84790, ""), ("таймер на 20 минут", 1200, "")] {
+            assert_eq!(parse_voice_command(cmd, &now), Some(TimerCmd::SetTimer { secs, label: name.into() }));
+        }
+        for cmd in ["таймер до", "таймер до 25:00", "таймер до 23:61", "таймер до 24 10"] {
+            assert!(matches!(parse_voice_command(cmd, &now), Some(TimerCmd::Clarify(_))));
+        }
+        assert!(matches!(parse_voice_command("будильник на 20:30", &now), Some(TimerCmd::SetAlarm { .. })));
+        assert!(matches!(parse_voice_command("отмени таймер до 20:30", &now), Some(TimerCmd::Cancel { .. })));
+        let path = std::env::temp_dir().join(format!("timer-tool-{}.json", rand_hex(6)));
+        let t = Timers::open(&path);
+        let reply = t.handle_tool(&json!({"action":"set_timer", "time":"20:30"}), &now);
+        assert!(reply.contains("10 секунд"), "{reply}");
+        assert_eq!(t.list()[0].duration_s, 10);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

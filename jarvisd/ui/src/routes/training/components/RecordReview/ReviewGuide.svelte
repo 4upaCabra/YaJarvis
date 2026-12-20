@@ -10,9 +10,9 @@
   .guide {
     min-width: 0;
     padding: 10px 14px;
-    border: 1px solid var(--line2);
-    border-radius: 10px;
-    background: var(--raise);
+    border: 0;
+    border-radius: var(--pref-r, 8px);
+    background: color-mix(in srgb, var(--fg) 3.5%, transparent);
     color: var(--fg2);
     font-size: 13px;
     line-height: 1.5;

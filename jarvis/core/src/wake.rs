@@ -543,6 +543,7 @@ impl WakeTrace {
 pub struct Listener {
     pub ready: AtomicBool,
     pub last_prob: AtomicU32,
+    pub secondary_prob: AtomicU32,
     reload: AtomicBool,
     training: AtomicBool,
     loaded_custom: AtomicBool,
@@ -559,6 +560,7 @@ impl Listener {
         let me = std::sync::Arc::new(Listener {
             ready: w.ready.into(),
             last_prob: 0.into(),
+            secondary_prob: 0.into(),
             reload: false.into(),
             training: training.into(),
             loaded_custom: w.custom.into(),

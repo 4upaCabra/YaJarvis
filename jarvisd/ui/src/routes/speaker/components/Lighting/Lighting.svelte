@@ -22,6 +22,7 @@
   ];
   const displayStyles = [
     ["bars", "Столбики"],
+    ["eyes", "Глаза в такт музыке"],
     ["title", "Название трека"],
     ["off", "Часы"],
   ];
@@ -39,7 +40,7 @@
   import styles from "./Lighting.module.css";
 
   let { clockFields, clockOn, brightness } = $props();
-  const available = S.speaker.leds;
+  let available = $derived(($speaker?.speaker || S.speaker).leds);
   const controller = new AbortController();
   const { signal } = controller;
   const led = S.settings.led || {};
@@ -47,6 +48,7 @@
   let style = $state(led.style === "native" ? "native" : "builtin");
   let musicLighting = $state(led.music !== false);
   let musicMode = $state(led.music_mode || "cover_two");
+  let usesCover = $derived(["cover_one", "cover_two", "cover_three", "gradient"].includes(musicMode));
   let musicColor = $state(led.music_color || "#8d5cff");
   let musicBrightness = $state(led.music_brightness || 100);
   let ringBrightness = $state(led.brightness || 45);
@@ -57,7 +59,7 @@
   let moodsOn = $state(led.moods !== false);
   let autoBrightness = $state(led.auto_brightness !== false);
   let lamp = $state(null);
-  let lightSensor = $state(available ? null : false);
+  let lightSensor = $state(null);
   let ambient = $state(null);
   let lampVersion = 0;
   let saving = $state("");
@@ -120,6 +122,18 @@
       saving = "";
     }
   }
+
+  async function previewEyes() {
+    if (saving) return;
+    saving = "eyes_preview";
+    try {
+      await api("POST", "/api/leds/preview", { mode: "eyes" }, { signal });
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      saving = "";
+    }
+  }
 </script>
 
 <div class={styles.lighting}>
@@ -137,6 +151,9 @@
       {/if}
     </div>
   </section>
+  {#if !available && S.speaker.model_id === "mini3pro"}
+    <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
+  {/if}
   {#if available}
     <section class="sec">
       <div class="sec-h"><h2>Кольцо</h2></div>
@@ -188,12 +205,13 @@
                 {#if musicMode === "alice"}Анимации спектра из прошивки Алисы: её палитра и движения.
                 {:else if musicMode === "rgb"}Бас загорается красным и оранжевым, середина — зелёным, высокие частоты — синим и фиолетовым. На ударах волна ускоряется.
                 {:else if musicMode === "custom"}Все капли одного выбранного цвета.
-                {:else if musicMode === "gradient"}Главный цвет обложки переливается близкими оттенками. На сильных ударах баса вспыхивают белые огоньки. Без обложки кольцо гаснет.
+                {:else if musicMode === "gradient"}Главный цвет обложки переливается близкими оттенками. На сильных ударах баса вспыхивают белые огоньки.
                 {:else}
                   {#if musicMode === "cover_one"}Всё кольцо светится главным цветом обложки.
                 {:else if musicMode === "cover_two"}Первый цвет отвечает за бас, второй за середину и верха.
                 {:else}Три цвета обложки для баса, середины и высоких частот.{/if}
-                Если оттенков меньше, используются только те, что есть. Без обложки кольцо гаснет.{/if}
+                Если оттенков меньше, используются только те, что есть.{/if}
+                {#if usesCover} Пока обложки нет, кольцо пульсирует выбранным ниже цветом.{/if}
               </small>
             </div>
             {#if musicMode === "alice"}
@@ -203,11 +221,11 @@
                   onchange={(id) => change("alice_preset", { alice_preset: id }, () => alicePreset = id)} />
               </div>
             {/if}
-            {#if musicMode === "custom"}
+            {#if musicMode === "custom" || usesCover}
               <div class="f">
-                <label for="led-music-color">Цвет капель</label>
+                <label for="led-music-color">{usesCover ? "Цвет без обложки" : "Цвет капель"}</label>
                 <label class={styles.colorPick}>
-                  <input id="led-music-color" type="color" value={musicColor} disabled={!!saving} aria-label="Цвет капель"
+                  <input id="led-music-color" type="color" value={musicColor} disabled={!!saving} aria-label={usesCover ? "Цвет без обложки" : "Цвет капель"}
                     onchange={(event) => {
                       const next = event.currentTarget.value;
                       if (next !== musicColor) void change("music_color", { music_color: next }, () => musicColor = next);
@@ -247,11 +265,15 @@
             <SettingSelect id="led-eyes" label="Анимация во время разговора" value={eyes} disabled={!!saving}
               onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
           </div>
-          {#if eyes}
+          {#if eyes || musicDisplay === "eyes"}
             <div class="f">
               <label for="led-eye-style">Вид глазок</label>
-              <SettingSelect id="led-eye-style" label="Вид глазок" options={[["small", "Человечек с ручками"], ["big", "Большие глаза"]]} value={eyeStyle} disabled={!!saving}
-                onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+              <span class="ctl">
+                <SettingSelect id="led-eye-style" label="Вид глазок" options={[["small", "Человечек с ручками"], ["big", "Большие глаза"]]} value={eyeStyle} disabled={!!saving}
+                  onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={previewEyes}>Показать</button>
+              </span>
+              <small>Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
             </div>
           {/if}
         </div>

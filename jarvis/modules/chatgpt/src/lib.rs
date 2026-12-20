@@ -11,6 +11,7 @@ mod mic;
 mod rtc_runtime;
 mod rtc_udp;
 mod rtc_voice;
+pub use rtc_voice::CHATGPT_VOICES;
 mod account_error;
 mod usage;
 mod live_stats;

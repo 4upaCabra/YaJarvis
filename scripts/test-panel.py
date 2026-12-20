@@ -7,6 +7,7 @@ Chromium (python -m playwright install chromium) or pass --channel chrome.
 import os
 import argparse
 import base64
+import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -28,7 +29,7 @@ class Fixture:
                              timezone="Europe/Minsk", native_timers=True, wake_training=True, night={})
         state = dict(
             version="demo", profiles=[profile, dict(profile,id="second",name="Атлас")], active="demo", settings=self.settings,
-            speaker=dict(model="Станция Миди", volume=5, volume_pct=55, mic=True,
+            speaker=dict(model="Яндекс Станция Миди", volume=5, volume_pct=55, mic=True,
                          leds=True, display_animation=True, wake_model=True, music_lighting=True, led_patterns={}),
             standalone=dict(rnnt_available=True),
             plugins=dict(enabled=["yandex-music", "youtube", "gemini"]),
@@ -101,6 +102,7 @@ class Fixture:
                     ("todo","Список дел","Дела и напоминания голосом","productivity",False,12,"2026-10-02"),
                 ]]),
             "/api/leds/lamp": dict(light_sensor=True, ambient=dict(lux=0, percent=0)),
+            "/api/leds/preview": dict(ok=True),
             "/api/logs/hardware": dict(
                 version="demo", model="midi", arch="arm64", uptime_s=42,
                 no_alice=False, no_alice_marker=False, alice_running=True,
@@ -167,9 +169,16 @@ class Fixture:
             cursor = int(parse_qs(url.query)["before"][0])
             older = [t for t in self.older_turns if t["id"] < cursor]
             return route.fulfill(json=dict(items=older[:50], has_more=len(older)>50))
-        if path == "/api/bluetooth" and req.method == "POST" and req.post_data_json["action"] == "connect":
-            assert req.post_data_json["mac"] == self.routes[path]["active_mac"]
-            self.routes[path].update(active_profile="A2DP")
+        if path == "/api/bluetooth" and req.method == "POST":
+            action = req.post_data_json["action"]
+            if action == "connect":
+                assert req.post_data_json["mac"] == self.routes[path]["active_mac"]
+                self.routes[path].update(active_profile="A2DP")
+            elif action in ("pair", "off"):
+                on = action == "pair"
+                self.routes[path].update(powered=on, discoverable=on, pairable=on)
+            else:
+                raise AssertionError(action)
             return route.fulfill(json=dict(ok=True, status=self.routes[path]))
         if path == "/api/plugins/upload" and req.method == "POST":
             return route.fulfill(json=dict(
@@ -303,26 +312,141 @@ def check_vpn(browser, width):
     field = page.locator("#wg-file")
     def select(raw):
         field.set_input_files(dict(name="local.conf", mimeType="text/plain", buffer=raw))
-        page.locator(".cn-body .btn.primary").first.click()
+        page.locator(".vpn-page .btn.primary").first.click()
     select(b"wrong header")
-    expect(page.locator(".cn-body [role=alert]")).to_contain_text("[Interface]")
+    expect(page.locator(".vpn-page [role=alert]")).to_contain_text("[Interface]")
     assert saved == []
     sample = b"# fixture\n[Interface]\nPrivateKey = synthetic-value\n[Peer]\n"
     with page.expect_response("**/api/vless"):
         select(sample)
     assert saved == [sample.decode().strip()]
-    expect(page.locator(".cn-body")).to_contain_text("Сервер подтвердил")
+    expect(page.locator(".vpn-page").first).to_contain_text("Сервер подтвердил")
     assert "synthetic-value" not in page.content()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator(".vpn-choices").get_by_text("Подписки", exact=True).click()
-    expect(page.locator(".cn-body")).to_contain_text("Серверы VPN")
+    expect(page.locator("main")).to_contain_text("Серверы VPN")
     page.locator(".vpn-choices").get_by_text("Ссылка", exact=True).click()
     expect(page.locator("#vless")).to_have_value("")
     assert not errors, errors
     page.close()
 
 
+def check_profile_voices(browser, width):
+    fixture = Fixture()
+    state = fixture.routes["/api/state"]
+    catalog = Path(__file__).resolve().parents[1] / "jarvis/core/src/catalog.json"
+    state.update(json.loads(catalog.read_text(encoding="utf-8")))
+    state["plugins"]["enabled"].extend(["chatgpt", "openai"])
+    state["profiles"][0].update(backend_model="gpt-6-luna", effort="none")
+    fixture.routes["/api/wake-replies"] = dict(ready=12, total=12, engine="gemini", voice="Puck")
+    fixture.routes["/api/gemini/voices"] = dict(voices=[
+        dict(id="puck", name="Puck", lang="en-US"),
+        dict(id="ru-ru-concierge-1", name="Консьерж", lang="ru-RU"),
+        dict(id="ko-kr-commercial-4", name="Commercial 4", lang="ko-KR"),
+    ])
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(6000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/profiles/demo")
+    tabs = page.locator(".profile-tabs")
+    tabs.get_by_text("Голос", exact=True).click()
+    voices = page.locator("#voices")
+    choices = voices.locator("select")
+    more = voices.get_by_role("button", name="Другие голоса")
+    modal = page.locator('dialog[aria-labelledby="gemini-catalog-title"]')
+    expect(choices).to_have_count(0)
+    expect(voices.locator('[data-play="Puck"]')).to_be_visible()
+    more.click()
+    expect(modal.get_by_role("button", name="Послушать голос Puck", exact=True)).to_have_count(1)
+    expect(modal.get_by_role("button", name="Послушать голос Консьерж", exact=True)).to_have_count(1)
+    modal.get_by_label("Поиск голоса по описанию").fill("commercial")
+    modal.get_by_role("button", name="В понравившиеся Commercial 4").click()
+    expect(modal.get_by_role("button", name="Убрать из понравившихся Commercial 4")).to_be_enabled()
+    modal.get_by_role("button", name="Выбрать", exact=True).click()
+    expect(choices).to_have_value("ko-kr-commercial-4")
+    expect(voices.locator('[data-play="ko-kr-commercial-4"]')).to_have_count(1)
+    fallback = page.locator("#p-voice-fallback")
+    expect(fallback.locator('option[value*="-"]')).to_have_count(0)
+    fallback.select_option("Kore")
+    with page.expect_request("**/api/profile") as save:
+        page.locator("#p-save").click()
+    profile = save.value.post_data_json
+    assert profile["voice"] == "ko-kr-commercial-4" and profile["voice_fallback"] == "Kore"
+    voices.get_by_role("button", name="Убрать из понравившихся Commercial 4").click()
+    expect(choices).to_have_count(0)
+    expect(voices.locator('[data-play="ko-kr-commercial-4"]')).to_be_visible()
+    page.route("**/api/gemini/voices", lambda r: r.fulfill(status=503, json={"error": "Нет связи"}))
+    more.click()
+    expect(modal.get_by_role("alert")).to_contain_text("встроенные голоса")
+    modal.get_by_label("Поиск голоса по описанию").fill("charon")
+    modal.get_by_role("button", name="Выбрать", exact=True).click()
+    expect(voices.locator('[data-play="Charon"]')).to_be_visible()
+    expect(fallback).to_have_value("Kore")
+    tabs.get_by_text("Модель", exact=True).click()
+    page.locator("#p-engine").select_option("chatgpt")
+    expect(page.locator("#p-priority, #p-effort option[value=none]")).to_have_count(0)
+    expect(page.locator("#p-effort")).to_have_value("low")
+    tabs.get_by_text("Голос", exact=True).click()
+    expect(choices).to_have_value("cove")
+    expect(choices.locator("option")).to_have_count(23)
+    choices.select_option("aube")
+    with page.expect_request("**/api/preview") as preview:
+        voices.locator('[data-play="aube"]').click()
+    assert preview.value.post_data_json["engine"] == "chatgpt"
+    assert preview.value.post_data_json["voice"] == "aube"
+    expect(page.locator("#p-voice-fallback")).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    tabs.get_by_text("Модель", exact=True).click()
+    page.locator("#p-engine").select_option("openai")
+    expect(page.locator("#p-priority, #p-effort option[value=none]")).to_have_count(2)
+    assert not errors, errors
+    page.close()
+
+
+def check_wake_keyboard(page, fixture):
+    previous = page.locator("#speaker-wake_reply_enabled")
+    reply = page.locator("#wake-reply-sound")
+    changes = []
+
+    def record(req):
+        if req.method == "PUT" and req.url.endswith("/api/settings"):
+            changes.append(req.post_data_json)
+
+    page.on("request", record)
+    previous.focus()
+    page.keyboard.press("Tab")
+    expect(reply).to_be_focused()
+    expect(reply).to_have_value("alice")
+    page.keyboard.press("Enter")
+    page.keyboard.press("ArrowUp")
+    expect(reply).to_have_value("voice")
+    page.keyboard.press("Escape")
+    expect(reply).to_be_focused()
+    expect(reply).to_have_value("alice")
+    assert reply.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
+    page.keyboard.press("Shift+Tab")
+    expect(previous).to_be_focused()
+    assert changes == [] and fixture.settings["wake_reply_sound"] == "alice"
+
+    # A second Enter confirms the draft exactly once.
+    page.keyboard.press("Tab")
+    page.keyboard.press("Enter")
+    page.keyboard.press("ArrowUp")
+    assert changes == []
+    with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"):
+        page.keyboard.press("Enter")
+    expect(reply).to_be_enabled()
+    expect(reply).to_have_value("voice")
+    assert changes == [{"wake_reply_sound": "voice"}]
+    page.remove_listener("request", record)
+
+
 def check(browser, width):
+    check_profile_voices(browser, width)
     check_system_sounds(browser, width)
     check_vpn(browser, width)
     fixture = Fixture()
@@ -359,8 +483,14 @@ def check(browser, width):
         assert meter.bounding_box()["height"] >= (44 if mobile else 32), page.url
         assert meter.locator(".j-thumb").evaluate("el => el.offsetWidth") <= 12, page.url
 
+    overview = fixture.routes["/api/speaker/house"]
+    overview["name"] = "Паша"
+    fixture.routes["/api/state"]["sys"]["uptime_s"] = 20 * 3600 + 3 * 60
     visit("/")
     page.locator("#home-chat").wait_for()
+    expect(page.locator("#home-sub")).to_have_text("Паша · Яндекс Станция Миди · в работе 20 ч 3 мин")
+    overview["name"] = "Миди"
+    del fixture.routes["/api/state"]["sys"]["uptime_s"]
     check_volume()
     expect(page.locator("#np-vol .meter > span")).to_have_text("0%")
     expect(page.locator("#kpis .kpi")).to_have_count(5)
@@ -522,6 +652,15 @@ def check(browser, width):
 
     visit("/player")
     check_volume()
+    seek = page.locator("#plh [aria-label='Перемотка']").first
+    seek.scroll_into_view_if_needed()
+    for fraction in (.72, .28):
+        box = seek.bounding_box()
+        with page.expect_request(lambda r: r.url.endswith("/api/music") and r.method == "POST") as action:
+            page.mouse.click(box["x"] + 9 + (box["width"] - 18) * fraction, box["y"] + box["height"]/2)
+        payload = action.value.post_data_json
+        assert payload["action"] == "seek" and abs(payload["sec"] - fraction * fixture.music["dur"]) < 4, payload
+        page.wait_for_timeout(160)
     player = page.locator(".player-current").bounding_box()
     tabs = page.locator(".dj-split" if not mobile else ".dj-mtabs").bounding_box()
     assert player["y"] + player["height"] <= tabs["y"] + 1, ("player above tabs", width)
@@ -558,10 +697,17 @@ def check(browser, width):
     fixture.routes["/api/music/search"] = dict(
         items=[
             dict(ID="vid11111111", Title="Обычное видео", Author="Канал", Duration="1:17", kind="video"),
+            dict(ID="vid11111111", Title="Обычное видео", Author="Канал", Duration="1:17", kind="video"),
             dict(ID="sht22222222", Title="Короткий ролик", Author="Автор", Duration="Shorts", is_short=True, kind="video"),
         ],
         chips=[
             dict(label="Все", selected=True),
+            dict(label=" Всё ", params="ALL"),
+            dict(label="Shorts", params="SHORTS"),
+            dict(label="Видео", params="VIDEOS"),
+            dict(label="Плейлисты", params="LISTS"),
+            dict(label="Не просмотрено", params="NEW"),
+            dict(label="не просмотрено ", params="NEW"),
             dict(label="Без размытия", continuation="UNBLUR_CONT"),
         ],
         correction=dict(kind="showing_results_for", query="правильный запрос"),
@@ -571,6 +717,9 @@ def check(browser, width):
     yt_input.fill("тест")
     page.locator('#yt-suggest-list button:has-text("тест один")').click()
     page.get_by_text("Обычное видео", exact=True).wait_for()
+    extra_chips = page.get_by_role("group", name="Фильтры YouTube").get_by_role("button")
+    expect(extra_chips).to_have_text(["Не просмотрено", "Без размытия"])
+    expect(page.get_by_text("Обычное видео", exact=True)).to_have_count(1)
     page.get_by_role("button", name="Без размытия").click()
     page.get_by_role("button", name="Показать ещё").wait_for()
     fixture.routes["/api/music/search"] = dict(
@@ -585,7 +734,39 @@ def check(browser, width):
     expect(page.get_by_role("button", name="HD", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Субтитры", exact=True)).to_be_visible()
     page.get_by_role("button", name="Закрыть", exact=True).click()
+    sorting = page.get_by_label("Сортировка", exact=True)
+    song = dict(ID="abc01234567", Title="Жить в кайф", Author="Макс Корж", kind="track")
+    fixture.routes["/api/music/search"] = dict(music_only=True, items=[
+        song, song, dict(song, ID="vid11111111", kind="video", Title="Интервью"),
+        dict(song, ID="sht22222222", is_short=True, Title="Отрывок")
+    ], continuation="SONGS_2")
+    yt_input.fill("МАКС КОРЖ")
+    with page.expect_request("**/api/music/search?*") as request:
+        sorting.select_option("music")
+    params = parse_qs(urlparse(request.value.url).query)
+    assert params == dict(q=["МАКС КОРЖ"], source=["youtube"], type=["music"], sort=["music"]), params
+    expect(page.get_by_text("Жить в кайф", exact=True)).to_have_count(1)
+    expect(page.get_by_text("Интервью", exact=True)).to_have_count(0)
+    expect(page.get_by_text("Отрывок", exact=True)).to_have_count(0)
+    expect(extra_chips).to_have_count(0)
+    expect(page.get_by_role("button", name="Фильтры", exact=True)).to_have_count(0)
+    more = dict(song, ID="xyz01234567", Title="Время")
+    fixture.routes["/api/music/search"] = dict(music_only=True, items=[song, more, more])
+    with page.expect_request("**/api/music/search?*") as request:
+        page.get_by_role("button", name="Показать ещё").click()
+    params = parse_qs(urlparse(request.value.url).query)
+    assert params["type"] == ["music"] and params["continuation"] == ["SONGS_2"]
+    expect(page.get_by_text("Время", exact=True)).to_have_count(1)
+    expect(page.get_by_text("Жить в кайф", exact=True)).to_have_count(1)
+    fixture.routes["/api/music/search"] = dict(items=[dict(song, kind="video", Title="Обычный ролик")])
+    result_types.get_by_role("button", name="Всё", exact=True).click()
+    expect(sorting).to_have_value("relevance")
+    expect(page.get_by_text("Обычный ролик", exact=True)).to_have_count(1)
+    sorting.select_option("music")
+    expect(page.get_by_text("Обычный ролик", exact=True)).to_have_count(0)
+    expect(page.get_by_text("Для поиска по трекам обновите", exact=False)).to_be_visible()
     fixture.routes["/api/speaker/house"]["audio"] = dict(mode="lead", side="both", peers=1, local_only=True)
+    fixture.settings["wake_reply_sound"] = "alice"
     visit("/speaker")
     assert not page.locator("#view #np-vol").count()
     for section in ("audio", "wake", "system", "light", "modes", "bluetooth", "house", "alice"):
@@ -598,6 +779,8 @@ def check(browser, width):
         assert not page.locator("main details, main summary").count()
         assert page.locator(".device-body").count() == 1
         assert page.locator("#view").evaluate("v=>v.scrollWidth<=v.clientWidth+1"), (section,width)
+        if section == "wake":
+            check_wake_keyboard(page, fixture)
         if section == "system":
             language = page.locator("select#speaker-language")
             assert language.locator("option").all_text_contents() == [
@@ -635,6 +818,14 @@ def check(browser, width):
                 expect(modes).to_have_value(mode)
                 expect(modes).to_be_enabled()
                 expect(page.get_by_text("На сильных ударах баса", exact=False)).to_have_count(int(mode == "gradient"))
+                expect(page.locator("#led-music-color")).to_have_count(int(mode != "rgb"))
+            page.locator("#led-music-display").select_option("eyes")
+            expect(page.locator("#led-music-display")).to_have_value("eyes")
+            page.locator("#led-eye-style").select_option("big")
+            expect(page.locator("#led-eye-style")).to_have_value("big")
+            with page.expect_request(lambda r: r.url.endswith("/api/leds/preview") and r.method == "POST") as preview:
+                page.get_by_role("button", name="Показать на колонке", exact=True).first.click()
+            assert preview.value.post_data_json == {"mode":"eyes"}
             # Voice or the other client changes the lamp while the lighting page is open.
             fixture.routes["/api/leds/lamp"].update(lamp="night", ambient=dict(lux=151, percent=100))
             page.locator('[data-section=light] select option:checked:text-is("Ночник")').wait_for(state="attached")
@@ -1039,7 +1230,26 @@ def check(browser, width):
         assert feed.get_by_text(anchor, exact=True).evaluate("e=>Math.abs(e.getBoundingClientRect().top-e.closest('#feed').getBoundingClientRect().top)<90")
     expect(feed.locator(".b.me").first.locator(".t")).to_have_text("Сообщение 1")
     fixture.routes["/api/journal"].update(items=[], has_more=False)
-    fixture.routes["/api/bluetooth"].update(mode="source", powered=True, active_codec="SBC", active_mac="00:11:22:33:44:55",
+    bt = fixture.routes["/api/bluetooth"]
+    bt.update(mode="sink", powered=True, discoverable=False, pairable=False, idle_timeout_s=120)
+    visit("/speaker#bluetooth")
+    expect(page.locator("#bt-power")).to_be_checked()
+    expect(page.locator("#bt-summary")).to_contain_text("Bluetooth включён")
+    expect(page.locator("#bt-visibility")).to_contain_text("скрыта")
+    page.locator("#bt-pair").click()
+    expect(page.locator("#bt-visibility")).to_contain_text("Выберите «Midi»")
+    expect(page.locator("#bt-visibility")).to_contain_text("выключится через 2 минуты")
+    page.locator('label.sw:has(#bt-power)').click()
+    expect(page.locator("#bt-summary")).to_contain_text("Bluetooth выключен")
+    expect(page.locator("#bt-power")).not_to_be_checked()
+    expect(page.locator("#bt-visibility")).to_have_count(0)
+    bt.update(powered=True, connected=["Телефон"])
+    visit("/")
+    visit("/speaker#bluetooth")
+    expect(page.locator("#bt-summary")).to_contain_text("Подключено: Телефон")
+    expect(page.locator("#bt-visibility")).not_to_contain_text("выключится")
+    visit("/")
+    bt.update(mode="source", powered=True, connected=[], active_codec="SBC", active_mac="00:11:22:33:44:55",
         devices=[dict(mac="00:11:22:33:44:55", name="Наушники", paired=True, connected=True)])
     visit("/speaker#bluetooth")
     expect(page.locator("#bt-state")).to_contain_text("нет аудиовыхода")

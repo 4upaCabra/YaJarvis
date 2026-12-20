@@ -3,7 +3,7 @@
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./VpnSubscriptions.module.css";
 
-  let { state: snapshot, refresh } = $props();
+  let { state: snapshot, refresh, flat = false } = $props();
 
   let subs = $derived(snapshot.vpn_subscriptions || []);
   let hasActiveVpn = $derived(Boolean(snapshot.vless?.set));
@@ -222,16 +222,18 @@
   }
 </script>
 
-<div class={styles.wrap}>
-  <div class={styles.head}>
-    <h3>Серверы VPN</h3>
-    {#if subs.length > 0}
-      <small class="muted">Подписок: {subs.length}</small>
-    {/if}
-  </div>
+<div class={[styles.wrap, flat && styles.flat]}>
+  {#if !flat}
+    <div class={styles.head}>
+      <h3>Серверы VPN</h3>
+      {#if subs.length > 0}
+        <small class="muted">Подписок: {subs.length}</small>
+      {/if}
+    </div>
+  {/if}
 
   <form class={styles.addForm} onsubmit={addSubscription}>
-    <div class="f"><span class="lbl">Добавление серверов</span>
+    <div class={styles.opt}><span>Добавить</span>
       <div class="seg" role="tablist" aria-label="Способ добавления серверов">
         <button type="button" role="tab" aria-selected={!manual} class:on={!manual} disabled={adding} onclick={() => (manual = false)}>
           Подписка
@@ -269,18 +271,16 @@
       </button>
     </div>
     {#if !manual}
-      <label class="f"><span class="lbl">Отправлять HWID устройства</span>
+      <div class={styles.opt}><span>Отправлять HWID устройства</span>
         <SettingSelect label="Отправлять HWID устройства" value={sendHwid} disabled={adding} onchange={(next) => sendHwid = next} />
-      </label>
+      </div>
     {/if}
   </form>
 
   {#if subs.length > 0}
-    <div>
-      <label class="f"><span class="lbl">Переключаться на резервный сервер</span>
-        <SettingSelect label="Переключаться на резервный сервер" value={Boolean(snapshot.vpn_auto_switch)} disabled={savingAutoSwitch} onchange={setAutoSwitch} />
-      </label>
-      <p class="note">Выберите сервер из списка или подписки. При обрыве Джарвис проверит другие серверы из той же группы.</p>
+    <div class={styles.opt}>
+      <span>Переключаться на резервный сервер<small>При обрыве Джарвис проверит другие серверы из той же группы.</small></span>
+      <SettingSelect label="Переключаться на резервный сервер" value={Boolean(snapshot.vpn_auto_switch)} disabled={savingAutoSwitch} onchange={setAutoSwitch} />
     </div>
     {#if !hasActiveVpn}
       <div class={styles.pickAlert} role="alert">
@@ -328,9 +328,9 @@
             <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
               {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
             </button>
-            {#if !sub.manual}<label class="f"><span class="lbl">Отправлять HWID</span>
-        <SettingSelect label="Отправлять HWID" value={Boolean(sub.send_hwid)} disabled={Boolean(busy)} onchange={(next) => refreshSub(sub, next)} />
-      </label>{/if}
+            {#if !sub.manual}<span class={styles.hwidToggle}>Отправлять HWID
+              <SettingSelect label="Отправлять HWID" value={Boolean(sub.send_hwid)} disabled={Boolean(busy)} onchange={(next) => refreshSub(sub, next)} />
+            </span>{/if}
             <label class={styles.hwidToggle}>
               <span>Профиль TLS</span>
               <select value={sub.fingerprint || "original"} disabled={Boolean(busy)}
