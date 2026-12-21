@@ -764,7 +764,8 @@ impl Runtime {
     }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
-            Runtime::Builtin(_) | Runtime::Official(_) => {},
+            Runtime::Builtin(_) => {},
+            Runtime::Official(n) => n.configure(settings),
             Runtime::Process(n) => n.configure(settings),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.configure(settings),
@@ -1151,7 +1152,7 @@ impl Host {
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
-                    official::Official::start(m.clone(), &dir, Arc::downgrade(self)).await.map(Runtime::Official)
+                    official::Official::start(m.clone(), &dir, Arc::downgrade(self), settings).await.map(Runtime::Official)
                 } else {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }

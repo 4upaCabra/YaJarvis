@@ -1,6 +1,6 @@
 use super::{Host, Manifest};
 use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     path::Path,
     process::Stdio,
@@ -12,6 +12,7 @@ use tokio::{process::Command, sync::watch};
 pub struct Official {
     peer: Peer,
     exited: watch::Receiver<bool>,
+    has_settings: bool,
 }
 
 impl Official {
@@ -19,7 +20,9 @@ impl Official {
         manifest: Manifest,
         dir: &Path,
         host: Weak<Host>,
+        settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
+        let has_settings = !manifest.settings.is_empty();
         let exe = dir.join(&manifest.main);
         if !exe.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
             return Err("Бинарник плагина отсутствует".into());
@@ -100,12 +103,12 @@ impl Official {
         let handshake = peer
             .call(
                 "init",
-                json!({"api":PROTOCOL,"id":id,"info":info,"core_data":core_data}),
+                json!({"api":PROTOCOL,"id":id,"info":info,"core_data":core_data,"settings":settings}),
                 Duration::from_secs(5),
             )
             .await;
         match handshake {
-            Ok(reply) if reply["api"] == PROTOCOL => Ok(Arc::new(Self { peer, exited })),
+            Ok(reply) if reply["api"] == PROTOCOL => Ok(Arc::new(Self { peer, exited, has_settings })),
             _ => {
                 peer.close();
                 Err(handshake
@@ -113,6 +116,18 @@ impl Official {
                     .unwrap_or_else(|| "Несовместимый API Rust-плагина".into()))
             }
         }
+    }
+
+    pub fn configure(&self, settings: Map<String, Value>) {
+        if !self.has_settings {
+            return;
+        }
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            let _ = peer
+                .call("configure", Value::Object(settings), Duration::from_secs(5))
+                .await;
+        });
     }
 
     pub fn running(&self) -> bool {

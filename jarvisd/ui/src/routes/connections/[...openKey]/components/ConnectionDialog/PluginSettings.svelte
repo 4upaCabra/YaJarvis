@@ -15,6 +15,22 @@
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
   let fields = $derived(guidedYandex ? [] : installed?.settings || []);
+  let topFields = $derived(fields.filter((field) => !field.section));
+  let sectionGroups = $derived.by(() => {
+    const groups = [];
+    const byName = new Map();
+    for (const field of fields) {
+      if (!field.section) continue;
+      let group = byName.get(field.section);
+      if (!group) {
+        group = { name: field.section, fields: [] };
+        byName.set(field.section, group);
+        groups.push(group);
+      }
+      group.fields.push(field);
+    }
+    return groups;
+  });
   let update = $derived(installed && plCatItem(installed));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
@@ -122,26 +138,86 @@
   {/if}
 {/snippet}
 
+{#snippet inlineField(field)}
+  {@const id = "pl-setting-" + field.key}
+  <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
+    <label for={id}>{field.label || field.key}</label>
+    {#if field.type === "bool"}
+      <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else if isCollection(field.type)}
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else}
+      {@render fieldControl(field, id)}
+    {/if}
+    {#if field.hint}<small>{field.hint}</small>{/if}
+  </div>
+{/snippet}
+
+{#snippet dialogField(field)}
+  {@const value = installed.values?.[field.key]}
+  {@const id = "pl-setting-" + field.key}
+  {#snippet label()}
+    {field.label || field.key}
+  {/snippet}
+  {#if field.type === "bool"}
+    <div class="f">
+      <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else if isCollection(field.type)}
+    <div class="f wide">
+      <label for={id}>{@render label()}</label>
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else}
+    <div class="f">
+      <label for={id}>{@render label()}</label>
+      {#if field.type === "select"}
+        <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+          {#each field.options || [] as option}<option>{option}</option>{/each}
+        </select>
+      {:else if field.type === "textarea"}
+        <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
+      {:else if field.type === "password"}
+        <div class="row">
+          <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+            data-k={field.key} data-type={field.type}
+            placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
+          <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
+            {shown[field.key] ? "Скрыть" : "Показать"}
+          </button>
+        </div>
+      {:else if field.type === "number"}
+        <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {:else}
+        <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {/if}
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {/if}
+{/snippet}
+
 {#if inline}
   {#if fields.length}
     <section class="sec">
       <div class="sec-h"><h2>Настройки</h2></div>
       <div class="sec-b">
-        {#each fields as field (field.key)}
-          {@const id = "pl-setting-" + field.key}
-          <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-            <label for={id}>{field.label || field.key}</label>
-            {#if field.type === "bool"}
-              <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
-                onchange={(next) => { draft[field.key] = next; }} />
-            {:else if isCollection(field.type)}
-              <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-                onchange={(next) => { draft[field.key] = next; }} />
-            {:else}
-              {@render fieldControl(field, id)}
-            {/if}
-            {#if field.hint}<small>{field.hint}</small>{/if}
-          </div>
+        {#each topFields as field (field.key)}
+          {@render inlineField(field)}
+        {/each}
+        {#each sectionGroups as group (group.name)}
+          <details>
+            <summary>{group.name} ({group.fields.length})</summary>
+            <div class="inner">
+              {#each group.fields as field (field.key)}
+                {@render inlineField(field)}
+              {/each}
+            </div>
+          </details>
         {/each}
         {#if Object.keys(changes).length}
           <div class="f">
@@ -183,50 +259,18 @@
   <p class="cn-about">{training !== undefined ? "Меняет фразу активации или дообучает «Джарвис» по вашим записям." : plugin.description || ""}</p>
   {#if fields.length}
     <div class="cn-body plg-form">
-      {#each fields as field (field.key)}
-        {@const value = installed.values?.[field.key]}
-        {@const id = "pl-setting-" + field.key}
-        {#snippet label()}
-          {field.label || field.key}
-        {/snippet}
-        {#if field.type === "bool"}
-          <div class="f">
-            <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+      {#each topFields as field (field.key)}
+        {@render dialogField(field)}
+      {/each}
+      {#each sectionGroups as group (group.name)}
+        <details>
+          <summary>{group.name} ({group.fields.length})</summary>
+          <div class="inner">
+            {#each group.fields as field (field.key)}
+              {@render dialogField(field)}
+            {/each}
           </div>
-        {:else if isCollection(field.type)}
-          <div class="f wide">
-            <label for={id}>{@render label()}</label>
-            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-              onchange={(next) => { draft[field.key] = next; }} />
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
-          </div>
-        {:else}
-          <div class="f">
-            <label for={id}>{@render label()}</label>
-            {#if field.type === "select"}
-              <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-                {#each field.options || [] as option}<option>{option}</option>{/each}
-              </select>
-            {:else if field.type === "textarea"}
-              <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
-            {:else if field.type === "password"}
-              <div class="row">
-                <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-                  data-k={field.key} data-type={field.type}
-                  placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
-                <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
-                  {shown[field.key] ? "Скрыть" : "Показать"}
-                </button>
-              </div>
-            {:else if field.type === "number"}
-              <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {:else}
-              <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {/if}
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
-          </div>
-        {/if}
+        </details>
       {/each}
     </div>
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
