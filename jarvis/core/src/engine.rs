@@ -2740,6 +2740,8 @@ impl Engine {
         }
         self.cancel_wake_reply_generation();
         self.reset_wake.store(true, Ordering::Relaxed);
+        crate::lat::start(wake_at);
+        crate::lat::mark("активация (KWS)");
         if by_word {
             log::info!("Джарвис: активация ({source} «{wake_phrase}», ассистент «{resolved_profile_name}», уверенность {prob:.2})");
         } else {

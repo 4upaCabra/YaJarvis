@@ -63,6 +63,7 @@ impl Classic {
                         actor.interrupted.store(true,Ordering::SeqCst);
                     }
                     for utt in finished {
+                        crate::lat::mark("конец фразы (VAD)");
                         if single_reply {
                             actor.dialog.block_followups();
                         }
@@ -98,6 +99,7 @@ impl Classic {
                 Err(e) => { log::warn!("классический STT ({id}): {e}"); self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
+        crate::lat::mark("STT готов");
         let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
         self.dialog.on_user_final(text);
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
@@ -191,7 +193,9 @@ impl Classic {
             }
         }
         let mut close_after = false;
+        crate::lat::mark("быстрые проверки пройдены, плагины");
         let outcome = context.host.command_outcome(command, None).await;
+        crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,
             crate::plugins::CommandOutcome::Passthrough => {
@@ -204,10 +208,12 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
+                    crate::lat::mark("LLM: старт");
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -369,6 +375,7 @@ impl Classic {
         Ok(())
     }
     async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+        crate::lat::mark("TTS: старт");
         let provider=context.profile.effective_tts_engine();
         if provider == "none" {
             let ok = !text.starts_with("Не ")
@@ -414,6 +421,8 @@ impl Classic {
         if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
         let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
         let samples=resample_pcm(&samples,rate,24000);
+        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {

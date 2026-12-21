@@ -28,6 +28,7 @@ mod hardware;
 mod mini1;
 mod home;
 mod jlog;
+mod lat;
 mod journal;
 mod rnnt;
 mod offline_voice;
