@@ -498,7 +498,7 @@
   {@render toggle("Приглушать музыку Алисы при разговоре", "alice_duck", settings.alice_duck !== false,
     (value) => saveToggle("alice_duck", value, "Музыка Алисы будет приглушаться при разговоре", "Музыка Алисы больше не приглушается"),
     "Когда играет музыка Алисы и вы зовёте Джарвиса, громкость колонки на время разговора уменьшается. Голос Джарвиса остаётся прежним.")}
-  <div class="f">
+  <div class="f" class:off={settings.alice_duck === false}>
     <label for={"speaker-" + aliceDuckRange.key}>{aliceDuckRange.label}</label>
     <SettingRange id={"speaker-" + aliceDuckRange.key} label={aliceDuckRange.label} min={aliceDuckRange.min} max={aliceDuckRange.max} step={aliceDuckRange.step}
       value={settings[aliceDuckRange.key] ?? 14} format={aliceDuckRange.format} disabled={settings.alice_duck === false || pending.has(aliceDuckRange.key)}
@@ -616,5 +616,6 @@
 </div>
 
 <style>
+  .f.off :global(.rng) {opacity:.4}
   .device-body > :global(.schedule-section) {display:flex;flex-direction:column;gap:16px}
 </style>
