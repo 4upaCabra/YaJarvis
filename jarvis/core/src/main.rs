@@ -367,8 +367,13 @@ async fn run(f: Flags, store: settings::Store) {
         }));
     }
     {
-        let music = music.clone();
-        speakervol::set_duck_wanted(move || music.alice.lock().unwrap().playing() && !music.state().playing);
+        let (music, st) = (music.clone(), store.clone());
+        speakervol::set_duck_wanted(move || {
+            st.with(|s| s.alice_duck) && music.alice.lock().unwrap().playing() && !music.state().playing
+        });
+        let st = store.clone();
+        speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
+        speakervol::recover_stale_duck();
     }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
@@ -890,7 +895,12 @@ async fn run(f: Flags, store: settings::Store) {
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
         let e = Arc::downgrade(&engine);
-        music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
+        let duck_store = store.clone();
+        music::alice_duck_loop(
+            music,
+            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || duck_store.with(|s| s.alice_duck),
+        );
     }
     memory.set_summarizer(Some(engine.summarizer()));
     log::info!("запуск: включаю распознавание");

@@ -613,6 +613,11 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
+pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
+/// Допустимая глубина приглушения музыки Алисы, дБ.
+pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
+fn default_alice_duck() -> bool { true }
+fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -703,6 +708,12 @@ pub struct Settings {
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
+    /// Приглушать музыку Алисы, пока идёт разговор с Джарвисом.
+    #[serde(default = "default_alice_duck")]
+    pub alice_duck: bool,
+    /// Насколько приглушать, дБ (ALICE_DUCK_DB).
+    #[serde(default = "default_alice_duck_db")]
+    pub alice_duck_db: i64,
     pub vol_scale: i64,
     pub lan_only: bool,
     pub home_via: String,
@@ -865,6 +876,8 @@ impl Default for Settings {
             speaker_room: String::new(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
+            alice_duck: true,
+            alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
             lan_only: true,
             home_via: "alice".into(),
@@ -1657,6 +1670,18 @@ mod tests {
         let mut s: Settings = serde_json::from_str(r#"{"volume":80,"profiles":[{"id":"p1","volume":60}],"active":"p1","night":{"voice":20}}"#).unwrap();
         assert!(migrate(&mut s));
         assert_eq!((s.volume, s.profiles[0].volume, s.night.voice, s.vol_scale, s.music_volume), (40, 30, 10, 2, 50));
+    }
+
+    #[test]
+    fn alice_duck_defaults_for_old_settings() {
+        let s: Settings = serde_json::from_str(r#"{"volume":40,"music_volume":30}"#).unwrap();
+        assert!(s.alice_duck);
+        assert_eq!(s.alice_duck_db, 14);
+        let s: Settings = serde_json::from_str(r#"{"alice_duck":false,"alice_duck_db":20}"#).unwrap();
+        assert!(!s.alice_duck);
+        assert_eq!(s.alice_duck_db, 20);
+        let d = Settings::default();
+        assert!(d.alice_duck && d.alice_duck_db == DEFAULT_ALICE_DUCK_DB);
     }
 
     #[test]
