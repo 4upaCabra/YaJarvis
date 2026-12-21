@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { afterNavigate, beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
+  import SelectMenu from "#components/SelectMenu.svelte";
   import Shell from "#components/Shell/Shell.svelte";
   import { api, dirty, setDirty, toast } from "#helpers/core.js";
   import { legacyHashPath } from "#helpers/paths.js";
@@ -120,6 +121,7 @@
 
 <svelte:window onbeforeunload={(event) => { if (dirty) event.preventDefault(); }} />
 
+<SelectMenu />
 <Shell access={$access} {login} {logout} {sidebar} {orb} {navigation}>
   {#if $access.status === "active"}
     {#key $routeRequests}
