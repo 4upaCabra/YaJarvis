@@ -599,6 +599,7 @@ impl Engine {
         self.player.set_boost(sample.boost * 0.65);
         self.leds.set(Mode::Listening);
         if self.player.write(trim_lead(&sample.pcm, sample.rate)).is_ok() {
+            crate::lat::mark("отклик «Да?» (из кеша) готов");
             log::info!("Отклик на активацию из кеша ({engine}) за {:.2} с", opening_at.elapsed().as_secs_f64());
             self.player.finish(MAX_REPLY + Duration::from_millis(200));
         } else {

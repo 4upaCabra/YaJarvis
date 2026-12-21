@@ -425,6 +425,9 @@
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
+  {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
+    (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
+    "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
   {@render toggle("Быстрый отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
     (value) => saveToggle("wake_reply_enabled", value, "Отклик включён", "Отклик выключен"),
     "После слова активации Джарвис отвечает голосом или коротким сигналом.")}

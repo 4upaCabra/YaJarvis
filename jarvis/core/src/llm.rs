@@ -310,7 +310,10 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
         return Err("Модель вызвала необъявленный инструмент".into());
     }
     let limit = if call.name == "play_music" { 35 } else { 15 };
-    Ok(match tokio::time::timeout(Duration::from_secs(limit), tools.call(&call.name, &call.arguments)).await {
+    crate::lat::mark(&format!("инструмент {}: старт", call.name));
+    let tool_result = tokio::time::timeout(Duration::from_secs(limit), tools.call(&call.name, &call.arguments)).await;
+    crate::lat::mark(&format!("инструмент {}: готов", call.name));
+    Ok(match tool_result {
         Ok(result) => result,
         Err(_) => {
             if call.name == "play_music" {

@@ -43,6 +43,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",

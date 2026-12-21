@@ -567,6 +567,24 @@ pub async fn ask_codex_with_history(host: &Host, auth: Value, p: &Profile, instr
         .map(|reply| reply.text)
 }
 
+/// Результат инструмента можно озвучить как есть: исполненная команда управления с короткой готовой фразой.
+fn direct_reply_ok(name: &str, args: &str, result: &str) -> bool {
+    let r = result.trim();
+    if r.is_empty() || r.chars().count() > 160 || r.contains('\n') {
+        return false;
+    }
+    let low = r.to_lowercase();
+    if ["не ", "команда не", "ошибк", "ничего", "устройство", "инструмент", "нет "].iter().any(|p| low.starts_with(p)) || low.contains("не успел") {
+        return false;
+    }
+    let action = serde_json::from_str::<Value>(args).ok().and_then(|v| v["action"].as_str().map(str::to_owned)).unwrap_or_default();
+    match name {
+        "home_assistant" => matches!(action.as_str(), "turn_on" | "turn_off" | "toggle"),
+        "schedule" => action.starts_with("set_"),
+        _ => false,
+    }
+}
+
 fn recover_after_tools(
     executed: &[String],
     music_turn: &crate::music::MusicTurnTracker,
@@ -658,6 +676,8 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             }
             input.extend(output.clone());
         }
+        let mut direct: Vec<String> = Vec::new();
+        let mut direct_ok = true;
         for c in calls {
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
             if !defs.iter().any(|d|d["name"]==name){return Err("Модель вызвала необъявленный инструмент".into());}
@@ -673,6 +693,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                 }
             };
             executed.push(result.clone());
+            if direct_ok && direct_reply_ok(name, args, &result) { direct.push(result.trim().to_string()); } else { direct_ok = false; }
             music_turn.observe_tool(name, args, &result);
             if name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(BrainReply { text: String::new(), close_dialog: false });
@@ -680,6 +701,13 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             log::info!("подписка: {name}({args}) → {result}");
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
             input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": result}));
+        }
+        // Команда выполнена, инструмент уже вернул готовую короткую фразу: второй круг к модели только пересказал бы её (+2–4 с).
+        if direct_ok && !direct.is_empty() {
+            crate::lat::mark("LLM: итог инструмента без второго шага");
+            let text = direct.join(" ");
+            let close_dialog = music_turn.should_close(&text);
+            return Ok(BrainReply { text, close_dialog });
         }
     }
     if let Some(reply) = recover_after_tools(&executed, &music_turn) {
