@@ -210,9 +210,9 @@
           {@render inlineField(field)}
         {/each}
         {#each sectionGroups as group (group.name)}
-          <details>
+          <details class="plg-spoiler">
             <summary>{group.name} ({group.fields.length})</summary>
-            <div class="inner">
+            <div class="sec-b plg-spoiler-body">
               {#each group.fields as field (field.key)}
                 {@render inlineField(field)}
               {/each}
@@ -313,3 +313,24 @@
     </div>
   </div>
 {/if}
+
+<style>
+  :global(#view.settings-list) .sec-b > details.plg-spoiler {
+    padding-block: 0;
+  }
+  details.plg-spoiler > summary {
+    width: 100%;
+    padding-block: 13px;
+    font-size: 14px;
+    font-weight: 520;
+    color: var(--fg);
+  }
+  details.plg-spoiler[open] > summary {
+    margin-bottom: 0;
+  }
+  .plg-spoiler-body {
+    border-top: var(--pref-line, 1px solid var(--line));
+    max-width: none;
+    padding: 0;
+  }
+</style>
