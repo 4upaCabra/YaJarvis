@@ -4487,6 +4487,8 @@ impl Engine {
                 }
                 if !single_reply_finished && !answered && !user_spoke {
                     self.cancel_listening();
+                } else if !single_reply_finished {
+                    self.end_chime_cue();
                 }
                 events.ended(if single_reply_finished { "single_reply" } else { "idle" });
                 x.dialog().finish_turn("");
@@ -5851,6 +5853,13 @@ impl Engine {
 
     pub(crate) fn speech_generation(&self) -> u64 {
         self.speech_epoch.load(Ordering::Acquire)
+    }
+
+    /// Нисходящий сигнал «микрофон закрылся» (настройка end_chime); в тихие часы и при звонке таймера молчит.
+    pub fn end_chime_cue(&self) {
+        if self.store.with(|s| s.end_chime) {
+            self.system_cue(crate::sounds::Sound::SpotterCancel);
+        }
     }
 
     fn cancel_cue(&self) {

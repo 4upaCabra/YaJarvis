@@ -668,6 +668,9 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    /// Короткий нисходящий сигнал, когда Джарвис перестал слушать (тишина после ответа). По умолчанию выключен.
+    #[serde(default)]
+    pub end_chime: bool,
     pub wake_reply_enabled: bool,
     /// Отклик сразу вместе с кольцом, без короткой паузы на случай слитной фразы.
     pub wake_reply_instant: bool,
@@ -841,6 +844,7 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            end_chime: false,
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
