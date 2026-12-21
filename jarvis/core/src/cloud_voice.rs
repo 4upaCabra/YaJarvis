@@ -48,6 +48,7 @@ pub struct VoiceOptions {
     pub proxy: Option<Arc<Proxy>>,
     pub allow_failover: bool,
     pub eleven_fallbacks: Vec<(String, String)>,
+    pub speaker: Option<crate::bio::Speaker>,
 }
 
 impl Default for VoiceOptions {
@@ -58,6 +59,7 @@ impl Default for VoiceOptions {
             proxy: None,
             allow_failover: true,
             eleven_fallbacks: Vec::new(),
+            speaker: None,
         }
     }
 }
@@ -116,8 +118,8 @@ impl Voice {
         journal: Arc<Journal>,
         settings: Settings,
         profile: Profile,
-        instructions: String,
-        opts: VoiceOptions,
+        mut instructions: String,
+        mut opts: VoiceOptions,
     ) -> Arc<Self> {
         let id = match profile.engine.as_str() {
             "" | "live" => "openai",
@@ -144,6 +146,11 @@ impl Voice {
         });
         let run = me.clone();
         rt.spawn(async move {
+            let note = crate::bio::speaker_note(opts.speaker.take()).await;
+            instructions.push_str(&note);
+            for (_, text) in &mut opts.eleven_fallbacks {
+                text.push_str(&note);
+            }
             let result = tokio::select! {
                 result = run.run(host, tools, settings, profile, instructions, ready.clone(), command_rx, opts) => result,
                 _ = run.close.notified() => Ok(()),

@@ -286,6 +286,11 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         Some(Self { file, channels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None })
     }
 
+    /// Что сейчас горит: линейные цвета 0..1 после яркости и перехода.
+    pub fn shown(&self) -> &[Rgb; PIXELS] {
+        &self.shown
+    }
+
     /// Записать кадр: линейные цвета 0..1, общая яркость 0..1, гамма как у остальной подсветки.
     pub fn paint(&mut self, pixels: &[Rgb; PIXELS], brightness: f64) {
         self.dirty = true;

@@ -925,6 +925,11 @@ impl Tools {
         }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         if name == "set_speaker_volume" {
+            // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
+            if a.get("level").is_none_or(Value::is_null) {
+                return tokio::task::spawn_blocking(crate::speakervol::speaker_volume).await.ok().flatten()
+                    .map_or_else(|| "Не удалось узнать громкость.".into(), |n| format!("Сейчас громкость колонки {n} из 10."));
+            }
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
             };

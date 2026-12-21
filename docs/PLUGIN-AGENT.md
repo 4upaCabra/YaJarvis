@@ -5,7 +5,7 @@
 >   `Прочитай https://raw.githubusercontent.com/newfpv/YaJarvis/main/docs/PLUGIN-AGENT.md и напиши плагин YaJarvis для <описание задачи>.`
 > - **В Cursor / Claude Code / Codex / Antigravity:** скопируйте этот файл в корень репозитория вашего плагина как `AGENTS.md` или `CLAUDE.md`.
 
-Ниже дана точная инженерная спецификация рантайма YaJarvis (**`0.11.0+`**, `api: 1`), сверенная с исходным кодом ядра `jarvisd`. Следуй ей строго, без догадок и устаревших форматов.
+Ниже дана точная инженерная спецификация рантайма YaJarvis (**`0.11.0+`**, `api: 1`; новое в **`0.11.2+`**: межплагинные вызовы, спектр музыки и UDP, свои SVG-иконки, Rust `api: 2` и Realtime-провайдеры), сверенная с исходным кодом ядра `jarvisd`. Следуй ей строго, без догадок и устаревших форматов.
 
 ---
 
@@ -24,7 +24,7 @@
 
 Эти правила закрывают почти все реальные ошибки, из-за которых плагины не устанавливаются, не видятся в каталоге или молча не работают на колонке:
 
-1. **NEVER** используй устаревшие `kind: "js"` или `kind: "native"`. Допустимы только `"lua"` и `"rust"`, поле `"api"` всегда равно `1`.
+1. **NEVER** используй устаревшие `kind: "js"` или `kind: "native"`. Допустимы только `"lua"` и `"rust"`. Поле `"api"` равно `1`; только Rust-плагин, которому нужны обратные вызовы в ядро (`plugins.call`, `music.spectrum`, Realtime), ставит `"api": 2` и `"min_core": "0.11.2"`.
 2. **NEVER** занимай зарезервированные ID ядра (`OFFICIAL_IDS`): `chatgpt`, `openai`, `gemini`, `grok`, `elevenlabs`, `homeassistant`, `yandexhome`, `smartlife`, `xiaomi`, `vpn`, `youtube`, `training`, `vosk` (а также `yandex-music`, `telegram`, `weather`, `currency`, `dice` из официального каталога).
 3. **NEVER** называй инструменты именами из `CORE_TOOLS`: `smart_home`, `play_music`, `music_control`, `alice_command`, `recall_conversation`, `edit_memory`, `switch_profile`, `review_current_wake`, `home_assistant`, `xiaomi_home`, `smart_life`.
 4. **NEVER** используй вложенный ключ `"function": {...}` в Rust `Plugin::tools()`! Ядро проверяет на верхнем уровне `tool["type"] == "function"`, `tool["name"]`, `tool["parameters"].is_object()` и **молча отбрасывает** инструменты с вложенным `"function"`.
@@ -40,10 +40,11 @@
     - есть `on_event` -> нужен `"events"` в `permissions`;
     - есть `jarvis.fetch` -> нужен `"network"` в `permissions` и домены/CIDR в `network_allow` (важно: `*.example.com` НЕ включает корневой `example.com`, при необходимости укажи оба; CIDR работает только для IP-литералов и не резолвит DNS);
     - есть `jarvis.store` -> нужен `"storage"`, `jarvis.timers` -> `"timers"`, `jarvis.say` -> `"say"`;
+    - есть `jarvis.plugins` -> нужен `"plugins"`, `jarvis.music.spectrum` -> `"spectrum"`, `jarvis.udp` -> `"udp"` + адреса в `network_allow` (`0.11.2+`);
     - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak`, `"music"` <-> `music` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
 12. **NEVER** перехватывай в `command(text)` слишком широкие подстроки (например `text:find("погода")` перехватит фразу `"переведи слово погода"`). Если фраза не ваша, возвращай `nil` (Lua) или `Ok(Value::Null)` (Rust).
 13. **MUST** возвращать короткий естественный текст для озвучки голосом (без Markdown-разметки, звёздочек, ссылок, таблиц и эмодзи).
-14. **MUST** выбирать `icon` строго из списка 20 встроенных иконок панели (любое другое имя откатывается к `puzzle`).
+14. **MUST** выбирать `icon` из списка 20 встроенных иконок панели (любое другое имя откатывается к `puzzle`) или, с `0.11.2+`, указать свой файл `icon.svg` в корне ZIP (правила ниже, в описании `icon`).
 15. **NEVER** клади поле `"type": "password"` внутрь коллекций `settings` (`table`, `repeater`, `sequence`) — ядро отклонит такой манифест; пароли/токены объявляй только на верхнем уровне `settings`.
 16. **MUST** публиковать плагин в **обычном публичном не-архивном репозитории (НЕ форке!)** с темой `yajarvis-plugin` + темой категории (`yajarvis-...`), актуальным `plugin.json` в корне (или `plugin/plugin.json`) на теге релиза (с `0.11.0+` каталог читает оттуда `version`, `name`, `id` и проверяет `HEAD` размер ассета), обычным (не Draft / не Pre-release) GitHub Release и точным именем ассета: `jarvis-plugin.zip` (Lua) или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip` (Rust).
 
@@ -94,19 +95,20 @@
 - `id`: regex `^[a-z0-9][a-z0-9-]{1,31}$` (2..32 символа, латиница в нижнем регистре, цифры, дефис). НЕ из списка официальных ID.
 - `name`: непустая строка (до 120 знаков).
 - `version`: SemVer (`"1.0.0"`), увеличивается при каждом релизе.
-- `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()` и `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode`.
+- `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()`, `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode` и `"0.11.2"` для `jarvis.plugins`, `jarvis.music.spectrum`, `jarvis.udp`, своей SVG-иконки, Rust `api: 2` и `provides: ["realtime"]`.
 - `kind`: `"lua"` или `"rust"`.
 - `main`:
   - для Lua: `"main.lua"` (или имя файла без `..`, `/`, `\`);
   - для Rust: строго имя бинарника в корне ZIP (`[a-zA-Z0-9._-]`, без `/`, не `data`, `data.json`, `plugin.json`, `.`). Ядро само выставит права `0700` на `main`, а на остальные файлы из ZIP поставит `0644`.
 - `arch`: обязательно для `kind: "rust"`, строго `"arm64"` или `"armv7"`.
-- `api`: всегда `1`.
+- `api`: `1`. Rust-плагин с обратными вызовами в ядро и Realtime-провайдер: `2` (`0.11.2+`).
 - `category`: строго одно из 9 значений (и соответствующая тема на GitHub `yajarvis-<category>`):
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
-- `icon`: строго одно из 20 встроенных имён:
+- `icon`: одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
-- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`. (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
+  - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
+- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime` (`realtime` — только Rust с `api: 2`, `0.11.2+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
+- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say` — права обратных вызовов.
 - `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
   - точный хост: `api.example.com`, `[::1]` (регистр не важен);
   - origin: `https://api.example.com:8443` (схема + хост + порт, без пути);
@@ -191,7 +193,16 @@
   - `"ask"`: `jarvis.ask(text, { speak = false })` -> `{ ok = true, answer = "..." }` или `{ ok = false, error = "..." }` (таймаут 95 с, продлевает wall-clock плагина; также открывает `transcribe`).
   - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (таймаут 90 с).
   - `"storage"`: `jarvis.store.get(key)` / `jarvis.store.set(key, val)` (`nil` удаляет; ключ 1..256 байт; всего <= 256 КБ; файл `plugins-data/<id>.json` переживает обновление).
-  - `"timers"`: `jarvis.timers.after(ms, fn)`, `jarvis.timers.every(ms, fn)` (от 100 мс до 7 суток, до 64 таймеров), `jarvis.timers.cancel(id)`.
+  - `"timers"`: `jarvis.timers.after(ms, fn)`, `jarvis.timers.every(ms, fn)` (от 100 мс до 7 суток, до 64 таймеров; с правом `"spectrum"` повтор от **33 мс** для подсветки ~30 кадров/с), `jarvis.timers.cancel(id)`.
+  - `"plugins"` (`0.11.2+`, Plugin-to-Plugin API): вызов инструментов других плагинов через ядро.
+    - `jarvis.plugins.list()` -> `{ { id, name, version, tools = { { name, description, parameters } } }, ... }` — запущенные плагины с инструментами, кроме себя.
+    - `jarvis.plugins.call(id, tool, args, { timeout_ms = 15000 })` -> `{ ok = true, result = <любой JSON>, request_id = "my-id:42", ms }` или `{ ok = false, error = "...", code = "not_found"|"denied"|"timeout"|"busy"|"invalid"|"error", request_id, ms }`. Синхронный: VM плагина ждёт ответа (таймаут 1–60 с, по умолчанию 15 с; время ожидания не съедает лимит CPU/wall). Ошибки не бросаются, проверяй `ok`.
+    - `jarvis.plugins.call_async(id, tool, args, opts_or_nil, function(reply) ... end)` -> `request_id` сразу; `reply` того же вида придёт в колбэк позже (до 16 ожидающих колбэков, до 8 вызовов в работе на плагин).
+    - `args` — таблица-объект (или `nil`). Ответ инструмента-цели приходит как есть (таблица, строка, число), без превращения в текст.
+    - Вызываемый Lua-инструмент получает второй аргумент `ctx = { caller = "id-вызывающего", request_id = "..." }` (у вызовов от ассистента `ctx == nil`). Rust-инструмент получает `params.caller` и `params.request_id`.
+    - Ядро запрещает вызывать самого себя и замыкать кольцо синхронных ожиданий (A ждёт B, B ждёт A) — вернётся `code = "denied"` вместо зависания.
+  - `"spectrum"` (`0.11.2+`, Станция Миди): `jarvis.music.spectrum()` -> `{ available, playing, bands = {12 чисел 0..1 от баса к верхам}, peaks = {12}, bass, kick, beat, beat_count, hats, level, tone, cover = { {r,g,b}, ... до 3 }, ring = { {r,g,b} x24 }, logo = { {r,g,b} x6 }, track = { playing, title, source } }`. Значения уже посчитаны ядром для подсветки Миди; опрашивай таймером 33–50 мс. `beat` — удар в последнем кадре, надёжнее следить за ростом `beat_count`. `cover` — цвета обложки текущего трека (sRGB 0..255), `ring`/`logo` — что сейчас горит на кольце и кнопке (пусто, если Джарвис не управляет кольцом). На других колонках `available = false`, полосы нулевые, `track` и `cover` работают.
+  - `"udp"` + `network_allow` (`0.11.2+`): `jarvis.udp.send(host, port, data)` -> число отправленных байт (`0` — очередь сокета занята, пакет пропущен). `host` — IP-литерал (правило CIDR или точный адрес в `network_allow`) или имя из `network_allow` (резолвится в IPv4, кеш 60 с). `data` — бинарная строка Lua до **1472** байт. Лимит ~400 пакетов/с (запас 100). Запрещены `127.0.0.0/8`, `::1`, `0.0.0.0`; broadcast разрешён, если адрес покрыт `network_allow`. Ошибки бросаются Lua-ошибкой — оборачивай в `pcall`.
   - `"network"` + `network_allow` (точный хост, origin, `*.suffix` или CIDR `192.168.0.0/16`): `jarvis.fetch(url, opts)`:
     - `opts`: `{ method = "GET"|"POST"|..., headers = { ["K"] = "V" }, timeout_ms = 1000..25000, body = "..." (<=1 МБ) | body_base64 = "..." (<=3 МБ) | multipart = { { name="...", value="..." } | { name="...", filename="...", content_type="...", data_base64="..." } } (<=4 МБ), response_encoding = "utf8"|"base64" }`.
     - Возвращает `{ status = number, ok = boolean, body = string }` (или `body_base64` при `response_encoding = "base64"`).
@@ -311,7 +322,7 @@ strip = true
 | `"event"` | `{ type, ts, profile, engine, ... }` | `Ok(Value::Null)` (при `provides`/`permissions` `"events"`) | **2 с** |
 | `"voice.command"` | `{ source, phrase, text }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
 | `"panel.action"` | `{ action, step, value }` | `{ message }` или `{ prompt: { step, type, label, options? } }` | **21 с** |
-| `"tool"` | `params`: `{"name": "...", "arguments": {...}}` | `Ok(json!("Ответ"))` или `Err(msg)` | **15 с** |
+| `"tool"` | `params`: `{"name": "...", "arguments": {...}, "caller"?: "id", "request_id"?: "..."}` (`caller`/`request_id` есть, когда зовёт другой плагин, `0.11.2+`) | `Ok(json!("Ответ"))`, любой JSON или `Err(msg)` | **15 с** (от плагинов: их `timeout_ms`, до 60 с) |
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |
 | `"tts.speak"` | `{ text, voice, model, language }` | `{ audio, rate }` | **45 с** |
@@ -326,6 +337,20 @@ strip = true
 - Переменные окружения пустые (`env_clear()`). Задавай `PATH` явно при запуске любых команд.
 - Ошибки `Err(String)` ядро обрезает до 300 символов и передаёт в LLM/панель (`panel.action` маскируется от утечки PIN/секретов).
 - Супервизор перезапускает упавший/таймаутнувший процесс до 3 раз (`1с / 2с / 4с` backoff, сброс счётчика через 60 с работы). Отменяемые операции `music` (кроме `enqueue`) при `stop` убивают процесс и перезапускают его чистым.
+- **`api: 2` (`0.11.2+`):** вместо `process::serve` вызывай `process::serve_rpc(|init, host| ...)`. Запросы ядра приходят в `Plugin::request` параллельно (до 24), а `host: HostLink` позволяет звать ядро в ответ:
+  - `host.plugins().await` -> список, `host.call_plugin("id", "tool", json!({...}), 15000).await` -> `{ ok, result | error+code, request_id, ms }` (право `plugins`);
+  - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
+  - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
+  - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
+- **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).
+  - Ядро -> плагин:
+    - `"realtime.open"` `{ id, instructions, voice, model, language, input_rate: 16000, tools: [ {type:"function", name, description, parameters} ] }` -> `{ rate: 24000, model?: "..." }` (частота голоса модели 8000..48000; таймаут **20 с**). `id` — номер разговора, он есть во всех вызовах.
+    - `"realtime.feed"` `{ id, pcm }` — микрофон, base64 PCM16 mono LE 16 кГц, каждые 20 мс (до 3200 отсчётов за раз; таймаут 3 с, отвечай сразу).
+    - `"realtime.say"` `{ id, text }` — произнести ровно эту фразу (таймаут 20 с).
+    - `"realtime.close"` `{ id }` — разговор закончен.
+  - Плагин -> ядро (через `HostLink`):
+    - `host.realtime_event(id, kind, value, final)`, где `kind`: `"audio"` (`value` — base64 PCM16 mono LE на частоте из `rate`, до ~2 с за раз), `"user"` (расшифровка речи человека, `final = true` для окончательной), `"bot"` (текст ответа), `"speech_started"` (человек заговорил — ядро обрывает голос модели), `"heard"`, `"model"`, `"working"` (`value` ±1, модель занята инструментом), `"error"` (`value` — текст), `"closed"` (соединение с моделью закрылось).
+    - `host.realtime_tool(id, name, arguments)` -> текст результата инструмента Джарвиса (музыка, умный дом, таймеры, инструменты плагинов). Таймаут как у ядра: 15 с, `play_music` 35 с.
 - **Вывод PCM в `0.11.0+`:** для официальных музыкальных плагинов (с флагом `official` и `provides: ["music"]`) в ядре есть внутренний обратный RPC `music.pcm` (маршрутизация PCM 48 кГц stereo через Room EQ, мультирум и Bluetooth A2DP `device`). Сторонним Rust-пакетам этот метод закрыт (`Требуется официальный плагин`) — для потокового аудио используй Lua `jarvis.audio.*`.
 
 ### Эталонный шаблон `src/main.rs`

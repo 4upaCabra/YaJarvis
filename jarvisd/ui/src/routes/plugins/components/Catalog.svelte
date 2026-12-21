@@ -95,7 +95,7 @@
     {#each items as plugin (plugin.key)}
       {@const x = plugin.x}
       <div class="cat-row">
-        <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon)}</span>
+        <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
         <div class="cat-t">
           <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
           <small>{plugin.about || "Без описания"}</small>

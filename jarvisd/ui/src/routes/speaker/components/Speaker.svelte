@@ -81,6 +81,7 @@
   import { goto } from "$app/navigation";
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
+  import VoiceId from "./VoiceId.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -459,6 +460,13 @@
   {/each}
 {/snippet}
 
+{#snippet voiceIdFields()}
+  {@render toggle("Узнавать по голосу", "bio_enabled", !!settings.bio_enabled,
+    (value) => saveToggle("bio_enabled", value, "Колонка узнаёт голоса", "Голоса не определяются"),
+    "Имя узнанного человека уходит выбранному ИИ в начале разговора. Dot имя не получает. Это не защита: доступ к ассистенту голос не ограничивает.")}
+  <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
+{/snippet}
+
 {#snippet diagnosticsFields()}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
@@ -595,6 +603,9 @@
   <House />
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
+{#if state.standalone?.bio_available}
+  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
+{/if}
 {@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
 
 {#if state.plugin_wakes?.owners?.length || state.plugin_wakes?.commands?.length}

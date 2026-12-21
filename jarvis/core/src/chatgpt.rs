@@ -108,6 +108,8 @@ pub fn valid_dot_id(id: &str) -> bool {
 
 pub struct Open {
     pub dot_id: String,
+    /// Кто говорит. Только для GPT-Live: Dot своих инструкций не принимает.
+    pub speaker: Option<crate::bio::Speaker>,
     pub host: Arc<Host>,
     pub voice: String,
     pub thread: Value,
@@ -154,7 +156,7 @@ impl ChatGptSession {
             last_failure: Mutex::new(None),
         });
         let me = s.clone();
-        rt.spawn(async move { me.run(o.host, o.voice, o.thread, o.dot_id, o.instructions, stx).await });
+        rt.spawn(async move { me.run(o.host, o.voice, o.thread, o.dot_id, o.instructions, o.speaker, stx).await });
         s
     }
 
@@ -163,7 +165,7 @@ impl ChatGptSession {
         self.wake.notify_one();
     }
 
-    async fn run(self: Arc<Self>, host: Arc<Host>, voice: String, thread: Value, dot_id: String, instructions: String, started: SyncSender<Result<(), String>>) {
+    async fn run(self: Arc<Self>, host: Arc<Host>, voice: String, thread: Value, dot_id: String, mut instructions: String, speaker: Option<crate::bio::Speaker>, started: SyncSender<Result<(), String>>) {
         let n = match host.provider("chatgpt") {
             Ok(n) => n,
             Err(e) => {
@@ -176,6 +178,9 @@ impl ChatGptSession {
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let t0 = Instant::now();
         let open = async {
+            if dot_id.is_empty() {
+                instructions.push_str(&crate::bio::speaker_note(speaker).await);
+            }
             let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
             let response = if dot_id.is_empty() {
                 n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?
@@ -281,7 +286,7 @@ impl ChatGptSession {
                 return task.into();
             }
             return format!(
-                "Разговор до этого (для контекста; что было раньше — ищи инструментом recall_conversation):\n{mem}\n\nЗадача от голосового ассистента — выполни её с учётом разговора выше: {task}"
+                "Разговор до этого (для контекста; что было раньше — ищи инструментом recall_conversation):\n{mem}\n\n{TASK_MARK}{task}"
             );
         }
         let now = crate::journal::now_s();
@@ -301,7 +306,7 @@ impl ChatGptSession {
             return task.into();
         }
         let from = lines.len().saturating_sub(20);
-        format!("Разговор до этого (для контекста):\n{}\n\nЗадача от голосового ассистента — выполни её с учётом разговора выше: {task}", lines[from..].join("\n"))
+        format!("Разговор до этого (для контекста):\n{}\n\n{TASK_MARK}{task}", lines[from..].join("\n"))
     }
 }
 
@@ -567,21 +572,73 @@ pub async fn ask_codex_with_history(host: &Host, auth: Value, p: &Profile, instr
         .map(|reply| reply.text)
 }
 
-/// Результат инструмента можно озвучить как есть: исполненная команда управления с короткой готовой фразой.
-fn direct_reply_ok(name: &str, args: &str, result: &str) -> bool {
+/// После этих слов в тексте для модели идёт сама просьба, а до них история разговора.
+const TASK_MARK: &str = "Задача от голосового ассистента — выполни её с учётом разговора выше: ";
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase().replace('ё', "е").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// В просьбе ровно одна команда для одного устройства. Инструменты модель вызывает по одному,
+/// поэтому после первого нельзя заканчивать, если просили ещё что-то: «включи свет и скажи погоду».
+/// При сомнении false: тогда ответ идёт обычным путём, через второй круг к модели.
+fn single_command(task: &str) -> bool {
+    const MORE: [&str; 24] = [
+        "и", "а", "но", "потом", "затем", "также", "тоже", "еще", "плюс", "после", "заодно", "если", "когда", "кроме", "пока", "весь", "все",
+        "всю", "везде", "всех", "оба", "обе", "или", "либо",
+    ];
+    const VERBS: [&str; 41] = [
+        "включ", "выключ", "отключ", "подключ", "переключ", "постав", "установ", "завед", "засек", "напомн", "разбуд", "скаж", "расскаж", "покаж",
+        "подскаж", "откр", "закр", "сдела", "убав", "прибав", "добав", "увелич", "уменьш", "погас", "потуш", "зажг", "найд", "узна", "провер",
+        "запус", "останов", "отмен", "удал", "убер", "созда", "посчита", "отправ", "напиш", "какая", "какой", "сколько",
+    ];
+    let task = task.trim();
+    let inner = task.trim_end_matches(['.', '!', ' ']);
+    if inner.contains(['.', '!', '?', ';', '\n']) {
+        return false;
+    }
+    let words = words(task);
+    (1..=12).contains(&words.len())
+        && words.iter().any(|w| w.chars().any(|c| ('а'..='я').contains(&c)))
+        && !words.iter().any(|w| MORE.contains(&w.as_str()))
+        && words.iter().filter(|w| VERBS.iter().any(|v| w.starts_with(v))).count() == 1
+}
+
+/// Устройство названо в просьбе в единственном числе: «включи торшер» → «Торшер».
+/// «Включи свет» при лампе «Лампа 1» не подходит: за ней могут идти другие лампы.
+fn names_device(task: &[String], device: &str) -> bool {
+    let stem = |w: &str| w.chars().take(4).collect::<String>();
+    words(device).iter().filter(|w| w.chars().count() >= 4).any(|name| {
+        task.iter().any(|w| w.chars().count() >= 4 && stem(w) == stem(name) && !w.ends_with(['ы', 'и']))
+    })
+}
+
+/// Фраза, которую можно сказать сразу после инструмента, без второго круга к модели.
+/// Подходят только известные успешные ответы: ошибка, вопрос или незнакомый текст вернут None.
+fn direct_reply(text: &str, name: &str, args: &str, result: &str) -> Option<String> {
+    let task = text.rsplit(TASK_MARK).next().unwrap_or(text);
     let r = result.trim();
-    if r.is_empty() || r.chars().count() > 160 || r.contains('\n') {
-        return false;
+    if !single_command(task) || r.chars().count() > 160 || r.contains('\n') {
+        return None;
     }
-    let low = r.to_lowercase();
-    if ["не ", "команда не", "ошибк", "ничего", "устройство", "инструмент", "нет "].iter().any(|p| low.starts_with(p)) || low.contains("не успел") {
-        return false;
-    }
-    let action = serde_json::from_str::<Value>(args).ok().and_then(|v| v["action"].as_str().map(str::to_owned)).unwrap_or_default();
-    match name {
-        "home_assistant" => matches!(action.as_str(), "turn_on" | "turn_off" | "toggle"),
-        "schedule" => action.starts_with("set_"),
-        _ => false,
+    let args = serde_json::from_str::<Value>(args).ok()?;
+    let action = args["action"].as_str()?;
+    match (name, action) {
+        ("schedule", "set_timer") => (r.starts_with("Хорошо, ") && r.ends_with("отсчёт пошёл.")).then(|| r.to_owned()),
+        ("schedule", "set_alarm") => r.starts_with("Будильник поставлен на ").then(|| r.to_owned()),
+        ("schedule", "set_reminder") => r.starts_with("Напомню ").then(|| r.to_owned()),
+        ("home_assistant", "turn_on" | "turn_off") => {
+            let (state, done) = if action == "turn_on" { ("включено", "включён") } else { ("выключено", "выключен") };
+            // «Свет в комнате «Кухня»: Люстра, Бра (turn_on).» — вслух без перечня и служебного имени.
+            if let Some(rest) = r.strip_prefix("Свет в комнате «") {
+                let room = rest.split_once('»')?.0;
+                return rest.ends_with(&format!("({action}).")).then(|| format!("Свет в комнате «{room}» {done}."));
+            }
+            let (device, now) = r.split_once(": ")?;
+            let now = now.split([',', ';', '(', '.']).next().unwrap_or("").trim();
+            (now == state && names_device(&words(task), device)).then(|| format!("{device}: {state}."))
+        }
+        _ => None,
     }
 }
 
@@ -693,7 +750,10 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                 }
             };
             executed.push(result.clone());
-            if direct_ok && direct_reply_ok(name, args, &result) { direct.push(result.trim().to_string()); } else { direct_ok = false; }
+            match direct_reply(text, name, args, &result) {
+                Some(reply) if direct_ok => direct.push(reply),
+                _ => direct_ok = false,
+            }
             music_turn.observe_tool(name, args, &result);
             if name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(BrainReply { text: String::new(), close_dialog: false });
@@ -778,6 +838,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 super::Open {
                     dot_id: String::new(),
+                    speaker: None,
                     host,
                     voice: "cove".into(),
                     thread: serde_json::Value::Null,
@@ -798,6 +859,37 @@ mod tests {
         });
         let _ = sess;
 
+    }
+
+    #[test]
+    fn direct_reply_only_for_one_finished_command() {
+        let on = r#"{"action":"turn_on","entity_id":"light.x"}"#;
+        let off = r#"{"action":"turn_off","entity_id":"light.x"}"#;
+        let ha = |text: &str, args: &str, result: &str| super::direct_reply(text, "home_assistant", args, result);
+        assert_eq!(ha("Включи торшер.", on, "Торшер: включено, 60%, 4000K.").as_deref(), Some("Торшер: включено."));
+        assert_eq!(ha("выключи настольную лампу", off, "Настольная лампа: выключено.").as_deref(), Some("Настольная лампа: выключено."));
+        assert_eq!(ha("включи свет на кухне", on, "Свет в комнате «Кухня»: Люстра, Бра (turn_on).").as_deref(), Some("Свет в комнате «Кухня» включён."));
+        // история разговора перед задачей не мешает
+        let long = format!("Разговор до этого (для контекста):\nЧеловек: привет\n\n{}включи торшер", super::TASK_MARK);
+        assert!(ha(&long, on, "Торшер: включено.").is_some());
+        // просили больше одного действия или несколько устройств: модель должна продолжить
+        for text in [
+            "включи торшер и скажи погоду", "включи торшер, выключи телевизор", "включи торшер. Какая погода?", "включи торшер выключи люстру",
+            "включи весь свет", "включи торшеры", "включи свет", "turn on the lamp",
+        ] {
+            assert_eq!(ha(text, on, "Торшер: включено."), None, "{text}");
+        }
+        // не выполнено, не подтверждено или незнакомый ответ
+        for result in ["", "Торшер: выключено.", "Торшер: недоступно.", "Команда для «Торшер» передана в Home Assistant.", "Какой торшер включить?", "Не нашёл торшер."] {
+            assert_eq!(ha("включи торшер", on, result), None, "{result}");
+        }
+        let sched = |text: &str, action: &str, result: &str| super::direct_reply(text, "schedule", &format!(r#"{{"action":"{action}"}}"#), result);
+        assert!(sched("поставь таймер на 5 минут", "set_timer", "Хорошо, 5 минут, отсчёт пошёл.").is_some());
+        assert!(sched("разбуди меня в семь", "set_alarm", "Будильник поставлен на 07:00.").is_some());
+        assert_eq!(sched("поставь будильник", "set_alarm", "Укажи время будильника ЧЧ:ММ или через сколько разбудить (hours/minutes)."), None);
+        assert_eq!(sched("поставь таймер", "set_timer", "Могу поставить таймер от 1 секунды до 24 часов."), None);
+        assert_eq!(sched("поставь таймер на 5 минут и на 10", "set_timer", "Хорошо, 5 минут, отсчёт пошёл."), None);
+        assert_eq!(sched("отмени таймер", "cancel", "Отменено."), None);
     }
 
     #[test]

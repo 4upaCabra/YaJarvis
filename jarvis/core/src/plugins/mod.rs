@@ -7,6 +7,7 @@ pub mod wake_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
+pub mod bridge;
 mod process;
 mod official;
 pub(crate) mod modules;
@@ -30,7 +31,8 @@ use std::{
     time::Duration,
 };
 
-pub const PLUGIN_API: i64 = 1;
+/// Новейший протокол Rust-плагинов: 1 — запрос-ответ, 2 — двусторонний RPC (0.11.2+).
+pub const PLUGIN_API: i64 = 2;
 
 pub fn compiled_modules() -> Vec<String> { modules::manifests().into_iter().map(|m|m.id).collect() }
 
@@ -345,6 +347,46 @@ pub struct Manifest {
     pub tls_roots: Vec<String>,
 }
 
+/// Своя иконка плагина (#146) не больше этого.
+pub const ICON_MAX: usize = 16 * 1024;
+
+/// `icon` указывает на свой SVG в корне пакета: `имя.svg` (латиница, цифры, `-`, `_`).
+pub fn icon_file(icon: &str) -> bool {
+    icon.strip_suffix(".svg").is_some_and(|stem| {
+        (1..=32).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
+}
+
+/// SVG без активного содержимого: без скриптов, обработчиков событий, вложенного HTML и внешних ссылок.
+pub fn safe_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let low = text.to_ascii_lowercase();
+    let head = low.trim_start_matches('\u{feff}').trim_start();
+    if !(head.starts_with("<svg") || head.starts_with("<?xml")) || !low.contains("<svg") {
+        return false;
+    }
+    const BANNED: &[&str] = &[
+        "<script", "javascript:", "<foreignobject", "<iframe", "<object", "<embed", "<!entity", "<!doctype",
+        "href=\"http", "href='http", "href=\"//", "href='//", "url(http", "url(//", "url(\"http", "url('http", "@import",
+    ];
+    if BANNED.iter().any(|b| low.contains(b)) {
+        return false;
+    }
+    // Обработчики событий: on<буквы>= после пробела.
+    let b = low.as_bytes();
+    for i in 1..b.len().saturating_sub(2) {
+        if b[i - 1].is_ascii_whitespace() && b[i] == b'o' && b[i + 1] == b'n' {
+            let rest = &b[i + 2..];
+            let letters = rest.iter().take_while(|c| c.is_ascii_lowercase()).count();
+            let after = rest[letters..].iter().find(|c| !c.is_ascii_whitespace());
+            if letters > 0 && after == Some(&b'=') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Корни, которые плагин может запросить в tls_roots.
 pub const TLS_ROOTS: &[&str] = &["russian_trusted"];
 
@@ -489,15 +531,23 @@ impl Manifest {
         {
             return Err("Для этого подключения требуется официальный плагин".into());
         }
+        if self.icon.ends_with(".svg") && !icon_file(&self.icon) {
+            return Err("icon: имя встроенной иконки или свой файл вида icon.svg в корне пакета".into());
+        }
         if self.main.is_empty() || self.main.contains("..") || self.main.starts_with('/') || self.main.contains('\\') {
             return Err("main плагина — имя файла внутри архива".into());
         }
         if self.kind == "rust" && (!cfg!(target_os = "linux") || self.arch != arch()
-            || self.api != PLUGIN_API || self.main.contains('/')
+            || !(1..=PLUGIN_API).contains(&self.api) || self.main.contains('/')
             || matches!(self.main.as_str(), "data" | "data.json" | "plugin.json" | ".")
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
         {
-            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 и имя бинарника в корне ZIP".into());
+            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
+        }
+        if self.provides("realtime")
+            && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
+        {
+            return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
@@ -651,6 +701,29 @@ impl Runtime {
             #[cfg(feature = "lua")]
             Runtime::Lua(n) => n.call_tool(name, args).await,
         }
+    }
+    /// Инструмент со структурным ответом для другого плагина. `ctx`: `{caller, request_id}`.
+    /// None — у этого исполнителя такого инструмента нет.
+    pub async fn call_tool_value(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: Value,
+        timeout: Duration,
+    ) -> Option<Result<Value, bridge::CallError>> {
+        if !self.tools().iter().any(|t| t["name"] == name) {
+            return None;
+        }
+        let params = json!({"name": name, "arguments": args.clone(), "caller": ctx["caller"], "request_id": ctx["request_id"]});
+        let out = match self {
+            Runtime::Builtin(_) | Runtime::Official(_) => return None,
+            Runtime::Process(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => n.call_tool_ctx(name, args, ctx, timeout).await,
+        };
+        Some(out.map_err(bridge::CallError::from_runtime))
     }
     pub async fn command_outcome(&self, text: &str) -> CommandOutcome {
         match self {
@@ -1219,6 +1292,53 @@ impl Host {
             .is_some_and(Runtime::supports_tts)
     }
 
+    /// Своя SVG-иконка установленного плагина, если она есть и безопасна.
+    pub fn icon_svg(&self, id: &str) -> Option<Vec<u8>> {
+        let (dir, icon) = {
+            let g = self.inner.lock().unwrap();
+            let p = g.plugins.get(id)?;
+            (p.dir.clone(), p.manifest.icon.clone())
+        };
+        if !icon_file(&icon) {
+            return None;
+        }
+        let path = dir.join(&icon);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > ICON_MAX as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        safe_svg(&bytes).then_some(bytes)
+    }
+
+    /// Запущенный плагин-провайдер Realtime (#137).
+    pub fn realtime_provider(&self, id: &str) -> Result<Runtime, String> {
+        let g = self.inner.lock().unwrap();
+        let p = g.plugins.get(id).ok_or_else(|| format!("Плагин «{id}» не установлен"))?;
+        if !p.manifest.provides("realtime") {
+            return Err(format!("Плагин «{}» не умеет Realtime", p.manifest.name));
+        }
+        p.rt.clone()
+            .filter(Runtime::running)
+            .ok_or_else(|| format!("Включите плагин «{}» в «Плагинах»", p.manifest.name))
+    }
+
+    pub fn supports_realtime(&self, id: &str) -> bool {
+        self.realtime_provider(id).is_ok()
+    }
+
+    /// Установленные Realtime-провайдеры для выбора движка (и выключенные: профиль их помнит).
+    pub fn realtime_plugins(&self) -> Vec<Value> {
+        let installed = self.inner.lock().unwrap();
+        installed.plugins.values().filter(|plugin| plugin.manifest.provides("realtime"))
+            .map(|plugin| json!({
+                "id": plugin.manifest.id,
+                "name": plugin.manifest.name,
+                "running": plugin.rt.as_ref().is_some_and(Runtime::running),
+            }))
+            .collect()
+    }
+
     pub fn text_plugins(&self) -> Vec<Value> {
         let installed = self.inner.lock().unwrap();
         installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_chat))
@@ -1779,6 +1899,24 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_svg_icons_are_names_in_root_and_inert() {
+        assert!(icon_file("icon.svg") && icon_file("tree-lights_2.svg"));
+        assert!(!icon_file("../icon.svg") && !icon_file("Icon.svg") && !icon_file(".svg") && !icon_file("bolt"));
+        let ok = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2l3 7h-6z"/></svg>"#;
+        assert!(safe_svg(ok));
+        assert!(safe_svg(b"<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"none\" stroke-width=\"1.5\"/></svg>"));
+        for bad in [
+            &b"<svg><script>alert(1)</script></svg>"[..],
+            b"<svg onload=\"alert(1)\"></svg>",
+            b"<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+            b"<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            b"<svg><foreignObject><div/></foreignObject></svg>",
+            b"<html><svg/></html>",
+        ] {
+            assert!(!safe_svg(bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
     use super::*;
 
     #[test]

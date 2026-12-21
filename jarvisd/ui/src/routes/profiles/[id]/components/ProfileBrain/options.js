@@ -1,4 +1,4 @@
-import { classicEnabled, voiceEnabled } from "#state/panelState.js";
+import { S, classicEnabled, voiceEnabled } from "#state/panelState.js";
 import { usesOpenAiModel } from "../profileDraft.js";
 
 const engines = [
@@ -51,7 +51,14 @@ const noneTtsProvider = ["none", "Без озвучки (только сигна
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
 
 export function availableEngines() {
-  return engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
+  const builtin = engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
+  // Realtime-провайдеры из плагинов (#137): выключенный остаётся в списке, чтобы профиль его не потерял.
+  const plugins = (S?.realtime_plugins || []).map(({ id, name, running }) => ({
+    id,
+    name: running ? `${name} — Realtime-плагин` : `${name} — Realtime-плагин (выключен)`,
+    description: "Разговор через сторонний плагин: модель, голос и ключи настраиваются в карточке плагина",
+  }));
+  return [...builtin, ...plugins];
 }
 
 function optionsWithCurrent(options, current, label = current) {

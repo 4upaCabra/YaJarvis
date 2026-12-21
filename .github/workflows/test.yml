@@ -41,8 +41,8 @@ jobs:
           export JARVIS_PLUGIN_ASSETS=http://127.0.0.1:18079
           cd jarvis
           cargo build --locked -p jarvis --all-features
-          cargo build --locked -p jarvis-plugin-sdk --features process --example process_echo
-          cp target/debug/examples/process_echo target/debug/plugin-smoke
+          cargo build --locked -p jarvis-plugin-sdk --features process --example rpc_bridge
+          cp target/debug/examples/rpc_bridge target/debug/plugin-smoke
           strip target/debug/plugin-smoke
           cd ..
           python3 scripts/test-official-plugins.py jarvis/target/debug/jarvis jarvis/target/debug/plugin-smoke

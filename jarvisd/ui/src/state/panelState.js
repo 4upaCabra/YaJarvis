@@ -175,6 +175,8 @@ export const engineName = (p) => {
   }
   if (!p.engine) return "Голос не настроен";
   if (!voiceEnabled(p.engine)) return "Голосовой плагин выключен";
+  const realtime = (S.realtime_plugins || []).find(({ id }) => id === p.engine);
+  if (realtime) return realtime.name;
   return ({ openai: "GPT-Live", live: "GPT-Live", gemini: "Gemini Live", chatgpt: "GPT-Live по подписке", grok: "Grok Voice", elevenlabs: "ElevenLabs", eleven_realtime: "ElevenLabs Live" })[p.engine] || "Голосовой плагин";
 };
 

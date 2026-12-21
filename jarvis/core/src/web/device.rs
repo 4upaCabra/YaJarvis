@@ -29,7 +29,7 @@ pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
     if !app.engine.leds.available(){return bad("у этой колонки нет подсветки, которой может управлять Джарвис");}
     if input.mode == "eyes" {
         let settings = app.store.led_for();
-        let clip = crate::led_midi::Clip::eye_preview(settings.eye_style != "big", settings.brightness.clamp(35, 100) as f64 / 100.0);
+        let clip = crate::led::eye_preview(&settings.eye_style, settings.brightness.clamp(35, 100) as f64 / 100.0);
         let duration = clip.duration();
         return if app.engine.leds.show_display(Some(clip), duration) {
             ok()

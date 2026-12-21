@@ -1231,6 +1231,19 @@ fn duration_part(words: &[&str]) -> Option<(i64, usize)> {
         .then(|| (duration_unit(w).unwrap(), 1))
 }
 
+/// Просьба поставить таймер, после которой идёт ещё один вопрос или команда.
+fn sets_timer_and_asks(words: &[&str]) -> bool {
+    let Some(timer) = words.iter().position(|w| matches!(*w, "таймер" | "засеки")) else { return false };
+    let sets = words[timer] == "засеки" || words[..timer].iter().any(|w| matches!(*w,
+        "поставь" | "поставить" | "заведи" | "запусти" | "включи" | "установи" | "сделай" | "создай"));
+    let Some((at, used)) = (timer + 1..words.len())
+        .find_map(|i| parse_duration_slice(&words[i..]).map(|(_, used)| (i, used))) else { return false };
+    let tail = &words[at + used..];
+    let tail = tail.strip_prefix(&["и"]).or_else(|| tail.strip_prefix(&["а"])).unwrap_or(tail);
+    sets && matches!(tail, ["скажи" | "расскажи" | "ответь" | "подскажи" | "посчитай" | "сколько" | "какая" | "какой" | "какое" | "когда", ..]
+        | ["еще" | "заодно" | "потом", "скажи" | "расскажи" | "ответь" | "подскажи" | "посчитай" | "сколько", ..])
+}
+
 fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
     let mut i = 0;
     let mut total = 0i64;
@@ -1426,6 +1439,9 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
             .map(|(_,w)| *w).collect::<Vec<_>>().join(" ");
         return Some(TimerCmd::ShiftTimer { seconds, label });
     }
+    // «Поставь таймер на 9 минут и скажи, сколько будет 12 на 12»: здесь две просьбы, и «сколько»
+    // не про остаток. Такую фразу целиком разбирает модель, она умеет и поставить таймер, и ответить.
+    if sets_timer_and_asks(&words) { return None; }
     if clean.contains("таймер") || clean == "сколько осталось" || clean == "сколько времени осталось" {
         let action = if clean.contains("сколько") || clean.contains("остаток") { Some("remaining") }
             else if clean.contains("на пауз") || clean.starts_with("пауза таймер") || clean.contains("приостанови") { Some("pause") }
@@ -1864,6 +1880,23 @@ mod tests {
             parse_voice_command("отмени все будильники", &now),
             Some(TimerCmd::Cancel { kind: Some(Kind::Alarm), all: true })
         );
+    }
+
+    #[test]
+    fn timer_with_a_question_goes_to_the_model() {
+        let z = test_now();
+        for phrase in [
+            "поставь таймер на 9 минут и скажи сколько будет 12 умножить на 12",
+            "засеки пять минут и скажи какая погода",
+            "поставь таймер на 10 минут сколько будет два плюс два",
+        ] {
+            assert_eq!(parse_voice_command(phrase, &z), None, "{phrase}");
+        }
+        // Обычные команды и вопросы об остатке остаются местными.
+        assert!(matches!(parse_voice_command("поставь таймер на 9 минут", &z), Some(TimerCmd::SetTimer { secs: 540, .. })));
+        assert!(matches!(parse_voice_command("поставь таймер на 9 минут яйца и чай", &z), Some(TimerCmd::SetTimer { secs: 540, .. })));
+        assert!(matches!(parse_voice_command("сколько осталось на таймере", &z), Some(TimerCmd::Control("remaining", _))));
+        assert!(matches!(parse_voice_command("скажи сколько осталось на таймере на 5 минут", &z), Some(TimerCmd::Control("remaining", _))));
     }
 
     #[test]

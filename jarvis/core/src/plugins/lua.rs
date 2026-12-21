@@ -17,7 +17,10 @@ mod api;
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 enum Request {
-    Call(String, Value, Reply),
+    /// (имя, аргументы, контекст межплагинного вызова или Null, ответ)
+    Call(String, Value, Value, Reply),
+    /// Ответ на `jarvis.plugins.call_async`: (номер колбэка, результат).
+    Deliver(u64, Value),
     Configure(Map<String, Value>),
     Event(Value),
     Stop,
@@ -62,6 +65,7 @@ struct Vm {
     deadline: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
+    callbacks: api::Callbacks,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
@@ -74,6 +78,7 @@ impl Vm {
         status: Arc<Mutex<String>>,
         stopped: Arc<AtomicBool>,
         runtime: tokio::runtime::Handle,
+        mailbox: mpsc::WeakSender<Request>,
     ) -> mlua::Result<(Self, Capabilities)> {
         let root = dir.canonicalize().map_err(mlua::Error::external)?;
         let main = dir
@@ -116,6 +121,7 @@ impl Vm {
             },
         )?;
         let api = lua.create_table()?;
+        let callbacks = api::Callbacks::default();
         let (timers, audio) = api::install(
             &lua,
             &api,
@@ -125,6 +131,8 @@ impl Vm {
             runtime,
             deadline.clone(),
             wall.clone(),
+            mailbox,
+            callbacks.clone(),
         )?;
         api.set("settings", lua.to_value(&settings)?)?;
         api.set(
@@ -265,6 +273,7 @@ impl Vm {
             deadline,
             wall,
             timers,
+            callbacks,
             audio: audio.clone(),
         };
         vm.lifecycle("init")?;
@@ -308,7 +317,20 @@ impl Vm {
         }
         Ok(())
     }
-    fn call(&self, name: &str, args: Value) -> mlua::Result<Value> {
+    fn deliver(&self, id: u64, value: Value) {
+        let Some(f) = self.callbacks.lock().unwrap().remove(&id) else {
+            return;
+        };
+        self.budget();
+        let arg = match self.lua.to_value(&value) {
+            Ok(v) => v,
+            Err(e) => return log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200)),
+        };
+        if let Err(e) = f.call::<()>(arg) {
+            log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200));
+        }
+    }
+    fn call(&self, name: &str, args: Value, ctx: Value) -> mlua::Result<Value> {
         let f = match name {
             "panel.action" => {
                 self.budget_for(20);
@@ -358,7 +380,8 @@ impl Vm {
                     .clone()
             }
         };
-        let result: mlua::Value = f.call(self.lua.to_value(&args)?)?;
+        let ctx = if ctx.is_null() { mlua::Value::Nil } else { self.lua.to_value(&ctx)? };
+        let result: mlua::Value = f.call((self.lua.to_value(&args)?, ctx))?;
         self.lua.from_value(result)
     }
     fn configure(&self, settings: Map<String, Value>) -> mlua::Result<()> {
@@ -389,6 +412,7 @@ impl Script {
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
         let (tx, mut rx) = mpsc::channel(16);
+        let mailbox = tx.downgrade();
         let (ready, wait) = oneshot::channel();
         let (exit_tx, exited) = oneshot::channel::<()>();
         let status = Arc::new(Mutex::new(String::new()));
@@ -409,6 +433,7 @@ impl Script {
                     st.clone(),
                     stop.clone(),
                     runtime.clone(),
+                    mailbox,
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -449,9 +474,10 @@ impl Script {
                                 log::debug!("on_event Lua: {}", super::clip(&e.to_string(), 200));
                             }
                         }
-                        Request::Call(name, args, reply) => {
+                        Request::Deliver(id, value) => vm.deliver(id, value),
+                        Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
-                                let _ = reply.send(vm.call(&name, args).map_err(|e| {
+                                let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
                                     let full = e.to_string();
                                     log::debug!("Lua {name}: {}", super::clip(&full, 600));
                                     user_error(&full)
@@ -509,13 +535,17 @@ impl Script {
         self.request_timeout(name, args, Duration::from_secs(21)).await
     }
     async fn request_timeout(&self, name: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_ctx(name, args, Value::Null, timeout).await
+    }
+    async fn request_ctx(&self, name: &str, args: Value, ctx: Value, timeout: Duration) -> Result<Value, String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err("плагин остановлен".into());
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .try_send(Request::Call(name.into(), args, tx))
-            .map_err(|e| e.to_string())?;
+        self.tx.try_send(Request::Call(name.into(), args, ctx, tx)).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "Lua-плагин занят".to_string(),
+            mpsc::error::TrySendError::Closed(_) => "плагин остановлен".to_string(),
+        })?;
         tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| "Lua: время ожидания истекло".to_string())?
@@ -617,6 +647,10 @@ impl Script {
             Err(e) => format!("Ошибка Lua-плагина: {e}"),
         })
     }
+    /// Вызов инструмента другим плагином: структурный ответ и контекст `{caller, request_id}`.
+    pub async fn call_tool_ctx(&self, name: &str, args: Value, ctx: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_ctx(name, args, ctx, timeout).await
+    }
     pub async fn command(&self, text: &str) -> Option<String> {
         self.command_outcome(text).await.into_option()
     }
@@ -674,6 +708,7 @@ impl Script {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.timers.lock().unwrap().clear();
+        self.callbacks.lock().unwrap().clear();
         if let Some(audio) = &self.audio {
             audio.stop();
         }
@@ -763,6 +798,116 @@ mod tests {
         let host = Host::new(dir.clone(), hooks);
         host.load().await;
         (host, dir)
+    }
+    #[tokio::test]
+    async fn plugins_call_each_other_with_ids_timeouts_and_no_deadlocks() {
+        let dir = std::env::temp_dir().join(format!("jarvis-p2p-{}", crate::settings::rand_hex(6)));
+        for (id, perms, source) in [
+            ("search", vec!["tools", "plugins"], r#"return {tools={
+                {name='find',description='поиск',parameters={type='object'},handler=function(args, ctx)
+                    return {query=args.q, caller=ctx and ctx.caller, request_id=ctx and ctx.request_id, hits={'a','b'}}
+                end},
+                {name='back',description='обратно',parameters={type='object'},handler=function(args, ctx)
+                    return jarvis.plugins.call('agent', 'ask', {q='x'})
+                end},
+                {name='slow',description='долго',parameters={type='object'},handler=function()
+                    local t = jarvis.now() while jarvis.now() - t < 1500 do end return 'late'
+                end},
+            }}"#),
+            ("agent", vec!["tools", "plugins"], r#"
+            local async_result = nil
+            return {tools={
+                {name='ask',description='спросить',parameters={type='object'},handler=function(args)
+                    return jarvis.plugins.call('search', 'find', {q=args.q})
+                end},
+                {name='loop',description='кольцо',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'back', {})
+                end},
+                {name='list',description='список',parameters={type='object'},handler=function()
+                    return jarvis.plugins.list()
+                end},
+                {name='missing',description='нет',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'nope', {})
+                end},
+                {name='slow',description='таймаут',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'slow', {}, {timeout_ms=1000})
+                end},
+                {name='later',description='асинхронно',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call_async('search', 'find', {q='async'}, nil, function(r) async_result = r end)
+                end},
+                {name='result',description='результат',parameters={type='object'},handler=function()
+                    return async_result or false
+                end},
+            }}"#),
+        ] {
+            let plugin = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("main.lua"), source).unwrap();
+            std::fs::write(plugin.join("plugin.json"), json!({"id":id,"name":id,"version":"1","kind":"lua",
+                "category":"fun","main":"main.lua","permissions":perms}).to_string()).unwrap();
+        }
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let call = |tool: &'static str| {
+            let host = host.clone();
+            async move {
+                let rt = host.inner.lock().unwrap().plugins["agent"].rt.clone().unwrap();
+                rt.call_tool_value(tool, json!({"q": "погода"}), Value::Null, Duration::from_secs(10)).await.unwrap()
+            }
+        };
+        let r = call("ask").await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["query"], "погода");
+        assert_eq!(r["result"]["caller"], "agent");
+        assert_eq!(r["result"]["request_id"], r["request_id"]);
+        assert_eq!(r["result"]["hits"][1], "b");
+        let r = call("loop").await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["ok"], false, "{r}");
+        assert_eq!(r["result"]["code"], "denied", "{r}");
+        let list = call("list").await.unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["id"], "search");
+        assert_eq!(call("missing").await.unwrap()["code"], "not_found");
+        assert_eq!(call("slow").await.unwrap()["code"], "timeout");
+        let id = call("later").await.unwrap();
+        assert!(id.as_str().unwrap().starts_with("agent:"), "{id}");
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let r = call("result").await.unwrap();
+                if r != false {
+                    break r;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivered["ok"], true, "{delivered}");
+        assert_eq!(delivered["request_id"], id);
+        assert_eq!(delivered["result"]["query"], "async");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
+    async fn spectrum_and_udp_need_permissions() {
+        let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}
+        end}}}"#, vec!["tools"]).await;
+        let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(probe, json!({"music": false, "plugins": false, "udp": false}));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            local s = jarvis.music.spectrum()
+            local ok, err = pcall(jarvis.udp.send, '10.1.2.3', 7777, 'x')
+            local fast = pcall(jarvis.timers.every, 33, function() end)
+            return {bands = #s.bands, udp_denied = not ok and tostring(err):find('network_allow') ~= nil, fast = fast}
+        end}}}"#, vec!["tools", "spectrum", "udp", "timers"]).await;
+        let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(probe, json!({"bands": 12, "fast": true, "udp_denied": true}));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {

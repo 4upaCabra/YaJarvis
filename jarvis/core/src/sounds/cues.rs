@@ -111,7 +111,7 @@ impl Mixer {
     fn play(&self, data: &Path) -> Result<(), String> {
         let player = Player::new(data, Box::new(|| 50), Box::new(|| 1.0));
         player
-            .start_with_role(NATIVE_RATE, crate::bluetooth::AudioRole::SystemSound)
+            .start_with_role(NATIVE_RATE, crate::bluetooth::AudioRole::Cue)
             .map_err(|e| e.to_string())?;
         player.set_direct(true);
         let mut frame = [0; FRAME];

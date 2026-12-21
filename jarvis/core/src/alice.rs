@@ -74,10 +74,20 @@ fn vocalize_frame(text: &str) -> Vec<u8> {
     rpc_frame(8, &method)
 }
 
+/// CANCEL_DIALOG_AND_CLEAR_QUEUE=6. Прошивка при этом очищает все звуковые каналы, и музыка Алисы
+/// встаёт на паузу. Годится только для отмены нашей же озвучки.
 fn cancel_frame() -> Vec<u8> {
-    // CANCEL_DIALOG_AND_CLEAR_QUEUE=6
+    alice_method(6)
+}
+
+/// STOP_CONVERSATION=3: Алиса перестаёт слушать и отвечать, а музыка играет дальше.
+fn stop_conversation_frame() -> Vec<u8> {
+    alice_method(3)
+}
+
+fn alice_method(code: u64) -> Vec<u8> {
     let mut method = vec![];
-    pb_int(1, 6, &mut method);
+    pb_int(1, code, &mut method);
     rpc_frame(8, &method)
 }
 
@@ -221,10 +231,19 @@ pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> 
 
 /// Отменить текущую озвучку Алисы (например, по «Стоп» или новой активации).
 pub fn cancel_vocalize() {
+    send_frame(&cancel_frame());
+}
+
+/// Закрыть разговор Алисы, когда позвали Джарвиса. Её музыку не трогает.
+pub fn stop_conversation() {
+    send_frame(&stop_conversation_frame());
+}
+
+fn send_frame(frame: &[u8]) {
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
     if let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
-        let _ = c.write_all(&cancel_frame());
+        let _ = c.write_all(frame);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -598,6 +617,20 @@ pub(crate) fn alice_owns_clock() -> bool {
     voice_daemon_running() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
 }
 
+/// Кольцо рисует сама Алиса (настройка «Стандартные анимации»). Читает подсветка музыки.
+static DRAWS_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn draws_ring() -> bool {
+    DRAWS_RING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Кому рисовать: настройка включена и Алиса запущена. Блокирует на чтение /proc.
+pub(crate) fn ring_owner(wanted: bool) -> bool {
+    let draws = wanted && voice_daemon_running();
+    DRAWS_RING.store(draws, std::sync::atomic::Ordering::Relaxed);
+    draws
+}
+
 /// Дисплей занят часами Алисы. На Миди Джарвис один раз тихо выключает их и рисует свои,
 /// чтобы работали его настройки. Пока прошивка не записала, что её часы выключены, дисплей остаётся
 /// за ней: два источника не должны мигать поверх друг друга.
@@ -616,18 +649,33 @@ pub(crate) fn clock_belongs_to_alice(take_over: bool) -> bool {
     alice
 }
 
+/// Пора ли просить снова: принятую просьбу не повторяем 5 минут, а неудачную (Алиса ещё
+/// поднимается и порт закрыт) повторяем через 15 секунд. Иначе часы 5 минут рисовались дважды.
+fn clock_request_due(last: Option<(Instant, bool)>, now: Instant) -> bool {
+    last.is_none_or(|(at, accepted)| {
+        now.saturating_duration_since(at) >= Duration::from_secs(if accepted { 300 } else { 15 })
+    })
+}
+
 fn request_clock_off() {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    /// Когда просили и приняла ли просьбу Алиса.
+    static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let now = Instant::now();
     {
         let mut last = LAST.lock().unwrap();
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+        if !clock_request_due(*last, now) {
             return;
         }
-        *last = Some(Instant::now());
+        *last = Some((now, false));
     }
     std::thread::spawn(|| match text("выключи часы", true) {
-        Ok(()) => log::info!("Часы Алисы: попросил выключить, дисплей рисует Джарвис"),
-        Err(e) => log::warn!("Часы Алисы не выключены: {e}"),
+        Ok(()) => {
+            if let Some(last) = LAST.lock().unwrap().as_mut() {
+                last.1 = true;
+            }
+            log::info!("Часы Алисы: попросил выключить, дисплей рисует Джарвис");
+        }
+        Err(e) => log::warn!("Часы Алисы не выключены, повторю через 15 с: {e}"),
     });
 }
 
@@ -816,6 +864,25 @@ mod tests {
         let remote = decode_fields(remote_bytes).unwrap();
         let PbVal::Bytes(method_bytes) = remote.get(&8).unwrap() else { panic!() };
         assert!(matches!(decode_fields(method_bytes).unwrap().get(&1), Some(PbVal::Varint(6))));
+
+        // На «Джарвис» уходит именно STOP_CONVERSATION: код 6 ставил музыку Алисы на паузу.
+        let sf = super::stop_conversation_frame();
+        let env = decode_fields(&sf[4..]).unwrap();
+        let PbVal::Bytes(remote_bytes) = env.get(&252).unwrap() else { panic!() };
+        let remote = decode_fields(remote_bytes).unwrap();
+        let PbVal::Bytes(method_bytes) = remote.get(&8).unwrap() else { panic!() };
+        assert!(matches!(decode_fields(method_bytes).unwrap().get(&1), Some(PbVal::Varint(3))));
+    }
+
+    #[test]
+    fn failed_clock_request_is_retried_soon() {
+        let t0 = Instant::now();
+        assert!(super::clock_request_due(None, t0));
+        // Алиса ещё поднимается: порт закрыт, повторяем через 15 секунд, а не через 5 минут.
+        assert!(!super::clock_request_due(Some((t0, false)), t0 + Duration::from_secs(5)));
+        assert!(super::clock_request_due(Some((t0, false)), t0 + Duration::from_secs(16)));
+        assert!(!super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(16)));
+        assert!(super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(301)));
     }
 
     #[test]

@@ -88,7 +88,7 @@
       {#key item.key}
         <div class="cn-mh">
           <span class="char-av cn-av">
-            {#if item.kind === "pl"}{@html plIcon(item.icon)}{:else if item.icon}{@html icon(item.icon)}{:else}{item.mono}{/if}
+            {#if item.kind === "pl"}{@html plIcon(item.icon, item.x?.inst ? item.id : "")}{:else if item.icon}{@html icon(item.icon)}{:else}{item.mono}{/if}
           </span>
           <div class="char-n"><h2 id="cn-mt">{item.x?.inst?.name || item.name}</h2><span class={["st", dialog.status.cls]}>{dialog.status.text}</span></div>
           <button class="ib" type="button" data-close aria-label="Закрыть" onclick={closeConnectionDialog}>{@html icon("x")}</button>

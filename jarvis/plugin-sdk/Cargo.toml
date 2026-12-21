@@ -14,3 +14,7 @@ process = ["dep:tokio"]
 [[example]]
 name = "process_echo"
 required-features = ["process"]
+
+[[example]]
+name = "rpc_bridge"
+required-features = ["process"]

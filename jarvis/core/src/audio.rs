@@ -506,7 +506,7 @@ impl Player {
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
-            crate::speakervol::duck_before_voice();
+            if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None

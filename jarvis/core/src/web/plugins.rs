@@ -259,6 +259,24 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Byte
     }
 }
 
+/// Своя иконка плагина. Отдаётся как картинка в песочнице: даже открытая напрямую, она ничего не исполнит.
+pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
+    use axum::{http::header, response::IntoResponse};
+    match app.plugins.icon_svg(&id) {
+        Some(svg) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml"),
+                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+            ],
+            svg,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {

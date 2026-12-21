@@ -1,6 +1,9 @@
 //! Метки времени отклика: от активации до первого звука. Только лог (`⏱ +N мс …`), на работу не влияет.
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Дальше это уже не ответ на активацию, а посторонний запрос (чат панели, автоматика).
+const MAX_AGE: Duration = Duration::from_secs(180);
 
 static ANCHOR: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -12,7 +15,7 @@ pub fn start(at: Instant) {
 /// Записать в лог, сколько прошло с активации.
 pub fn mark(label: &str) {
     let at = *ANCHOR.lock().unwrap();
-    if let Some(at) = at {
-        log::info!("⏱ +{} мс {label}", at.elapsed().as_millis());
+    if let Some(age) = at.map(|at| at.elapsed()).filter(|age| *age < MAX_AGE) {
+        log::info!("⏱ +{} мс {label}", age.as_millis());
     }
 }

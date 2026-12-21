@@ -1415,7 +1415,6 @@ label.wz-ai { cursor: pointer; }
 }
 
 /* ---------- проход по дизайну: касания, контраст, отклик ---------- */
-:root { --fg3: #8b8b9a; }
 button, select, summary, [role=button], .ib, .seg button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 select { cursor: pointer; }
 select:disabled { cursor: default; opacity: .55; }
@@ -1424,7 +1423,8 @@ select[aria-expanded=true] { border-color: var(--acc); box-shadow: 0 0 0 3px var
   /* Палец крупнее курсора: рамка кнопок остаётся прежней, зона нажатия вырастает до 44pt. */
   .btn, .seg button { min-height: 44px; }
   .ib { position: relative; }
-  .ib::after { content: ""; position: absolute; inset: -8px; }
+  /* По бокам меньше: рядом стоят «Изменить» и «Удалить», зоны не должны перекрываться. */
+  .ib::after { content: ""; position: absolute; inset: -8px -3px; }
   .view select { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { select { transition: none; } }

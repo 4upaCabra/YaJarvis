@@ -24,6 +24,8 @@ pub(crate) use adapter::{asks_status, status_reply};
 pub enum AudioRole {
     Voice,
     SystemSound,
+    /// Короткий щелчок поверх музыки: приглушать её ради него не надо.
+    Cue,
     Music,
 }
 
@@ -439,7 +441,7 @@ fn output_pcm_from(rt: &BtRuntime, role: AudioRole) -> Option<String> {
     let mac = rt.connected_mac.as_deref()?;
     let enabled = match role {
         AudioRole::Voice => rt.route_voice,
-        AudioRole::SystemSound => rt.route_sounds,
+        AudioRole::SystemSound | AudioRole::Cue => rt.route_sounds,
         AudioRole::Music => rt.route_music,
     };
     if !enabled {

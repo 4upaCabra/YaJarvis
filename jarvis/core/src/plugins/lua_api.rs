@@ -7,6 +7,10 @@ pub struct Timer {
     function: Function,
 }
 pub type Timers = Arc<Mutex<BTreeMap<u64, Timer>>>;
+/// Колбэки `jarvis.plugins.call_async`, ждущие ответа.
+pub type Callbacks = Arc<Mutex<BTreeMap<u64, Function>>>;
+/// Сколько асинхронных вызовов плагин может ждать одновременно.
+const MAX_PENDING_CALLBACKS: usize = 16;
 pub fn next_at(timers: &Timers) -> Option<Instant> {
     timers.lock().unwrap().values().map(|t| t.at).min()
 }
@@ -199,6 +203,8 @@ pub fn install(
     runtime: tokio::runtime::Handle,
     cpu: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
+    mailbox: mpsc::WeakSender<super::Request>,
+    callbacks: Callbacks,
 ) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
     api.set(
         "now",
@@ -414,6 +420,8 @@ pub fn install(
         })?)?;
     }
     let timers: Timers = Arc::default();
+    // Подсветке под музыку нужно ~30 кадров в секунду, остальным хватит 10.
+    let min_period = if m.permissions.iter().any(|p| p == "spectrum") { 33 } else { 100 };
     if m.permissions.iter().any(|p| p == "timers") {
         let table = lua.create_table()?;
         let next = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -427,7 +435,7 @@ pub fn install(
                     if stop.load(Ordering::Relaxed) {
                         return Err(fail("плагин остановлен"));
                     }
-                    if ms > 7 * 24 * 3600 * 1000 || (repeating && ms < 100) {
+                    if ms > 7 * 24 * 3600 * 1000 || (repeating && ms < min_period) {
                         return Err(fail("неверный период таймера"));
                     }
                     let mut timers = timers.lock().unwrap();
@@ -553,6 +561,32 @@ pub fn install(
             })?,
         )?;
     }
+    if m.permissions.iter().any(|p| p == "spectrum") {
+        let table = lua.create_table()?;
+        table.set(
+            "spectrum",
+            lua.create_function(|lua, ()| lua.to_value(&crate::plugin_feed::snapshot()))?,
+        )?;
+        api.set("music", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "udp") {
+        let udp = Arc::new(Mutex::new(Udp::default()));
+        let (allowed, stop) = (m.network_allow.clone(), stopped.clone());
+        let table = lua.create_table()?;
+        table.set(
+            "send",
+            lua.create_function(move |_, (host, port, data): (String, u16, mlua::String)| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                udp.lock().unwrap().send(&host, port, &data.as_bytes(), &allowed).map_err(fail)
+            })?,
+        )?;
+        api.set("udp", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "plugins") {
+        install_plugins(lua, api, m, &host, &stopped, &runtime, &cpu, &wall, mailbox, callbacks)?;
+    }
     let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
         let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
         let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(
@@ -612,6 +646,210 @@ pub fn install(
     };
     Ok((timers, audio))
 }
+/// `jarvis.plugins`: список инструментов других плагинов и вызовы (#136).
+#[allow(clippy::too_many_arguments)]
+fn install_plugins(
+    lua: &Lua,
+    api: &Table,
+    m: &Manifest,
+    host: &Weak<Host>,
+    stopped: &Arc<AtomicBool>,
+    runtime: &tokio::runtime::Handle,
+    cpu: &Arc<Mutex<Instant>>,
+    wall: &Arc<Mutex<Instant>>,
+    mailbox: mpsc::WeakSender<super::Request>,
+    callbacks: Callbacks,
+) -> mlua::Result<()> {
+    use super::super::bridge;
+    fn options(lua: &Lua, opts: Option<Table>) -> mlua::Result<Option<u64>> {
+        let opts = opts
+            .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        Ok(opts["timeout_ms"].as_u64())
+    }
+    fn arguments(lua: &Lua, args: Option<mlua::Value>) -> mlua::Result<Value> {
+        match args {
+            None | Some(mlua::Value::Nil) => Ok(json!({})),
+            Some(v) => lua.from_value(v),
+        }
+    }
+    let table = lua.create_table()?;
+    let (h, caller) = (host.clone(), m.id.clone());
+    table.set(
+        "list",
+        lua.create_function(move |lua, ()| {
+            let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+            lua.to_value(&host.plugin_directory(&caller))
+        })?,
+    )?;
+    let (h, caller, stop, rt, cpu, wall) =
+        (host.clone(), m.id.clone(), stopped.clone(), runtime.clone(), cpu.clone(), wall.clone());
+    table.set(
+        "call",
+        lua.create_function(
+            move |lua, (target, tool, args, opts): (String, String, Option<mlua::Value>, Option<Table>)| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let args = arguments(lua, args)?;
+                let timeout_ms = options(lua, opts)?;
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let started = Instant::now();
+                let out = rt.block_on(async {
+                    let wait_stop = async {
+                        while !stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    };
+                    tokio::select! {
+                        out = host.call_plugin_reply(&caller, &target, &tool, args, timeout_ms, true) => out,
+                        _ = wait_stop => json!({"ok": false, "error": "плагин остановлен", "code": "error"}),
+                    }
+                });
+                let elapsed = started.elapsed();
+                *cpu.lock().unwrap() += elapsed;
+                *wall.lock().unwrap() += elapsed;
+                lua.to_value(&out)
+            },
+        )?,
+    )?;
+    let (h, caller, stop, rt) = (host.clone(), m.id.clone(), stopped.clone(), runtime.clone());
+    let next = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    table.set(
+        "call_async",
+        lua.create_function(
+            move |lua,
+                  (target, tool, args, opts, callback): (
+                String,
+                String,
+                Option<mlua::Value>,
+                Option<Table>,
+                Function,
+            )| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let args = arguments(lua, args)?;
+                let timeout = bridge::clamp_timeout(options(lua, opts)?);
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut g = callbacks.lock().unwrap();
+                    if g.len() >= MAX_PENDING_CALLBACKS {
+                        return Err(fail(format!("лимит: {MAX_PENDING_CALLBACKS} асинхронных вызовов")));
+                    }
+                    g.insert(id, callback);
+                }
+                let request_id = bridge::new_request_id(&caller);
+                let (rid, caller, mailbox) = (request_id.clone(), caller.clone(), mailbox.clone());
+                rt.spawn(async move {
+                    let started = Instant::now();
+                    let result = host.call_plugin(&caller, &target, &tool, args, timeout, &rid, false).await;
+                    let value = bridge::reply(&rid, started, result);
+                    if let Some(tx) = mailbox.upgrade() {
+                        let _ = tx.send(super::Request::Deliver(id, value)).await;
+                    }
+                });
+                Ok(request_id)
+            },
+        )?,
+    )?;
+    api.set("plugins", table)?;
+    Ok(())
+}
+
+/// Самый большой UDP-пакет без фрагментации в обычной сети (1500 − заголовки).
+pub const UDP_MAX: usize = 1472;
+/// Пакетов в секунду на плагин и запас на всплеск.
+const UDP_RATE: f64 = 400.0;
+const UDP_BURST: f64 = 100.0;
+
+/// `jarvis.udp`: отправка пакетов на разрешённые в network_allow адреса (#146).
+#[derive(Default)]
+pub struct Udp {
+    v4: Option<std::net::UdpSocket>,
+    v6: Option<std::net::UdpSocket>,
+    tokens: f64,
+    refill: Option<Instant>,
+    resolved: BTreeMap<String, (std::net::IpAddr, Instant)>,
+}
+
+impl Udp {
+    fn target(&mut self, host: &str, allowed: &[String]) -> Result<std::net::IpAddr, String> {
+        use std::net::{IpAddr, ToSocketAddrs};
+        let host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 {
+            return Err("неверный адрес UDP".into());
+        }
+        if !crate::plugins::permitted_host(&host, "", allowed) {
+            return Err("адрес не разрешён в network_allow".into());
+        }
+        let ip = match host.parse::<IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => match self.resolved.get(&host).filter(|(_, at)| at.elapsed() < Duration::from_secs(60)) {
+                Some((ip, _)) => *ip,
+                None => {
+                    let ip = (host.as_str(), 9)
+                        .to_socket_addrs()
+                        .map_err(|_| "не удалось найти адрес UDP".to_string())?
+                        .map(|a| a.ip())
+                        .find(|ip| ip.is_ipv4())
+                        .ok_or("не удалось найти адрес UDP")?;
+                    if self.resolved.len() > 32 {
+                        self.resolved.clear();
+                    }
+                    self.resolved.insert(host.clone(), (ip, Instant::now()));
+                    ip
+                }
+            },
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("UDP на саму колонку запрещён".into());
+        }
+        Ok(ip)
+    }
+
+    fn take_token(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = self.refill.replace(now).map_or(UDP_BURST / UDP_RATE, |at| now.duration_since(at).as_secs_f64());
+        self.tokens = (self.tokens + elapsed * UDP_RATE).min(UDP_BURST);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+
+    pub fn send(&mut self, host: &str, port: u16, data: &[u8], allowed: &[String]) -> Result<usize, String> {
+        if port == 0 {
+            return Err("неверный порт UDP".into());
+        }
+        if data.is_empty() || data.len() > UDP_MAX {
+            return Err(format!("UDP-пакет: от 1 до {UDP_MAX} байт"));
+        }
+        let ip = self.target(host, allowed)?;
+        if !self.take_token() {
+            return Err(format!("лимит: {} UDP-пакетов в секунду", UDP_RATE as u32));
+        }
+        let slot = if ip.is_ipv4() { &mut self.v4 } else { &mut self.v6 };
+        if slot.is_none() {
+            let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+            let socket = std::net::UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let _ = socket.set_broadcast(true);
+            *slot = Some(socket);
+        }
+        let socket = slot.as_ref().unwrap();
+        match socket.send_to(data, (ip, port)) {
+            Ok(n) => Ok(n),
+            // Очередь сокета полна: пакет света проще потерять, чем ждать.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
     let file = match std::fs::File::open(path) {
@@ -632,6 +870,19 @@ fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
 #[cfg(test)]
 mod tls_tests {
     use super::*;
+
+    #[test]
+    fn udp_checks_allow_list_size_and_loopback() {
+        let allowed = vec!["192.168.0.0/16".to_string(), "lamp.example".to_string()];
+        let mut udp = Udp::default();
+        assert!(udp.send("10.0.0.5", 7777, b"x", &allowed).unwrap_err().contains("network_allow"));
+        assert!(udp.send("127.0.0.1", 7777, b"x", &["127.0.0.0/8".into()]).unwrap_err().contains("колонку"));
+        assert!(udp.send("192.168.1.2", 7777, &[0; UDP_MAX + 1], &allowed).is_err());
+        assert!(udp.send("192.168.1.2", 0, b"x", &allowed).is_err());
+        assert!(udp.target("192.168.1.2", &allowed).is_ok());
+        let burst = (0..1000).take_while(|_| udp.take_token()).count();
+        assert!((50..=120).contains(&burst), "{burst}");
+    }
 
     #[test]
     fn russian_root_is_embedded_and_parses() {

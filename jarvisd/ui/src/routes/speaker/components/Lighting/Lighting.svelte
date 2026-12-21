@@ -26,6 +26,11 @@
     ["title", "Название трека"],
     ["off", "Часы"],
   ];
+  const eyeStyles = [
+    ["small", "Человечек с ручками"],
+    ["big", "Большие глаза"],
+    ["wave", "Волна из тирешек"],
+  ];
   const lamps = [["night", "Ночник"], ["lava", "Лава-лампа"], ["candle", "Свеча"]];
   const percent = (value) => value + "%";
 </script>
@@ -55,9 +60,11 @@
   let musicDisplay = $state(displayStyles.some(([id]) => id === led.music_display) ? led.music_display : "bars");
   let alicePreset = $state(led.alice_preset || "ball");
   let eyes = $state(led.eyes !== false);
-  let eyeStyle = $state(led.eye_style === "big" ? "big" : "small");
+  let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
   let moodsOn = $state(led.moods !== false);
   let autoBrightness = $state(led.auto_brightness !== false);
+  let aliceAnimations = $state(led.alice_animations !== false);
+  let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
   let lightSensor = $state(null);
   let ambient = $state(null);
@@ -158,6 +165,22 @@
     <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
   {/if}
   {#if available}
+    {#if withAlice}
+      <section class="sec">
+        <div class="sec-h"><h2>Алиса</h2></div>
+        <div class="sec-b">
+          <div class="f">
+            <label for="led-alice-animations">Стандартные анимации</label>
+            <SettingSelect id="led-alice-animations" label="Стандартные анимации" value={aliceAnimations} disabled={!!saving}
+              onchange={(next) => toggle(next, "alice_animations", (v) => aliceAnimations = v)} />
+            <small>
+              {#if aliceAnimations}Кольцо под свою музыку, громкость и смену трека показывает Алиса. Джарвис показывает разговор, таймеры, будильники, музыку из плагинов{#if supportsDisplay}, а на экране ещё часы и эквалайзер{/if}.
+              {:else}Джарвис рисует всё сам. Пока играет музыка Алисы, его подсветка может накладываться на её анимацию.{/if}
+            </small>
+          </div>
+        </div>
+      </section>
+    {/if}
     <section class="sec">
       <div class="sec-h"><h2>Кольцо</h2></div>
       <div class="sec-b">
@@ -272,11 +295,11 @@
             <div class="f">
               <label for="led-eye-style">Вид глазок</label>
               <span class="ctl">
-                <SettingSelect id="led-eye-style" label="Вид глазок" options={[["small", "Человечек с ручками"], ["big", "Большие глаза"]]} value={eyeStyle} disabled={!!saving}
+                <SettingSelect id="led-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
                   onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
                 <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={previewEyes}>Показать</button>
               </span>
-              <small>Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
+              <small>{#if eyeStyle === "wave"}Бегущие тирешки вместо глаз, как в версии 0.10.39. {/if}Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
             </div>
           {/if}
         </div>

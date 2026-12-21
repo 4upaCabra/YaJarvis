@@ -40,6 +40,8 @@ mod led_scene;
 mod led_spectrum;
 mod music_art;
 mod music_meter;
+mod plugin_feed;
+mod plugin_voice;
 mod llm;
 mod mdns;
 mod mic_stats;
@@ -607,6 +609,21 @@ async fn run(f: Flags, store: settings::Store) {
                 .reduce(f64::min)
                 .map(std::time::Duration::from_secs_f64)
         }));
+    }
+    if leds.available() {
+        // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
+        let (l, st, m) = (leds.clone(), store.clone(), music.clone());
+        tokio::spawn(async move {
+            let mut draws = false;
+            for tick in 0u64.. {
+                if tick % 6 == 0 {
+                    let wanted = st.with(settings::Settings::alice_draws);
+                    draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
+                }
+                l.set_firmware(draws, draws && m.alice_playing());
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
     }
     if let Err(e) = wake_profiles::sync_builtin(&f.data) {
         log::warn!("Не удалось обновить копию модели для экспорта: {e}");

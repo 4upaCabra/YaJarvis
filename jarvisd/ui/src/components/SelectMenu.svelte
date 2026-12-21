@@ -46,6 +46,8 @@
   }
 
   async function show(select) {
+    // Меню могло исчезнуть вместе с закрытым окном: иначе списки больше не открылись бы.
+    if (open && !host.isConnected) close(false);
     if (open || !canOpen(select)) return;
     field = select;
     items = readItems(select);
@@ -135,6 +137,8 @@
   }
 
   onMount(() => {
+    // Старый браузер без popover: оставляем системные списки.
+    if (typeof host.showPopover !== "function") return;
     const listen = (target, type, handler, options) => { target.addEventListener(type, handler, options); return () => target.removeEventListener(type, handler, options); };
     const select = (event) => (canOpen(event.target) ? event.target : null);
     const stops = [

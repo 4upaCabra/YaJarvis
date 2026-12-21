@@ -13,7 +13,12 @@ export const PL = {
   community: { items: null, error: "", request: null },
 };
 export const PL_KIND = { lua: "Lua", rust: "Плагин", module: "Расширение" };
-export const plIcon = (n) => icon(ICONS[n] ? n : "puzzle");
+// Своя иконка установленного плагина (icon: "icon.svg"): одноцветная, красится цветом текста.
+// Маска в атрибутах SVG, а не в style: CSP панели запрещает встроенные стили.
+let maskSeq = 0;
+export const plIcon = (n, id = "") => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n) && id
+  ? ((mask) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/></svg>`)("pl-mask-" + ++maskSeq)
+  : icon(ICONS[n] ? n : "puzzle");
 export const plSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} КБ` : `${(b / 1048576).toFixed(1).replace(".", ",")} МБ`);
 
 export async function plLoad() {

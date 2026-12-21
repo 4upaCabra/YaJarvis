@@ -86,6 +86,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "music_source",
         "offline_home_commands",
         "bio_enabled",
+        "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
         "bt_name",
@@ -111,6 +112,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
             .into();
+        } else if k == "bio_thresholds" {
+            let map = v.as_object().ok_or_else(|| invalid("Ожидались пороги голоса по ассистентам"))?;
+            for (id, value) in map {
+                if !s.profiles.iter().any(|p| &p.id == id) {
+                    return Err(invalid("Ассистент не найден"));
+                }
+                if !value.as_f64().is_some_and(|x| (66.0..=100.0).contains(&x)) {
+                    return Err(invalid("Порог голоса — от 66 до 100"));
+                }
+                out[k][id] = value.clone();
+            }
         } else if ["vpn", "home_use"].contains(&k.as_str()) {
             let map = v
                 .as_object()
@@ -143,7 +155,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness"] {
+            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();
@@ -151,8 +163,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
             }
             if let Some(value) = obj.get("eye_style") {
-                let value = value.as_str().filter(|v| ["small", "big"].contains(v))
-                    .ok_or_else(|| invalid("Глаза — small или big"))?;
+                let value = value.as_str().filter(|v| crate::settings::EYE_STYLES.contains(v))
+                    .ok_or_else(|| invalid("Глаза — small, big или wave"))?;
                 out[k]["eye_style"] = value.into();
                 updated = true;
             }
@@ -364,6 +376,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     p.engine = p.engine.trim().into();
+    if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) && !crate::plugins::valid_id(&p.engine) {
+        return bad("Неверный голосовой движок");
+    }
     p.stt_engine = p.stt_engine.trim().into();
     p.llm_engine = p.llm_engine.trim().into();
     p.tts_engine = p.tts_engine.trim().into();

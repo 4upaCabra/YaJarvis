@@ -413,6 +413,15 @@ impl Music {
         self.local_playing() || self.phone.playing()
     }
 
+    /// Играет музыка плагина, то есть звук самого Джарвиса.
+    pub(crate) fn plugin_playing(&self) -> bool {
+        self.state.lock().unwrap().playing
+    }
+
+    pub(crate) fn alice_playing(&self) -> bool {
+        self.alice.lock().unwrap().playing()
+    }
+
     pub(crate) fn local_playing(&self) -> bool {
         self.state.lock().unwrap().playing || self.alice.lock().unwrap().playing()
     }
@@ -2726,8 +2735,8 @@ pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 's
                     }
                 }
                 Some(DuckAction::Restore) => {
-                    let _ = tokio::task::spawn_blocking(crate::speakervol::duck_end).await;
-                    log::info!("музыка Алисы: разговор закончен, громкость обратно");
+                    crate::speakervol::duck_release();
+                    log::info!("музыка Алисы: разговор закончен, плавно возвращаю громкость");
                 }
                 None => {}
             }
