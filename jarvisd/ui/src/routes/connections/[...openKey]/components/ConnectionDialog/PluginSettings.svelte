@@ -1,4 +1,5 @@
 <script>
+  import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
@@ -31,10 +32,38 @@
   let installing = $state(false);
   let saving = $state(false);
 
+  function isRangeField(field) {
+    if (!field) return false;
+    if (field.type === "range") return true;
+    if (field.type !== "number") return false;
+    if (field.min == null || field.max == null || field.min === "" || field.max === "") return false;
+    const min = Number(field.min);
+    const max = Number(field.max);
+    return Number.isFinite(min) && Number.isFinite(max) && max > min;
+  }
+
+  function rangeBounds(field) {
+    const min = Number.isFinite(Number(field.min)) ? Number(field.min) : 0;
+    const rawMax = Number.isFinite(Number(field.max)) ? Number(field.max) : 100;
+    const max = rawMax > min ? rawMax : min + 100;
+    const rawStep = Number(field.step);
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+    return { min, max, step };
+  }
+
+  function rangeValue(field, value) {
+    const { min, max } = rangeBounds(field);
+    const fallback = Number.isFinite(Number(field.default)) ? Number(field.default) : min;
+    const num = value === "" || value == null ? fallback : Number(value);
+    if (!Number.isFinite(num)) return Math.min(max, Math.max(min, fallback));
+    return Math.min(max, Math.max(min, num));
+  }
+
   function initialValue(field) {
     const value = installed?.values?.[field.key];
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
+    if (isRangeField(field)) return rangeValue(field, value);
     if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
     if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
@@ -53,7 +82,7 @@
   }
 
   function settingValue(type, value) {
-    if (type === "number") return value === "" || value == null ? null : Number(value);
+    if (type === "number" || type === "range") return value === "" || value == null ? null : Number(value);
     if (type === "password") return (value ?? "").trim();
     if (isCollection(type)) return Array.isArray(value) ? value : [];
     return value;
@@ -115,6 +144,12 @@
     <input {id} type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
       data-k={field.key} data-type={field.type}
       placeholder={value ? "задан — пусто, чтобы не менять" : "ключ или токен"} bind:value={draft[field.key]}>
+  {:else if isRangeField(field)}
+    {@const bounds = rangeBounds(field)}
+    <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+      value={rangeValue(field, draft[field.key])}
+      format={(v) => `${v}${field.unit || ""}`}
+      onchange={(next) => { draft[field.key] = next; }} />
   {:else if field.type === "number"}
     <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
   {:else}
@@ -133,6 +168,12 @@
             <label for={id}>{field.label || field.key}</label>
             {#if field.type === "bool"}
               <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+                onchange={(next) => { draft[field.key] = next; }} />
+            {:else if isRangeField(field)}
+              {@const bounds = rangeBounds(field)}
+              <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+                value={rangeValue(field, draft[field.key])}
+                format={(v) => `${v}${field.unit || ""}`}
                 onchange={(next) => { draft[field.key] = next; }} />
             {:else if isCollection(field.type)}
               <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
@@ -219,6 +260,12 @@
                   {shown[field.key] ? "Скрыть" : "Показать"}
                 </button>
               </div>
+            {:else if isRangeField(field)}
+              {@const bounds = rangeBounds(field)}
+              <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+                value={rangeValue(field, draft[field.key])}
+                format={(v) => `${v}${field.unit || ""}`}
+                onchange={(next) => { draft[field.key] = next; }} />
             {:else if field.type === "number"}
               <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
             {:else}
