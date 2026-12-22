@@ -329,6 +329,46 @@ fn provider_label(provider: &MusicProvider) -> String {
     }
 }
 
+fn provider_label_for_reply(provider: &MusicProvider, reply: &Value) -> String {
+    if provider.id == "youtube" {
+        return "с YouTube".into();
+    }
+    let acc = reply
+        .get("account_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            reply.get("account").and_then(|a| {
+                a.as_str()
+                    .or_else(|| a.get("label").or_else(|| a.get("display_name")).and_then(Value::as_str))
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match acc {
+        Some(name) => format!("({}, {name})", provider.name),
+        None => format!("({})", provider.name),
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MusicPlayOpts<'a> {
+    pub source: Option<&'a str>,
+    pub account: Option<&'a str>,
+    pub speaker: Option<&'a crate::bio::SpeakerMatch>,
+}
+
+fn attach_target_args(args: &mut Value, opts: &MusicPlayOpts<'_>) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(account) = opts.account.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("account".into(), Value::String(account.to_string()));
+    }
+    if let Some(speaker) = opts.speaker {
+        obj.insert("speaker".into(), json!(speaker));
+    }
+}
+
 pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
     let long = matches!(
         op,
@@ -337,6 +377,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
             | "play_liked"
             | "play_playlist"
             | "play_album"
+            | "account_wave"
             | "enqueue"
             | "queue_play"
             | "propose"
@@ -737,7 +778,7 @@ impl Music {
         }
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved" | "queue_play"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
         let preferred_source = if source.is_none() && switch_active {
             self.preferred.get().map(|f| f()).filter(|s| !s.is_empty())
@@ -1035,7 +1076,7 @@ impl Music {
         })?;
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved" | "queue_play"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
@@ -1052,7 +1093,7 @@ impl Music {
         }
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved" | "queue_play"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
@@ -1067,7 +1108,7 @@ impl Music {
     ) -> Result<Value, String> {
         let mutates_transport = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose"
                 | "resume_saved" | "queue_play" | "pause" | "resume" | "stop" | "next" | "prev" | "related"
         );
         self.call_resolved_inner(host, target, op, args, switch_active, mutates_transport).await
@@ -1415,7 +1456,7 @@ impl Music {
     }
 
     pub async fn play(&self, host: &Host, query: &str, queue: bool) -> String {
-        self.play_with_source(host, query, None, queue).await
+        self.play_with_options(host, query, MusicPlayOpts::default(), queue).await
     }
 
     pub async fn play_with_source(
@@ -1425,13 +1466,37 @@ impl Music {
         source: Option<&str>,
         queue: bool,
     ) -> String {
+        self.play_with_options(
+            host,
+            query,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_with_options(
+        &self,
+        host: &Host,
+        query: &str,
+        opts: MusicPlayOpts<'_>,
+        queue: bool,
+    ) -> String {
         let providers = host.music_providers();
-        let inferred_source = if source.is_none() {
+        let inferred_source = if opts.source.is_none() {
             match_source_hint(&providers, query)
         } else {
             None
         };
-        let effective_source = source.or(inferred_source.as_deref());
+        let effective_source = opts.source.or(inferred_source.as_deref());
+        let effective_opts = MusicPlayOpts {
+            source: effective_source,
+            account: opts.account,
+            speaker: opts.speaker,
+        };
         let stripped = strip_source_phrases(query, &providers);
         let intent = if stripped.trim().is_empty() {
             parse_query_intent(query)
@@ -1441,11 +1506,11 @@ impl Music {
         if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_source(host, effective_source, shuffle, queue)
+                    self.play_liked_with_options(host, effective_opts, shuffle, queue)
                         .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_source(host, effective_source, &query, shuffle, queue)
+                    self.play_playlist_with_options(host, effective_opts, &query, shuffle, queue)
                         .await
                 }
             };
@@ -1463,26 +1528,16 @@ impl Music {
         } else {
             "play"
         };
+        let mut args = json!({"query": query});
+        attach_target_args(&mut args, &effective_opts);
         let result = self
-            .call_resolved(
-                host,
-                provider.clone(),
-                op,
-                json!({"query": query}),
-                !queue,
-            )
+            .call_resolved(host, provider.clone(), op, args.clone(), !queue)
             .await;
         let result = match result {
             Err(ref err) if used_propose && provider.id != "youtube" && is_unsupported_op(err) => {
                 used_propose = false;
-                self.call_resolved(
-                    host,
-                    provider.clone(),
-                    "play",
-                    json!({"query": query}),
-                    true,
-                )
-                .await
+                self.call_resolved(host, provider.clone(), "play", args, true)
+                    .await
             }
             other => other,
         };
@@ -1491,13 +1546,20 @@ impl Music {
             Ok(Value::String(s)) if used_propose => format!(
                 "{s} Ролик ещё не включён. Дождись ответа человека и передай его в music_control."
             ),
-            Ok(v) => format!("Включил {}: {}.", provider_label(&provider), title(&v)),
+            Ok(v) => {
+                let label = provider_label_for_reply(&provider, &v);
+                if v["wave"] == true || query.to_lowercase().contains("моя волна") || query.to_lowercase().contains("мою волну") {
+                    format!("Включил Мою волну {label}: {}.", title(&v))
+                } else {
+                    format!("Включил {label}: {}.", title(&v))
+                }
+            }
             Err(e) => format!("Не получилось: {e}"),
         }
     }
 
     pub async fn play_liked(&self, host: &Host, shuffle: bool, queue: bool) -> String {
-        self.play_liked_with_source(host, None, shuffle, queue).await
+        self.play_liked_with_options(host, MusicPlayOpts::default(), shuffle, queue).await
     }
 
     pub async fn play_liked_with_source(
@@ -1507,11 +1569,31 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, source) {
+        self.play_liked_with_options(
+            host,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            shuffle,
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_liked_with_options(
+        &self,
+        host: &Host,
+        opts: MusicPlayOpts<'_>,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, opts.source) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let args = json!({"shuffle": shuffle, "queue": queue});
+        let mut args = json!({"shuffle": shuffle, "queue": queue});
+        attach_target_args(&mut args, &opts);
         match self
             .call_resolved(host, provider.clone(), "play_liked", args, !queue)
             .await
@@ -1523,7 +1605,7 @@ impl Music {
                 } else {
                     format!(
                         "Включил понравившиеся {}: {}.",
-                        provider_label(&provider),
+                        provider_label_for_reply(&provider, &v),
                         title(track)
                     )
                 }
@@ -1539,7 +1621,7 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        self.play_playlist_with_source(host, None, query, shuffle, queue)
+        self.play_playlist_with_options(host, MusicPlayOpts::default(), query, shuffle, queue)
             .await
     }
 
@@ -1551,11 +1633,33 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, source) {
+        self.play_playlist_with_options(
+            host,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            query,
+            shuffle,
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_playlist_with_options(
+        &self,
+        host: &Host,
+        opts: MusicPlayOpts<'_>,
+        query: &str,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, opts.source) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let args = json!({"query": query, "shuffle": shuffle, "queue": queue});
+        let mut args = json!({"query": query, "shuffle": shuffle, "queue": queue});
+        attach_target_args(&mut args, &opts);
         match self
             .call_resolved(host, provider.clone(), "play_playlist", args, !queue)
             .await
@@ -1567,6 +1671,12 @@ impl Music {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let acc = v
+                    .get("account_name")
+                    .or_else(|| v.get("account"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if queue {
                     if pl.is_empty() {
                         format!("Добавил плейлист в очередь: {}.", title(track))
@@ -1576,9 +1686,11 @@ impl Music {
                 } else if pl.is_empty() {
                     format!(
                         "Включил плейлист {}: {}.",
-                        provider_label(&provider),
+                        provider_label_for_reply(&provider, &v),
                         title(track)
                     )
+                } else if let Some(name) = acc {
+                    format!("Включил плейлист «{pl}» ({name}): {}.", title(track))
                 } else {
                     format!("Включил плейлист «{pl}»: {}.", title(track))
                 }
@@ -2814,10 +2926,17 @@ pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
             if let Some(rest) = result.strip_prefix("Включил Мою волну:") {
                 return Some(rest.trim().trim_end_matches('.').to_string());
             }
-            result
-                .strip_prefix("Включил плейлист «")
-                .and_then(|s| s.split_once("»:"))
-                .map(|(_, title)| title.trim().trim_end_matches('.').to_string())
+            if let Some(rest) = result.strip_prefix("Включил плейлист «") {
+                if let Some((_, title)) = rest.split_once("»:") {
+                    return Some(title.trim().trim_end_matches('.').to_string());
+                }
+                if let Some((_, after)) = rest.split_once("» (")
+                    && let Some((_, title)) = after.split_once("):")
+                {
+                    return Some(title.trim().trim_end_matches('.').to_string());
+                }
+            }
+            None
         }
         "music_control" => result
             .strip_prefix("Включил «")
@@ -3337,6 +3456,22 @@ mod tests {
         );
         assert_eq!(
             played_music_title("play_music", "Включил Мою волну (Яндекс Музыка): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил Мою волну (Яндекс Музыка, Аня): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил (Яндекс Музыка, Дима): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил понравившиеся (Яндекс Музыка, Аня): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил плейлист «Дорога» (Аня): Лавина.").as_deref(),
             Some("Лавина")
         );
         assert_eq!(

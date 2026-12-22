@@ -164,8 +164,8 @@
   {@render drop(logout, "Выйти")}
 {:else if id === "youtube" && snapshot.youtube?.set}
   {@render drop("yt-clear", "Убрать куки")}
-{:else if id === "yandex-music" && snapshot.yandex_music?.configured}
-  {@render drop("ym-clear", "Выйти")}
+{:else if id === "yandex-music" && (snapshot.yandex_music?.configured || snapshot.yandex_music?.accounts?.length > 0)}
+  {@render drop("ym-clear", snapshot.yandex_music?.accounts?.length > 1 ? "Выйти из всех" : "Выйти")}
 {/if}
 
 <style>

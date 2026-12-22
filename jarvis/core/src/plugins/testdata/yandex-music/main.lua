@@ -21,6 +21,124 @@ local function norm(s)
   return jarvis.norm(tostring(s or ""))
 end
 
+local function utf8_char_len(s)
+  local n = utf8.len(s)
+  if n then return n end
+  return #s
+end
+
+local function utf8_slice(s, first, last)
+  local len = utf8.len(s)
+  if not len then
+    return s:sub(first, last)
+  end
+  if first < 1 then first = 1 end
+  if not last or last > len then last = len end
+  if first > last then return "" end
+  local b_start = utf8.offset(s, first)
+  if not b_start then return "" end
+  local b_end = utf8.offset(s, last + 1)
+  if b_end then
+    return s:sub(b_start, b_end - 1)
+  end
+  return s:sub(b_start)
+end
+
+local RU_CASE_SUFFIXES = {
+  "ой", "ей", "ом", "ем", "ам", "ям", "ов", "ев",
+  "а", "я", "е", "и", "у", "ю", "о", "ы", "ь", "й",
+}
+
+local RU_POSSESSIVE_SUFFIXES = {
+  "иной", "ины", "ину", "ина", "ин",
+}
+
+local function strip_suffix_list(word, suffixes)
+  local wlen = utf8_char_len(word)
+  if wlen < 3 then return word end
+  local min_stem = wlen <= 4 and 2 or 3
+  for _, suf in ipairs(suffixes) do
+    local slen = utf8_char_len(suf)
+    if wlen - slen >= min_stem and word:sub(-#suf) == suf then
+      return utf8_slice(word, 1, wlen - slen)
+    end
+  end
+  return word
+end
+
+local function ru_stem(word)
+  return strip_suffix_list(word, RU_CASE_SUFFIXES)
+end
+
+local function ru_word_matches(q_word, c_word)
+  if q_word == "" or c_word == "" then return false end
+  if q_word == c_word then return true end
+  local cs = ru_stem(c_word)
+  local qs = ru_stem(q_word)
+  if utf8_char_len(qs) >= 2 and qs == cs then
+    return true
+  end
+  return false
+end
+
+local function ru_word_possessive_matches(q_word, c_word)
+  if q_word == "" or c_word == "" then return false end
+  local qp = strip_suffix_list(q_word, RU_POSSESSIVE_SUFFIXES)
+  if qp ~= q_word and utf8_char_len(qp) >= 2 then
+    if qp == ru_stem(c_word) then return true end
+  end
+  return false
+end
+
+local function split_words(s)
+  local out = {}
+  for w in s:gmatch("%S+") do
+    out[#out + 1] = w
+  end
+  return out
+end
+
+local function ru_name_matches(query_norm, cand_norm, allow_possessive)
+  local q = trim(query_norm)
+  local c = trim(cand_norm)
+  if q == "" or c == "" then return false end
+  if q == c then return true end
+  local qw = split_words(q)
+  local cw = split_words(c)
+  if #qw ~= #cw then return false end
+  for i = 1, #qw do
+    if ru_word_matches(qw[i], cw[i]) then
+      -- ok
+    elseif allow_possessive and #qw == 1 and ru_word_possessive_matches(qw[i], cw[i]) then
+      -- ok
+    else
+      return false
+    end
+  end
+  return true
+end
+
+local function parse_aliases(raw)
+  local out = {}
+  local seen = {}
+  local function push(item)
+    local s = trim(item)
+    local k = norm(s)
+    if s ~= "" and k ~= "" and not seen[k] then
+      seen[k] = true
+      out[#out + 1] = s
+    end
+  end
+  if type(raw) == "table" then
+    for _, v in ipairs(raw) do push(v) end
+  elseif type(raw) == "string" then
+    for part in raw:gmatch("[^,;\n]+") do
+      push(part)
+    end
+  end
+  return out
+end
+
 local function extract_token(raw)
   local s = trim(raw)
   if s == "" then return "" end
@@ -159,7 +277,470 @@ local state = {
   audio_gen = 0,
   consecutive_errors = 0,
   error = "",
+  accounts = {},
+  default_account_id = "",
+  playback_account_id = "",
 }
+
+local function find_account_by_id(id)
+  local target = trim(id)
+  if target == "" then return nil, nil end
+  for i, acc in ipairs(state.accounts) do
+    if acc.id == target then return acc, i end
+  end
+  return nil, nil
+end
+
+local function find_account_by_token(tok)
+  local t = trim(tok)
+  if t == "" then return nil, nil end
+  for i, acc in ipairs(state.accounts) do
+    if acc.token == t then return acc, i end
+  end
+  return nil, nil
+end
+
+local function default_account()
+  local acc = find_account_by_id(state.default_account_id)
+  if acc then return acc end
+  return state.accounts[1]
+end
+
+local function current_playback_account()
+  local acc = find_account_by_id(state.playback_account_id)
+  if acc then return acc end
+  return default_account()
+end
+
+local function account_display_label(acc)
+  if not acc then return "" end
+  if trim(acc.label) ~= "" then return trim(acc.label) end
+  if trim(acc.display_name) ~= "" then return trim(acc.display_name) end
+  if trim(acc.login) ~= "" then return trim(acc.login) end
+  if (tonumber(acc.uid) or 0) > 0 then return "UID " .. tostring(math.floor(tonumber(acc.uid))) end
+  return "Аккаунт"
+end
+
+local function account_public(acc)
+  local is_active_now = state.phase ~= "idle"
+  return {
+    id = acc.id,
+    label = trim(acc.label),
+    aliases = arr(acc.aliases),
+    voiceprint_id = trim(acc.voiceprint_id),
+    uid = tonumber(acc.uid) or 0,
+    login = trim(acc.login),
+    display_name = trim(acc.display_name),
+    has_plus = acc.has_plus == true,
+    verified = acc.verified == true,
+    active = (acc.id == state.default_account_id),
+    playing = (acc.id == state.playback_account_id and is_active_now),
+  }
+end
+
+local function accounts_public_list()
+  local out = {}
+  for _, acc in ipairs(state.accounts) do
+    out[#out + 1] = account_public(acc)
+  end
+  return out
+end
+
+local function refresh_status_badge()
+  local count = #state.accounts
+  if count == 0 then
+    jarvis.status("Нужен OAuth-токен")
+    return
+  end
+  local def = default_account()
+  if count == 1 and def then
+    local who = (trim(def.display_name) ~= "" and def.display_name ~= def.login)
+      and (def.display_name .. " (" .. def.login .. ")")
+      or (trim(def.label) ~= "" and def.label
+        or (trim(def.login) ~= "" and def.login
+          or ((tonumber(def.uid) or 0) > 0 and ("UID " .. tostring(math.floor(tonumber(def.uid)))) or "")))
+    if who == "" then
+      jarvis.status("")
+    elseif def.verified then
+      jarvis.status(who .. (def.has_plus and " · Плюс" or " · без Плюса"))
+    else
+      jarvis.status(who)
+    end
+    return
+  end
+  local label = account_display_label(def)
+  jarvis.status(label .. " · " .. tostring(count) .. " акк.")
+end
+
+local function save_accounts()
+  if not jarvis.store then return end
+  pcall(jarvis.store.set, "accounts", arr(state.accounts))
+  pcall(jarvis.store.set, "active_account_id", state.default_account_id)
+end
+
+local function reset_account_caches()
+  state.wave_session = ""
+  state.wave_batch_id = ""
+  state.wave_batches = {}
+  state.wave_played = {}
+  state.liked_ids = {}
+  state.liked_cache = nil
+  state.related = {}
+  state.queue = {}
+  state.played = {}
+  state.similar_seen = {}
+  state.similar_requests = 0
+  state.playlist = false
+  state.repeat_all = false
+  cfg.account = nil
+end
+
+local function normalize_account_entry(raw)
+  if type(raw) ~= "table" then return nil end
+  local tok = extract_token(raw.token)
+  if tok == "" then return nil end
+  local id = trim(raw.id)
+  if id == "" then
+    id = "acc_" .. jarvis.md5(tok):sub(1, 8)
+  end
+  return {
+    id = id,
+    token = tok,
+    label = trim(raw.label),
+    aliases = parse_aliases(raw.aliases),
+    voiceprint_id = trim(raw.voiceprint_id),
+    uid = tonumber(raw.uid) or 0,
+    login = trim(raw.login),
+    display_name = trim(raw.display_name),
+    has_plus = raw.has_plus == true,
+    verified = raw.verified == true,
+  }
+end
+
+local function load_accounts()
+  state.accounts = {}
+  state.default_account_id = ""
+  state.playback_account_id = ""
+  if not jarvis.store then return end
+  local ok_list, saved_list = pcall(jarvis.store.get, "accounts")
+  if ok_list and type(saved_list) == "table" then
+    local seen_ids = {}
+    for _, item in ipairs(saved_list) do
+      local acc = normalize_account_entry(item)
+      if acc and not seen_ids[acc.id] then
+        seen_ids[acc.id] = true
+        state.accounts[#state.accounts + 1] = acc
+      end
+    end
+  end
+  local ok_active, active_id = pcall(jarvis.store.get, "active_account_id")
+  if ok_active and type(active_id) == "string" and find_account_by_id(active_id) then
+    state.default_account_id = trim(active_id)
+  elseif state.accounts[1] then
+    state.default_account_id = state.accounts[1].id
+  end
+  local def = default_account()
+  if def then
+    state.playback_account_id = def.id
+    cfg.token = def.token
+  else
+    cfg.token = ""
+  end
+end
+
+local function upsert_account(token_raw, opts)
+  opts = type(opts) == "table" and opts or {}
+  local tok = extract_token(token_raw)
+  if tok == "" then
+    error("Укажите OAuth-токен Яндекс Музыки")
+  end
+  local existing = find_account_by_token(tok)
+  local acc
+  if existing then
+    acc = existing
+    if opts.label ~= nil and trim(opts.label) ~= "" then
+      acc.label = trim(opts.label)
+    end
+    if opts.aliases ~= nil then
+      acc.aliases = parse_aliases(opts.aliases)
+    end
+    if opts.voiceprint_id ~= nil then
+      acc.voiceprint_id = trim(opts.voiceprint_id)
+    end
+  else
+    local id = "acc_" .. jarvis.md5(tok):sub(1, 8)
+    while find_account_by_id(id) do
+      id = id .. tostring(jarvis.random(0, 9))
+    end
+    acc = {
+      id = id,
+      token = tok,
+      label = trim(opts.label),
+      aliases = parse_aliases(opts.aliases),
+      voiceprint_id = trim(opts.voiceprint_id),
+      uid = 0,
+      login = "",
+      display_name = "",
+      has_plus = false,
+      verified = false,
+    }
+    state.accounts[#state.accounts + 1] = acc
+  end
+  if acc.voiceprint_id ~= "" then
+    for _, other in ipairs(state.accounts) do
+      if other.id ~= acc.id and other.voiceprint_id == acc.voiceprint_id then
+        other.voiceprint_id = ""
+      end
+    end
+  end
+  local should_select = (state.default_account_id == "") or (opts.select ~= false)
+  if should_select then
+    state.default_account_id = acc.id
+    if state.phase == "idle" or state.playback_account_id == "" then
+      state.playback_account_id = acc.id
+      reset_account_caches()
+    end
+    cfg.token = acc.token
+    cfg.account = nil
+  end
+  save_accounts()
+  refresh_status_badge()
+  return acc
+end
+
+local function activate_playback_account(acc)
+  if not acc then return nil end
+  if state.playback_account_id ~= acc.id then
+    state.playback_account_id = acc.id
+    reset_account_caches()
+  end
+  cfg.token = acc.token
+  return acc
+end
+
+local function available_account_names()
+  local names = {}
+  for _, acc in ipairs(state.accounts) do
+    names[#names + 1] = "«" .. account_display_label(acc) .. "»"
+  end
+  return table.concat(names, ", ")
+end
+
+local function account_candidates(acc)
+  local list = {}
+  local function add(v)
+    local n = norm(v)
+    if n ~= "" then list[#list + 1] = n end
+  end
+  add(acc.label)
+  add(acc.display_name)
+  add(acc.login)
+  if type(acc.aliases) == "table" then
+    for _, a in ipairs(acc.aliases) do add(a) end
+  end
+  return list
+end
+
+local function find_account_by_query(query)
+  local q = trim(query)
+  if q == "" then
+    return nil, "Не указан аккаунт."
+  end
+  if #state.accounts == 0 then
+    return nil, "Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»."
+  end
+  local q_lower = q:lower()
+  for _, acc in ipairs(state.accounts) do
+    if acc.id:lower() == q_lower
+      or (trim(acc.login) ~= "" and acc.login:lower() == q_lower)
+      or ((tonumber(acc.uid) or 0) > 0 and tostring(math.floor(tonumber(acc.uid))) == q)
+    then
+      return acc, nil
+    end
+  end
+  local nq = norm(q)
+  local exact = {}
+  for _, acc in ipairs(state.accounts) do
+    for _, cand in ipairs(account_candidates(acc)) do
+      if cand == nq then
+        exact[#exact + 1] = acc
+        break
+      end
+    end
+  end
+  if #exact == 1 then return exact[1], nil end
+  if #exact > 1 then
+    local names = {}
+    for _, a in ipairs(exact) do names[#names + 1] = "«" .. account_display_label(a) .. "»" end
+    return nil, "Найдено несколько аккаунтов: " .. table.concat(names, ", ") .. ". Уточните имя."
+  end
+  local stemmed = {}
+  for _, acc in ipairs(state.accounts) do
+    for _, cand in ipairs(account_candidates(acc)) do
+      if ru_name_matches(nq, cand, false) then
+        stemmed[#stemmed + 1] = acc
+        break
+      end
+    end
+  end
+  if #stemmed == 1 then return stemmed[1], nil end
+  if #stemmed > 1 then
+    local names = {}
+    for _, a in ipairs(stemmed) do names[#names + 1] = "«" .. account_display_label(a) .. "»" end
+    return nil, "Найдено несколько аккаунтов: " .. table.concat(names, ", ") .. ". Уточните имя."
+  end
+  local poss = {}
+  for _, acc in ipairs(state.accounts) do
+    for _, cand in ipairs(account_candidates(acc)) do
+      if ru_name_matches(nq, cand, true) then
+        poss[#poss + 1] = acc
+        break
+      end
+    end
+  end
+  if #poss == 1 then return poss[1], nil end
+  if #poss > 1 then
+    local names = {}
+    for _, a in ipairs(poss) do names[#names + 1] = "«" .. account_display_label(a) .. "»" end
+    return nil, "Найдено несколько аккаунтов: " .. table.concat(names, ", ") .. ". Уточните имя."
+  end
+  return nil, "Аккаунт «" .. q .. "» не найден. Доступны: " .. available_account_names() .. "."
+end
+
+local function match_configured_account_silent(phrase)
+  local nq = norm(phrase)
+  if nq == "" or #state.accounts == 0 then return nil end
+  local acc, err = find_account_by_query(phrase)
+  if acc and not err then return acc end
+  return nil
+end
+
+local function find_account_by_speaker(speaker)
+  if type(speaker) ~= "table" or speaker.confident ~= true then
+    return nil
+  end
+  local sp_id = trim(speaker.id)
+  if sp_id ~= "" then
+    for _, acc in ipairs(state.accounts) do
+      if trim(acc.voiceprint_id) == sp_id then
+        return acc
+      end
+    end
+  end
+  local sp_name = norm(speaker.name)
+  if sp_name ~= "" then
+    local hits = {}
+    for _, acc in ipairs(state.accounts) do
+      if trim(acc.voiceprint_id) == "" then
+        for _, cand in ipairs(account_candidates(acc)) do
+          if ru_name_matches(sp_name, cand, false) then
+            hits[#hits + 1] = acc
+            break
+          end
+        end
+      end
+    end
+    if #hits == 1 then return hits[1] end
+  end
+  return nil
+end
+
+local function extract_account_from_query(raw_q)
+  local q = trim(raw_q)
+  if q == "" or #state.accounts == 0 then
+    return q, nil
+  end
+  local explicit_patterns = {
+    "^(.-)%s+для%s+аккаунта%s+(.+)$",
+    "^(.-)%s+для%s+(.+)$",
+    "^(.-)%s+аккаунта%s+(.+)$",
+    "^(.-)%s+аккаунт%s+(.+)$",
+    "^(.-)%s+от%s+(.+)$",
+    "^аккаунта%s+(%S+)%s+(.+)$",
+    "^аккаунт%s+(%S+)%s+(.+)$",
+  }
+  local n = norm(q)
+  for idx, pat in ipairs(explicit_patterns) do
+    local a, b = n:match(pat)
+    if a and b then
+      local head, tail = a, b
+      if idx >= 6 then
+        head, tail = b, a
+      end
+      local acc_raw = trim(tail)
+      for _, suf in ipairs({ " на яндекс музыке", " в яндекс музыке", " через яндекс музыку", " яндекс музыка", " яндекс музыку", " яндекс", " вперемешку", " перемешай" }) do
+        if #acc_raw > #suf and acc_raw:sub(-#suf) == suf then
+          acc_raw = trim(acc_raw:sub(1, #acc_raw - #suf))
+        end
+      end
+      local matched = match_configured_account_silent(acc_raw)
+      if matched then
+        return trim(head), matched
+      end
+    end
+  end
+  local words = split_words(n)
+  if #words >= 2 then
+    local last = words[#words]
+    local rest_last = table.concat(words, " ", 1, #words - 1)
+    if rest_last:find("волн", 1, true)
+      or rest_last:find("лайк", 1, true)
+      or rest_last:find("любим", 1, true)
+      or rest_last:find("нравит", 1, true)
+      or rest_last:find("избран", 1, true)
+      or rest_last:find("понравивш", 1, true)
+      or rest_last:find("плейлист", 1, true)
+    then
+      local matched = match_configured_account_silent(last)
+      if matched then
+        return trim(rest_last), matched
+      end
+    end
+    local first = words[1]
+    local rest_first = table.concat(words, " ", 2, #words)
+    if rest_first:find("волн", 1, true)
+      or rest_first:find("лайк", 1, true)
+      or rest_first:find("любим", 1, true)
+      or rest_first:find("нравит", 1, true)
+      or rest_first:find("избран", 1, true)
+      or rest_first:find("понравивш", 1, true)
+      or rest_first:find("плейлист", 1, true)
+    then
+      local matched = match_configured_account_silent(first)
+      if matched then
+        return trim(rest_first), matched
+      end
+    end
+  end
+  return q, nil
+end
+
+local function resolve_playback_account(args, query_for_fallback)
+  args = type(args) == "table" and args or {}
+  local explicit = trim(args.account)
+  if explicit ~= "" then
+    local acc, err = find_account_by_query(explicit)
+    if not acc then error(err) end
+    return acc, trim(query_for_fallback)
+  end
+  if query_for_fallback and trim(query_for_fallback) ~= "" then
+    local cleaned, matched = extract_account_from_query(query_for_fallback)
+    if matched then
+      return matched, cleaned
+    end
+  end
+  if type(args.speaker) == "table" then
+    local matched = find_account_by_speaker(args.speaker)
+    if matched then
+      return matched, trim(query_for_fallback)
+    end
+  end
+  local def = default_account()
+  if not def then
+    error("Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»")
+  end
+  return def, trim(query_for_fallback)
+end
 
 local function load_history()
   if not jarvis.store then return end
@@ -216,15 +797,19 @@ end
 local function apply_settings(s)
   s = type(s) == "table" and s or {}
   local tok = extract_token(s.token)
-  if cfg.token ~= tok then
-    cfg.account = nil
-    if tok == "" then
-      jarvis.status("Нужен OAuth-токен")
-    else
-      jarvis.status("")
+  if tok ~= "" then
+    local existing = find_account_by_token(tok)
+    if not existing then
+      upsert_account(tok, { select = true })
+    elseif state.default_account_id == "" then
+      state.default_account_id = existing.id
+      if state.playback_account_id == "" then
+        state.playback_account_id = existing.id
+      end
+      cfg.token = existing.token
+      save_accounts()
     end
   end
-  cfg.token = tok
   cfg.high_quality = trim(s.quality) ~= "normal"
   local function pick(v, allowed, default)
     v = trim(v)
@@ -236,6 +821,7 @@ local function apply_settings(s)
   cfg.wave_diversity = pick(s.wave_diversity, { "default", "favorite", "popular", "discover" }, "default")
   cfg.wave_mood = pick(s.wave_mood, { "all", "active", "fun", "calm", "sad" }, "all")
   cfg.wave_language = pick(s.wave_language, { "any", "russian", "not-russian" }, "any")
+  refresh_status_badge()
 end
 
 local function is_playing()
@@ -297,6 +883,7 @@ local function build_snapshot()
   if active then
     dur = (state.dur and state.dur > 0) and state.dur or (tr.Duration or 0)
   end
+  local active_acc = current_playback_account()
   return {
     source = "yandex-music",
     source_name = "Яндекс Музыка",
@@ -321,6 +908,9 @@ local function build_snapshot()
     liked_ids = arr(liked_list),
     history = arr(hist),
     error = state.error,
+    account_id = active_acc and active_acc.id or "",
+    account_name = active_acc and account_display_label(active_acc) or "",
+    accounts = arr(accounts_public_list()),
   }
 end
 
@@ -336,11 +926,13 @@ local function auth_headers(tok)
   }
 end
 
-local function api_request(method, path, body, extra_headers, custom_timeout_ms)
-  if cfg.token == "" then
+local function api_request(method, path, body, extra_headers, custom_timeout_ms, acc_override)
+  local acc = acc_override or current_playback_account()
+  local tok = acc and acc.token or cfg.token
+  if tok == "" then
     error("Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»")
   end
-  local headers = auth_headers(cfg.token)
+  local headers = auth_headers(tok)
   if type(extra_headers) == "table" then
     for k, v in pairs(extra_headers) do headers[k] = v end
   end
@@ -366,16 +958,23 @@ local function api_request(method, path, body, extra_headers, custom_timeout_ms)
   return data.result ~= nil and data.result or data
 end
 
-local function account_status()
-  if cfg.token == "" then
+local function account_status(acc_override, force)
+  local acc = acc_override or current_playback_account()
+  if not acc or acc.token == "" then
     error("Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»")
   end
-  if cfg.account and cfg.account.token == cfg.token then
-    return cfg.account.info
+  if not force and acc.verified and (tonumber(acc.uid) or 0) > 0 then
+    return {
+      uid = acc.uid,
+      login = acc.login,
+      display_name = acc.display_name,
+      has_plus = acc.has_plus,
+      account = acc,
+    }
   end
-  local r = api_request("GET", "/account/status", nil, nil, 7000)
-  local acc = type(r.account) == "table" and r.account or {}
-  local uid = tonumber(acc.uid) or 0
+  local r = api_request("GET", "/account/status", nil, nil, 7000, acc)
+  local raw_acc = type(r.account) == "table" and r.account or {}
+  local uid = tonumber(raw_acc.uid) or 0
   if uid <= 0 then
     error("Яндекс Музыка не вернула uid аккаунта")
   end
@@ -385,18 +984,57 @@ local function account_status()
   elseif type(r.subscription) == "table" and type(r.subscription.autoRenewable) == "table" and #r.subscription.autoRenewable > 0 then
     has_plus = true
   end
-  local info = {
-    uid = uid,
-    login = trim(acc.login),
-    display_name = trim(acc.displayName or acc.fullName),
-    has_plus = has_plus,
+  local login = trim(raw_acc.login)
+  local display_name = trim(raw_acc.displayName or raw_acc.fullName)
+  local dup = nil
+  for i, other in ipairs(state.accounts) do
+    if other.id ~= acc.id and (tonumber(other.uid) or 0) == uid then
+      dup = { idx = i, acc = other }
+      break
+    end
+  end
+  if dup then
+    local target = dup.acc
+    target.token = acc.token
+    target.login = login
+    target.display_name = display_name
+    target.has_plus = has_plus
+    target.verified = true
+    if trim(target.label) == "" then
+      target.label = trim(acc.label) ~= "" and trim(acc.label) or (display_name ~= "" and display_name or login)
+    end
+    if trim(acc.voiceprint_id) ~= "" then
+      target.voiceprint_id = trim(acc.voiceprint_id)
+    end
+    if state.default_account_id == acc.id then state.default_account_id = target.id end
+    if state.playback_account_id == acc.id then state.playback_account_id = target.id end
+    for i, item in ipairs(state.accounts) do
+      if item.id == acc.id then
+        table.remove(state.accounts, i)
+        break
+      end
+    end
+    acc = target
+  else
+    acc.uid = uid
+    acc.login = login
+    acc.display_name = display_name
+    acc.has_plus = has_plus
+    acc.verified = true
+    if trim(acc.label) == "" then
+      acc.label = display_name ~= "" and display_name or login
+    end
+  end
+  cfg.account = { token = acc.token, info = { uid = acc.uid, login = acc.login, display_name = acc.display_name, has_plus = acc.has_plus } }
+  save_accounts()
+  refresh_status_badge()
+  return {
+    uid = acc.uid,
+    login = acc.login,
+    display_name = acc.display_name,
+    has_plus = acc.has_plus,
+    account = acc,
   }
-  cfg.account = { token = cfg.token, info = info }
-  local who = (info.display_name ~= "" and info.display_name ~= info.login)
-    and (info.display_name .. " (" .. info.login .. ")")
-    or (info.login ~= "" and info.login or ("UID " .. tostring(uid)))
-  jarvis.status(who .. (has_plus and " · Плюс" or " · без Плюса"))
-  return info
 end
 
 local function parse_tracks_array(arr_in)
@@ -1505,10 +2143,35 @@ local function parse_fast_command(raw)
   if n == "" then return nil end
   if n:find("ютуб", 1, true) or n:find("youtube", 1, true) then return nil end
 
+  -- Явное переключение аккаунта Яндекс Музыки (без байтовых классов [...] на кириллице)
+  local switch_patterns = {
+    "переключи%s+аккаунт%s+яндекс%s+музыки%s+на%s+(.+)",
+    "переключи%s+аккаунт%s+яндекс%s+музыка%s+на%s+(.+)",
+    "переключи%s+аккаунт%s+яндекс%s+музыку%s+на%s+(.+)",
+    "смени%s+аккаунт%s+яндекс%s+музыки%s+на%s+(.+)",
+    "смени%s+аккаунт%s+яндекс%s+музыка%s+на%s+(.+)",
+    "смени%s+аккаунт%s+яндекс%s+музыку%s+на%s+(.+)",
+    "выбери%s+аккаунт%s+яндекс%s+музыки%s+(.+)",
+    "выбери%s+аккаунт%s+яндекс%s+музыка%s+(.+)",
+    "выбери%s+аккаунт%s+яндекс%s+музыку%s+(.+)",
+    "переключи%s+яндекс%s+музыку%s+на%s+аккаунт%s+(.+)",
+    "переключи%s+яндекс%s+музыки%s+на%s+аккаунт%s+(.+)",
+    "переключи%s+яндекс%s+музыку%s+на%s+(.+)",
+    "выбери%s+аккаунт%s+(.+)%s+в%s+яндекс%s+музыке",
+    "выбери%s+аккаунт%s+(.+)%s+на%s+яндекс%s+музыке",
+    "аккаунт%s+яндекс%s+музыки%s+(.+)",
+    "аккаунт%s+яндекс%s+музыка%s+(.+)",
+  }
+  for _, pat in ipairs(switch_patterns) do
+    local target = n:match("^" .. pat .. "$")
+    if target and trim(target) ~= "" then
+      return { kind = "switch_account", account = trim(target) }
+    end
+  end
+
   local mentions_ym = n:find("яндекс", 1, true) ~= nil
     or n:find("ямузык", 1, true) ~= nil
-    or n:find("моя волн", 1, true) ~= nil
-    or n:find("мою волн", 1, true) ~= nil
+    or n:find("волн", 1, true) ~= nil
   if not mentions_ym then return nil end
 
   local has_play = false
@@ -1517,17 +2180,66 @@ local function parse_fast_command(raw)
   end
   if not has_play then return nil end
 
-  if n:find("моя волна", 1, true) or n:find("мою волну", 1, true) or n:find("волну", 1, true) then
-    return { kind = "wave" }
+  local body = n
+  for _, v in ipairs({ "включи ", "поставь ", "запусти ", "сыграй ", "играй ", "продолжи " }) do
+    if body:sub(1, #v) == v then
+      body = trim(body:sub(#v + 1))
+      break
+    end
+  end
+  local explicit_account = ""
+  local function extract_explicit_clause(s)
+    local head, acc_part = s:match("^(.-)%s+для%s+аккаунта%s+(.+)$")
+    if not acc_part then head, acc_part = s:match("^(.-)%s+для%s+(.+)$") end
+    if not acc_part then head, acc_part = s:match("^(.-)%s+аккаунта%s+(.+)$") end
+    if not acc_part then head, acc_part = s:match("^(.-)%s+аккаунт%s+(.+)$") end
+    if acc_part then
+      local cleaned_acc = trim(acc_part)
+      for _, suf in ipairs({ " на яндекс музыке", " в яндекс музыке", " через яндекс музыку", " яндекс музыка", " яндекс музыку", " яндекс", " вперемешку", " перемешай" }) do
+        if #cleaned_acc > #suf and cleaned_acc:sub(-#suf) == suf then
+          cleaned_acc = trim(cleaned_acc:sub(1, #cleaned_acc - #suf))
+        end
+      end
+      if cleaned_acc ~= "" then
+        return trim(head), cleaned_acc
+      end
+    end
+    return s, ""
+  end
+
+  local body_without_explicit, parsed_acc = extract_explicit_clause(body)
+  if parsed_acc ~= "" then
+    explicit_account = parsed_acc
+  end
+
+  local matched_acc = nil
+  if explicit_account == "" and #state.accounts > 0 then
+    local cleaned_body = body
+    for _, suf in ipairs({ " на яндекс музыке", " в яндекс музыке", " через яндекс музыку", " яндекс музыки", " яндекс музыка", " яндекс музыку", " яндекс" }) do
+      cleaned_body = cleaned_body:gsub(suf, " ")
+    end
+    cleaned_body = trim(cleaned_body:gsub("%s+", " "))
+    local after_extract, m = extract_account_from_query(cleaned_body)
+    if m then
+      matched_acc = m
+      body_without_explicit = after_extract
+    end
+  end
+
+  if n:find("моя волна", 1, true) or n:find("мою волну", 1, true) or n:find("волну", 1, true) or n:find("волна", 1, true) then
+    local is_my_wave = n:find("моя волна", 1, true) ~= nil or n:find("мою волну", 1, true) ~= nil
+    if is_my_wave or explicit_account ~= "" or matched_acc ~= nil or n:find("яндекс", 1, true) ~= nil then
+      return { kind = "wave", account = explicit_account, matched_acc = matched_acc }
+    end
   end
 
   local shuffle = n:find("вперемешк", 1, true) ~= nil or n:find("перемеш", 1, true) ~= nil
   if n:find("лайк", 1, true) or n:find("понравивш", 1, true) or n:find("любим", 1, true) or n:find("избран", 1, true) or n:find("мне нравится", 1, true) then
-    return { kind = "liked", shuffle = shuffle }
+    return { kind = "liked", shuffle = shuffle, account = explicit_account, matched_acc = matched_acc }
   end
 
   if n:find("плейлист", 1, true) then
-    local q = n
+    local q = body_without_explicit
     for _, w in ipairs({
       "включи", "поставь", "запусти", "пожалуйста", "на яндекс музыке", "в яндекс музыке",
       "через яндекс музыку", "яндекс музыки", "яндекс музыка", "яндекс музыку", "мой плейлист",
@@ -1537,17 +2249,18 @@ local function parse_fast_command(raw)
     end
     q = trim(q:gsub("%s+", " "))
     if q ~= "" then
-      return { kind = "playlist", query = q, shuffle = shuffle }
+      return { kind = "playlist", query = q, shuffle = shuffle, account = explicit_account, matched_acc = matched_acc }
     end
   end
 
-  if n == "включи яндекс музыку" or n == "поставь яндекс музыку" or n == "запусти яндекс музыку" then
-    return { kind = "wave" }
+  if n == "включи яндекс музыку" or n == "поставь яндекс музыку" or n == "запусти яндекс музыку" or (explicit_account ~= "" and n:find("яндекс", 1, true)) then
+    return { kind = "wave", account = explicit_account, matched_acc = matched_acc }
   end
   return nil
 end
 
 function init()
+  load_accounts()
   apply_settings(jarvis.settings)
   load_history()
   jarvis.timers.every(500, on_tick)
@@ -1568,6 +2281,25 @@ function volume(req)
   return true
 end
 
+local function account_suffix(acc)
+  if #state.accounts > 1 and acc then
+    return " (" .. account_display_label(acc) .. ")"
+  end
+  return ""
+end
+
+local function attach_account_meta(res, acc)
+  if type(res) == "table" and acc then
+    res.account_id = acc.id
+    if #state.accounts > 1 then
+      local label = account_display_label(acc)
+      res.account = label
+      res.account_name = label
+    end
+  end
+  return res
+end
+
 function music(req)
   req = type(req) == "table" and req or {}
   local op = trim(req.op)
@@ -1577,28 +2309,200 @@ function music(req)
     return ok_reply(remote_state())
   elseif op == "snapshot" then
     return ok_reply(build_snapshot())
+  elseif op == "accounts_list" then
+    return ok_reply({
+      accounts = arr(accounts_public_list()),
+      active_id = state.default_account_id,
+      default_account_id = state.default_account_id,
+      active_account_id = state.default_account_id,
+      playback_id = state.playback_account_id,
+      configured = (#state.accounts > 0),
+    })
+  elseif op == "account_add" then
+    local sel = args.select
+    if sel == nil then sel = args.set_active end
+    local acc = upsert_account(args.token, {
+      label = args.label,
+      aliases = args.aliases,
+      voiceprint_id = args.voiceprint_id,
+      select = sel,
+    })
+    return ok_reply({
+      account = account_public(acc),
+      accounts = arr(accounts_public_list()),
+      active_id = state.default_account_id,
+      default_account_id = state.default_account_id,
+      active_account_id = state.default_account_id,
+      playback_id = state.playback_account_id,
+      configured = (#state.accounts > 0),
+    })
+  elseif op == "account_select" then
+    local target_q = trim(args.id) ~= "" and trim(args.id) or trim(args.account)
+    local acc, err = find_account_by_query(target_q)
+    if not acc then error(err) end
+    state.default_account_id = acc.id
+    activate_playback_account(acc)
+    save_accounts()
+    refresh_status_badge()
+    return ok_reply({
+      account = account_public(acc),
+      active_id = acc.id,
+      default_account_id = acc.id,
+      active_account_id = acc.id,
+      playback_id = state.playback_account_id,
+      accounts = arr(accounts_public_list()),
+    })
+  elseif op == "account_update" then
+    local acc = find_account_by_id(args.id)
+    if not acc then error("Аккаунт не найден") end
+    if args.label ~= nil then acc.label = trim(args.label) end
+    if args.aliases ~= nil then acc.aliases = parse_aliases(args.aliases) end
+    if args.voiceprint_id ~= nil then
+      local vp = trim(args.voiceprint_id)
+      acc.voiceprint_id = vp
+      if vp ~= "" then
+        for _, other in ipairs(state.accounts) do
+          if other.id ~= acc.id and other.voiceprint_id == vp then
+            other.voiceprint_id = ""
+          end
+        end
+      end
+    end
+    save_accounts()
+    refresh_status_badge()
+    return ok_reply({
+      account = account_public(acc),
+      active_id = state.default_account_id,
+      default_account_id = state.default_account_id,
+      active_account_id = state.default_account_id,
+      playback_id = state.playback_account_id,
+      accounts = arr(accounts_public_list()),
+    })
+  elseif op == "account_remove" then
+    local acc, idx = find_account_by_id(args.id)
+    if not acc then error("Аккаунт не найден") end
+    local was_playing = (state.playback_account_id == acc.id)
+    table.remove(state.accounts, idx)
+    if was_playing then
+      halt(false)
+      reset_account_caches()
+    end
+    if state.default_account_id == acc.id then
+      state.default_account_id = state.accounts[1] and state.accounts[1].id or ""
+    end
+    if was_playing or state.playback_account_id == "" then
+      local def = default_account()
+      state.playback_account_id = def and def.id or ""
+      cfg.token = def and def.token or ""
+    end
+    cfg.account = nil
+    save_accounts()
+    refresh_status_badge()
+    return ok_reply({
+      removed = true,
+      active_id = state.default_account_id,
+      default_account_id = state.default_account_id,
+      active_account_id = state.default_account_id,
+      playback_id = state.playback_account_id,
+      configured = (#state.accounts > 0),
+      accounts = arr(accounts_public_list()),
+    })
+  elseif op == "account_clear" then
+    halt(false)
+    state.accounts = {}
+    state.default_account_id = ""
+    state.playback_account_id = ""
+    reset_account_caches()
+    cfg.token = ""
+    save_accounts()
+    refresh_status_badge()
+    return ok_reply({
+      cleared = true,
+      configured = false,
+      active_id = "",
+      default_account_id = "",
+      active_account_id = "",
+      playback_id = "",
+      accounts = arr({}),
+    })
+  elseif op == "account_check" then
+    local target = trim(args.id) ~= "" and find_account_by_id(args.id) or default_account()
+    if not target then error("Аккаунт не найден") end
+    local info = account_status(target, true)
+    local actual = info.account or target
+    local who = (info.display_name ~= "" and info.display_name ~= info.login)
+      and (info.display_name .. " (" .. info.login .. ")")
+      or (info.login ~= "" and info.login or ("UID " .. tostring(info.uid)))
+    local msg = info.has_plus
+      and ("Яндекс Музыка подключена: " .. who .. ", подписка Плюс активна.")
+      or ("Вход выполнен: " .. who .. ", но подписка Яндекс Плюс не найдена (полные треки могут быть недоступны).")
+    return ok_reply({
+      account = account_public(actual),
+      message = msg,
+      accounts = arr(accounts_public_list()),
+    })
+  elseif op == "account_wave" then
+    local acc
+    if trim(args.id) ~= "" then
+      acc = find_account_by_id(args.id)
+      if not acc then error("Аккаунт не найден") end
+    else
+      acc = resolve_playback_account(args, "")
+    end
+    activate_playback_account(acc)
+    local tr = start_wave()
+    local res = {
+      ID = tr.ID,
+      Title = tr.Title,
+      Author = tr.Author,
+      Album = tr.Album,
+      Art = tr.Art,
+      Url = tr.Url,
+      Duration = tr.Duration,
+      track = tr,
+      wave = true,
+      account = account_display_label(acc),
+      account_name = account_display_label(acc),
+      account_id = acc.id,
+    }
+    local artist = tr.Author ~= "" and (tr.Author .. " — ") or ""
+    res.message = "Включил Мою волну (" .. account_display_label(acc) .. "): " .. artist .. tr.Title
+    return ok_reply(res)
   elseif op == "play" then
-    local q = trim(args.query)
+    local acc, q = resolve_playback_account(args, trim(args.query))
+    activate_playback_account(acc)
     if is_wave_query(q) then
       local tr = start_wave()
-      return ok_reply(tr)
+      local res = {
+        ID = tr.ID,
+        Title = tr.Title,
+        Author = tr.Author,
+        Album = tr.Album,
+        Art = tr.Art,
+        Url = tr.Url,
+        Duration = tr.Duration,
+        track = tr,
+        wave = true,
+      }
+      return ok_reply(attach_account_meta(res, acc))
     end
     if is_liked_query(q) then
       local shuffle = norm(q):find("перемеш", 1, true) ~= nil
       local res = play_liked(shuffle, false)
-      return ok_reply(res.track or res)
+      return ok_reply(attach_account_meta(res, acc))
     end
     local tracks = api_search(q, 1)
     if #tracks == 0 then
       error("Ничего не нашёл в Яндекс Музыке по запросу «" .. q .. "»")
     end
     local tr = begin_batch(tracks, false, "", false)
-    return ok_reply(tr)
+    return ok_reply(attach_account_meta(tr, acc))
   elseif op == "propose" then
     error("Не поддерживается")
   elseif op == "enqueue" then
+    local acc, q = resolve_playback_account(args, trim(args.query))
+    activate_playback_account(acc)
     local id = trim(args.id)
-    local q = trim(args.query)
     if id == "" and (q:match("^%d+$") or q:match("^%d+:%d+$")) then
       id = value_id_str(q)
     end
@@ -1617,8 +2521,10 @@ function music(req)
     else
       start_track(tr, 0)
     end
-    return ok_reply(tr)
+    return ok_reply(attach_account_meta(tr, acc))
   elseif op == "play_id" then
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
     local id = trim(args.id)
     if id == "" then error("Не указан id трека") end
     local tr = api_track_by_id(id)
@@ -1626,14 +2532,18 @@ function music(req)
     state.related, state.queue, state.played = {}, {}, {}
     state.wave_session, state.wave_batches = "", {}
     start_track(tr, 0)
-    return ok_reply(tr)
+    return ok_reply(attach_account_meta(tr, acc))
   elseif op == "play_liked" then
-    return ok_reply(play_liked(args.shuffle == true, args.queue == true, args.index))
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
+    return ok_reply(attach_account_meta(play_liked(args.shuffle == true, args.queue == true, args.index), acc))
   elseif op == "play_playlist" then
+    local acc, q = resolve_playback_account(args, trim(args.query))
+    activate_playback_account(acc)
     local shuffle = args.shuffle == true
     local queue_only = args.queue == true
     if trim(args.id) == "liked" then
-      return ok_reply(play_liked(shuffle, queue_only, args.index))
+      return ok_reply(attach_account_meta(play_liked(shuffle, queue_only, args.index), acc))
     end
     local function from_index(tracks)
       local idx = math.floor(tonumber(args.index) or 0)
@@ -1646,7 +2556,7 @@ function music(req)
     local cid = trim(args.id)
     if cid == "chart" or cid:match("^album:") or cid:match("^artist:") then
       local tracks, c_title = collection_tracks(cid)
-      return ok_reply(play_track_batch(from_index(tracks), "playlist", c_title or "", "Здесь нет доступных треков", shuffle, queue_only))
+      return ok_reply(attach_account_meta(play_track_batch(from_index(tracks), "playlist", c_title or "", "Здесь нет доступных треков", shuffle, queue_only), acc))
     end
     local owner_str = trim(args.owner)
     local kind_str = trim(args.kind)
@@ -1660,24 +2570,26 @@ function music(req)
     local uuid_str = trim(args.uuid)
     if owner_str ~= "" and kind_str ~= "" then
       local tracks, pl_title = api_playlist_tracks(owner_str, kind_str)
-      return ok_reply(play_track_batch(from_index(tracks), "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only))
+      return ok_reply(attach_account_meta(play_track_batch(from_index(tracks), "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only), acc))
     elseif uuid_str ~= "" then
       local tracks, pl_title = api_playlist_tracks_by_uuid(uuid_str)
-      return ok_reply(play_track_batch(from_index(tracks), "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only))
+      return ok_reply(attach_account_meta(play_track_batch(from_index(tracks), "playlist", pl_title, "В плейлисте нет доступных треков", shuffle, queue_only), acc))
     end
-    return ok_reply(play_playlist(trim(args.query), shuffle, queue_only))
+    return ok_reply(attach_account_meta(play_playlist(q, shuffle, queue_only), acc))
   elseif op == "play_album" then
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
     local id = trim(args.id)
     if id == "" then error("Не указан id альбома") end
     local tracks, al_title = api_album_tracks(id)
-    return ok_reply(play_track_batch(
+    return ok_reply(attach_account_meta(play_track_batch(
       tracks,
       "album",
       al_title,
       "В альбоме #" .. tostring(id) .. " нет доступных треков",
       args.shuffle == true,
       args.queue == true
-    ))
+    ), acc))
   elseif op == "pause" then
     if state.phase == "playing" or state.phase == "buffering" then
       halt(true)
@@ -1690,16 +2602,18 @@ function music(req)
     end
     return ok_reply(remote_state())
   elseif op == "resume_saved" then
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
     if state.track.ID ~= "" then
       local tr = start_track(state.track, state.pos or 0)
-      return ok_reply(tr)
+      return ok_reply(attach_account_meta(tr, acc))
     end
     if #state.history > 0 then
       local tr = start_track(state.history[1], 0)
-      return ok_reply(tr)
+      return ok_reply(attach_account_meta(tr, acc))
     end
     local tr = start_wave()
-    return ok_reply(tr)
+    return ok_reply(attach_account_meta(tr, acc))
   elseif op == "stop" then
     halt(false)
     return ok_reply(remote_state())
@@ -1771,9 +2685,17 @@ function music(req)
     if not state.playlist and not state.repeat_all then state.played = {} end
     return ok_reply(state.is_repeat)
   elseif op == "search" then
-    local items = api_search(trim(args.query), 20, args.type)
+    local acc = resolve_playback_account(args, "")
+    local prev = state.playback_account_id
+    if prev ~= acc.id then cfg.token = acc.token end
+    local ok_s, items = pcall(api_search, trim(args.query), 20, args.type)
+    local cur = current_playback_account()
+    cfg.token = cur and cur.token or ""
+    if not ok_s then error(items) end
     return ok_reply({ items = arr(items) })
   elseif op == "library" then
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
     local pls = api_playlists()
     local ok_ids, ids = pcall(api_liked_ids)
     if ok_ids and #ids > 0 then
@@ -1786,6 +2708,8 @@ function music(req)
     pls[#pls + 1] = { ID = "chart", Title = "Чарт", Count = "100", Generated = true }
     return ok_reply({ playlists = arr(pls), items = arr(pls), albums = arr(albums), artists = arr(artists) })
   elseif op == "playlist_tracks" or op == "playlist_items" then
+    local acc = resolve_playback_account(args, "")
+    activate_playback_account(acc)
     if trim(args.id) == "liked" then
       local tracks = api_liked_tracks(nil, args.refresh == true)
       return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = "Мне нравится" })
@@ -1835,8 +2759,20 @@ function music(req)
     state.related = {}
     return ok_reply(build_snapshot())
   elseif op == "account" then
-    local info = account_status()
-    return ok_reply({ signed_in = true, login = info.login, display_name = info.display_name, has_plus = info.has_plus })
+    local acc = default_account()
+    if not acc then
+      return ok_reply({ signed_in = false, accounts = arr({}), active_id = "" })
+    end
+    local info = account_status(acc, false)
+    return ok_reply({
+      signed_in = true,
+      id = (info.account and info.account.id) or acc.id,
+      login = info.login,
+      display_name = info.display_name,
+      has_plus = info.has_plus,
+      active_id = state.default_account_id,
+      accounts = arr(accounts_public_list()),
+    })
   elseif op == "status" then
     return ok_reply(remote_state())
   else
@@ -1844,49 +2780,92 @@ function music(req)
   end
 end
 
-function command(text)
+function command(text, ctx)
   local act = parse_fast_command(text)
   if not act then return nil end
-  if cfg.token == "" then
+  if #state.accounts == 0 then
     return "Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»."
   end
+  if act.kind == "switch_account" then
+    local acc, err = find_account_by_query(act.account)
+    if not acc then return err end
+    state.default_account_id = acc.id
+    activate_playback_account(acc)
+    save_accounts()
+    refresh_status_badge()
+    return "Переключил Яндекс Музыку на аккаунт " .. account_display_label(acc) .. "."
+  end
+
+  local target_acc = act.matched_acc
+  if not target_acc and trim(act.account) ~= "" then
+    local found, err = find_account_by_query(act.account)
+    if not found then return err end
+    target_acc = found
+  end
+  if not target_acc and type(ctx) == "table" and type(ctx.speaker) == "table" then
+    target_acc = find_account_by_speaker(ctx.speaker)
+  end
+  if not target_acc then
+    target_acc = default_account()
+  end
+  if not target_acc then
+    return "Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»."
+  end
+
+  local target_id = target_acc.id
+  local suf = account_suffix(target_acc)
+  local function switch_for_command()
+    local acc = find_account_by_id(target_id)
+    if not acc then error("Аккаунт Яндекс Музыки удалён") end
+    activate_playback_account(acc)
+  end
+
   if act.kind == "wave" then
     state.phase = "buffering"
     state.error = ""
     jarvis.timers.after(10, function()
-      local ok, err = pcall(start_wave)
+      local ok, err = pcall(function()
+        switch_for_command()
+        start_wave()
+      end)
       if not ok then
         jarvis.log("Яндекс Музыка (быстрая команда): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
-    return "Включаю Мою волну."
+    return "Включаю Мою волну" .. suf .. "."
   elseif act.kind == "liked" then
     state.phase = "buffering"
     state.error = ""
     jarvis.timers.after(10, function()
-      local ok, err = pcall(play_liked, act.shuffle, false)
+      local ok, err = pcall(function()
+        switch_for_command()
+        play_liked(act.shuffle, false)
+      end)
       if not ok then
         jarvis.log("Яндекс Музыка (быстрая команда): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
-    return "Включаю твои любимые треки."
+    return "Включаю любимые треки" .. suf .. "."
   elseif act.kind == "playlist" then
     state.phase = "buffering"
     state.error = ""
     local q = act.query
     jarvis.timers.after(10, function()
-      local ok, err = pcall(play_playlist, q, act.shuffle, false)
+      local ok, err = pcall(function()
+        switch_for_command()
+        play_playlist(q, act.shuffle, false)
+      end)
       if not ok then
         jarvis.log("Яндекс Музыка (быстрая команда): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
-    return "Включаю плейлист «" .. q .. "»."
+    return "Включаю плейлист «" .. q .. "»" .. suf .. "."
   end
   return nil
 end
@@ -1899,7 +2878,8 @@ function panel_action(req)
       message = "Откройте в браузере " .. AUTH_URL .. " , войдите в Яндекс и вставьте токен y0_... или всю итоговую ссылку в поле «OAuth-токен Яндекс Музыки».",
     }
   elseif action == "check" then
-    local info = account_status()
+    local target = default_account()
+    local info = account_status(target, true)
     local who = (info.display_name ~= "" and info.display_name ~= info.login)
       and (info.display_name .. " (" .. info.login .. ")")
       or (info.login ~= "" and info.login or ("UID " .. tostring(info.uid)))
@@ -1909,9 +2889,11 @@ function panel_action(req)
       return { message = "Вход выполнен: " .. who .. ", но подписка Яндекс Плюс не найдена (полные треки могут быть недоступны)." }
     end
   elseif action == "wave" then
+    local acc = default_account()
+    if acc then activate_playback_account(acc) end
     local tr = start_wave()
     local artist = tr.Author ~= "" and (tr.Author .. " — ") or ""
-    return { message = "Включил Мою волну: " .. artist .. tr.Title }
+    return { message = "Включил Мою волну" .. account_suffix(acc) .. ": " .. artist .. tr.Title }
   end
   error("Неизвестное действие карточки: " .. action)
 end

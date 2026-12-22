@@ -268,13 +268,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let vqe_active = vqe_st.is_some();
     // После сбоя VQE могут отсутствовать оба процесса. Перезагрузка нужна лишь при конфликте режимов.
     let alice_running = !vqe_active && crate::alice::voice_daemon_running();
-    let ym_settings = app.plugins.settings("yandex-music");
-    let ym_token = ym_settings.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let ym_quality = ym_settings.get("quality").and_then(Value::as_str).unwrap_or("high").to_string();
-    let ym_status = app.plugins.list().into_iter()
-        .find(|p| p["id"] == "yandex-music")
-        .and_then(|p| p["status"].as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let yandex_music = super::music::yandex_music_state(&app).await;
     let active_link = s.vless.trim();
     let vpn_subscriptions: Vec<Value> = s
         .vpn_subscriptions
@@ -298,12 +292,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "vpn_subscriptions": vpn_subscriptions,
         "vpn_auto_switch": s.vpn_auto_switch,
         "youtube": super::music::youtube_state(&app).await,
-        "yandex_music": {
-            "configured": !ym_token.is_empty(),
-            "token_tail": mask(&ym_token),
-            "quality": ym_quality,
-            "status": ym_status,
-        },
+        "yandex_music": yandex_music,
+        "bio": app.bio.list_view(),
         "home_assistant": {
             "url": str_of(ha, "url"),
             "configured": crate::settings::has_all(ha, &["url", "token"]),

@@ -655,11 +655,27 @@ impl Script {
         self.command_outcome(text).await.into_option()
     }
     pub async fn command_outcome(&self, text: &str) -> super::CommandOutcome {
+        self.command_outcome_with_speaker(text, None).await
+    }
+    pub async fn command_outcome_with_speaker(
+        &self,
+        text: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> super::CommandOutcome {
         if !self.commands {
             return super::CommandOutcome::None;
         }
+        let ctx = match speaker {
+            Some(sp) => json!({ "speaker": sp }),
+            None => Value::Null,
+        };
         match self
-            .request("command", Value::String(super::command_text(text)))
+            .request_ctx(
+                "command",
+                Value::String(super::command_text(text)),
+                ctx,
+                Duration::from_secs(21),
+            )
             .await
         {
             Ok(Value::String(s)) => super::CommandOutcome::Handled(s),
@@ -2210,9 +2226,21 @@ mod tests {
         let mut tools = crate::tools::Tools::new(host.clone(), store);
         for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
             let (m, h) = (music.clone(), host.clone());
-            *target = Some(Arc::new(move |q, src| {
+            *target = Some(Arc::new(move |req: crate::tools::MusicPlayRequest| {
                 let (m, h) = (m.clone(), h.clone());
-                Box::pin(async move { m.play_with_source(&h, &q, src.as_deref(), queue).await })
+                Box::pin(async move {
+                    m.play_with_options(
+                        &h,
+                        &req.query,
+                        crate::music::MusicPlayOpts {
+                            source: req.source.as_deref(),
+                            account: req.account.as_deref(),
+                            speaker: req.speaker.as_ref(),
+                        },
+                        queue,
+                    )
+                    .await
+                })
             }));
         }
         tools.music_ctl = Some({
@@ -2326,6 +2354,135 @@ mod tests {
         );
         let need_tok = host.command("включи мою волну").await.unwrap();
         assert!(need_tok.contains("OAuth-токен"));
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn yandex_music_multi_account_lua_plugin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-lua-ym-multi-{}",
+            crate::settings::rand_hex(6)
+        ));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            include_str!("testdata/yandex-music/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            include_str!("testdata/yandex-music/main.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::to_string(&serde_json::json!({
+                "yandex-music": {
+                    "enabled": true,
+                    "official": true,
+                    "source": crate::DEFAULT_REPO,
+                    "installed_at": "2026-12-22T10:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let _p = host
+            .music_provider("yandex-music")
+            .expect("yandex-music multi-account must register");
+
+        // Add two accounts directly into plugin storage format (offline, no network calls needed).
+        let store_dir = dir.join("plugins-data");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store_path = store_dir.join("yandex-music.json");
+        let seeded = json!({
+            "accounts": [
+                {
+                    "id": "acc-anya",
+                    "uid": "111",
+                    "login": "anya_ya",
+                    "display_name": "Анна",
+                    "label": "Аня",
+                    "aliases": ["Анечка", "Анна"],
+                    "voiceprint_id": "vp-anya",
+                    "token": "test-token-anya-1234567890"
+                },
+                {
+                    "id": "acc-dima",
+                    "uid": "222",
+                    "login": "dima_ya",
+                    "display_name": "Дмитрий",
+                    "label": "Дима",
+                    "aliases": ["Димон"],
+                    "voiceprint_id": "vp-dima",
+                    "token": "test-token-dima-0987654321"
+                }
+            ],
+            "active_account_id": "acc-anya"
+        });
+        std::fs::write(&store_path, serde_json::to_string(&seeded).unwrap()).unwrap();
+        host.stop_all().await;
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let p = host.music_provider("yandex-music").unwrap();
+
+        // 1. accounts_list must never leak raw tokens.
+        let list = p
+            .runtime
+            .request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let list_str = serde_json::to_string(&list).unwrap();
+        assert!(!list_str.contains("test-token-anya-1234567890"), "token leaked: {list_str}");
+        assert!(!list_str.contains("test-token-dima-0987654321"), "token leaked: {list_str}");
+        assert_eq!(list["value"]["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(list["value"]["active_id"], "acc-anya");
+        assert_eq!(list["value"]["default_account_id"], "acc-anya");
+
+        // 2. Explicit voice switch changes active default account.
+        let (sw, _) = host
+            .command_outcome_detail_with_speaker("переключи аккаунт яндекс музыки на Диму", None, None)
+            .await;
+        let sw_text = match sw {
+            crate::plugins::CommandOutcome::Handled(s) => s,
+            other => panic!("expected Handled switch reply, got {other:?}"),
+        };
+        assert!(sw_text.contains("Дима"), "unexpected switch reply: {sw_text}");
+        let list2 = p
+            .runtime
+            .request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(list2["value"]["default_account_id"], "acc-dima");
+
+        // 3. Unknown explicit account reports configured account names.
+        let (miss, _) = host
+            .command_outcome_detail_with_speaker("переключи аккаунт яндекс музыки на Петю", None, None)
+            .await;
+        let miss_text = match miss {
+            crate::plugins::CommandOutcome::Handled(s) => s,
+            other => panic!("expected Handled missing-account reply, got {other:?}"),
+        };
+        assert!(
+            miss_text.contains("Аня") && miss_text.contains("Дима"),
+            "missing account reply should list known accounts: {miss_text}"
+        );
+
+        // 4. account_remove deletes the requested account and keeps the remaining one.
+        let rm = p
+            .runtime
+            .request("music", json!({"op": "account_remove", "args": {"id": "acc-dima"}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(rm["value"]["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(rm["value"]["default_account_id"], "acc-anya");
 
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);

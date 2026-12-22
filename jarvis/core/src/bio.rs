@@ -78,13 +78,79 @@ pub struct BioAnalysis {
     pub gender: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SpeakerMatch {
     pub id: String,
     pub name: String,
     pub profile_id: String,
     pub score: f32,
     pub confident: bool,
+}
+
+#[derive(Debug)]
+struct SpeakerSlotInner {
+    state: Mutex<(bool, Option<SpeakerMatch>)>,
+    notify: tokio::sync::Notify,
+}
+
+/// Асинхронный слот результата голосовой биометрии на время диалога.
+#[derive(Clone, Debug)]
+pub struct SpeakerSlot {
+    inner: std::sync::Arc<SpeakerSlotInner>,
+}
+
+impl SpeakerSlot {
+    pub fn ready(speaker: Option<SpeakerMatch>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(SpeakerSlotInner {
+                state: Mutex::new((true, speaker)),
+                notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    pub fn pending() -> Self {
+        Self {
+            inner: std::sync::Arc::new(SpeakerSlotInner {
+                state: Mutex::new((false, None)),
+                notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    pub fn finish(&self, speaker: Option<SpeakerMatch>) {
+        let mut g = self.inner.state.lock().unwrap();
+        if !g.0 {
+            g.0 = true;
+            g.1 = speaker;
+            drop(g);
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    pub fn current(&self) -> Option<SpeakerMatch> {
+        self.inner.state.lock().unwrap().1.clone()
+    }
+
+    pub async fn wait(&self, timeout: std::time::Duration) -> Option<SpeakerMatch> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let g = self.inner.state.lock().unwrap();
+                if g.0 {
+                    return g.1.clone();
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return self.current();
+            }
+            if tokio::time::timeout(deadline - now, notified).await.is_err() {
+                return self.current();
+            }
+        }
+    }
 }
 
 pub struct BioStore {
@@ -488,5 +554,37 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         drop(tx);
         assert!(speaker_note(Some(rx)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn speaker_slot_ready_pending_and_timeout() {
+        let ready = SpeakerSlot::ready(Some(SpeakerMatch {
+            id: "vp1".into(),
+            name: "Аня".into(),
+            profile_id: String::new(),
+            score: 0.92,
+            confident: true,
+        }));
+        let got = ready.wait(std::time::Duration::from_millis(20)).await.unwrap();
+        assert_eq!(got.id, "vp1");
+        assert!(got.confident);
+
+        let pending = SpeakerSlot::pending();
+        let p2 = pending.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            p2.finish(Some(SpeakerMatch {
+                id: "vp2".into(),
+                name: "Дима".into(),
+                profile_id: String::new(),
+                score: 0.89,
+                confident: true,
+            }));
+        });
+        let woken = pending.wait(std::time::Duration::from_millis(500)).await.unwrap();
+        assert_eq!(woken.id, "vp2");
+
+        let never = SpeakerSlot::pending();
+        assert!(never.wait(std::time::Duration::from_millis(20)).await.is_none());
     }
 }

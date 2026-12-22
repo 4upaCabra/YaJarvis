@@ -2,10 +2,15 @@
   import { icon, tip } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
   import ChatGptAccount from "./ChatGptAccount.svelte";
+  import YandexMusicAccount from "./YandexMusicAccount.svelte";
 
   let { id, state: snapshot, action, keydown } = $props();
   let account = $derived(snapshot[id] || {});
   let ym = $derived(snapshot.yandex_music || {});
+  let ymAccounts = $derived(Array.isArray(ym.accounts) ? ym.accounts : []);
+  let ymActiveId = $derived(ym.default_account_id || ym.active_id || ym.active_account_id || "");
+  let voiceprints = $derived(Array.isArray(snapshot.bio?.voiceprints) ? snapshot.bio.voiceprints : []);
+  let bioEnabled = $derived(Boolean(snapshot.settings?.bio_enabled));
   const ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
   let login = $derived(account.login || {});
   let devices = $derived(account.devices || []);
@@ -90,7 +95,43 @@
     <VpnSwitch {id} state={snapshot} {action} />
   {/if}
 {:else if id === "yandex-music"}
-  {#if ym.configured}
+  {#if ymAccounts.length > 0}
+    <div class="ym-accounts">
+      {#each ymAccounts as item, index (item.id)}
+        <YandexMusicAccount {item} {index} active={item.id === ymActiveId} {voiceprints} {action} />
+      {/each}
+    </div>
+    <div class="row">
+      <button type="button" class="btn primary" id="ym-wave" onclick={action}>Моя волна основного</button>
+      <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
+    </div>
+    <p class="note">Голосом: «переключи аккаунт Яндекс Музыки на Аню» или «включи Мою волну для Димы».</p>
+    <section class="pref-group">
+      <h3 class="pref-title">Добавить аккаунт</h3>
+      {@render yandexSignIn()}
+    </section>
+    <section class="pref-group">
+      <h3 class="pref-title">Автовыбор по голосу</h3>
+      <div class="f">
+        <label for="ym-bio-enabled">Узнавать по голосу</label>
+        <select id="ym-bio-enabled" value={String(bioEnabled)} onchange={action}>
+          <option value="true">Включено</option>
+          <option value="false">Выключено</option>
+        </select>
+      </div>
+      <p class="note">Когда колонка уверенно узнает голос, она автоматически включит волну и лайки нужного аккаунта. Записать и проверить слепки можно в разделе <a href="/speaker">Колонка → Узнавание по голосу</a>.</p>
+    </section>
+    <section class="pref-group">
+      <h3 class="pref-title">Качество звука</h3>
+      <div class="f">
+        <label for="ym-quality">Качество звука</label>
+        <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
+          <option value="high">Высокое (до 320 кбит/с)</option>
+          <option value="normal">Обычное (192 кбит/с)</option>
+        </select>
+      </div>
+    </section>
+  {:else if ym.configured}
     <div class="cn-ok">
       {@html icon("done")}
       <span>
@@ -103,7 +144,7 @@
       <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
     <section class="pref-group">
-      <h3 class="pref-title">Войти в другой аккаунт</h3>
+      <h3 class="pref-title">Добавить аккаунт</h3>
       {@render yandexSignIn()}
     </section>
     <section class="pref-group">
@@ -183,6 +224,21 @@
   </div>
   <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
   <div class="f">
+    <label for="ym-label">Имя владельца (необязательно)</label>
+    <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
+  </div>
+  {#if voiceprints.length > 0}
+    <div class="f">
+      <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
+      <select id="ym-voiceprint">
+        <option value="">Не привязан</option>
+        {#each voiceprints as vp (vp.id)}
+          <option value={vp.id}>{vp.name}</option>
+        {/each}
+      </select>
+    </div>
+  {/if}
+  <div class="f">
     <label for="ym-token">Ссылка после входа</label>
     <div class="row">
       <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
@@ -192,5 +248,5 @@
 {/snippet}
 
 <style>
-.cg-accounts {display:grid;gap:8px;margin-bottom:18px}
+.cg-accounts,.ym-accounts {display:grid;gap:8px;margin-bottom:18px}
 </style>

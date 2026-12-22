@@ -54,7 +54,8 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("");
     let query = v["query"].as_str().unwrap_or("").trim();
     let source = v["source"].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let (op, args) = match action {
+    let account = v["account"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let (op, mut args) = match action {
         "start" => {
             let music = &app.engine.music;
             return match crate::multiroom::house::start_from_panel(&app).await {
@@ -173,9 +174,15 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
         }
         _ => return bad("Неизвестная команда"),
     };
+    if let Some(account) = account
+        && matches!(action, "play" | "id" | "queue" | "liked" | "playlist" | "album")
+        && let Some(obj) = args.as_object_mut()
+    {
+        obj.insert("account".into(), Value::String(account.to_string()));
+    }
     let inferred_source = source.or_else(|| {
         infer_web_music_source(action, query, v["id"].as_str().unwrap_or("").trim())
-            .filter(|id| app.plugins.provider(id).is_ok())
+            .filter(|id| app.plugins.music_provider(id).is_some() || app.plugins.provider(id).is_ok())
     });
     match app
         .engine
@@ -253,10 +260,145 @@ pub async fn library(State(app): State<App>, Query(q): Query<HashMap<String, Str
     let Some(source) = q.get("source").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return bad("Укажите источник");
     };
-    match app.engine.music.call_provider(&app.plugins, source, "library", json!({"refresh": refresh})).await {
+    let mut args = json!({"refresh": refresh});
+    if let Some(account) = q.get("account").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args["account"] = Value::String(account.to_string());
+    }
+    match app.engine.music.call_provider(&app.plugins, source, "library", args).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
     }
+}
+
+pub async fn yandex_music_state(app: &App) -> Value {
+    let ym_settings = app.plugins.settings("yandex-music");
+    let ym_token = ym_settings.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let ym_quality = ym_settings.get("quality").and_then(Value::as_str).unwrap_or("high").to_string();
+    let ym_status = app.plugins.list().into_iter()
+        .find(|p| p["id"] == "yandex-music")
+        .and_then(|p| p["status"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let plugin = app.plugins.music_provider("yandex-music").is_some();
+    if plugin
+        && let Ok(mut state) = app
+            .engine
+            .music
+            .call_provider(&app.plugins, "yandex-music", "accounts_list", Value::Null)
+            .await
+        && state.is_object()
+    {
+        let accounts_len = state.get("accounts").and_then(Value::as_array).map_or(0, Vec::len);
+        state["plugin"] = json!(true);
+        state["configured"] = json!(accounts_len > 0 || !ym_token.is_empty());
+        state["quality"] = json!(ym_quality);
+        if state.get("status").and_then(Value::as_str).is_none_or(str::is_empty) {
+            state["status"] = json!(ym_status);
+        }
+        state["token_tail"] = json!(super::state::mask(&ym_token));
+        return state;
+    }
+    json!({
+        "plugin": plugin,
+        "configured": !ym_token.is_empty(),
+        "token_tail": super::state::mask(&ym_token),
+        "quality": ym_quality,
+        "status": ym_status,
+        "accounts": [],
+        "active_account_id": "",
+        "default_account_id": "",
+    })
+}
+
+pub async fn yandex_music_accounts_get(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, yandex_music_state(&app).await)
+}
+
+fn clear_legacy_ym_token(app: &App) {
+    let mut map = serde_json::Map::new();
+    map.insert("token".into(), Value::Null);
+    let _ = app.plugins.set_settings("yandex-music", &map);
+}
+
+pub async fn yandex_music_accounts_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    let action = v["action"].as_str().unwrap_or("").trim();
+    let (op, args, clear_legacy) = match action {
+        "add" => {
+            let token = v["token"].as_str().unwrap_or("").trim();
+            if token.is_empty() {
+                return bad("Нужен токен Яндекс Музыки");
+            }
+            (
+                "account_add",
+                json!({
+                    "token": token,
+                    "label": v["label"].as_str().unwrap_or("").trim(),
+                    "aliases": v["aliases"],
+                    "voiceprint_id": v["voiceprint_id"].as_str().unwrap_or("").trim(),
+                    "select": v.get("set_active").or_else(|| v.get("select")).and_then(Value::as_bool),
+                }),
+                true,
+            )
+        }
+        "select" => {
+            let id = v["id"].as_str().unwrap_or("").trim();
+            if id.is_empty() {
+                return bad("Укажите аккаунт");
+            }
+            ("account_select", json!({"id": id}), false)
+        }
+        "update" => {
+            let id = v["id"].as_str().unwrap_or("").trim();
+            if id.is_empty() {
+                return bad("Укажите аккаунт");
+            }
+            let mut obj = json!({"id": id});
+            for key in ["label", "aliases", "voiceprint_id", "token"] {
+                if let Some(val) = v.get(key) {
+                    obj[key] = val.clone();
+                }
+            }
+            ("account_update", obj, false)
+        }
+        "remove" => {
+            let id = v["id"].as_str().unwrap_or("").trim();
+            if id.is_empty() {
+                return bad("Укажите аккаунт");
+            }
+            ("account_remove", json!({"id": id}), true)
+        }
+        "clear" => ("account_clear", Value::Null, true),
+        "check" => (
+            "account_check",
+            json!({"id": v["id"].as_str().unwrap_or("").trim()}),
+            false,
+        ),
+        "wave" => (
+            "account_wave",
+            json!({"id": v["id"].as_str().unwrap_or("").trim()}),
+            false,
+        ),
+        _ => return bad("Неизвестное действие с аккаунтом"),
+    };
+    let result = match app
+        .engine
+        .music
+        .call_provider(&app.plugins, "yandex-music", op, args)
+        .await
+    {
+        Ok(r) => r,
+        Err(error) => return bad(error),
+    };
+    if clear_legacy {
+        clear_legacy_ym_token(&app);
+    }
+    let mut state = yandex_music_state(&app).await;
+    if let Some(msg) = result.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        state["message"] = Value::String(msg.to_string());
+    }
+    if let Some(acc) = result.get("account") {
+        state["account"] = acc.clone();
+    }
+    reply(StatusCode::OK, state)
 }
 
 /// Треки плейлиста музыкального плагина.
