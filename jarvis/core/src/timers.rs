@@ -139,11 +139,25 @@ struct State {
     clock_requested: Option<Instant>,
 }
 
+/// Напоминание или объявление, которое колонка промолчала («не беспокоить», ночь).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Missed {
+    pub at: i64,
+    pub reminder: bool,
+    pub text: String,
+}
+
+/// Сколько пропущенного хранить и как долго.
+const MISSED_LIMIT: usize = 20;
+const MISSED_FOR_S: i64 = 48 * 3600;
+const MISSED_TEXT_CHARS: usize = 300;
+
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
 
 pub struct Timers {
     path: PathBuf,
     st: Mutex<State>,
+    missed: Mutex<Vec<Missed>>,
     on_reminder: OnceLock<OnReminder>,
 }
 
@@ -171,11 +185,68 @@ impl Timers {
         for item in &mut items {
             item.volume = item.effective_volume();
         }
+        let missed = std::fs::read(path.with_file_name(missed_file(&path))).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Arc::new(Self {
+            missed: Mutex::new(missed),
             path,
             st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None }),
             on_reminder: OnceLock::new(),
         })
+    }
+
+    /// Запомнить то, что колонка промолчала. Без звука и без света.
+    pub fn add_missed(&self, reminder: bool, text: &str, now: i64) {
+        let text: String = text.trim().chars().take(MISSED_TEXT_CHARS).collect();
+        if text.is_empty() {
+            return;
+        }
+        let mut list = self.missed.lock().unwrap();
+        list.retain(|m| now - m.at < MISSED_FOR_S && !(m.reminder == reminder && m.text == text));
+        list.push(Missed { at: now, reminder, text });
+        let extra = list.len().saturating_sub(MISSED_LIMIT);
+        list.drain(..extra);
+        self.save_missed(&list);
+    }
+
+    fn save_missed(&self, list: &[Missed]) {
+        let path = self.path.with_file_name(missed_file(&self.path));
+        let result = serde_json::to_vec(list).map_err(std::io::Error::other)
+            .and_then(|bytes| crate::settings::write_atomic(&path, &bytes, 0o600));
+        if let Err(e) = result {
+            log::warn!("пропущенное: не сохранил: {e}");
+        }
+    }
+
+    /// Ответ на «что я пропустил»; отданное забывается. `None` — спрашивают не об этом.
+    pub fn missed_reply(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
+        if !asks_missed(text) {
+            return None;
+        }
+        let now_s = now.timestamp().as_second();
+        let list = {
+            let mut list = self.missed.lock().unwrap();
+            let taken = std::mem::take(&mut *list);
+            if !taken.is_empty() {
+                self.save_missed(&list);
+            }
+            taken
+        };
+        let lines = list.iter().filter(|m| now_s - m.at < MISSED_FOR_S).map(|m| {
+            let when = jiff::Timestamp::from_second(m.at).ok().map(|t| t.to_zoned(now.time_zone().clone()));
+            let when = when.map_or_else(String::new, |t| {
+                let day = match (now.date() - t.date()).get_days() {
+                    0 => "",
+                    1 => "вчера ",
+                    _ => "позавчера ",
+                };
+                format!("{day}в {:02}:{:02} ", t.hour(), t.minute())
+            });
+            let kind = if m.reminder { "напоминание" } else { "объявление" };
+            format!("{when}{kind}: {}.", m.text.trim_end_matches(['.', '!', ' ']))
+        }).collect::<Vec<_>>();
+        Some(if lines.is_empty() { "Вы ничего не пропустили.".into() } else { format!("Вот что вы пропустили. {}", lines.join(" ")) })
     }
 
     /// Новое напоминание: ядро заранее озвучивает его текст, чтобы в срок сказать сразу.
@@ -1178,6 +1249,25 @@ fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     Some((a, 1))
 }
 
+fn missed_file(schedule: &Path) -> String {
+    let stem = schedule.file_stem().and_then(|s| s.to_str()).unwrap_or("timers");
+    format!("{stem}-missed.json")
+}
+
+/// «Что я пропустил?» — только целая фраза, с обычными концовками.
+pub fn asks_missed(text: &str) -> bool {
+    let n = norm(text);
+    let mut n = n.as_str();
+    for prefix in ["джарвис ", "алиса ", "яндекс ", "а ", "ну ", "скажи ", "расскажи "] {
+        n = n.strip_prefix(prefix).unwrap_or(n);
+    }
+    for suffix in [" пожалуйста", " пока спал", " пока спала", " пока меня не было", " за ночь"] {
+        n = n.strip_suffix(suffix).unwrap_or(n);
+    }
+    matches!(n, "что я пропустил" | "что я пропустила" | "что мы пропустили" | "что пропущено" | "что я тут пропустил"
+        | "пропущенные напоминания" | "пропущенные объявления" | "пропущенные сообщения" | "есть пропущенные" | "есть ли пропущенные")
+}
+
 /// Restricted grammar for an active signal. Never dispatch home or media commands.
 pub fn ringing_delay(text: &str) -> Option<i64> {
     let n=norm(text);
@@ -1815,6 +1905,38 @@ mod tests {
         assert_eq!(ringing_delay("продли таймер на 2 минуты"),Some(120));
         assert_eq!(ringing_delay("ещё пять минут музыки"),None);
         assert_eq!(ringing_delay("перенеси встречу на десять минут"),None);
+    }
+
+    #[test]
+    fn missed_messages_are_kept_and_told_once() {
+        let p = std::env::temp_dir().join(format!("missed-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        assert_eq!(t.missed_reply("который час", &z), None);
+        assert_eq!(t.missed_reply("Что я пропустил?", &z).unwrap(), "Вы ничего не пропустили.");
+        t.add_missed(true, "Позвонить маме", now - 3600);
+        t.add_missed(false, "Стирка закончилась.", now - 60);
+        t.add_missed(false, "Стирка закончилась.", now);
+        t.add_missed(false, "  ", now);
+        t.add_missed(false, "старое", now - MISSED_FOR_S - 1);
+        // переживает перезапуск
+        let t = Timers::open(&p);
+        let reply = t.missed_reply("Джарвис, что я пропустила пока спала?", &z).unwrap();
+        assert_eq!(reply.matches("Стирка закончилась.").count(), 1, "{reply}");
+        assert!(reply.contains("напоминание: Позвонить маме."), "{reply}");
+        assert!(!reply.contains("старое"), "{reply}");
+        assert!(reply.find("Позвонить").unwrap() < reply.find("Стирка").unwrap(), "{reply}");
+        assert_eq!(t.missed_reply("что я пропустил", &z).unwrap(), "Вы ничего не пропустили.");
+        assert_eq!(Timers::open(&p).missed_reply("что я пропустил", &z).unwrap(), "Вы ничего не пропустили.");
+        for i in 0..MISSED_LIMIT + 5 {
+            t.add_missed(false, &format!("номер {i}"), now);
+        }
+        let reply = t.missed_reply("пропущенные объявления", &z).unwrap();
+        assert_eq!(reply.matches("объявление:").count(), MISSED_LIMIT);
+        assert!(!reply.contains("номер 0."), "{reply}");
+        let _ = std::fs::remove_file(p.with_file_name(missed_file(&p)));
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

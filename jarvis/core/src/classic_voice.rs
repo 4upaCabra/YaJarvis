@@ -157,6 +157,12 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
+        if let Some(answer) = context.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &context.settings.now())) {
+            self.dialog.annotate("пропущенное", &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if (context.settings.native_timers || context.settings.standalone_no_alice)
                     && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| {
                         let now = context.settings.now();

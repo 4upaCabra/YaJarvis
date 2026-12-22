@@ -249,10 +249,14 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     let respect_night = req
         .respect_night
         .unwrap_or_else(|| saved.as_ref().is_none_or(|p| p.respect_night));
+    // Промолчанное не пропадает: его отдаст «что я пропустил».
+    let keep_missed = || app.engine.timers.add_missed(false, &text, app.store.with(|s| s.now()).timestamp().as_second());
     if app.store.with(|s| s.dnd()) {
+        keep_missed();
         return reply(StatusCode::OK,json!({"ok":true,"skipped":"do_not_disturb"}));
     }
     if respect_night && app.store.is_night() {
+        keep_missed();
         return reply(
             StatusCode::OK,
             json!({"ok": true, "skipped": "night_mode"}),
