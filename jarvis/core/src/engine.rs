@@ -4402,6 +4402,7 @@ impl Engine {
                     let should_pre_mute = crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
+                        || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
                         || crate::led_scene::lamp_command(&command).is_some() || is_stop
                         || set_alarm_music
                         || (question.is_none()

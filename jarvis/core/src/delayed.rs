@@ -292,7 +292,7 @@ fn label(command: &str) -> String {
 }
 
 /// Ворота, калитку, гараж и замки по времени не открываем и не закрываем; свет в гараже можно.
-fn dangerous(command: &str) -> bool {
+pub(crate) fn dangerous(command: &str) -> bool {
     let words: Vec<&str> = command.split_whitespace().collect();
     let has = |prefixes: &[&str]| words.iter().any(|w| prefixes.iter().any(|p| w.starts_with(p)));
     has(&["ворот", "калитк", "замок", "замк"])
