@@ -103,6 +103,23 @@
   let language = $derived(settings.language ?? "ru");
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
+  let hasBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let battery = $state.raw(null);
+  let readingBattery = $state(false);
+  async function readBattery() {
+    readingBattery = true;
+    try {
+      battery = await api("POST", "/api/hw/battery", {}, { signal });
+    } catch (e) {
+      battery = null;
+      if (!signal.aborted) toast(e.message);
+    } finally {
+      readingBattery = false;
+    }
+  }
+  $effect(() => {
+    if (section === "system" && hasBattery) void readBattery();
+  });
   $effect(() => {
     if (section === "wake") void checkMics();
   });
@@ -623,11 +640,18 @@
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
-  {#if state.speaker.model_id === "mini3pro"}
-    <p class="note">{state.speaker.battery_percent != null
-      ? "Заряд аккумулятора " + state.speaker.battery_percent + "%" + (state.speaker.charger_connected == null
-        ? "" : state.speaker.charger_connected ? " · Питание подключено" : " · Работа от аккумулятора")
-      : "Колонка не передаёт уровень заряда аккумулятора."}</p>
+  {#if hasBattery}
+    <p class="note" aria-live="polite">
+      {#if readingBattery}
+        Проверяю заряд аккумулятора…
+      {:else if battery?.battery_percent != null}
+        Заряд аккумулятора {battery.battery_percent}%{battery.charger_connected == null
+          ? "" : battery.charger_connected ? " · Питание подключено" : " · Работа от аккумулятора"}
+      {:else}
+        Колонка не передаёт уровень заряда аккумулятора.
+      {/if}
+      <button type="button" class="btn" disabled={readingBattery} onclick={readBattery}>Обновить</button>
+    </p>
   {/if}
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}

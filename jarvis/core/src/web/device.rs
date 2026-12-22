@@ -25,6 +25,12 @@ pub struct Preview {
     smooth: bool,
 }
 
+pub async fn battery() -> Response {
+    let (battery_percent, charger_connected) = tokio::task::spawn_blocking(crate::hardware::request_battery)
+        .await.unwrap_or_default();
+    reply(StatusCode::OK, json!({ "battery_percent": battery_percent, "charger_connected": charger_connected }))
+}
+
 pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
     if !app.engine.leds.available(){return bad("у этой колонки нет подсветки, которой может управлять Джарвис");}
     if input.mode == "eyes" {

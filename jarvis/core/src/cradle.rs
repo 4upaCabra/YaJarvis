@@ -5,14 +5,14 @@ use std::{
     io::{self, Read, Write},
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 use crate::led::Leds;
 
 const PORT: &str = "/dev/ttyACM0";
-const PERIOD: Duration = Duration::from_secs(15);
+const RESPONSE_TIMEOUT: Duration = Duration::from_millis(900);
 const TTL: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,15 +21,48 @@ pub struct Charge {
     pub plugged: bool,
 }
 
-static SAMPLE: Mutex<Option<(Instant, Charge)>> = Mutex::new(None);
+#[derive(Default)]
+struct State {
+    connected: bool,
+    requested: bool,
+    sample: Option<(Instant, Charge)>,
+}
 
+static STATE: Mutex<State> = Mutex::new(State {
+    connected: false,
+    requested: false,
+    sample: None,
+});
+static CHANGED: Condvar = Condvar::new();
+
+// Ordinary panel refreshes must never cause USB traffic.
 pub fn current() -> Option<Charge> {
-    SAMPLE
+    STATE
         .lock()
         .ok()?
-        .as_ref()
+        .sample
         .filter(|(at, _)| at.elapsed() < TTL)
-        .map(|(_, c)| *c)
+        .map(|(_, c)| c)
+}
+
+// The serial worker is the sole reader and writer. Simultaneous callers can
+// share a response, but never use a sample older than their request.
+pub fn request() -> Option<Charge> {
+    let mut state = STATE.lock().ok()?;
+    if !state.connected {
+        return None;
+    }
+    let started = Instant::now();
+    state.requested = true;
+    let (state, _) = CHANGED
+        .wait_timeout_while(state, RESPONSE_TIMEOUT, |s| {
+            s.connected && s.sample.is_none_or(|(at, _)| at < started)
+        })
+        .ok()?;
+    state
+        .sample
+        .filter(|(at, _)| *at >= started)
+        .map(|(_, charge)| charge)
 }
 
 fn crc(data: &[u8]) -> u16 {
@@ -249,9 +282,8 @@ impl Drop for Port {
         unsafe {
             libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1);
         }
-        if let Ok(mut sample) = SAMPLE.lock() {
-            *sample = None;
-        }
+        *STATE.lock().unwrap() = State::default();
+        CHANGED.notify_all();
     }
 }
 
@@ -261,18 +293,21 @@ fn listen(marker: &Path, leds: &Weak<Leds>) -> io::Result<()> {
     }
     let mut port = Port::open()?;
     let mut decoder = Decoder::default();
-    let mut next = Instant::now();
+    *STATE.lock().unwrap() = State {
+        connected: true,
+        requested: true,
+        sample: None,
+    };
     let mut seq = 0u8;
     let mut bytes = [0; 512];
-    let mut pending = false;
+    let mut pending_button: Option<Instant> = None;
     while marker.exists() && leds.strong_count() > 0 {
-        if Instant::now() >= next {
+        if std::mem::take(&mut STATE.lock().unwrap().requested) {
             if !riesling() || crate::alice::voice_daemon_running() || !marker.exists() {
                 break;
             }
             seq = seq.wrapping_add(1);
             port.0.write_all(&charge_request(seq))?;
-            next = Instant::now() + PERIOD;
         }
         let mut poll = libc::pollfd {
             fd: port.0.as_raw_fd(),
@@ -280,7 +315,7 @@ fn listen(marker: &Path, leds: &Weak<Leds>) -> io::Result<()> {
             revents: 0,
         };
         // SAFETY: poll points to exactly one valid descriptor for the whole call.
-        let rc = unsafe { libc::poll(&mut poll, 1, 250) };
+        let rc = unsafe { libc::poll(&mut poll, 1, 100) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -297,22 +332,35 @@ fn listen(marker: &Path, leds: &Weak<Leds>) -> io::Result<()> {
         for event in bytes[..n].iter().filter_map(|&b| decoder.push(b)) {
             let charge = match event {
                 Event::Battery(c) => {
-                    let changed = current().is_some_and(|prev| prev.plugged != c.plugged);
-                    *SAMPLE.lock().unwrap() = Some((Instant::now(), c));
-                    if !changed && !pending {
+                    let previous = {
+                        let mut state = STATE.lock().unwrap();
+                        state.requested = false;
+                        state.sample.replace((Instant::now(), c))
+                    };
+                    CHANGED.notify_all();
+                    let changed = previous.is_some_and(|(_, prev)| prev.plugged != c.plugged);
+                    let pressed = pending_button
+                        .take()
+                        .is_some_and(|at| at.elapsed() < RESPONSE_TIMEOUT);
+                    if !changed && !pressed {
                         continue;
                     }
-                    pending = false;
                     c
                 }
-                Event::ShortPress => match current() {
-                    Some(c) => c,
-                    None => {
-                        pending = true;
-                        next = Instant::now();
+                // Riesling normally sends charge data just before the click.
+                Event::ShortPress => {
+                    let mut state = STATE.lock().unwrap();
+                    if let Some((_, c)) = state
+                        .sample
+                        .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+                    {
+                        c
+                    } else {
+                        pending_button = Some(Instant::now());
+                        state.requested = true;
                         continue;
                     }
-                },
+                }
             };
             if let Some(leds) = leds.upgrade() {
                 let frame = crate::led_midi::number_frame(u32::from(charge.level), true, 65);

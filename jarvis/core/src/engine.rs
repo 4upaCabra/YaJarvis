@@ -3017,6 +3017,9 @@ impl Engine {
             out.push_str("\nКоманды «передай Маше», «позвони Паше», таймеры и напоминания для другой колонки выполняет локально Джарвис. Не делегируй их и не сообщай об успехе сам. Telegram используй для отправки только по прямой просьбе именно про Telegram.");
         }
         if p.engine == "chatgpt" && !p.is_classic() {
+            if crate::hardware::has_battery() {
+                out.push_str("\nВопросы о твоём заряде, батарее, аккумуляторе колонки или подключении питания делегируй бэкенду. Он умеет читать заряд. Дождись ответа, не угадывай проценты.");
+            }
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
         }
         out
@@ -4623,7 +4626,8 @@ impl Engine {
             if answer.is_empty() { x.dialog().finish_turn(""); }
             else { x.dialog().finish_for_readback(); }
         };
-        if let Some(reply) = crate::hardware::battery_reply(&cmd) {
+        if crate::hardware::has_battery() && crate::hardware::asks_battery(&cmd) {
+            let reply = crate::hardware::battery_status();
             quiet();
             note("аккумулятор", &reply);
             return HandleResult::DoneSay(reply);
