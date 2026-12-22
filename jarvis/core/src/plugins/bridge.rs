@@ -4,7 +4,7 @@ use super::{Host, Manifest, Runtime, clip};
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -245,6 +245,19 @@ impl Host {
 impl Host {
     /// Обратные вызовы Rust-плагина api 2. Доступно только то, что разрешено манифестом.
     pub async fn plugin_rpc(&self, m: &Manifest, method: &str, params: Value) -> Result<Value, String> {
+        self.plugin_rpc_with_pcm(m, None, method, params).await
+    }
+
+    /// То же, что `plugin_rpc`, но с выделенным слотом `PluginOutput` для права `music.pcm`.
+    /// Позволяет сторонним Rust-плагинам (`api: 2`, `provides: ["music"]`, `permissions: ["music.pcm"]`)
+    /// выводить 48 кГц стерео PCM через мультирум, стереопару, Room EQ и Bluetooth A2DP.
+    pub(crate) async fn plugin_rpc_with_pcm(
+        &self,
+        m: &Manifest,
+        output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
@@ -257,6 +270,17 @@ impl Host {
                     .await)
             }
             "music.spectrum" if has("spectrum") => Ok(crate::plugin_feed::snapshot()),
+            "music.pcm" if m.provides("music") && has("music.pcm") => {
+                let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
+                let mut stream = slot.lock().await;
+                crate::multiroom::PluginOutput::route(&mut stream, params).await
+            }
+            "music.state" | "music.play" | "music.related_end"
+                if m.provides("music") && has("music.pcm") =>
+            {
+                (self.hooks.event)(m, method, params);
+                Ok(Value::Null)
+            }
             "say" if has("say") => {
                 (self.hooks.say)(clip(params["text"].as_str().unwrap_or(""), 600));
                 Ok(Value::Null)
@@ -307,5 +331,56 @@ mod tests {
         assert_eq!(clamp_timeout(Some(10)), MIN_TIMEOUT);
         assert_eq!(clamp_timeout(Some(600_000)), MAX_TIMEOUT);
         assert_eq!(clamp_timeout(None), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn music_pcm_requires_music_capability_and_permission() {
+        let dir = std::env::temp_dir().join(format!("jarvis-pcm-perm-{}", crate::settings::rand_hex(6)));
+        let events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let ev_log = events.clone();
+        let hooks = super::super::Hooks {
+            event: Box::new(move |m: &Manifest, method: &str, _| {
+                ev_log.lock().unwrap().push((m.id.clone(), method.to_string()));
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let no_perm = Manifest {
+            id: "radio-noperm".into(),
+            api: 2,
+            provides: vec!["music".into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_pcm(&no_perm, Some(&slot), "music.pcm", json!({"first": true, "pcm": ""})).await.is_err());
+        assert!(host.plugin_rpc_with_pcm(&no_perm, Some(&slot), "music.state", json!({})).await.is_err());
+
+        let no_provide = Manifest {
+            id: "radio-noprov".into(),
+            api: 2,
+            permissions: vec!["music.pcm".into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_pcm(&no_provide, Some(&slot), "music.pcm", json!({"first": true, "pcm": ""})).await.is_err());
+
+        let allowed = Manifest {
+            id: "radio-ok".into(),
+            api: 2,
+            provides: vec!["music".into()],
+            permissions: vec!["music.pcm".into()],
+            ..Default::default()
+        };
+        let res = host
+            .plugin_rpc_with_pcm(&allowed, Some(&slot), "music.pcm", json!({"first": true, "pcm": ""}))
+            .await
+            .unwrap();
+        assert_eq!(res["active"], false);
+        assert!(host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.state", json!({"playing": false})).await.is_ok());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("radio-ok".to_string(), "music.state".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
