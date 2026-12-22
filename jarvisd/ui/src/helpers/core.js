@@ -72,13 +72,20 @@ export let dirty = false;     // несохранённые правки на с
 export function setDirty(v) { dirty = v; }
 
 export async function api(method, url, body, { signal } = {}) {
-  const r = await fetch(url, {
-    method,
-    headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: "same-origin",
-    signal,
-  });
+  let r;
+  try {
+    r = await fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      signal,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Браузер сообщает о разрыве по-английски («Failed to fetch»).
+    throw Object.assign(new Error("Нет связи с колонкой"), { offline: true, cause: error });
+  }
   let d = {};
   try { d = await r.json(); } catch { /* пусто */ }
   signal?.throwIfAborted();
