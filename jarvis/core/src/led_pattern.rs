@@ -14,13 +14,14 @@ const SMOOTH_STEP_MS: u32 = 40;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LedFrame {
-    pub leds: Vec<[f64; 3]>,
+    pub leds: Vec<[f64; 4]>,
     pub duration_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LedPattern {
-    pub looped: bool,
+    // Кадры до loop проигрываются только при входе в режим.
+    repeat: Option<(usize, u64)>,
     pub gamma: bool,
     pub frames: Vec<LedFrame>,
     pub total_ms: u64,
@@ -40,26 +41,23 @@ pub struct LedCatalog {
     pub has_clock_binscled: bool,
 }
 
-fn parse_rgb6(tok: &str) -> Option<[f64; 3]> {
+fn parse_color(tok: &str) -> Option<[f64; 4]> {
     let s = tok.trim().trim_start_matches('#');
-    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let v = u32::from_str_radix(s, 16).ok()?;
-    Some([
-        ((v >> 16) & 0xFF) as f64 / 255.0,
-        ((v >> 8) & 0xFF) as f64 / 255.0,
-        (v & 0xFF) as f64 / 255.0,
-    ])
+    let value = u32::from_str_radix(s, 16).ok()?;
+    let rgbw = if s.len() == 6 { value << 8 } else { value };
+    Some(rgbw.to_be_bytes().map(|v| f64::from(v) / 255.0))
 }
 
-fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+fn lerp<const N: usize>(a: [f64; N], b: [f64; N], t: f64) -> [f64; N] {
     let t = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+fn rgb([r, g, b, w]: [f64; 4]) -> [f64; 3] {
+    [r, g, b].map(|c| (c + w).min(1.0))
 }
 
 fn push_transition(
@@ -85,7 +83,7 @@ fn push_transition(
                 .map(|i| {
                     let a = prev.leds[i % prev.leds.len()];
                     let b = next_frame.leds[i % next_frame.leds.len()];
-                    lerp_rgb(a, b, k)
+                    lerp(a, b, k)
                 })
                 .collect();
             frames.push(LedFrame {
@@ -103,8 +101,8 @@ enum ParsedLine {
     Gamma,
     Background,
     Smooth(bool, u32),
-    Gradient([f64; 3], [f64; 3], u32),
-    RawFrame(Vec<[f64; 3]>, u32),
+    Gradient([f64; 4], [f64; 4], u32),
+    RawFrame(Vec<[f64; 4]>, u32),
 }
 
 pub fn parse_led(raw: &str) -> Option<LedPattern> {
@@ -136,7 +134,7 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
                 }
             }
             "background" => {
-                if tokens.get(1).and_then(|s| parse_rgb6(s)).is_some() {
+                if tokens.get(1).and_then(|s| parse_color(s)).is_some() {
                     items.push(ParsedLine::Background);
                 }
             }
@@ -144,8 +142,8 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
                 // gradient <pos0> <RRGGBB> <pos1> <RRGGBB> <duration_ms>
                 if tokens.len() >= 6
                     && let (Some(c0), Some(c1), Some(dur)) = (
-                        parse_rgb6(tokens[2]),
-                        parse_rgb6(tokens[4]),
+                        parse_color(tokens[2]),
+                        parse_color(tokens[4]),
                         tokens[5].parse::<u32>().ok(),
                     )
                 {
@@ -159,7 +157,7 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
                     let mut leds = Vec::with_capacity(tokens.len() - 1);
                     let mut all_ok = true;
                     for tok in &tokens[..tokens.len() - 1] {
-                        if let Some(rgb) = parse_rgb6(tok) {
+                        if let Some(rgb) = parse_color(tok) {
                             leds.push(rgb);
                         } else {
                             all_ok = false;
@@ -176,28 +174,28 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
     }
 
     let led_count = inferred_leds.max(3);
-    let mut looped = false;
+    let mut loop_at = None;
     let mut gamma = false;
     let mut pending_smooth: Option<(bool, u32)> = None;
     let mut frames = Vec::new();
 
     for item in items {
         match item {
-            ParsedLine::Loop => looped = true,
+            ParsedLine::Loop => loop_at = Some(frames.len()),
             ParsedLine::Gamma => gamma = true,
             ParsedLine::Background => {}
             ParsedLine::Smooth(log_mode, ms) => {
                 pending_smooth = (ms > 0).then_some((log_mode, ms));
             }
             ParsedLine::Gradient(c0, c1, dur) => {
-                let leds: Vec<[f64; 3]> = (0..led_count)
+                let leds: Vec<[f64; 4]> = (0..led_count)
                     .map(|i| {
                         let t = if led_count <= 1 {
                             0.0
                         } else {
                             i as f64 / (led_count - 1) as f64
                         };
-                        lerp_rgb(c0, c1, t)
+                        lerp(c0, c1, t)
                     })
                     .collect();
                 let smooth = pending_smooth.take();
@@ -229,15 +227,20 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
     }
 
     let total_ms: u64 = frames.iter().map(|f| u64::from(f.duration_ms)).sum();
+    let repeat = loop_at.map(|i| {
+        let start = if i < frames.len() { i } else { 0 };
+        let ms = frames[..start].iter().map(|f| u64::from(f.duration_ms)).sum();
+        (start, ms)
+    });
     let max_luma = frames
         .iter()
         .flat_map(|f| f.leds.iter())
-        .map(|rgb| rgb[0].max(rgb[1]).max(rgb[2]))
+        .map(|rgbw| rgbw.iter().copied().fold(0.0, f64::max))
         .fold(0.0f64, f64::max)
         .max(0.05);
 
     Some(LedPattern {
-        looped,
+        repeat,
         gamma,
         frames,
         total_ms: total_ms.max(10),
@@ -245,16 +248,16 @@ pub fn parse_led(raw: &str) -> Option<LedPattern> {
     })
 }
 
-fn resample_groups(leds: &[[f64; 3]], out_groups: usize) -> Vec<[f64; 3]> {
+fn resample_groups(leds: &[[f64; 4]], out_groups: usize) -> Vec<[f64; 3]> {
     let n = out_groups.max(1);
     if leds.is_empty() {
         return vec![[0.0; 3]; n];
     }
     if leds.len() == n {
-        return leds.to_vec();
+        return leds.iter().copied().map(rgb).collect();
     }
     if leds.len() == 1 {
-        return vec![leds[0]; n];
+        return vec![rgb(leds[0]); n];
     }
     let m = leds.len();
     (0..n)
@@ -263,23 +266,18 @@ fn resample_groups(leds: &[[f64; 3]], out_groups: usize) -> Vec<[f64; 3]> {
             let idx = (pos.floor() as usize) % m;
             let next = (idx + 1) % m;
             let frac = pos - pos.floor();
-            lerp_rgb(leds[idx], leds[next], frac)
+            lerp(rgb(leds[idx]), rgb(leds[next]), frac)
         })
         .collect()
 }
 
 impl LedPattern {
-    pub fn sample(&self, elapsed_ms: u64, out_groups: usize) -> Option<Vec<[f64; 3]>> {
-        if self.frames.is_empty() {
-            return None;
-        }
-        if !self.looped && elapsed_ms >= self.total_ms {
-            return None;
-        }
-        let pos = if self.looped {
-            elapsed_ms % self.total_ms
-        } else {
+    fn position(&self, elapsed_ms: u64) -> Option<(usize, f64)> {
+        let pos = if elapsed_ms < self.total_ms {
             elapsed_ms
+        } else {
+            let (_, start) = self.repeat?;
+            start + (elapsed_ms - start) % (self.total_ms - start)
         };
         let mut cursor = 0u64;
         let mut idx = 0usize;
@@ -293,11 +291,22 @@ impl LedPattern {
             }
             cursor += dur;
         }
+        Some((idx, frac))
+    }
+
+    /// Покадровый RGBW без интерполяции и пересчёта геометрии панели.
+    pub fn frame_at(&self, elapsed_ms: u64) -> Option<&LedFrame> {
+        let (idx, _) = self.position(elapsed_ms)?;
+        self.frames.get(idx)
+    }
+
+    pub fn sample(&self, elapsed_ms: u64, out_groups: usize) -> Option<Vec<[f64; 3]>> {
+        let (idx, frac) = self.position(elapsed_ms)?;
         let cur = resample_groups(&self.frames[idx].leds, out_groups);
         let next_idx = if idx + 1 < self.frames.len() {
             idx + 1
-        } else if self.looped {
-            0
+        } else if let Some((start, _)) = self.repeat {
+            start
         } else {
             return Some(cur);
         };
@@ -305,7 +314,7 @@ impl LedPattern {
         Some(
             cur.into_iter()
                 .zip(next)
-                .map(|(a, b)| lerp_rgb(a, b, frac))
+                .map(|(a, b)| lerp(a, b, frac))
                 .collect(),
         )
     }
@@ -319,7 +328,7 @@ impl LedPattern {
             let blend = position.fract();
             let next = resample_groups(&self.frames[upper].leds, out_groups);
             for (rgb, target) in frame.iter_mut().zip(next) {
-                *rgb = lerp_rgb(*rgb, target, blend);
+                *rgb = lerp(*rgb, target, blend);
             }
         }
         frame
@@ -410,6 +419,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rgbw_keeps_white_and_loops_only_after_intro() {
+        let p = parse_led("ff0000 20\nloop\n000000ff 20\n0000ff00 20\n").unwrap();
+        assert_eq!(p.frame_at(0).unwrap().leds[0], [1., 0., 0., 0.]);
+        assert_eq!(p.frame_at(20).unwrap().leds[0], [0., 0., 0., 1.]);
+        assert_eq!(p.frame_at(60), p.frame_at(20));
+        assert_eq!(p.frame_at(120), p.frame_at(40));
+        assert_eq!(p.sample(50, 1).unwrap()[0], [0.5, 0.5, 1.]);
+        assert!(parse_led("ffffff0 20").is_none());
+    }
+
+    #[test]
     fn parses_real_listening_and_thinking_led_patterns() {
         let listening = "\
 loop
@@ -417,7 +437,7 @@ loop
 0b021a 0b021a 0b021a 40
 ";
         let pat = parse_led(listening).unwrap();
-        assert!(pat.looped);
+        assert!(pat.repeat.is_some());
         assert_eq!(pat.frames.len(), 2);
         assert_eq!(pat.total_ms, 80);
         assert!((pat.max_luma - 1.0).abs() < 1e-6);
@@ -448,7 +468,7 @@ smooth 120
 gradient 0 00ff45 1 00ff45 130
 ";
         let tpat = parse_led(timer).unwrap();
-        assert!(tpat.looped);
+        assert!(tpat.repeat.is_some());
         assert!(tpat.gamma);
         // Smooth 120ms adds intermediate frames (step 40ms -> 2 steps inserted between).
         assert_eq!(tpat.frames.len(), 4);
@@ -459,7 +479,7 @@ gammacorrection
 ff0000 ff0000 ff0000 60
 ";
         let ep = parse_led(oneshot).unwrap();
-        assert!(!ep.looped);
+        assert!(ep.repeat.is_none());
         assert!(ep.sample(50, 3).is_some());
         assert!(ep.sample(100, 3).is_none());
     }

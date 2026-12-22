@@ -4,6 +4,9 @@
 //! Кольцо живое: «слушаю» — белый свет загорается сразу и дышит; «думаю» — бирюзовый огонёк бежит
 //! по кругу; «говорю» — фиолетовый свет вспыхивает в такт голосу.
 
+#[path = "led_station2.rs"]
+mod station2;
+
 use crate::settings::{LedSettings, MusicLedMode};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -175,6 +178,7 @@ struct St {
     stopped: bool,
     chans: Vec<Chan>,
     mini1: Option<crate::mini1::Ring>,
+    station2: Option<station2::Panel>,
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
@@ -550,6 +554,15 @@ pub fn gamma_brightness(v: f64, max: i64) -> i64 {
     }
 }
 
+// Apply the minimum PWM to the pixel, not each component. For example, a
+// dim orange [0.05, 0.019, 0.005] used to turn into white [1, 1, 1].
+pub(crate) fn rgb_pwm(rgb: [f64; 3]) -> [u8; 3] {
+    let peak = rgb.into_iter().fold(0.0, f64::max);
+    let level = gamma_brightness(peak, 255);
+    if level == 0 { return [0; 3]; }
+    rgb.map(|channel| ((channel / peak).powf(2.2) * level as f64).round() as u8)
+}
+
 // The RGB framebuffer applies gamma after dimming. A minimum intended for
 // white clock segments would quantize most ring colours to zero.
 fn is_pro_light(name: &str) -> bool {
@@ -860,6 +873,7 @@ fn current_trigger(raw: &str) -> &str {
 impl St {
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.midi.display.is_some() || self.mini1.is_some()
+            || self.station2.is_some()
     }
 
     fn read_clock(&self) -> Option<ClockReading> {
@@ -1707,13 +1721,23 @@ impl St {
         })
     }
 
+    fn ambient_dim(&mut self, now: Instant) -> f64 {
+        if !self.auto_dim { return 1.0; }
+        if let Some(panel) = &self.station2 {
+            // Датчик видит свет самой панели. Берём замер до первого кадра
+            // и сохраняем коэффициент до конца диалога. Яркость профиля
+            // и ночной предел уже учтены в палитре до гамма-коррекции.
+            if panel.active() { return self.dim; }
+            return self.ambient.factor(now).max(0.70);
+        }
+        let k = self.ambient.factor(now);
+        if self.midi.display.is_some() || self.midi.ring.is_some() {
+            crate::led_scene::midi_dim(k, self.ambient.has_sample())
+        } else { k }
+    }
+
     fn frame(&mut self) {
-        self.dim = if self.auto_dim {
-            let k = self.ambient.factor(Instant::now());
-            if self.midi.display.is_some() || self.midi.ring.is_some() {
-                crate::led_scene::midi_dim(k, self.ambient.has_sample())
-            } else { k }
-        } else { 1.0 };
+        self.dim = self.ambient_dim(Instant::now());
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
         }
@@ -1844,6 +1868,14 @@ impl St {
         let pal = self.palette.get(self.mode);
         let (mode, level, groups, lvl_elapsed, doa) =
             (self.mode, self.level, self.groups, self.lvl_at.elapsed(), self.doa);
+        if let Some(panel) = &mut self.station2 {
+            if self.muted {
+                panel.release();
+            } else {
+                panel.paint(mode, pal, self.since.elapsed(), self.dim);
+            }
+            return;
+        }
         // Волна идёт и поверх часов Алисы: после разговора сегменты возвращаются как были (#149).
         if !display_playing && !self.clock.is_empty() {
             self.draw_clock_mode(t);
@@ -2020,6 +2052,7 @@ impl Leds {
                 stopped: false,
                 chans,
                 mini1,
+                station2: station2::Panel::discover(),
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
@@ -2081,6 +2114,7 @@ impl Leds {
                         if st.stopped {
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
+                            if let Some(panel) = &mut st.station2 { panel.release(); }
                             if let Some(display) = &mut st.midi.display { display.restore(); }
                             break;
                         }
@@ -2124,13 +2158,19 @@ impl Leds {
                         }
                         let interval = if st.vol_flash.is_some() {
                             VOLUME_FRAME_INTERVAL
-                        } else if st.midi.ring.is_some() {
-                            // Миди: кольцо — 72 байта во фреймбуфер, можно рисовать плавно
+                        } else if st.midi.ring.is_some() || st.station2.is_some() {
+                            // Миди и Станция 2 выводят кадр одной записью во фреймбуфер.
                             Duration::from_millis(20)
                         } else {
                             Duration::from_millis(40)
                         };
-                        let wait = st.next_frame_wait(interval);
+                        let wait = if st.station2.is_some() {
+                            // Привязка к началу клипа, чтобы время записи и пробуждения не накапливалось.
+                            let phase = st.since.elapsed().as_nanos() % interval.as_nanos();
+                            interval - Duration::from_nanos(phase as u64)
+                        } else {
+                            st.next_frame_wait(interval)
+                        };
                         let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                         st = guard;
                     }
@@ -2145,7 +2185,8 @@ impl Leds {
     }
 
     pub fn hardware_status(&self) -> serde_json::Value {
-        let st = self.inner.st.lock().unwrap();
+        let mut st = self.inner.st.lock().unwrap();
+        let lit_pixels = st.station2.as_mut().and_then(station2::Panel::lit_pixels);
         let mut cover_rgb = Vec::new();
         if let Some(look) = st.midi.music.filter(|look| look.ring_enabled) {
             for rgb in look.colors.iter().take(look.count) {
@@ -2168,6 +2209,12 @@ impl Leds {
             "eyes_visible": st.midi.xfade.kind == Some(Shown::Face),
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
+            "station2_panel": st.station2.is_some(),
+            "station2_frames": st.station2.as_ref().map_or(0, |p| p.frames),
+            "station2_errors": st.station2.as_ref().map_or(0, |p| p.errors),
+            "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
+            "station2_yielded": st.station2.as_ref().is_some_and(station2::Panel::yielded),
+            "station2_lit_pixels": lit_pixels,
             "mini1_ring": st.mini1.is_some(),
             "mini1_errors": st.mini1.as_ref().map_or(0, |r| r.errors),
             "light_sensor": st.ambient.available(),
@@ -2315,7 +2362,7 @@ impl Leds {
     pub fn flash_volume_step(&self, level: f64, dir: i64) {
         let mut st = self.inner.st.lock().unwrap();
         // Алиса сама рисует число и кольцо на каждое изменение громкости.
-        if st.firmware { return; }
+        if st.firmware || st.station2.is_some() { return; }
         st.vol_flash = Some(VolumeFlash::new(level, st.vol_flash, Instant::now()));
         st.vol_dir = dir;
         st.frame();
@@ -2819,6 +2866,7 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
+            if let Some(panel) = &mut st.station2 { panel.release(); }
             if let Some(mini1) = &mut st.mini1 {
                 mini1.release();
             }
@@ -3168,6 +3216,7 @@ mod tests {
                 ],
                 clock: vec![],
                 mini1: None,
+                station2: None,
                 clock_one_based: false,
                 saved: HashMap::new(),
                 idle_overlay: None,
@@ -3261,6 +3310,7 @@ mod tests {
                     }],
                     clock: vec![],
                     mini1: None,
+                    station2: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                 idle_overlay: None,
@@ -3373,6 +3423,7 @@ mod tests {
             ],
             clock: vec![],
             mini1: None,
+            station2: None,
             clock_one_based: false,
             saved: HashMap::new(),
                 idle_overlay: None,
@@ -3476,6 +3527,7 @@ mod tests {
                     }],
                     clock: vec![],
                     mini1: None,
+                    station2: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                     idle_overlay: None,
@@ -3573,6 +3625,7 @@ mod tests {
                     stopped: false,
                     chans: vec![],
                     mini1: None,
+                    station2: None,
                     clock: vec![],
                     clock_one_based: false,
                     saved: HashMap::new(),
@@ -3739,6 +3792,7 @@ mod tests {
             stopped: false,
             chans: vec![],
             mini1: None,
+            station2: None,
             clock,
             clock_one_based: true,
             saved: HashMap::new(),
@@ -3776,6 +3830,103 @@ mod tests {
             alice_active_until: None,
             midi: Midi::default(),
         }
+    }
+
+    pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("station2-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let fb = dir.join("fb0");
+        std::fs::write(&fb, [9u8; 356]).unwrap();
+        for (attr, value) in [("name", "YNDX LED screen"), ("virtual_size", "89,1"), ("stride", "356"), ("bits_per_pixel", "32")] {
+            std::fs::write(dir.join(attr), format!("{value}\n")).unwrap();
+        }
+        (dir, fb)
+    }
+
+    #[test]
+    fn station2_first_and_followup_listening_ignore_panel_light() {
+        let (dir, fb) = station2_fixture();
+        let sensor = dir.join("iio:device0");
+        std::fs::create_dir(&sensor).unwrap();
+        let lux = sensor.join("in_illuminance_input");
+        std::fs::write(&lux, "0.53").unwrap();
+        let mut st = state_with_clock(vec![]);
+        st.station2 = station2::Panel::open("station2", &dir, &fb);
+        st.ambient = crate::led_scene::Ambient::discover_in(&dir);
+        st.auto_dim = true;
+        st.palette.listening = color_rgbw("#00ff00", 45);
+        st.mode = Mode::Listening;
+        st.since = Instant::now();
+        st.frame();
+        let first = std::fs::read(&fb).unwrap();
+        assert_eq!(first[1], gamma_brightness(0.45 * 0.70, 255) as u8);
+        std::fs::write(&lux, "160").unwrap();
+        let now = Instant::now();
+        st.mode = Mode::Speaking;
+        st.frame();
+        for seconds in [1, 5] {
+            assert_eq!(st.ambient_dim(now + Duration::from_secs(seconds)), 0.70);
+        }
+        assert_eq!(st.ambient.lux(), Some(0.53));
+        st.mode = Mode::Listening;
+        st.since = Instant::now();
+        st.frame();
+        assert_eq!(std::fs::read(&fb).unwrap(), first);
+        st.station2.as_mut().unwrap().release();
+        st.mode = Mode::Off;
+        st.ambient_dim(now + Duration::from_secs(6));
+        assert_eq!(st.ambient_dim(now + Duration::from_secs(10)), 1.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn station2_validates_panel_and_returns_it_to_alice_after_dialogue() {
+        let (dir, fb) = station2_fixture();
+        let original = [9u8; 356];
+        let open = |model| station2::Panel::open(model, &dir, &fb);
+        assert!(open("midi").is_none());
+        for attr in ["name", "virtual_size", "stride", "bits_per_pixel"] {
+            let path = dir.join(attr);
+            let saved = std::fs::read(&path).unwrap();
+            std::fs::write(&path, "0").unwrap();
+            assert!(open("station2").is_none());
+            std::fs::write(path, saved).unwrap();
+        }
+        let mut st = state_with_clock(vec![]);
+        st.station2 = open("station2");
+        let leds = Leds {
+            inner: Arc::new(Inner {
+                st: Mutex::new(st),
+                wake: Condvar::new(),
+                source: Box::new(|| LedSettings {
+                    listening: "#ff0000".into(), brightness: 50, auto_brightness: false,
+                    ..crate::settings::default_led()
+                }),
+            }),
+        };
+        let read = || std::fs::read(&fb).unwrap();
+        assert!(leds.available());
+        assert!(!leds.music_available());
+        assert_eq!(leds.hardware_status()["station2_panel"], true);
+        assert_eq!(read(), original);
+        leds.set(Mode::Listening);
+        assert_eq!(&read()[..4], &[55, 0, 0, 0]);
+        leds.set(Mode::Thinking);
+        assert_ne!(read(), original);
+        leds.set(Mode::Speaking);
+        leds.set(Mode::Off);
+        assert_eq!(read(), [0; 356]);
+        assert_eq!(leds.hardware_status()["station2_lit_pixels"], 0);
+        leds.set(Mode::Listening);
+        std::fs::write(&fb, [5u8; 356]).unwrap();
+        leds.set(Mode::Off);
+        leds.flash_volume(4);
+        assert_eq!(read(), [5u8; 356]);
+        leds.set(Mode::Listening);
+        leds.configure(&LedSettings { enabled: false, ..crate::settings::default_led() });
+        assert_eq!(read(), [0; 356]);
+        assert_eq!(leds.hardware_status()["station2_errors"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
