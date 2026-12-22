@@ -370,7 +370,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .view.pinned-page[data-route=logs]>section.card{flex:1 1 auto;height:auto;min-height:380px}
   .app .view.pinned-page :is(.grid,.colors,.actions,.seg){max-width:100%;flex-wrap:wrap}
   .app .view.pinned-page :is(.f,input,select,textarea,.sec-b){min-width:0;max-width:100%}
-  .app .view[data-route^="p:"] .savebar{background:color-mix(in srgb,var(--bg0) 88%,transparent);backdrop-filter:blur(10px);border-top-color:var(--soft-line);margin-top:12px}
+  .app .view[data-route^="p:"] .savebar{border-top-color:var(--soft-line);margin-top:12px}
   .app .view[data-route=player] #plh{border-radius:18px}
   .app .view[data-route=home] .project-links{display:none}
   .app .view[data-route=home] .dashboard{grid-template-columns:minmax(0,1.58fr) minmax(345px,1fr)}
@@ -382,7 +382,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .settings-frame.overlay{position:fixed;inset:0;z-index:102;margin:auto;display:grid;grid-template-columns:clamp(195px,19vw,234px) minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);width:min(1140px,94vw);height:min(820px,90dvh);background:#17171b;border:1px solid #ffffff14;box-shadow:0 28px 100px #0009;border-radius:16px;overflow:hidden;--radius:9px;--pad:18px;--card:#1f1f24;--line:#34343b;--raise:#28282e;--bg:#18181c;--fg2:#aaaab4;--space:14px}
   .app .overlay .view{min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:20px clamp(24px,3vw,44px) 48px;container-type:inline-size}
   .app .overlay .view[data-route=console]{padding-bottom:20px}
-  .app .overlay .view .savebar{bottom:0}
   /* Логи: окно не прокручивается, прокручивается только сам журнал. */
   .app .overlay .view[data-route=logs]{display:flex;flex-direction:column;overflow:hidden;padding-bottom:24px}
   .app .overlay .view[data-route=logs]>section.card{flex:1 1 auto;height:auto;min-height:0}

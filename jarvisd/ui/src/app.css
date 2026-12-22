@@ -322,7 +322,7 @@ details .inner { display: grid; gap: 16px; }
 @keyframes fade { from { opacity: 0; } }
 
 /* ---------- сохранение и сообщения ---------- */
-.savebar { position: sticky; bottom: 0; z-index: 5; display: flex; gap: 8px; align-items: center; padding: 16px 0; background: var(--bg); border-top: 1px solid var(--line); }
+.savebar { display: flex; gap: 8px; align-items: center; padding: 16px 0; border-top: 1px solid var(--line); }
 .savebar .dirty { color: var(--warn); font-size: 13px; margin-left: 8px; }
 .toast { position: fixed; margin: 0; inset: auto; width: max-content; color: inherit; overflow-wrap: anywhere; background: var(--raise); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 16px; opacity: 0;
   transition: opacity .2s var(--ease), transform .2s var(--ease); pointer-events: none; z-index: 99; max-width: calc(100vw - 32px); box-shadow: 0 8px 24px rgb(0 0 0 / .4); }
@@ -667,7 +667,6 @@ input[type=range] { accent-color: var(--acc); }
 .colors button.on, .swatch.on { outline-color: var(--acc); }
 .av { border-radius: 9px; font-weight: 800; }
 .vpn, .nr, .upd, .bg-run, .play-led, .rvp { border-radius: 14px; background: var(--bg0); }
-.savebar { background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(10px); }
 progress.bar::-webkit-progress-value { background: var(--acc); }
 progress.bar::-moz-progress-bar { background: var(--acc); }
 .spin { border-top-color: var(--acc); }
@@ -1378,7 +1377,7 @@ label.wz-ai { cursor: pointer; }
   .view {min-width:0;padding:calc(20px + env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(var(--dock-height) + 26px) max(14px,env(safe-area-inset-left))}
   .view .ph {margin-bottom:18px;gap:12px;flex-wrap:wrap}
   .ph h1 {overflow-wrap:anywhere}
-  .view .savebar {bottom:var(--dock-height);padding:10px 0;gap:8px;flex-wrap:wrap}
+  .view .savebar {padding:10px 0;gap:8px;flex-wrap:wrap}
   .savebar .dirty {font-size:12px;margin:0}
   .sec-b,.sec-h,.card-head > div,.grid > *,.f,.sec {min-width:0}
   .card-head {flex-wrap:wrap;gap:10px}
