@@ -555,6 +555,12 @@
 
   .groups { display: grid; gap: 16px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 12px; }
+  /* телефон: плитки в два ряда, чтобы список не превращался в ленту на несколько экранов; клавиши — во всю ширину */
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+    .grid > :global(.tile) { min-height: 0; padding: 10px; }
+    .grid > :global(.tile:has(.gangs)) { grid-column: 1 / -1; }
+  }
   .empty { padding: 36px 20px; border-radius: 16px; border: 1px dashed var(--line2); text-align: center; display: grid; gap: 6px; color: var(--fg2); }
   .empty b { color: var(--fg); font-size: 15px; }
   .empty p { margin: 0; font-size: 13px; }
