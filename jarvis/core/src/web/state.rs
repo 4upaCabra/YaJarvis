@@ -303,6 +303,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
             "token_tail": mask(&ym_token),
             "quality": ym_quality,
             "status": ym_status,
+            "login": super::yandex_login::status(),
         },
         "home_assistant": {
             "url": str_of(ha, "url"),

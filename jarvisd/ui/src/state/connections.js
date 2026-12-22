@@ -76,8 +76,8 @@ export function connDefs() {
     { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
       about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
       more: "Войдите в аккаунт Яндекса, чтобы открыть свою музыку",
-      on: Boolean(ym.configured), need: !ym.configured,
-      state: ym.configured ? (ym.status || "вход сохранён") : "войдите в Яндекс" },
+      on: Boolean(ym.configured), need: !ym.configured, wait: Boolean(ym.login?.code),
+      state: ym.login?.code ? "ждёт код" : ym.configured ? (ym.status || "вход сохранён") : "войдите в Яндекс" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
       about: "Выберите способ подключения и сервисы Джарвиса. Алиса подключается напрямую.",
       on: Boolean(vpn.set) && !vpn.error && (vpn.handshake === true || vpn.tcp_tunnel_health?.status === "traffic_ok"), bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
@@ -201,7 +201,7 @@ function drawConns() {
   clearTimeout(view.wait);
   if (!view.checking && services.some((service) => service.wait)) {
     view.wait = setTimeout(async () => {
-      const was = { cg: S.chatgpt.signed_in, yt: S.youtube?.account?.signed_in, xm: S.xiaomi?.signed_in, sl: S.smartlife?.signed_in };
+      const was = { cg: S.chatgpt.signed_in, yt: S.youtube?.account?.signed_in, xm: S.xiaomi?.signed_in, sl: S.smartlife?.signed_in, ym: S.yandex_music?.login?.code };
       view.checking = true;
       try {
         await reload();
@@ -210,6 +210,8 @@ function drawConns() {
         if (!was.xm && S.xiaomi?.signed_in) toast("Xiaomi Home подключён — ищу устройства");
         if (!was.cg && S.chatgpt.signed_in) toast("ChatGPT подключён");
         if (!was.yt && S.youtube?.account?.signed_in) toast("YouTube подключён");
+        const ym = S.yandex_music;
+        if (was.ym && ym?.configured && !ym.login?.code && !ym.login?.error) toast("Яндекс Музыка подключена");
       } catch (error) {
         if (connectionView === view) toast(error.message, true);
       } finally {
@@ -539,6 +541,8 @@ export async function serviceAction(t, root, redraw) {
       return saveInput(btn, input, () => api("PUT", "/api/youtube", { cookies: txt }), "YouTube принял вход");
     }
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
+    case "ym-login": return act(btn, async () => { await api("POST", "/api/yandex-music/login"); await redraw(); });
+    case "ym-cancel": return act(btn, async () => { await api("DELETE", "/api/yandex-music/login"); await redraw(); });
     case "ym-save": {
       const input = field("#ym-token");
       const pasted = input?.value.trim() || "";

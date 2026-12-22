@@ -178,19 +178,34 @@
 {/if}
 
 {#snippet yandexSignIn()}
-  <div class="row">
-    <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
-  </div>
-  <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
-  <div class="f">
-    <label for="ym-token">Ссылка после входа</label>
-    <div class="row">
-      <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
-      <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
-    </div>
-  </div>
+  {#if ym.login?.code}
+    <ol class="how cn-steps">
+      <li>Откройте <a href={ym.login.url} target="_blank" rel="noopener noreferrer">{ym.login.url.replace("https://", "")}</a> и войдите в свой аккаунт.</li>
+      <li>Введите код: <b class="code-big">{ym.login.code}</b></li>
+    </ol>
+    <div class="row"><button type="button" class="btn" id="ym-cancel" onclick={action}>Отмена</button></div>
+  {:else}
+    {#if ym.login?.error}<p class="err">{ym.login.error}</p>{/if}
+    <div class="row"><button type="button" class="btn primary" id="ym-login" onclick={action}>Войти по коду</button></div>
+    <details class="ym-link">
+      <summary>Войти по ссылке</summary>
+      <div class="row">
+        <a class="btn" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Открыть Яндекс</a>
+      </div>
+      <p class="note">Разрешите доступ, скопируйте всю ссылку из адресной строки и вставьте её сюда.</p>
+      <div class="f">
+        <label for="ym-token">Ссылка после входа</label>
+        <div class="row">
+          <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
+          <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
+        </div>
+      </div>
+    </details>
+  {/if}
 {/snippet}
 
 <style>
 .cg-accounts {display:grid;gap:8px;margin-bottom:18px}
+.ym-link {margin-top:12px}
+.ym-link summary {cursor:pointer;margin-bottom:10px}
 </style>
