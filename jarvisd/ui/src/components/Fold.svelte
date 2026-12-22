@@ -1,6 +1,6 @@
 <script>
   /** Свёрнутый блок. key — запоминать в браузере, открыт ли; force — раскрыть на время (например, при поиске). */
-  let { title, count = "", note = "", icon = "", key = "", open = false, force = false, kind = "card", id = undefined, children } = $props();
+  let { title, count = "", note = "", icon = "", key = "", open = false, force = false, kind = "card", id = undefined, onchange, children } = $props();
 
   const storageKey = key && "yajarvis.fold." + key;
   function stored() {
@@ -17,6 +17,7 @@
     const next = event.currentTarget.open;
     if (force || next === opened) return;
     opened = next;
+    onchange?.(next);
     try {
       if (storageKey) localStorage.setItem(storageKey, next ? "1" : "0");
     } catch { /* не запомнится */ }
@@ -49,7 +50,7 @@
 
   .fold-card { border: 1px solid var(--line2); border-radius: 14px; background: var(--card); }
   .fold-card > summary { padding: 12px 16px; min-height: 48px; }
-  .fold-card > summary h2 { font-size: 15px; font-weight: 600; }
+  .fold-card > summary h2 { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fold-card > .fold-body { display: grid; gap: 14px; padding: 4px 16px 16px; }
 
   .fold-group > summary { min-height: 32px; border-radius: 8px; }
