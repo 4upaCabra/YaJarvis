@@ -123,6 +123,25 @@ pub async fn vosk_discover(State(app): State<App>) -> Response {
     reply(StatusCode::OK, json!({"vosk": vosk_state(&app, "discover").await}))
 }
 
+/// Принимает ли сервер новые сценарии и сцены. Серверы, повторяющие API Home Assistant
+/// (без config API), принимают только команды — кнопки создания там не работают.
+async fn accepts_configs(config: &Value) -> bool {
+    let (Some(url), Some(token)) = (config["url"].as_str(), config["token"].as_str()) else { return true };
+    let request = crate::net::direct()
+        .get(format!("{}/api/config", url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(5))
+        .send();
+    let Ok(response) = request.await else { return true };
+    let Ok(body) = response.json::<Value>().await else { return true };
+    has_config_api(&body)
+}
+
+fn has_config_api(config: &Value) -> bool {
+    // Нет списка компонентов — не прячем: судить не по чему.
+    config["components"].as_array().is_none_or(|list| list.iter().any(|c| c == "config"))
+}
+
 #[derive(serde::Deserialize)]
 pub struct AutomationQuery {
     local: Option<bool>,
@@ -135,8 +154,9 @@ pub async fn automations(State(app): State<App>, axum::extract::Query(query): ax
         return reply(StatusCode::OK, json!({"automations": [], "rooms": []}));
     }
     let rooms = config["rooms"].clone();
+    let editable = accepts_configs(&config).await;
     match call(&app, "automations", config, json!({"local_only": query.local.unwrap_or(false)})).await {
-        Ok(list) => reply(StatusCode::OK, json!({"automations": list, "rooms": rooms})),
+        Ok(list) => reply(StatusCode::OK, json!({"automations": list, "rooms": rooms, "editable": editable})),
         Err(e) => bad(e),
     }
 }
@@ -314,5 +334,17 @@ pub async fn delete(State(app): State<App>) -> Response {
             ok()
         }
         Err(e) => bad(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+
+    #[test]
+    fn server_without_config_component_cannot_save_scenarios() {
+        assert!(has_config_api(&json!({"components": ["config", "light"]})));
+        assert!(!has_config_api(&json!({"components": ["api", "homeassistant", "light"]})));
+        assert!(has_config_api(&json!({"message": "Unauthorized"})));
     }
 }

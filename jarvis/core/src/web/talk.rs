@@ -71,6 +71,13 @@ pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::
     let Some(text)=value["text"].as_str().map(str::trim).filter(|t|!t.is_empty() && t.len()<=16000)else{return super::bad("Текст: от 1 до 16000 байт");};
     let text=text.to_string();let speak=value["speak"].as_bool().unwrap_or(true);let engine=app.engine.clone();
     engine.reset_last_profile();
+    // `wait` — дождаться настоящего ответа: по нему панель говорит, получилось или нет.
+    if value["wait"].as_bool()==Some(true){
+        return match engine.text_turn_reply(text,speak,None).await{
+            Ok(answer)=>super::reply(StatusCode::OK,json!({"ok":true,"reply":answer})),
+            Err(error)=>super::bad(error),
+        };
+    }
     tokio::spawn(async move{engine.text_turn(text,speak).await;});ok()
 }
 
