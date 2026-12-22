@@ -5,6 +5,8 @@
   let {profiles,training,closeMenu}= $props();
   let dialog=$state(), field=$state(), query=$state("");
   import { destinations, matches, pluginNav } from "#helpers/preferences.js";
+  import { reveal } from "#helpers/reveal.js";
+  import { findSettings } from "#helpers/settingsIndex.js";
   const sections=[
     ["Главная","/","home","чат диалог поговорить"],
     ["Плеер","/player","music","плейлист мои треки музыка поиск очередь яндекс youtube"],
@@ -16,6 +18,8 @@
     ...[...destinations, ...$pluginNav].filter(d=>training || d[2]!=="/training").map(([group,label,url,glyph,keys])=>[label,url,glyph,group+" "+keys]),
     ...profiles.map(p=>[p.name,profilePath(p.id),"mic","ассистент голос профиль цвет модель"]),
   ].filter(([name,,,keys])=>matches(query,name,keys)));
+  let assistant=$derived(profiles.find(p=>p.active)||profiles[0]);
+  let found=$derived(findSettings(query,assistant&&profilePath(assistant.id)));
   async function show(){closeMenu();query="";dialog.showModal();await tick();field.focus()}
   function key(e){
     if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();if(dialog.open)dialog.close();else show();return}
@@ -35,9 +39,12 @@
 <dialog bind:this={dialog} aria-label="Поиск по панели">
   <div class="find-top">{@html icon("search")}<input type="search" placeholder="Например, яркость" aria-label="Поиск по панели" bind:this={field} bind:value={query}/><button type="button" aria-label="Закрыть" onclick={()=>dialog.close()}>{@html icon("x")}</button></div>
   <div class="results">
+    {#each found as item (item.url + item.label)}
+      <a href={item.url} onclick={()=>{dialog.close();reveal(item.url,item.label,item.tab)}}>{@html icon("tune")}<span>{item.label}</span><small>{item.section}</small>{@html icon("right")}</a>
+    {/each}
     {#each results as [title,href,glyph]}
       <a {href} onclick={()=>dialog.close()}>{@html icon(glyph)}{title}{@html icon("right")}</a>
-    {:else}<p>Такой настройки нет. Попробуйте другое слово.</p>{/each}
+    {:else}{#if !found.length}<p>Такой настройки нет. Попробуйте другое слово.</p>{/if}{/each}
   </div>
 </dialog>
 <style>
@@ -53,4 +60,6 @@
   .results :global(svg){color:var(--fg2);width:18px;flex:none}
   .results :global(svg:last-child){margin-left:auto;width:14px}
   .results p{margin:18px}
+  .results small{color:var(--fg3);font-size:12px;white-space:nowrap}
+  .results span{min-width:0}
 </style>

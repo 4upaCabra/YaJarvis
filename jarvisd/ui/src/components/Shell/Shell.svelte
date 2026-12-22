@@ -18,6 +18,8 @@
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
+  import { reveal } from "#helpers/reveal.js";
+  import { findSettings } from "#helpers/settingsIndex.js";
   import { plCatalog, plLoad, pluginUpdates } from "#state/plugins.js";
   // каталог плагинов, затем вкладки установленных — сразу после него
   let destinations = $derived.by(() => {
@@ -60,6 +62,7 @@
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
+  let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id)));
   onMount(()=>{
     try {
       const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
@@ -297,7 +300,13 @@
             </button>
             {:else}{@html icon("right")}{/if}
           </div>
-        {:else}<p>Ничего не найдено</p>{/each}
+        {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
+        {#if found.length}
+          <h3>Отдельные настройки</h3>
+          {#each found as item (item.url + item.label)}
+            <div class="pref-row"><a href={item.url} title={item.label+" — "+item.section} onclick={()=>reveal(item.url,item.label,item.tab)}>{@html icon("tune")}<span class="pref-t">{item.label}</span></a></div>
+          {/each}
+        {/if}
       </nav>
   {/snippet}
   <div class="settings-frame" class:overlay={modal} role={modal?"dialog":undefined} aria-modal={modal||undefined} aria-label={modal?"Настройки":undefined}>
