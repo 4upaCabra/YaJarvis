@@ -1258,6 +1258,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("keys".to_string(), keys_section(&app, &s)),
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
+        ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];

@@ -114,6 +114,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "wake-profiles",
     "training",
     "backups",
+    "maintenance.json",
     "cache",
     "sounds-custom",
     "alarm-sound.bin",

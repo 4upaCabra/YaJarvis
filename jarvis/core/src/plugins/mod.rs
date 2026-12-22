@@ -1197,6 +1197,39 @@ impl Host {
         self.sync_wake_training(&g);
     }
 
+    /// Ночное обслуживание: поднять включённые, но не работающие плагины и убрать недокачанные архивы.
+    /// Возвращает поднятые и так и не поднявшиеся.
+    pub async fn night_care(self: &Arc<Self>) -> (Vec<String>, Vec<String>) {
+        let _operation = self.install_lock.lock().await;
+        for entry in std::fs::read_dir(self.dir()).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let (mut revived, mut dead) = (Vec::new(), Vec::new());
+        for id in self.fallen() {
+            self.stop(&id).await;
+            self.start(&id).await;
+            if self.fallen().contains(&id) { dead.push(id) } else { revived.push(id) }
+        }
+        (revived, dead)
+    }
+
+    /// Включённые плагины, которые должны работать, но не работают.
+    fn fallen(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.plugins
+            .iter()
+            .filter(|(id, p)| {
+                g.state.get(*id).is_some_and(|s| s.enabled)
+                    && !p.manifest.needs_newer_core()
+                    && !p.err.starts_with("плагин повреждён")
+                    && !p.rt.as_ref().is_some_and(Runtime::running)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub async fn stop(&self, id: &str) {
         let (rt, music_manifest) = {
             let mut g = self.inner.lock().unwrap();
