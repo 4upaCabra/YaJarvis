@@ -408,7 +408,7 @@
   </div>
 {/if}
 
-<div class="f"><label for="ha-url">Адрес сервера</label><input id="ha-url" type="url" bind:value={address} placeholder="http://192.168.1.10:8123"></div>
+<div class="f"><label for="ha-url">Адрес сервера</label><input id="ha-url" type="text" inputmode="url" bind:value={address} placeholder="http://192.168.1.10:8123"></div>
 <div class="f"><label for="ha-token">Долгосрочный токен из профиля Home Assistant</label>
   <input id="ha-token" type="password" autocomplete="off" bind:value={token} placeholder={current.configured ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте токен"}>
 </div>

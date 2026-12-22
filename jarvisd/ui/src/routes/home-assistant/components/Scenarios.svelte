@@ -313,19 +313,19 @@
 
 <section class="hero-bar">
   <div class="cta-group">
-    <button type="button" class="btn primary" onclick={openNewRule}>
-      {@html svg("plus", "ti")} Создать сценарий «Если → То»
+    <button type="button" class="btn sm" onclick={openNewRule}>
+      {@html svg("plus", "ti")} Сценарий «Если → То»
     </button>
     <button
       type="button"
-      class={creator === "scene" ? "btn" : "btn ghost"}
+      class={["btn sm", creator !== "scene" && "ghost"]}
       onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
     >
       + Быстрая сцена
     </button>
     <button
       type="button"
-      class={creator === "ai" ? "btn" : "btn ghost"}
+      class={["btn sm", creator !== "ai" && "ghost"]}
       onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
     >
       {@html svg("sparkles", "ti")} Описать словами (ИИ)
