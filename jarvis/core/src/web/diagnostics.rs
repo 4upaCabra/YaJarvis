@@ -21,7 +21,7 @@ pub async fn stats(State(app): State<App>, Query(query): Query<HashMap<String, S
     )
 }
 
-fn log_path(data_dir: &Path, source: &str) -> PathBuf {
+pub(crate) fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     match source {
         "alice" => Path::new("/data/quasar/daemons_logs/maind.log").to_path_buf(),
         "media" => Path::new("/data/quasar/daemons_logs/mediad.log").to_path_buf(),
@@ -195,7 +195,7 @@ fn push_secret(out: &mut BTreeSet<String>, value: &str) {
     }
 }
 
-fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     let mut set = BTreeSet::new();
     push_secret(&mut set, &s.openai_key);
     push_secret(&mut set, &s.gemini_key);
@@ -991,7 +991,7 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out
 }
 
-fn private_words(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn private_words(s: &crate::settings::Settings) -> Vec<String> {
     let mut words = vec![s.city.clone(), s.speaker_room.clone()];
     for p in &s.profiles {
         words.push(p.city.clone());
@@ -1258,6 +1258,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("keys".to_string(), keys_section(&app, &s)),
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
+        ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];

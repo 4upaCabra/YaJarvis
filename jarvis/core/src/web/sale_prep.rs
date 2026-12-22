@@ -127,6 +127,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "speaker-volume",
     "jarvisd.log",
     "jarvisd.prev.log",
+    "journal",
     "remote-access.json",
     "wireguard.conf",
     "xray.json",

@@ -13,7 +13,7 @@ pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
 mod console;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod device;
 mod wake_profiles;
 mod training;
