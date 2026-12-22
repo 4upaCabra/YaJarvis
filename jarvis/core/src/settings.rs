@@ -716,6 +716,8 @@ pub struct Settings {
     /// Gemini 4 Live уже добавлена в профили (одна миграция: если потом сняли галочку — не трогаем).
     pub gemini4_added: bool,
     pub speaker_room: String,
+    /// Сцена Home Assistant на двойное касание «Алисы»; пусто — слушать без слова активации.
+    pub double_tap_scene: String,
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
@@ -888,6 +890,7 @@ impl Default for Settings {
             place_moved: false,
             gemini4_added: false,
             speaker_room: String::new(),
+            double_tap_scene: String::new(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,

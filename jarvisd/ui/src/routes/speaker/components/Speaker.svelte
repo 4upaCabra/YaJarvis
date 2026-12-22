@@ -122,6 +122,14 @@
     catch { vqe = null; }
   }
   let night = $derived({ ...nightDefaults, ...settings.night });
+  let tapScenes = $state.raw([]);
+  let haOn = $derived(!!state.home_assistant?.configured);
+  $effect(() => {
+    if (section !== "modes" || !haOn) return;
+    api("GET", "/api/home-assistant", undefined, { signal })
+      .then((data) => tapScenes = (data.entities || []).filter((e) => e.entity_id.startsWith("scene.")))
+      .catch(() => {});
+  });
 
   onMount(() => () => controller.abort());
 
@@ -560,6 +568,17 @@
 
 {#snippet modeFields()}
   {@render modeSwitch("lock_buttons","Блокировка кнопок","Кнопка микрофона и остановка сигнала остаются доступны.")}
+  {#if tapScenes.length || settings.double_tap_scene}
+    <div class="f">
+      <label for="double-tap">Двойное касание «Алисы»</label>
+      <select id="double-tap" value={settings.double_tap_scene || ""} disabled={pending.has("double_tap_scene")}
+        onchange={e=>{const v=e.currentTarget.value; void save("double_tap_scene",()=>({double_tap_scene:v}),"Жест сохранён")}}>
+        <option value="">Слушать без имени</option>
+        {#each tapScenes as scene (scene.entity_id)}<option value={scene.entity_id}>{scene.attributes?.friendly_name || scene.entity_id}</option>{/each}
+        {#if settings.double_tap_scene && !tapScenes.some(s=>s.entity_id===settings.double_tap_scene)}<option value={settings.double_tap_scene}>{settings.double_tap_scene}</option>{/if}
+      </select>
+    </div>
+  {/if}
   {@render modeSwitch("dnd","Не беспокоить","Отключает звуки напоминаний и объявления умного дома. Таймеры и будильники прозвучат.")}
   {#if modes.dnd}
     <div class="f">

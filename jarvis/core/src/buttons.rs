@@ -818,6 +818,9 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
 }
 
 #[cfg(not(target_os = "linux"))]
+static SEEN_KEYS: std::sync::Mutex<std::collections::BTreeSet<u16>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(not(target_os = "linux"))]
 /// События EV_KEY (value 0/1/2) из одного /dev/input/eventN.
 fn read_keys(path: &std::path::Path, out: SyncSender<(u16, i32)>) {
     let Ok(mut f) = std::fs::File::open(path) else { return };
@@ -837,11 +840,14 @@ fn read_keys(path: &std::path::Path, out: SyncSender<(u16, i32)>) {
             let ev = &ev[size - 8..];
             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-            if typ == 1
-                && matches!(val, 0 | 1 | 2)
-                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
-            {
+            if typ != 1 || !matches!(val, 0 | 1 | 2) {
+                continue;
+            }
+            if matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION) {
                 let _ = out.try_send((code, val));
+            } else if val == 1 && SEEN_KEYS.lock().unwrap().insert(code) {
+                // чтобы по журналу было видно, какие ещё жесты отдаёт эта колонка
+                log::info!("кнопки: {}: незнакомая клавиша {code}", path.display());
             }
         }
     }
