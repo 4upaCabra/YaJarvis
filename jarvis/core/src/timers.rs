@@ -52,6 +52,8 @@ pub const MAX_ALARM_FADE_IN_S: u16 = 300;
 pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
 pub const DEFAULT_ALARM_VOLUME: u8 = 7;
+/// Сколько звучит сигнал, если его никто не выключил.
+pub const RING_FOR: Duration = Duration::from_secs(180);
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
 
 fn default_alarm_volume() -> u8 {
@@ -405,7 +407,7 @@ impl Timers {
     pub fn check_due(&self, now_unix: i64, now_zoned: &jiff::Zoned) -> Option<Item> {
         let mut st = self.st.lock().unwrap();
         if let Some((_, since)) = &st.ringing
-            && since.elapsed() > Duration::from_secs(180)
+            && since.elapsed() > RING_FOR
         {
             st.ringing = None;
         }
@@ -593,7 +595,7 @@ impl Timers {
                     // Don't let an old loop inherit the next ringing item after dismiss.
                     if worker.as_ref().is_some_and(|h| !h.is_finished()) {
                         let mut st = this.st.lock().unwrap();
-                        if st.ringing.as_ref().is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(180)) {
+                        if st.ringing.as_ref().is_some_and(|(_,at)|at.elapsed()>=RING_FOR) {
                             st.ringing = None;
                         }
                         continue;

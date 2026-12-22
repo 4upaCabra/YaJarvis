@@ -71,6 +71,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "home_use",
         "speaker_room",
         "double_tap_scene",
+        "alarm_prep",
         "local_domain",
         "dev_mode",
         "language",
@@ -272,6 +273,13 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    next.alarm_prep.minutes = next.alarm_prep.minutes.clamp(1, 60);
+    if next.alarm_prep.devices.len() > 32 || !next.alarm_prep.devices.iter().all(|id| {
+        id.len() <= 255 && matches!(id.split_once('.'), Some(("light" | "switch" | "input_boolean" | "cover", name))
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }) {
+        return Err(invalid("Перед будильником можно выбрать только свет и шторы"));
+    }
     let scene = &next.double_tap_scene;
     if !scene.is_empty()
         && !(scene.len() <= 255 && scene.starts_with("scene.")
@@ -627,6 +635,18 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
         }
         assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    #[test]
+    fn alarm_prep_takes_only_lights_and_covers() {
+        let mut s = Settings::default();
+        assert!(s.alarm_prep.devices.is_empty() && !s.alarm_prep.summary, "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"alarm_prep": {"minutes": 200, "devices": ["light.bed", "cover.blind"], "summary": true}})).unwrap();
+        assert_eq!(s.alarm_prep.minutes, 60);
+        for bad in ["lock.front", "scene.evening", "light."] {
+            assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
+        }
+        assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
     }
 
     #[test]
