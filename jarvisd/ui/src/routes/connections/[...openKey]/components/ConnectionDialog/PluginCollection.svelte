@@ -149,6 +149,30 @@
     if (val === null || val === undefined || val === "") return "—";
     return String(val);
   }
+
+  function normalizeHttpUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) return "";
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function rowUrl(row) {
+    if (!row || typeof row !== "object") return "";
+    const direct = normalizeHttpUrl(row.url);
+    if (direct) return direct;
+    for (const sub of subfields) {
+      if (isCollection(sub)) continue;
+      const found = normalizeHttpUrl(row[sub.key]);
+      if (found) return found;
+    }
+    return "";
+  }
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
@@ -202,6 +226,7 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
+          {@const href = rowUrl(row)}
           <div class={[styles.row, { [styles.editing]: editingIndex === index }]} role="listitem" data-col-row={index}>
             <div class={styles.cells}>
               {#each columns as col (col.key)}
@@ -212,6 +237,12 @@
               {/each}
             </div>
             <div class={styles.actions}>
+              {#if href}
+                <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                  data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                  {@html icon("ext")}
+                </a>
+              {/if}
               {#if canReorder}
                 <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                   aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
@@ -280,12 +311,19 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
+          {@const href = rowUrl(row)}
           <div class={styles.cardItem} role="listitem" data-col-item={index}>
             <div class={styles.cardHead}>
               <span class={styles.cardTitle}>
                 {field.item_label || (field.type === "sequence" ? "Шаг" : "Элемент")} #{index + 1}
               </span>
               <div class={styles.actions}>
+                {#if href}
+                  <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                    data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                    {@html icon("ext")}
+                  </a>
+                {/if}
                 {#if canReorder}
                   <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                     aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
