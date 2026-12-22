@@ -52,6 +52,14 @@ pub const MAX_ALARM_FADE_IN_S: u16 = 300;
 pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
 pub const DEFAULT_ALARM_VOLUME: u8 = 7;
+/// Сколько звучит сигнал, если его никто не выключил.
+const RING_FOR: Duration = Duration::from_secs(180);
+/// Невыключенный будильник повторяется: столько раз и с такой паузой.
+const ALARM_RETRIES: u8 = 3;
+const ALARM_RETRY_AFTER_S: i64 = 300;
+/// Будильник, опоздавший сильнее (колонка была выключена), не звонит — о нём сообщаем.
+const ALARM_MISSED_AFTER_S: i64 = 1800;
+
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
 
 fn default_alarm_volume() -> u8 {
@@ -137,6 +145,8 @@ struct State {
     ringing: Option<(Item, Instant)>,
     preview: Option<(String, Instant)>,
     clock_requested: Option<Instant>,
+    /// Сколько раз уже повторяли невыключенный будильник.
+    retries: std::collections::HashMap<String, u8>,
 }
 
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
@@ -173,7 +183,7 @@ impl Timers {
         }
         Arc::new(Self {
             path,
-            st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None }),
+            st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),
             on_reminder: OnceLock::new(),
         })
     }
@@ -403,35 +413,85 @@ impl Timers {
 
     /// Проверяет сработавшие элементы на момент `now_unix`. Возвращает сработавший элемент.
     pub fn check_due(&self, now_unix: i64, now_zoned: &jiff::Zoned) -> Option<Item> {
-        let mut st = self.st.lock().unwrap();
-        if let Some((_, since)) = &st.ringing
-            && since.elapsed() > Duration::from_secs(180)
-        {
-            st.ringing = None;
-        }
-        // A single player owns the signal. Leave simultaneous deadlines pending.
-        if st.ringing.is_some() { return None; }
-        let idx = st.items.iter().enumerate()
-            .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
-            .min_by_key(|(_, i)| i.deadline())?.0;
-        let item = &mut st.items[idx];
-        let fired = item.clone();
-        item.snooze_at = None;
-        if item.kind == Kind::Timer {
-            st.items.remove(idx);
-        } else if item.enabled && item.fire_at <= now_unix {
-            if !item.repeat_days.is_empty()
-                && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
-                item.fire_at = next;
-            } else {
-                item.enabled = false;
+        let mut missed = Vec::new();
+        let fired = self.take_due(now_unix, now_zoned, &mut missed);
+        for at in missed {
+            let Some((hour, minute)) = item_clock_hm(at, now_zoned.time_zone()) else { continue };
+            log::warn!("Расписание: пропущен будильник на {hour:02}:{minute:02}");
+            // Через минуту после запуска: голосу нужно время подняться.
+            let label = format!("пропущен будильник на {hour:02}:{minute:02}");
+            if let Err(e) = self.try_add(Kind::Reminder, now_unix + 60, 0, label, vec![]) {
+                log::warn!("Расписание: не удалось сообщить о пропуске: {e}");
             }
         }
-        st.items.sort_by_key(Item::deadline);
-        // Уже сохранённый сигнал должен прозвучать даже при отказе диска.
+        fired
+    }
+
+    fn take_due(&self, now_unix: i64, now_zoned: &jiff::Zoned, missed: &mut Vec<i64>) -> Option<Item> {
+        let mut st = self.st.lock().unwrap();
+        self.expire_ringing(&mut st, now_unix, RING_FOR);
+        // A single player owns the signal. Leave simultaneous deadlines pending.
+        if st.ringing.is_some() { return None; }
+        loop {
+            let idx = st.items.iter().enumerate()
+                .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
+                .min_by_key(|(_, i)| i.deadline())?.0;
+            let item = &mut st.items[idx];
+            let fired = item.clone();
+            let late = item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
+            // Очередной срок, а не повтор и не «отложить»: счётчик повторов начинается заново.
+            let fresh = item.snooze_at.is_none();
+            item.snooze_at = None;
+            if item.kind == Kind::Timer {
+                st.items.remove(idx);
+            } else if item.enabled && item.fire_at <= now_unix {
+                if !item.repeat_days.is_empty()
+                    && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
+                    item.fire_at = next;
+                } else {
+                    item.enabled = false;
+                }
+            }
+            st.items.sort_by_key(Item::deadline);
+            // Уже сохранённый сигнал должен прозвучать даже при отказе диска.
+            let _ = self.save_items(&st.items);
+            if fresh || late { st.retries.remove(&fired.id); }
+            if late {
+                missed.push(fired.deadline());
+                continue;
+            }
+            st.ringing = Some((fired.clone(), Instant::now()));
+            return Some(fired);
+        }
+    }
+
+    /// Отзвонивший своё сигнал умолкает; будильник при этом откладывается и повторяется.
+    fn expire_ringing(&self, st: &mut State, now_unix: i64, after: Duration) {
+        if !st.ringing.as_ref().is_some_and(|(_, since)| since.elapsed() >= after) { return; }
+        let Some((item, _)) = st.ringing.take() else { return };
+        if item.kind != Kind::Alarm { return; }
+        let done = st.retries.get(&item.id).copied().unwrap_or(0);
+        if done >= ALARM_RETRIES {
+            st.retries.remove(&item.id);
+            return;
+        }
+        let Some(alarm) = st.items.iter_mut().find(|i| i.id == item.id) else { return };
+        alarm.snooze_at = Some(now_unix + ALARM_RETRY_AFTER_S);
+        st.retries.insert(item.id, done + 1);
         let _ = self.save_items(&st.items);
-        st.ringing = Some((fired.clone(), Instant::now()));
-        Some(fired)
+    }
+
+    /// Голосовое «выключи будильник» в паузе между повторами отменяет повтор, а не сам будильник.
+    fn cancel_retry(&self, st: &mut State) -> Option<String> {
+        let idx = st.items.iter().position(|i| i.snooze_at.is_some() && st.retries.contains_key(&i.id))?;
+        if !st.items[idx].dismiss_mode.allows_voice() {
+            return Some(ALARM_BUTTON_ONLY_REPLY.into());
+        }
+        st.items[idx].snooze_at = None;
+        let id = st.items[idx].id.clone();
+        st.retries.remove(&id);
+        let _ = self.save_items(&st.items);
+        Some("Повтор будильника отменён.".into())
     }
 
     pub fn snooze(&self, now: i64, seconds: i64) -> Result<(), String> {
@@ -592,10 +652,9 @@ impl Timers {
                     std::thread::sleep(Duration::from_millis(250));
                     // Don't let an old loop inherit the next ringing item after dismiss.
                     if worker.as_ref().is_some_and(|h| !h.is_finished()) {
+                        let now_u = tz_fn().timestamp().as_second();
                         let mut st = this.st.lock().unwrap();
-                        if st.ringing.as_ref().is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(180)) {
-                            st.ringing = None;
-                        }
+                        this.expire_ringing(&mut st, now_u, RING_FOR);
                         continue;
                     }
                     let now_z = tz_fn();
@@ -759,6 +818,11 @@ impl Timers {
                     }
                     st.ringing = None;
                     return Some("Сигнал выключен.".into());
+                }
+                if !all && kind != Some(Kind::Timer) && kind != Some(Kind::Reminder)
+                    && let Some(answer) = self.cancel_retry(&mut st)
+                {
+                    return Some(answer);
                 }
                 if kind == Some(Kind::Timer) && !all {
                     drop(st);
@@ -1622,6 +1686,46 @@ mod tests {
         assert!(reply.contains("10 секунд"), "{reply}");
         assert_eq!(t.list()[0].duration_s, 10);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unanswered_alarm_rings_again_and_can_be_stopped_between_rings() {
+        let p = std::env::temp_dir().join(format!("retry-{}.json", rand_hex(6)));
+        let z = test_now();
+        let mut now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        let alarm = t.add_alarm(now, String::new(), vec![], DismissMode::Both, 0, true);
+        for _ in 0..ALARM_RETRIES {
+            assert_eq!(t.check_due(now, &z).unwrap().id, alarm.id);
+            t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+            assert_eq!(t.get(&alarm.id).unwrap().deadline(), now + ALARM_RETRY_AFTER_S);
+            now += ALARM_RETRY_AFTER_S;
+        }
+        assert!(t.check_due(now, &z).is_some());
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert!(!t.get(&alarm.id).unwrap().active(), "после трёх повторов сигнал кончается");
+
+        let daily = t.add_alarm(now, String::new(), vec![0, 1, 2, 3, 4, 5, 6], DismissMode::Both, 0, true);
+        assert!(t.check_due(now, &z).is_some());
+        t.expire_ringing(&mut t.st.lock().unwrap(), now, Duration::ZERO);
+        assert_eq!(t.handle_voice("выключи будильник", &z).unwrap(), "Повтор будильника отменён.");
+        let left = t.get(&daily.id).unwrap();
+        assert!(left.enabled && left.snooze_at.is_none(), "сам будильник остаётся");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn long_overdue_alarm_reports_instead_of_ringing() {
+        let p = std::env::temp_dir().join(format!("missed-{}.json", rand_hex(6)));
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let t = Timers::open(&p);
+        let alarm = t.add_alarm(now - 3 * 3600, String::new(), vec![], DismissMode::Both, 0, true);
+        assert!(t.check_due(now, &z).is_none());
+        assert!(!t.get(&alarm.id).unwrap().active());
+        let note = t.check_due(now + 60, &z).unwrap();
+        assert_eq!((note.kind, note.label.as_str()), (Kind::Reminder, "пропущен будильник на 07:00"));
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
