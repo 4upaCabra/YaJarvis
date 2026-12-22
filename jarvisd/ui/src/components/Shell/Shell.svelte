@@ -256,8 +256,9 @@
     <button class="navbtn" id="logout" type="button" onclick={logout}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Выйти</button>
   </aside>
   <nav class={["phone-dock", { "dock-hidden": dockHidden && !menuOpen }]} aria-label="Быстрый доступ">
-    <a href="/" class:on={page==="home"}>{@html icon("home")}Главная</a>
+    <a href="/" class:on={page==="home"}>{@html icon("grid")}Главная</a>
     <a href="/player" class:on={page==="player"}>{@html icon("music")}Плеер</a>
+    <a href="/home-assistant" aria-label="Умный дом" class:on={page==="home-assistant"}>{@html icon("home")}Дом</a>
     <a href="/speaker" class:on={!!current}>{@html icon("tune")}Настройки</a>
     <a id="assistant-picker" href={profilePath(assistant?.id||"new")} class:on={page.startsWith("p:")}>{@html icon("mic")}Ассистент</a>
     <button id="menu" type="button" aria-expanded={menuOpen} aria-controls="side" onclick={() => menuOpen = !menuOpen}>{@html icon("list")}Ещё</button>

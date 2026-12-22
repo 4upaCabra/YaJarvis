@@ -344,6 +344,8 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .who.selectable{position:relative;width:fit-content;max-width:100%}
 .who .profile-picker{position:absolute;inset:0;z-index:2;border:0;background:none;cursor:pointer;border-radius:12px;width:100%}
 .app .side .nav .open-preferences{display:none}
+/* На телефоне «Умный дом» — в нижней панели, в меню «Ещё» он не повторяется. */
+@media(max-width:860px){.app .side .nav a[data-page="home-assistant"]{display:none}}
 @media(min-width:861px){
   .app .side .nav .mobile-setting{display:none}
   .app .side .nav .open-preferences{display:flex}
