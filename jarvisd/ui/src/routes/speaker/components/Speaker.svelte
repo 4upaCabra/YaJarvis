@@ -625,7 +625,8 @@
 {:else if section==="system"}
   {#if state.speaker.model_id === "mini3pro"}
     <p class="note">{state.speaker.battery_percent != null
-      ? "Заряд аккумулятора " + state.speaker.battery_percent + "%"
+      ? "Заряд аккумулятора " + state.speaker.battery_percent + "%" + (state.speaker.charger_connected == null
+        ? "" : state.speaker.charger_connected ? " · Питание подключено" : " · Работа от аккумулятора")
       : "Колонка не передаёт уровень заряда аккумулятора."}</p>
   {/if}
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}

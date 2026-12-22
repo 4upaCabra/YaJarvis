@@ -32,6 +32,8 @@ pub fn station_model() -> &'static Model {
 /// infer charge from voltage, attached Bluetooth devices or previous readings.
 pub fn battery_percent(model: &str) -> Option<u8> {
     if model != "mini3pro" { return None; }
+    #[cfg(target_os = "linux")]
+    if let Some(charge) = crate::cradle::current() { return Some(charge.level); }
     read_capacity(std::path::Path::new("/sys/class/power_supply"))
 }
 
@@ -45,15 +47,31 @@ fn read_capacity(root: &std::path::Path) -> Option<u8> {
     })
 }
 
+pub fn charger_connected() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    { crate::cradle::current().map(|charge| charge.plugged) }
+    #[cfg(not(target_os = "linux"))]
+    { None }
+}
+
 pub fn battery_reply(text: &str) -> Option<String> {
     let cmd = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(text));
+    let cmd = cmd.trim_start_matches("скажи ").replace("дополнительного аккумулятора", "аккумулятора")
+        .replace("внешнего аккумулятора", "аккумулятора");
     if station_model().id != "mini3pro" || !matches!(cmd.as_str(),
         "сколько заряда" | "сколько осталось заряда" | "какой заряд" | "заряд батареи" |
         "какой заряд батареи" | "сколько заряда осталось" | "какой заряд аккумулятора" |
-        "уровень заряда" | "уровень заряда аккумулятора" | "заряд аккумулятора") { return None; }
+        "уровень заряда" | "уровень заряда аккумулятора" | "заряд аккумулятора" |
+        "какой уровень заряда" | "какой уровень заряда аккумулятора" | "сколько заряда аккумулятора" |
+        "сколько заряда у аккумулятора" | "сколько заряда осталось в аккумуляторе" |
+        "сколько процентов заряда" | "сколько процентов осталось" | "сколько процентов заряда осталось" |
+        "какой заряд у колонки" | "заряд колонки" | "какой заряд колонки" | "сколько зарядки осталось" |
+        "какой заряд у аккумулятора" | "уровень заряда батареи" | "сколько процентов заряда аккумулятора") { return None; }
     Some(battery_percent("mini3pro").map_or_else(
         || "Колонка сейчас не сообщает заряд аккумулятора.".into(),
-        |v| format!("Заряд аккумулятора {v}%.")))
+        |v| if charger_connected() == Some(true) {
+            format!("Заряд аккумулятора {v}%. Питание подключено.")
+        } else { format!("Заряд аккумулятора {v}%.") }))
 }
 
 #[test]
