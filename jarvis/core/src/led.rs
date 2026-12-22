@@ -791,10 +791,14 @@ fn clear_sysfs_boot_leds(sys: &Path) -> usize {
 
 fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
-    if !lower.starts_with("cucumber:") {
+    if !lower.starts_with("cucumber:") && !lower.starts_with("pickle:") {
         return None;
     }
-    let expected = if lower.contains(":ring") {
+    let expected = if lower.starts_with("pickle:ring:sync") {
+        "ledfb-ring-sync"
+    } else if lower == "pickle:logo:sync" {
+        "ledfb-logo-sync"
+    } else if lower.contains(":ring") {
         "ledfb-ring"
     } else if lower.contains(":logo") {
         "ledfb-logo"
@@ -1988,6 +1992,12 @@ impl Leds {
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
         let mut ring = crate::led_midi::Strip::discover("fb0", "ring");
         let mut logo = crate::led_midi::Strip::discover("fb1", "logo");
+        if ring.is_none() && logo.is_none() && crate::hardware::station_model().id == "mini3pro" {
+            if let (Some(r), Some(l)) = (crate::led_midi::Strip::discover("fb1", "ring"), crate::led_midi::Strip::discover("fb0", "logo")) {
+                ring = Some(r);
+                logo = Some(l);
+            }
+        }
         if ring.is_some() && logo.is_some() {
             let restored = ensure_midi_fb_triggers(Path::new("/sys/class/leds"));
             if restored > 0 {
@@ -3665,6 +3675,9 @@ mod tests {
         );
         assert_eq!(midi_fb_trigger_fix("cucumber:green:ring1", "none [ledfb-ring]"), None);
         assert_eq!(midi_fb_trigger_fix("other:red:ring0", "[none] ledfb-ring"), None);
+        assert_eq!(midi_fb_trigger_fix("pickle:red:ring0", "[none] ledfb-ring"), Some("ledfb-ring"));
+        assert_eq!(midi_fb_trigger_fix("pickle:ring:sync0", "[none] ledfb-ring ledfb-ring-sync"), Some("ledfb-ring-sync"));
+        assert_eq!(midi_fb_trigger_fix("pickle:sync:clock", "[none] ledfb-ring"), None);
         assert_eq!(midi_fb_trigger_fix("cucumber:white:clock-a1", "[none] ledfb-ring"), None);
 
         let dir = std::env::temp_dir().join(format!("jarvis-midi-trig-{}", crate::settings::rand_hex(6)));
