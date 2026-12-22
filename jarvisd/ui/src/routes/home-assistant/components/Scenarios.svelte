@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, plural, toast } from "#helpers/core.js";
+  import { trackDraft } from "#helpers/drafts.js";
   import {
     LIGHT_PRESETS,
     ago,
@@ -64,6 +65,10 @@
   let sceneName = $state("");
   let sceneFilter = $state("");
   let selected = $state({});
+  let builder = $state(null);
+  onMount(() => trackDraft(() => Boolean(sceneName.trim()) || Object.keys(selected).length > 0, (url) => url.pathname === "/home-assistant"));
+  // Конструктор правила при переключении уничтожается: сначала спрашиваем про несохранённое.
+  const leaveRule = () => creator !== "rule" || !builder || builder.canClose();
   let sceneBusy = $state(false);
   let sceneError = $state("");
 
@@ -161,12 +166,14 @@
   let pickedCount = $derived(Object.keys(selected).length);
 
   function openNewRule() {
+    if (!leaveRule()) return;
     const wasEditing = Boolean(editingRule);
     editingRule = null;
     creator = creator === "rule" && !wasEditing ? null : "rule";
   }
 
   function openEditRule(a) {
+    if (!(creator === "rule" && editingRule?.id === a.id) && !leaveRule()) return;
     editingRule = a;
     creator = "rule";
     window.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -319,14 +326,14 @@
     <button
       type="button"
       class={["btn sm", creator !== "scene" && "ghost"]}
-      onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
+      onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "scene" ? null : "scene"; }}
     >
       + Быстрая сцена
     </button>
     <button
       type="button"
       class={["btn sm", creator !== "ai" && "ghost"]}
-      onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
+      onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "ai" ? null : "ai"; }}
     >
       {@html svg("sparkles", "ti")} Описать словами (ИИ)
     </button>
@@ -348,6 +355,7 @@
 {#if creator === "rule"}
   {#key editingRule?.id || "new"}
     <RuleBuilder
+      bind:this={builder}
       {entities}
       {areas}
       {haRooms}

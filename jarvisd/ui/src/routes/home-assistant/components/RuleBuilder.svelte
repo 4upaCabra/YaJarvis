@@ -2,6 +2,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { api, toast, upload } from "#helpers/core.js";
+  import { QUESTION, trackDraft } from "#helpers/drafts.js";
   import {
     ACTION_DEVICE_DOMAINS,
     LIGHT_PRESETS,
@@ -198,6 +199,17 @@
 
   let steps = $state(init.steps);
 
+  const fields = () => JSON.stringify([name, trigType, phrases, phraseDraft, trigTime, trigSun, trigSunOffset, trigEntityId,
+    trigTo, trigFor, weekdays, useTimeWindow, afterTime, beforeTime, deviceConditions, mode, description, steps]);
+  let origin = fields();
+  const edited = () => fields() !== origin;
+  onMount(() => trackDraft(edited, (url) => url.pathname === "/home-assistant"));
+
+  /** Можно ли закрыть конструктор: спрашивает, если есть правки. */
+  export function canClose() {
+    return !edited() || confirm(QUESTION);
+  }
+
   let stepCounts = $derived.by(() => {
     const counts = new Map();
     for (const s of steps) {
@@ -302,7 +314,12 @@
         }
         return st;
       });
-      if (changed) steps = next;
+      if (changed) {
+        // Подстановка записанных фраз — не правка пользователя.
+        const untouched = fields() === origin;
+        steps = next;
+        if (untouched) origin = fields();
+      }
     } catch {
       // Игнорируем ошибку, если мост ещё не инициализирован
     }
@@ -925,7 +942,7 @@
       <h2>{init.id ? "Редактировать сценарий" : "Новый сценарий «ЕСЛИ → ТО»"}</h2>
       <p>Выберите, когда сценарий должен запускаться и что сделать по порядку.</p>
     </div>
-    <button type="button" class="btn ghost sm" onclick={onclose} aria-label="Закрыть конструктор">
+    <button type="button" class="btn ghost sm" onclick={() => canClose() && onclose()} aria-label="Закрыть конструктор">
       {@html svg("x", "ti")} Закрыть
     </button>
   </header>
@@ -1735,7 +1752,7 @@
         >
       </div>
       <div class="save-btns">
-        <button type="button" class="btn ghost" onclick={onclose} disabled={busy}>Отмена</button>
+        <button type="button" class="btn ghost" onclick={() => canClose() && onclose()} disabled={busy}>Отмена</button>
         <button type="submit" class="btn primary save" disabled={!canSave}>
           {busy ? "Сохраняю…" : init.id ? "Сохранить изменения" : "Сохранить сценарий"}
         </button>
