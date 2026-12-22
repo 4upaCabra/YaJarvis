@@ -1042,14 +1042,6 @@ impl Music {
 
     pub async fn call(&self, host: &Host, op: &str, args: Value) -> Result<Value, String> {
         let target = self.resolve_provider(host, None)?;
-        if op == "resume" {
-            // «Алиса, продолжи»: её плеер продолжит и свой трек — его старт в ближайшие секунды
-            // побочный, гасим его, а не нашу музыку (#63)
-            let mut button = self.button.lock().unwrap();
-            if button.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1000)) {
-                button.at = Some(Instant::now());
-            }
-        }
         let switch_active = matches!(
             op,
             "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved" | "queue_play"
@@ -1084,6 +1076,14 @@ impl Music {
     ) -> Result<Value, String> {
         if bump_seq {
             self.bump_transport_seq();
+        }
+        if op == "resume" {
+            // «Алиса, продолжи» / «играй» / кнопка: её плеер может продолжить и свой трек —
+            // его старт в ближайшие секунды побочный, гасим его, а не нашу музыку (#63)
+            let mut button = self.button.lock().unwrap();
+            if button.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1000)) {
+                button.at = Some(Instant::now());
+            }
         }
         let enqueue = op == "enqueue" || (switch_active && args["queue"] == true);
         if enqueue && (self.alice.lock().unwrap().playing()
