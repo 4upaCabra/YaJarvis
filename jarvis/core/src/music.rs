@@ -1608,6 +1608,9 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        if deferred_stop(text) {
+            return Some(DEFERRED_STOP_REPLY.into());
+        }
         let command = command(text);
         let normalized = fastcmd::norm_text(text);
         let phone_only = [" по блютуз", " по блютусу", " по блютузу", " по bluetooth", " на телефоне", " с телефона"]
@@ -1991,6 +1994,29 @@ const STOP_WORDS: &[&str] = &[
     "выключи", "выключить", "выруби", "вырубить", "вырубай", "выключай", "останови", "остановить", "отключи",
     "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
+
+/// Отложенного выключения у музыки нет: «выключи через 30 минут» нельзя выполнять сразу.
+pub const DEFERRED_STOP_REPLY: &str = "Выключать по времени я пока не умею. Скажите «выключи», когда будет пора.";
+
+fn deferred_stop(text: &str) -> bool {
+    if !matches!(command(text), Some(("pause" | "stop", _, _))) {
+        return false;
+    }
+    let normalized = fastcmd::norm_text(text);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let time = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_digit())
+            || ["секунд", "минут", "полчаса", "полтора"].iter().any(|p| w.starts_with(p))
+            || matches!(w, "час" | "часа" | "часов" | "часик" | "часика")
+    };
+    let after = |prep: &[&str], then: &dyn Fn(&str) -> bool| {
+        words.iter().position(|w| prep.contains(w)).is_some_and(|i| words[i + 1..].iter().any(|w| then(w)))
+    };
+    // «минут через пять» — единица времени стоит перед предлогом, поэтому ищем по всей фразе.
+    (words.iter().any(|w| matches!(*w, "через" | "спустя")) && words.iter().any(|w| time(w)))
+        || after(&["в"], &|w| time(w) || matches!(w, "полночь" | "полдень" | "утра" | "вечера" | "ночи"))
+        || after(&["после"], &|w| ["песн", "трек", "серии", "серию", "видео", "ролик", "этой", "этого"].iter().any(|p| w.starts_with(p)))
+}
 
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
@@ -3160,6 +3186,23 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delayed_stop_is_not_run_at_once() {
+        for phrase in [
+            "выключи музыку через 30 минут", "Джарвис, выключи музыку через час", "выключи музыку минут через пять",
+            "останови музыку через полчаса", "выключи музыку в 23:00", "выключи музыку в одиннадцать часов",
+            "пауза через 2 минуты", "выключи музыку после этой песни",
+        ] {
+            assert!(super::deferred_stop(phrase), "{phrase}");
+        }
+        for phrase in [
+            "выключи музыку", "стоп", "пауза", "выключи музыку в спальне", "выключи музыку через колонку",
+            "поставь на паузу", "выключи все", "выключи свет через 5 минут", "перемотай вперед на 30 секунд",
+        ] {
+            assert!(!super::deferred_stop(phrase), "{phrase}");
+        }
+    }
+
     #[test]
     fn reads_cover_from_a_plugin_player_snapshot_and_ignores_stale_tracks() {
         let player = serde_json::json!({
