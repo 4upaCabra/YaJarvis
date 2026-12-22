@@ -430,14 +430,14 @@
                 </span>
               </button>
               {#if yandex || likes !== null}
+                {@const liked = isLiked(track)}
                 <button
-                  class={["ib", qStyles.remove]}
-                  class:liked={isLiked(track)}
+                  class={["ib", qStyles.remove, { [qStyles.keepVisible]: liked, liked }]}
                   type="button"
                   disabled={busy || !track.ID}
-                  aria-pressed={isLiked(track)}
-                  aria-label={isLiked(track) ? `Убрать из «Мне нравится» «${track.Title || "…"}»` : `В «Мне нравится» «${track.Title || "…"}»`}
-                  data-tip={isLiked(track) ? "Убрать лайк" : "Лайк"}
+                  aria-pressed={liked}
+                  aria-label={liked ? `Убрать из «Мне нравится» «${track.Title || "…"}»` : `В «Мне нравится» «${track.Title || "…"}»`}
+                  data-tip={liked ? "Убрать лайк" : "Лайк"}
                   onclick={() => toggleLike(track)}
                 >
                   {@html icon("heart")}
