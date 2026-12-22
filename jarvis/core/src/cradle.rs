@@ -221,7 +221,7 @@ impl Decoder {
     }
 }
 
-fn riesling() -> bool {
+pub(crate) fn riesling() -> bool {
     let usb = Path::new("/sys/class/tty/ttyACM0/device/..");
     [
         ("idVendor", "3271"),
