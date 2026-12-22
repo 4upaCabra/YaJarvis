@@ -59,6 +59,8 @@ pub enum Condition {
 pub enum Action {
     /// {on, brightness, color, temperature_k, toggle}
     Device { devices: Vec<String>, command: Value },
+    /// Устройства Home Assistant (или совместимого сервера): та же команда, что и своим.
+    Ha { entities: Vec<String>, command: Value },
     Say { text: String },
     Music { query: String },
     MusicControl { command: String },
@@ -145,6 +147,14 @@ impl Scenario {
                 }
                 if text.is_empty() || text.chars().count() > 300 {
                     return Err("Введите команду плагина от 1 до 300 символов.".into());
+                }
+            }
+            if let Action::Ha { entities, command } = a {
+                if entities.is_empty() {
+                    return Err("Отметьте хотя бы одно устройство Home Assistant.".into());
+                }
+                for id in entities.iter() {
+                    ha_args(id, command)?;
                 }
             }
             if let Action::Delay { seconds } = a {
@@ -310,6 +320,46 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
     });
 }
 
+/// Команда сценария («вкл», яркость, цвет) → действие Home Assistant для конкретного устройства.
+/// Замки сценарии не трогают.
+pub fn ha_args(entity_id: &str, command: &Value) -> Result<Value, String> {
+    let domain = entity_id.split_once('.').map_or("", |(d, _)| d);
+    let toggle = command["toggle"].as_bool() == Some(true);
+    let on = command["on"].as_bool() != Some(false);
+    let action = match domain {
+        "light" | "switch" | "input_boolean" | "fan" | "humidifier" | "media_player" | "climate" => {
+            if toggle { "toggle" } else if on { "turn_on" } else { "turn_off" }
+        }
+        "cover" => if toggle { "toggle" } else if on { "open_cover" } else { "close_cover" },
+        "vacuum" => if on { "start" } else { "return_to_base" },
+        "scene" | "script" => "turn_on",
+        _ => return Err(format!("«{entity_id}» сценарием не управляется.")),
+    };
+    let mut args = json!({"entity_id": entity_id, "action": action});
+    if domain == "light" && action == "turn_on" {
+        if let Some(level) = command["brightness"].as_f64() {
+            args["brightness_pct"] = json!(level.clamp(1.0, 100.0));
+        }
+        if let Some(kelvin) = command["temperature_k"].as_f64() {
+            args["color_temp_kelvin"] = json!(kelvin);
+        }
+        if let Some(color) = command["color"].as_str() {
+            let hex = color.trim_start_matches('#');
+            let channel = |i: usize| hex.get(i..i + 2).and_then(|c| u8::from_str_radix(c, 16).ok());
+            let (Some(r), Some(g), Some(b)) = (channel(0), channel(2), channel(4)) else {
+                return Err("Цвет — в виде #rrggbb.".into());
+            };
+            args["rgb_color"] = json!([r, g, b]);
+        }
+    }
+    Ok(args)
+}
+
+/// Выполнить одно действие прямо из редактора — кнопка «Проверить».
+pub fn try_action(h: &Arc<Home>, a: &Action) -> Result<(), String> {
+    act(h, a, 0)
+}
+
 fn act(h: &Arc<Home>, a: &Action, depth: u8) -> Result<(), String> {
     let hooks = h.hooks.get().ok_or("дом ещё не готов")?;
     match a {
@@ -318,6 +368,15 @@ fn act(h: &Arc<Home>, a: &Action, depth: u8) -> Result<(), String> {
             for d in devices {
                 if let Err(e) = h.control(d, command) {
                     errs.push(format!("{}: {e}", h.device(d).map(|x| x.name).unwrap_or_else(|| d.clone())));
+                }
+            }
+            if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+        }
+        Action::Ha { entities, command } => {
+            let mut errs = vec![];
+            for id in entities {
+                if let Err(e) = ha_args(id, command).and_then(|args| hooks.rt.block_on((hooks.ha)(args))) {
+                    errs.push(format!("{id}: {e}"));
                 }
             }
             if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
@@ -382,6 +441,18 @@ pub fn templates() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scenario_commands_become_home_assistant_actions() {
+        let args = ha_args("light.lamp", &json!({"on": true, "brightness": 40, "color": "#ff7a00"})).unwrap();
+        assert_eq!(args, json!({"entity_id": "light.lamp", "action": "turn_on", "brightness_pct": 40.0, "rgb_color": [255, 122, 0]}));
+        assert_eq!(ha_args("switch.strip", &json!({"on": true, "brightness": 40})).unwrap(), json!({"entity_id": "switch.strip", "action": "turn_on"}));
+        assert_eq!(ha_args("cover.blind", &json!({"on": false})).unwrap()["action"], "close_cover");
+        assert_eq!(ha_args("scene.evening", &json!({"on": false})).unwrap()["action"], "turn_on");
+        assert!(ha_args("lock.door", &json!({"on": false})).is_err());
+        let mut empty: Scenario = serde_json::from_value(json!({"name": "x", "actions": [{"type": "ha", "entities": [], "command": {"on": true}}]})).unwrap();
+        assert!(empty.normalize().is_err());
+    }
 
     #[test]
     fn normalizes_and_validates() {

@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
@@ -7,7 +8,7 @@
 
   const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
   const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство" };
-  const ACTION_TYPES = { device: "Устройства", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
+  const ACTION_TYPES = { device: "Устройства", ha: "Устройства Home Assistant", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
   const OPS = { eq: "равно", ne: "не равно", gt: "больше", lt: "меньше", changed: "изменилось" };
   const MUSIC = ["пауза", "продолжи", "стоп", "следующее", "включи похожее"];
 
@@ -18,6 +19,42 @@
   let buttons = $derived(devices.filter((d) => d.kind === "button"));
   let draft = $state(null);
   let saving = $state(false);
+  let trying = $state(false);
+  let haQuery = $state("");
+  let haEntities = $state.raw([]);
+
+  // Что из Home Assistant можно включить или выключить сценарием. Замки — нет.
+  const HA_DOMAINS = ["light", "switch", "input_boolean", "fan", "humidifier", "media_player", "climate", "cover", "vacuum", "scene", "script"];
+  const domainOf = (id) => id.split(".")[0];
+
+  onMount(async () => {
+    try {
+      const panel = await api("GET", "/api/home-assistant/panel");
+      haEntities = (panel.entities || [])
+        .filter((e) => HA_DOMAINS.includes(domainOf(e.entity_id)) && !e.excluded)
+        .sort((a, b) => (a.area || "").localeCompare(b.area || "", "ru") || (a.name || "").localeCompare(b.name || "", "ru"));
+    } catch { /* не подключён — действие просто не предлагаем */ }
+  });
+
+  function haShown(chosen) {
+    const q = haQuery.trim().toLowerCase();
+    return haEntities.filter((e) => !q || chosen.includes(e.entity_id) || `${e.name} ${e.area || ""}`.toLowerCase().includes(q));
+  }
+
+  // Отмеченные, которых сервер сейчас не отдаёт: показываем, чтобы их можно было снять.
+  const haGone = (chosen) => chosen.filter((id) => !haEntities.some((e) => e.entity_id === id));
+
+  async function tryAction(a) {
+    trying = true;
+    try {
+      await api("POST", "/api/home/scenarios/try", a);
+      toast("Выполнено");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      trying = false;
+    }
+  }
 
   const blank = () => ({ id: "", name: "", enabled: true, triggers: [{ type: "phrase", phrases: [""] }], conditions: [], actions: [], reply: "" });
 
@@ -28,6 +65,8 @@
   function fromTemplate(t) {
     const s = { ...blank(), ...JSON.parse(JSON.stringify(t)) };
     for (const a of s.actions) if (a.type === "device" && !a.devices.length) a.devices = powered.filter((d) => d.kind === "light").map((d) => d.id);
+    // Своих ламп нет — в заготовке появятся устройства Home Assistant, отметить останется вручную.
+    if (!powered.length && haEntities.length) s.actions = s.actions.map((a) => a.type === "device" ? { type: "ha", entities: [], command: a.command } : a);
     draft = s;
   }
 
@@ -40,6 +79,7 @@
 
   function newAction(type) {
     if (type === "device") return { type, devices: [], command: { on: true } };
+    if (type === "ha") return { type, entities: [], command: { on: true } };
     if (type === "delay") return { type, seconds: 5 };
     if (type === "volume") return { type, level: 5 };
     if (type === "music_control") return { type, command: "пауза" };
@@ -125,6 +165,22 @@
     }).join(" или ") || "только вручную";
   }
 </script>
+
+{#snippet commandRow(a)}
+  <div class="row">
+    <select value={cmdMode(a.command)} onchange={(e) => setMode(a, e.currentTarget.value)}>
+      <option value="on">Включить</option><option value="off">Выключить</option><option value="toggle">Переключить</option>
+      <option value="brightness">Яркость</option><option value="temp">Белый свет</option><option value="color">Цвет</option>
+    </select>
+    {#if cmdMode(a.command) === "brightness"}
+      <input type="number" min="1" max="100" class="num" bind:value={a.command.brightness}> %
+    {:else if cmdMode(a.command) === "temp"}
+      <select bind:value={a.command.temperature_k}><option value={2700}>Тёплый</option><option value={4000}>Нейтральный</option><option value={6500}>Холодный</option></select>
+    {:else if cmdMode(a.command) === "color"}
+      <input type="color" bind:value={a.command.color} aria-label="Цвет">
+    {/if}
+  </div>
+{/snippet}
 
 {#if !draft}
   <div class="bar">
@@ -278,18 +334,26 @@
               {/each}
               {#if !powered.length}<small>Нет устройств, которыми можно управлять.</small>{/if}
             </div>
+            {@render commandRow(a)}
+          {:else if a.type === "ha"}
+            {#if haEntities.length > 8}
+              <input type="search" bind:value={haQuery} placeholder="Найти по названию или комнате" aria-label="Найти устройство">
+            {/if}
+            <div class="checks ha-list">
+              {#each haShown(a.entities) as e (e.entity_id)}
+                <label class="chk"><input type="checkbox" checked={a.entities.includes(e.entity_id)}
+                  onchange={(ev) => a.entities = ev.currentTarget.checked ? [...a.entities, e.entity_id] : a.entities.filter((x) => x !== e.entity_id)}>
+                  {e.name}{#if e.area} <small>{e.area}</small>{/if}</label>
+              {/each}
+              {#each haGone(a.entities) as id (id)}
+                <label class="chk"><input type="checkbox" checked onchange={() => a.entities = a.entities.filter((x) => x !== id)}>
+                  {id} <small>сейчас не найдено</small></label>
+              {/each}
+            </div>
+            {@render commandRow(a)}
             <div class="row">
-              <select value={cmdMode(a.command)} onchange={(e) => setMode(a, e.currentTarget.value)}>
-                <option value="on">Включить</option><option value="off">Выключить</option><option value="toggle">Переключить</option>
-                <option value="brightness">Яркость</option><option value="temp">Белый свет</option><option value="color">Цвет</option>
-              </select>
-              {#if cmdMode(a.command) === "brightness"}
-                <input type="number" min="1" max="100" class="num" bind:value={a.command.brightness}> %
-              {:else if cmdMode(a.command) === "temp"}
-                <select bind:value={a.command.temperature_k}><option value={2700}>Тёплый</option><option value={4000}>Нейтральный</option><option value={6500}>Холодный</option></select>
-              {:else if cmdMode(a.command) === "color"}
-                <input type="color" bind:value={a.command.color} aria-label="Цвет">
-              {/if}
+              <button type="button" class="btn sm" disabled={trying || !a.entities.length} onclick={() => tryAction(a)}>{@html svg("play", "ti")} {trying ? "Выполняю…" : "Проверить"}</button>
+              <small>Выполнит это действие прямо сейчас.</small>
             </div>
           {:else if a.type === "say"}
             <input type="text" bind:value={a.text} placeholder="Доброе утро! Пора вставать.">
@@ -320,7 +384,7 @@
       {/each}
       <div class="adds">
         {#each Object.entries(ACTION_TYPES) as [k, label] (k)}
-          {#if k !== "scenario" || scenarios.some((s) => s.id !== draft.id)}
+          {#if (k !== "scenario" || scenarios.some((s) => s.id !== draft.id)) && (k !== "ha" || haEntities.length) && (k !== "device" || powered.length)}
             <button type="button" class="btn ghost sm" onclick={() => draft.actions.push(newAction(k))}>+ {label}</button>
           {/if}
         {/each}
@@ -382,6 +446,7 @@
   .days { display: flex; flex-wrap: wrap; gap: 4px; }
   .day { min-width: 36px; height: 30px; border-radius: 8px; border: 1px solid var(--line2); background: var(--card); color: var(--fg2); font: inherit; font-size: 12px; cursor: pointer; }
   .day.on { background: var(--acc-soft); color: var(--acc-ink); border-color: color-mix(in srgb, var(--acc) 50%, var(--line2)); }
+  .ha-list { max-height: 240px; overflow-y: auto; }
   .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
   .chk { display: flex; align-items: center; gap: 8px; font-size: 13px; }
   .chk small { color: var(--fg3); }
