@@ -1946,10 +1946,14 @@ impl St {
 
 impl Leds {
     pub fn new(source: Box<dyn Fn() -> LedSettings + Send + Sync>) -> Arc<Leds> {
+        Self::new_at(source, Path::new("/sys/class/leds"))
+    }
+
+    pub(crate) fn new_at(source: Box<dyn Fn() -> LedSettings + Send + Sync>, sys: &Path) -> Arc<Leds> {
         let mut chans = vec![];
         let mut clock = vec![];
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
-        let mut entries: Vec<PathBuf> = std::fs::read_dir("/sys/class/leds").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(sys).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         entries.sort();
         for e in entries {
             let name = e.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -1999,7 +2003,7 @@ impl Leds {
             }
         }
         if ring.is_some() && logo.is_some() {
-            let restored = ensure_midi_fb_triggers(Path::new("/sys/class/leds"));
+            let restored = ensure_midi_fb_triggers(sys);
             if restored > 0 {
                 log::info!("подсветка: восстановил триггеры ledfb ({restored})");
             }
@@ -2073,7 +2077,8 @@ impl Leds {
                         face.small = initial.eye_style != "big";
                         face
                     },
-                    display: crate::led_midi::Display::discover().filter(|_| clock_one_based),
+                    // Display validates its own layout. Pickle digits start at 0, Midi at 1.
+                    display: crate::led_midi::Display::discover_at(sys),
                     ..Midi::default()
                 },
             }),

@@ -892,12 +892,7 @@ pub struct Display {
 }
 
 impl Display {
-    pub fn discover() -> Option<Self> {
-        let base = Path::new("/sys/class/leds");
-        Self::discover_at(base)
-    }
-
-    fn discover_at(base: &Path) -> Option<Self> {
+    pub(crate) fn discover_at(base: &Path) -> Option<Self> {
         let pickle = base.join("pickle:sync:clock/brightness");
         let (sync, channels) = if pickle.is_file() {
             // Pickle has four zero-based digits, three dots and a degree sign.
@@ -1130,6 +1125,10 @@ mod tests {
         for extra in ["DH", "DM", "DL", "DEGREE"] {
             create(&format!("white:clock{extra}"));
         }
+        // Exercise the same initialization and capability check as /api/state.
+        let leds = crate::led::Leds::new_at(Box::new(crate::settings::default_led), &dir);
+        assert!(leds.display_available());
+        drop(leds);
         let mut display = Display::discover_at(&dir).unwrap();
         let mut frame = [0; SEGMENTS.len()];
         for i in [0, 27, 36, 41, 44] { frame[i] = 100; }
