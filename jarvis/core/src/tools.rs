@@ -850,6 +850,9 @@ impl Tools {
         if local_timers {
             defs.push(def("schedule"));
         }
+        if crate::delayed::get().is_some() {
+            defs.push(def("delayed_action"));
+        }
         if cfg!(unix) || self.store.with(|s| s.standalone_no_alice) {
             defs.push(def("bluetooth"));
         }
@@ -908,6 +911,7 @@ impl Tools {
         crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
+            || crate::delayed::matches(text, &self.store.now())
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
@@ -924,6 +928,20 @@ impl Tools {
             return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
         }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        // Просьбу с отсрочкой модель не должна выполнить сейчас другим инструментом.
+        if matches!(name, "home_assistant" | "xiaomi_home" | "smart_life" | "smart_home" | "home_control"
+                | "alice_command" | "music_control" | "set_lamp")
+            && self.session_ctx.lock().unwrap().as_ref()
+                .is_some_and(|c| crate::delayed::matches(&(c.user_turn)().text, &self.store.now()))
+        {
+            return "Это просьба с отсрочкой. Сейчас ничего не выполняй; поставить её можно инструментом delayed_action.".into();
+        }
+        if name == "delayed_action" {
+            return match crate::delayed::get() {
+                Some(d) => d.handle_tool(&a, &self.store.now()),
+                None => "Отложенные действия недоступны.".into(),
+            };
+        }
         if name == "set_speaker_volume" {
             // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
             if a.get("level").is_none_or(Value::is_null) {
@@ -1660,7 +1678,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }

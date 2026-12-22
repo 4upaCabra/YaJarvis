@@ -715,7 +715,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "smart_home" | "alice_command")
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
@@ -1034,7 +1034,7 @@ impl Voice {
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
                         let dialog = self.dialog.clone();
                         let turn_id = dialog.user_turn_snapshot().turn_id;
-                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp")) {
+                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action")) {
                             self.dialog.note_tool_call();
                         }
                         self.dialog.working(1);
@@ -1053,7 +1053,7 @@ impl Voice {
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
                             let mut missing_vacuum_request = false;
-                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp")) {
+                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
                                 let mut turn = dialog.user_turn_snapshot();
                                 for _ in 0..32 {
                                     if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
@@ -1067,7 +1067,7 @@ impl Voice {
                                     false
                                 } else if (turn_id != 0 && turn.turn_id != turn_id) || tools.speaker_handles(&turn.text) {
                                     true
-                                } else if name == "schedule" {
+                                } else if matches!(name.as_str(), "schedule" | "delayed_action") {
                                     let key = serde_json::from_str::<Value>(&arguments).unwrap_or_default().to_string();
                                     !dialog.claim_cloud_schedule(key)
                                 } else {

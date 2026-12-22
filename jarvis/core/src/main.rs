@@ -17,6 +17,7 @@ mod sounds;
 mod speakervol;
 mod cmdspot;
 mod counter;
+mod delayed;
 mod memory;
 mod mp3_stream;
 mod music;
@@ -895,6 +896,40 @@ async fn run(f: Flags, store: settings::Store) {
                     e.leds.set(led::Mode::Off);
                 }
             },
+        );
+    }
+    {
+        // Отложенные действия выполняются молча, тем же путём, что и текстовая команда.
+        let store_delayed = delayed::Delayed::open(f.data.join("delayed.json"));
+        delayed::install(store_delayed.clone());
+        let (st, tm, e) = (store.clone(), timers.clone(), Arc::downgrade(&engine));
+        let rt = tokio::runtime::Handle::current();
+        let report = move |label: String| {
+            let at = st.with(|s| s.now()).timestamp().as_second() + 60;
+            if let Err(e) = tm.try_add(timers::Kind::Reminder, at, 0, label, vec![]) {
+                log::warn!("Отложенные действия: не удалось сообщить о пропуске: {e}");
+            }
+        };
+        let st = store.clone();
+        let failed = report.clone();
+        delayed::start(
+            store_delayed,
+            move || st.with(|s| s.now()),
+            move |action| {
+                let Some(e) = e.upgrade() else { return };
+                let failed = failed.clone();
+                rt.spawn(async move {
+                    log::info!("Отложенные действия: выполняю «{}»", action.command);
+                    let error = match e.text_turn_reply(action.command.clone(), false, None).await {
+                        Ok(answer) if delayed::looks_failed(&answer) => answer,
+                        Ok(_) => return,
+                        Err(error) => error,
+                    };
+                    log::warn!("Отложенные действия: «{}»: {error}", action.command);
+                    failed(format!("не получилось {}", action.label()));
+                });
+            },
+            report,
         );
     }
     {

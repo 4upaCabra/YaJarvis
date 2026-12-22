@@ -113,6 +113,12 @@ impl Classic {
             if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(())
         }
+        if let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
+            self.dialog.annotate("отложенное", &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if crate::fastcmd::is_stop(command){
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();

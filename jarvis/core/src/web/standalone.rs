@@ -147,6 +147,21 @@ fn all_items_json(app: &App, now_z: &jiff::Zoned) -> Vec<Value> {
         .collect()
 }
 
+/// Отложенные действия для того же списка «Расписание».
+fn delayed_json(now_z: &jiff::Zoned) -> Vec<Value> {
+    let now_u = now_z.timestamp().as_second();
+    let Some(store) = crate::delayed::get() else { return vec![] };
+    store.list().iter().map(|a| {
+        let at = jiff::Timestamp::from_second(a.fire_at).ok().map(|t| t.to_zoned(now_z.time_zone().clone()));
+        json!({
+            "id": a.id, "kind": "action", "label": a.label(), "enabled": true,
+            "time": at.as_ref().map(|z| format!("{:02}:{:02}", z.hour(), z.minute())),
+            "date": at.map(|z| z.date().to_string()),
+            "remaining_s": (a.fire_at - now_u).max(0),
+        })
+    }).collect()
+}
+
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
@@ -157,6 +172,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
+        "delayed": delayed_json(&now_z),
         "default_sound": default_alarm_sound_json(&app),
         "stream_providers": stream_providers_json(&app),
         "now": now_u,
@@ -438,6 +454,13 @@ pub async fn timers_update(
 
 pub async fn timers_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
     app.engine.stop_alarm_preview();
+    if let Some(store) = crate::delayed::get() {
+        match store.remove(std::slice::from_ref(&id)) {
+            Ok(gone) if !gone.is_empty() => return ok(),
+            Ok(_) => {}
+            Err(e) => return bad(e),
+        }
+    }
     match app.timers.remove(&id) {
         Ok(true) => {
             let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));

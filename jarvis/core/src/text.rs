@@ -73,6 +73,9 @@ impl Engine {
                 return Ok(crate::bluetooth::status_reply().await);
             }
             if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
+            if let Some(answer) = crate::delayed::handle(command, &s.now()) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
