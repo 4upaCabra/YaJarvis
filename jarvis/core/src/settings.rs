@@ -516,6 +516,23 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// По умолчанию всё выключено: нет устройств и нет сводки.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlarmPrep {
+    /// За сколько минут до будильника.
+    pub minutes: u16,
+    /// Свет и шторы Home Assistant.
+    pub devices: Vec<String>,
+    pub summary: bool,
+}
+
+impl Default for AlarmPrep {
+    fn default() -> Self {
+        Self { minutes: 15, devices: vec![], summary: false }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
@@ -716,6 +733,8 @@ pub struct Settings {
     /// Gemini 4 Live уже добавлена в профили (одна миграция: если потом сняли галочку — не трогаем).
     pub gemini4_added: bool,
     pub speaker_room: String,
+    /// Свет и шторы перед будильником и сводка после него.
+    pub alarm_prep: AlarmPrep,
     /// Сцена Home Assistant на двойное касание «Алисы»; пусто — слушать без слова активации.
     pub double_tap_scene: String,
     pub volume: i64,
@@ -891,6 +910,7 @@ impl Default for Settings {
             gemini4_added: false,
             speaker_room: String::new(),
             double_tap_scene: String::new(),
+            alarm_prep: AlarmPrep::default(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,
