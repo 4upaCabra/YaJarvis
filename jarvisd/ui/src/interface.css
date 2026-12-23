@@ -348,6 +348,8 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .app .side .nav .open-preferences{display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}
+/* На телефоне «Умный дом» — в нижней панели, в меню «Ещё» он не повторяется. */
+@media(max-width:860px){.app .side .nav a[data-page="home-assistant"]{display:none}}
 @media(min-width:861px){
   .app .side .nav .mobile-setting{display:none}
   .app .side .nav .open-preferences{display:flex}
