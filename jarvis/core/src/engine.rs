@@ -1360,6 +1360,8 @@ impl Engine {
     /// Проигрываем уведомление на выбранной пользователем громкости.
     pub fn remind(&self, item: &crate::timers::Item) {
         if self.store.with(|s| s.dnd()) {
+            let now = self.store.now().timestamp().as_second();
+            self.timers.add_missed(true, &item.label, now);
             self.timers.dismiss();
             crate::led::station_event("notification_passive");
             return;
@@ -2379,6 +2381,11 @@ impl Engine {
             return true;
         }
         let (local,now,button_only)=self.store.with(|s|(s.native_timers||s.standalone_no_alice,s.now(),s.alarm_button_only));
+        if !alarm && let Some(reply)=self.timers.missed_reply(&cmd,&now) {
+            self.journal.note("пропущенное", &text, &reply);
+            self.speak_local(&reply);
+            return true;
+        }
         if (alarm || local) && let Some(reply)=self.timers.handle_voice_with(&cmd,&now,
             if button_only {crate::timers::DismissMode::Button} else {crate::timers::DismissMode::Both}) {
             if alarm && !self.timers.is_ringing() {
@@ -4729,6 +4736,12 @@ impl Engine {
             return HandleResult::DoneSay(answer);
         }
         let s_snap = self.store.get();
+        if crate::timers::asks_missed(&cmd) && x.dialog().claim_local_schedule()
+            && let Some(answer) = self.timers.missed_reply(&cmd, &s_snap.now()) {
+            quiet();
+            note("пропущенное", &answer);
+            return HandleResult::DoneSay(answer);
+        }
         if crate::offline_voice::asks_time(&cmd) && !self.timers.is_ringing() {
             self.timers.show_clock();
         }
