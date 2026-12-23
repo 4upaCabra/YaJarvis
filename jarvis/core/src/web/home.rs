@@ -101,6 +101,22 @@ pub async fn run_scenario(State(_app): State<App>, Path(id): Path<String>) -> Re
     }
 }
 
+/// Кнопка «Проверить» в редакторе сценария: выполнить действие, не сохраняя сценарий.
+pub async fn try_action(State(_app): State<App>, Json(action): Json<home::scenarios::Action>) -> Response {
+    if !matches!(action, home::scenarios::Action::Ha { .. }) {
+        return bad("Проверить можно только действие с устройствами Home Assistant.");
+    }
+    let h = match home() {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match blocking(move || home::scenarios::try_action(&h, &action)).await {
+        Ok(Ok(())) => reply(StatusCode::OK, json!({"ok": true})),
+        Ok(Err(e)) => bad(e),
+        Err(r) => r,
+    }
+}
+
 /// Для отладки новых устройств: кадры модуля, которые мы не поняли.
 pub async fn debug(State(_app): State<App>) -> Response {
     match home() {

@@ -127,6 +127,8 @@ pub struct Hooks {
     /// Любая команда умного дома голосом через другие источники (HA, Яндекс, Xiaomi…).
     pub command: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
     pub plugin: Arc<dyn Fn(String, String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
+    /// Действие над устройством Home Assistant: {entity_id, action, brightness_pct, …}.
+    pub ha: Arc<dyn Fn(Value) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
     pub volume: Arc<dyn Fn(i64) + Send + Sync>,
     pub room: Arc<dyn Fn() -> String + Send + Sync>,
 }

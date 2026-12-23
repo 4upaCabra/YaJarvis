@@ -786,6 +786,7 @@ async fn run(f: Flags, store: settings::Store) {
         let (m1, h1, m2, h2) = (music.clone(), host.clone(), music.clone(), host.clone());
         let cmd_tools = home_tools.clone();
         let (plugin_host, plugin_music) = (host.clone(), music.clone());
+        let (ha_host, ha_store) = (host.clone(), store.clone());
         home.start(
             home::Hooks {
                 rt: tokio::runtime::Handle::current(),
@@ -815,6 +816,16 @@ async fn run(f: Flags, store: settings::Store) {
                             m.adopt_from_command(&h, &id, state).await;
                         }
                         Ok(())
+                    })
+                }),
+                ha: Arc::new(move |args| {
+                    let (h, config) = (ha_host.clone(), ha_store.with(|s| s.home_assistant.clone()));
+                    Box::pin(async move {
+                        let params = serde_json::json!({"op": "panel_control", "config": config, "args": args});
+                        h.provider("homeassistant")?
+                            .request("homeassistant", params, std::time::Duration::from_secs(20))
+                            .await
+                            .map(|_| ())
                     })
                 }),
                 volume: Arc::new(|level| {
