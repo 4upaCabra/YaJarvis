@@ -883,6 +883,7 @@ pub fn release_for_exit() {
             write(&c.path, 0);
         }
         st.restore_triggers();
+        if let Some(panel) = &mut st.station2 { panel.release(); }
     }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
