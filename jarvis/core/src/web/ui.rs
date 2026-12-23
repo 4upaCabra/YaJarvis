@@ -47,10 +47,12 @@ pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
         None => ("index.html", find("index.html")),
     };
     let Some(raw) = raw else { return super::empty(StatusCode::NOT_FOUND) };
+    // Имена файлов в immutable меняются вместе с содержимым. Остальное (страница и номер сборки панели)
+    // браузер не должен хранить: иначе после обновления колонки он восстанавливает вкладку со старой панелью.
     let cache = if name.starts_with("_app/immutable/") || name.starts_with("assets/") {
         HeaderValue::from_static("public, max-age=31536000, immutable")
     } else {
-        HeaderValue::from_static("no-cache")
+        HeaderValue::from_static("no-store")
     };
     let compressed = raw.starts_with(&[0x1f, 0x8b]);
     let mut b = Response::builder()
@@ -72,4 +74,30 @@ pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
         Body::from(out)
     };
     b.body(body).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn cache(path: &str) -> String {
+        let r = serve(path.parse().unwrap(), HeaderMap::new()).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        r.headers()[header::CACHE_CONTROL].to_str().unwrap().into()
+    }
+
+    #[tokio::test]
+    async fn page_and_build_number_are_not_stored_hashed_assets_are() {
+        for path in ["/", "/index.html", "/home-assistant", "/_app/version.json"] {
+            assert_eq!(cache(path).await, "no-store", "{path}");
+        }
+        let (asset, _) = UI.iter().find(|(n, _)| n.starts_with("_app/immutable/")).unwrap();
+        assert_eq!(cache(&format!("/{asset}")).await, "public, max-age=31536000, immutable");
+    }
+
+    #[tokio::test]
+    async fn missing_old_chunk_is_404_not_the_page() {
+        let r = serve("/_app/immutable/chunks/gone.js".parse().unwrap(), HeaderMap::new()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
 }
