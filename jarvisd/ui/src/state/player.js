@@ -30,9 +30,10 @@ export function isTrackLiked(id) {
   return Boolean(id && likedIds.has(id));
 }
 
-export function syncLikedIds(ids) {
+// partial: пришла только страница списка — сердечки остальных треков не трогаем.
+export function syncLikedIds(ids, partial = false) {
   if (!Array.isArray(ids)) return;
-  const next = new Set(ids.filter(Boolean));
+  const next = new Set(partial ? [...likedIds, ...ids.filter(Boolean)] : ids.filter(Boolean));
   let changed = next.size !== likedIds.size;
   if (!changed) {
     for (const id of next) {

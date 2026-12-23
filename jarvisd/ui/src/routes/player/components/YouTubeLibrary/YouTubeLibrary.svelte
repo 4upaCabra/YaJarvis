@@ -127,7 +127,13 @@
         if (change.liked) {
           void fetchLibrary();
         } else {
-          library = { ...library, liked: (library.liked || []).filter((item) => item.ID !== change.id) };
+          const rest = (library.liked || []).filter((item) => item.ID !== change.id);
+          const gone = (library.liked || []).length - rest.length;
+          library = {
+            ...library,
+            liked: rest,
+            ...(typeof library.liked_total === "number" && { liked_total: Math.max(0, library.liked_total - gone) }),
+          };
         }
       }
     });
@@ -152,6 +158,12 @@
     }
   });
 
+  // Лайки могли сдвинуться между страницами, а ключ строки там — сам трек.
+  function withoutRepeats(have, more) {
+    const known = new Set(have.map((track) => track.ID));
+    return [...have, ...(more || []).filter((track) => !known.has(track.ID))];
+  }
+
   async function fetchLibrary(refresh = false, append = false) {
     if (!signedIn) return;
     if (append && (loading || likedPageLoading || !likedHasMore || loadError)) return;
@@ -164,13 +176,13 @@
       const data = await youtubeLibrary(refresh, offset, 50);
       if (seq !== librarySeq) return;
       library = append
-        ? { ...library, ...data, liked: [...liked, ...(data?.liked || [])] }
+        ? { ...library, ...data, liked: withoutRepeats(liked, data?.liked) }
         : data;
-      likedHasMore = Boolean(data?.liked?.length) && liked.length < likedCount;
+      likedHasMore = liked.length > offset && liked.length < likedCount;
       loadError = data?.error || "";
       onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: data?.liked_total ?? (data?.liked || []).length });
-      if (!append && Array.isArray(data?.liked)) {
-        syncLikedIds(data.liked.map((t) => t.ID));
+      if (Array.isArray(data?.liked)) {
+        syncLikedIds(data.liked.map((t) => t.ID), append || (data.liked_total ?? 0) > data.liked.length);
       }
       if (refresh && selectedPlaylist) {
         void openPlaylist(selectedPlaylist, true);
