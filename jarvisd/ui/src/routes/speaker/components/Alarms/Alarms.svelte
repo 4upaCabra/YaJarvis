@@ -1185,6 +1185,14 @@
             "Новые будильники по голосу можно отключать и кнопкой, и голосом")} />
         <small>Для новых будильников, поставленных голосом.</small>
       </div>
+      <div class="f">
+        <label for="alarm-repeat">Повторять, если не выключили</label>
+        <SettingSelect id="alarm-repeat" label="Повторять будильник, если его не выключили" value={!!settings.alarm_repeat} disabled={pending.has("alarm_repeat")}
+          onchange={(next) => saveToggle("alarm_repeat", next,
+            "Невыключенный будильник прозвучит ещё три раза",
+            "Будильник больше не повторяется")} />
+        <small>Ещё три раза, через 5 минут. Если колонка была выключена и опоздала больше чем на полчаса, она не зазвонит, а сообщит о пропуске.</small>
+      </div>
     </div>
     </section>
     <AlarmPrep {settings} {pending} {saveToggle} />

@@ -866,6 +866,8 @@ async fn run(f: Flags, store: settings::Store) {
                 })
                 .ok();
         }));
+        let repeat_store = store.clone();
+        timers.set_repeat_alarms(move || repeat_store.with(|s| s.alarm_repeat));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {

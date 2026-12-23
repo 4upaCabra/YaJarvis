@@ -787,6 +787,9 @@ pub struct Settings {
     pub native_timers: bool,
     #[serde(default)]
     pub alarm_button_only: bool,
+    /// Повторять невыключенный будильник ещё три раза; сильно опоздавший — не звонить, а сообщить.
+    #[serde(default)]
+    pub alarm_repeat: bool,
     /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
@@ -935,6 +938,7 @@ impl Default for Settings {
             local_domain: String::new(),
             native_timers: true,
             alarm_button_only: false,
+            alarm_repeat: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
