@@ -171,22 +171,98 @@ fn selected_voice(value: &Value) -> Result<&str, String> {
         .ok_or_else(|| "Этот голос недоступен для подписки ChatGPT".into())
 }
 
-async fn rejected_model(mut response: reqwest::Response) -> bool {
-    if !matches!(response.status().as_u16(), 400 | 404 | 422) { return false; }
-    let mut bytes = Vec::new();
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(_) => return false,
-        };
-        if bytes.len() + chunk.len() > 8192 { return false; }
-        bytes.extend_from_slice(&chunk);
-    }
-    let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else { return false };
+fn is_rejected_model(payload: &Value) -> bool {
     let error = &payload["error"];
     matches!(error["code"].as_str(), Some("model_not_found" | "unsupported_model" | "model_not_available" | "invalid_model"))
         || error["param"] == "model"
+}
+
+fn is_free_plan(plan: Option<&str>) -> bool {
+    plan.is_some_and(|p| p.trim().eq_ignore_ascii_case("free"))
+}
+
+fn is_not_found_detail(payload: &Value) -> bool {
+    payload["error"].is_null()
+        && payload["code"].is_null()
+        && payload["detail"]
+            .as_str()
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("not found"))
+}
+
+async fn probe_free_plan(provider: &ChatGpt, client: &reqwest::Client, auth: &Value) -> bool {
+    let (Some(access), Some(account)) = (auth["access"].as_str(), auth["account"].as_str()) else {
+        return false;
+    };
+    let Ok(response) = client
+        .get(&provider.usage_url)
+        .timeout(Duration::from_secs(5))
+        .bearer_auth(access)
+        .header("ChatGPT-Account-Id", account)
+        .header("Accept", "application/json")
+        .header("User-Agent", "codex-cli")
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let Ok(data) = super::json_response(response).await else {
+        return false;
+    };
+    if !is_free_plan(data["plan_type"].as_str()) {
+        return false;
+    }
+    if !is_free_plan(auth["plan"].as_str())
+        && let Some(local_id) = auth["_local_id"].as_str().filter(|s| !s.is_empty())
+    {
+        let mut after = auth.clone();
+        after["plan"] = "free".into();
+        let _ = (provider.services)(
+            "auth.set".into(),
+            json!({"id": local_id, "before": auth, "after": after}),
+        )
+        .await;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn classify_signaling_failure(
+    provider: &ChatGpt,
+    client: &reqwest::Client,
+    auth: &Value,
+    voice: &str,
+    status: reqwest::StatusCode,
+    retry: i64,
+    payload: Option<Value>,
+    meter: Option<&Arc<Meter>>,
+) -> String {
+    let code = status.as_u16();
+    if let Some(f) = payload
+        .as_ref()
+        .and_then(|p| super::account_error::classify(code, p, retry))
+    {
+        if let Some(m) = meter
+            && f.reason == "limit"
+        {
+            m.limit();
+            m.finish_background();
+        }
+        return f.wire();
+    }
+    if code == 404
+        && payload.as_ref().is_some_and(is_not_found_detail)
+        && (is_free_plan(auth["plan"].as_str()) || probe_free_plan(provider, client, auth).await)
+    {
+        return super::account_error::Failure {
+            reason: "access",
+            retry: retry.clamp(1, 86400),
+        }
+        .wire();
+    }
+    if matches!(code, 400 | 404 | 422) {
+        return format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})");
+    }
+    format!("ChatGPT ответил HTTP {code}; причина не подтверждает проблему аккаунта")
 }
 
 fn audio_bitrate(sdp: &str) -> i32 {
@@ -588,9 +664,16 @@ async fn connect_rtc_call(
         return Err(format!("Dot недоступен (HTTP {code})"));
     }
     if dot_target.is_none() && matches!(response.status().as_u16(), 400 | 404 | 422) {
-        let status = response.status();
-        if !rejected_model(response).await {
-            return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
+        let (status, retry, payload) = super::account_error::read_body(response).await;
+        if !payload.as_ref().is_some_and(is_rejected_model) {
+            return Err(if claim_call_id.is_some() {
+                classify_signaling_failure(
+                    provider, &client, auth, voice, status, retry, payload, meter,
+                )
+                .await
+            } else {
+                format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})")
+            });
         }
         requested_model = LIVE_1;
         response = send(requested_model).await.map_err(|e| {
@@ -598,16 +681,15 @@ async fn connect_rtc_call(
             super::net_error("Не создать резервный звонок ChatGPT", &e)
         })?;
     }
-    let status = response.status();
-    if !status.is_success() {
-        let error = super::account_error::rejected(response).await;
-        if let Some(m) = meter
-            && super::account_error::Failure::parse(&error).is_some_and(|f| f.reason == "limit")
-        {
-            m.limit();
-            m.finish_background();
+    if !response.status().is_success() {
+        if claim_call_id.is_none() {
+            return Err(super::account_error::rejected(response).await);
         }
-        return Err(error);
+        let (status, retry, payload) = super::account_error::read_body(response).await;
+        return Err(classify_signaling_failure(
+            provider, &client, auth, voice, status, retry, payload, meter,
+        )
+        .await);
     }
     let mut dot = dot_target.as_ref().map(|(_, root)| dot::Call::bind(root, &response, dot_post)).transpose()?;
     let mut attach_rx = None;

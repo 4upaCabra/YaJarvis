@@ -310,3 +310,305 @@ async fn usage_force_refreshes_cache_and_errors_expire_quickly() {
     assert_eq!(refreshed["windows"]["five_hour"]["remaining_percent"], 65.0);
     server.await.unwrap();
 }
+
+
+async fn voice_test_provider(
+    auto: bool,
+    cached_plan: &str,
+) -> (
+    ChatGpt,
+    Arc<Mutex<(Value, usize)>>,
+    tokio::net::TcpListener,
+    tokio::net::TcpListener,
+) {
+    let (cb, state) = host(auto);
+    state.lock().unwrap().0["plan"] = cached_plan.into();
+    let wrapped: Callback = Arc::new(move |method, p| {
+        let cb = cb.clone();
+        Box::pin(async move {
+            if matches!(method.as_str(), "voice.stats" | "voice.event") {
+                Ok(Value::Null)
+            } else {
+                cb(method, p).await
+            }
+        })
+    });
+    let mut provider = ChatGpt::new(wrapped);
+    let call_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let usage_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    provider.call_url = format!("http://{}/call", call_listener.local_addr().unwrap());
+    provider.usage_url = format!("http://{}/usage", usage_listener.local_addr().unwrap());
+    (provider, state, call_listener, usage_listener)
+}
+
+#[tokio::test]
+async fn voice_404_on_downgraded_free_plan_updates_plan_and_switches_account() {
+    let accounts = Arc::new(Mutex::new((
+        vec![
+            {
+                let mut a = saved("a");
+                a["plan"] = "plus".into();
+                a
+            },
+            {
+                let mut b = saved("b");
+                b["plan"] = "plus".into();
+                b
+            },
+        ],
+        0usize,
+        Vec::<(String, String)>::new(),
+    )));
+    let state = accounts.clone();
+    let cb: Callback = Arc::new(move |method, p| {
+        let state = state.clone();
+        Box::pin(async move {
+            let mut s = state.lock().unwrap();
+            match method.as_str() {
+                "network" => Ok(json!({})),
+                "voice.stats" | "voice.event" | "accounts.ok" => Ok(Value::Null),
+                "auth.get" | "accounts.prepare" => {
+                    let active = s.1;
+                    Ok(s.0[active].clone())
+                }
+                "auth.set" => {
+                    let id = p["id"].as_str().unwrap();
+                    let acc = s.0.iter_mut().find(|a| a["_local_id"] == id).unwrap();
+                    assert_eq!(*acc, p["before"]);
+                    *acc = p["after"].clone();
+                    Ok(json!(true))
+                }
+                "accounts.failover" => {
+                    let active = s.1;
+                    assert_eq!(s.0[active]["_local_id"], p["before"]["_local_id"]);
+                    s.2.push((
+                        p["reason"].as_str().unwrap_or("").into(),
+                        p["scope"].as_str().unwrap_or("").into(),
+                    ));
+                    if active == 0 {
+                        s.1 = 1;
+                        Ok(json!({"switched": true}))
+                    } else {
+                        Ok(json!({"switched": false}))
+                    }
+                }
+                _ => Err(format!("unexpected callback {method}")),
+            }
+        })
+    });
+    let mut provider = ChatGpt::new(cb);
+    let call_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let usage_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    provider.call_url = format!("http://{}/call", call_listener.local_addr().unwrap());
+    provider.usage_url = format!("http://{}/usage", usage_listener.local_addr().unwrap());
+
+    let call_srv = tokio::spawn(async move {
+        let first = reply(&call_listener, 404, r#"{"detail":"Not Found"}"#).await;
+        assert!(first.contains("Bearer token-a"));
+        let second = reply(
+            &call_listener,
+            429,
+            r#"{"error":{"code":"voice_usage_limit_reached"}}"#,
+        )
+        .await;
+        assert!(second.contains("Bearer token-b"));
+    });
+    let usage_srv = tokio::spawn(async move {
+        let req = reply(&usage_listener, 200, r#"{"plan_type":"free"}"#).await;
+        assert!(req.starts_with("GET /usage"));
+        assert!(req.contains("Bearer token-a"));
+    });
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(15),
+        provider.request(
+            "voice.open",
+            json!({"id": "downgraded", "profile": {"voice": "cove"}}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("Ограничение"), "{err}");
+    call_srv.await.unwrap();
+    usage_srv.await.unwrap();
+
+    let s = accounts.lock().unwrap();
+    assert_eq!(s.0[0]["plan"], "free");
+    assert_eq!(s.1, 1);
+    assert_eq!(
+        s.2,
+        vec![
+            ("access".into(), "voice".into()),
+            ("limit".into(), "voice".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn voice_404_does_not_rotate_for_non_downgrade_errors_or_plus_plan() {
+    for (name, cached_plan, replies, usage_reply) in [
+        (
+            "plus_confirmed",
+            "plus",
+            vec![(404u16, r#"{"detail":"Not Found"}"#)],
+            Some((200u16, r#"{"plan_type":"plus"}"#)),
+        ),
+        (
+            "usage_500",
+            "plus",
+            vec![(404u16, r#"{"detail":"Not Found"}"#)],
+            Some((500u16, "{}")),
+        ),
+        (
+            "html_404_even_free",
+            "free",
+            vec![(404u16, "<html>Not Found</html>")],
+            None,
+        ),
+        (
+            "empty_json_404_even_free",
+            "free",
+            vec![(404u16, "{}")],
+            None,
+        ),
+        (
+            "invalid_voice_404_even_free",
+            "free",
+            vec![(404u16, r#"{"error":{"code":"invalid_voice"}}"#)],
+            None,
+        ),
+        (
+            "region_404_even_free",
+            "free",
+            vec![(404u16, r#"{"error":{"code":"unsupported_country_region_territory"}}"#)],
+            None,
+        ),
+        (
+            "model_not_found_after_retry_even_free",
+            "free",
+            vec![
+                (404u16, r#"{"error":{"code":"model_not_found","param":"model"}}"#),
+                (404u16, r#"{"error":{"code":"model_not_found","param":"model"}}"#),
+            ],
+            None,
+        ),
+        (
+            "invalid_voice_400",
+            "plus",
+            vec![(400u16, r#"{"error":{"code":"invalid_voice"}}"#)],
+            None,
+        ),
+    ] {
+        let (provider, state, call_listener, usage_listener) =
+            voice_test_provider(true, cached_plan).await;
+        let call_srv = tokio::spawn(async move {
+            for (status, body) in replies {
+                reply(&call_listener, status, body).await;
+            }
+        });
+        let usage_srv = tokio::spawn(async move {
+            if let Some((status, body)) = usage_reply {
+                reply(&usage_listener, status, body).await;
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(120), usage_listener.accept())
+                        .await
+                        .is_err(),
+                    "unexpected usage probe for {name}"
+                );
+            }
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(15),
+            provider.request(
+                "voice.open",
+                json!({"id": name, "profile": {"voice": "cove"}}),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("отклонил голос"), "{name}: {err}");
+        assert_eq!(state.lock().unwrap().1, 0, "{name} must not rotate");
+        assert_eq!(state.lock().unwrap().0["plan"], cached_plan, "{name} must keep plan");
+        call_srv.await.unwrap();
+        usage_srv.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn voice_404_with_explicit_access_error_code_or_cached_free_plan_switches_without_usage_probe() {
+    for (name, cached_plan, call_status, call_body) in [
+        ("cached_free_404", "free", 404u16, r#"{"detail":"Not Found"}"#),
+        ("explicit_code_404", "plus", 404u16, r#"{"error":{"code":"subscription_required"}}"#),
+        ("explicit_code_400", "plus", 400u16, r#"{"error":{"code":"voice_not_available"}}"#),
+    ] {
+        let (provider, state, call_listener, usage_listener) =
+            voice_test_provider(false, cached_plan).await;
+        let call_srv = tokio::spawn(async move {
+            reply(&call_listener, call_status, call_body).await;
+        });
+        let usage_srv = tokio::spawn(async move {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), usage_listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected usage probe for {name}"
+            );
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(15),
+            provider.request(
+                "voice.open",
+                json!({"id": name, "profile": {"voice": "cove"}}),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("Аккаунту недоступен"), "{name}: {err}");
+        assert_eq!(state.lock().unwrap().1, 1, "{name} must trigger failover");
+        call_srv.await.unwrap();
+        usage_srv.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn voice_transcribe_404_does_not_leak_wire_error_or_probe_usage() {
+    let (provider, state, call_listener, usage_listener) = voice_test_provider(true, "free").await;
+    let call_srv = tokio::spawn(async move {
+        reply(&call_listener, 404, r#"{"detail":"Not Found"}"#).await;
+    });
+    let usage_srv = tokio::spawn(async move {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), usage_listener.accept())
+                .await
+                .is_err(),
+            "voice.transcribe must not probe usage"
+        );
+    });
+    let ogg = crate::ogg::tests::make_test_ogg(10);
+    let err = tokio::time::timeout(
+        Duration::from_secs(15),
+        provider.request(
+            "voice.transcribe",
+            json!({
+                "id": "stt-404",
+                "audio": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ogg),
+                "format": "ogg",
+                "voice": "cove"
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(!err.contains("CGACCOUNT"), "leaked wire error: {err}");
+    assert!(err.contains("отклонил голос"), "{err}");
+    assert_eq!(state.lock().unwrap().1, 0);
+    call_srv.await.unwrap();
+    usage_srv.await.unwrap();
+}

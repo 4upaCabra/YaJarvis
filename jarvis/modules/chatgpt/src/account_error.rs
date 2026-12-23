@@ -64,8 +64,10 @@ pub fn classify(status: u16, p: &Value, retry: i64) -> Option<Failure> {
         retry: retry.clamp(1, 86400),
     })
 }
-pub async fn rejected(mut response: reqwest::Response) -> String {
-    let status = response.status().as_u16();
+pub(crate) async fn read_body(
+    mut response: reqwest::Response,
+) -> (reqwest::StatusCode, i64, Option<Value>) {
+    let status = response.status();
     let retry = response
         .headers()
         .get("Retry-After")
@@ -73,18 +75,29 @@ pub async fn rejected(mut response: reqwest::Response) -> String {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if bytes.len() + chunk.len() > 16384 {
-            break;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > 16384 {
+                    return (status, retry, None);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return (status, retry, None),
         }
-        bytes.extend(chunk);
     }
-    if let Ok(p) = serde_json::from_slice::<Value>(&bytes) {
-        if let Some(f) = classify(status, &p, retry) {
+    (status, retry, serde_json::from_slice::<Value>(&bytes).ok())
+}
+pub async fn rejected(response: reqwest::Response) -> String {
+    let (status, retry, payload) = read_body(response).await;
+    let code = status.as_u16();
+    if let Some(p) = payload {
+        if let Some(f) = classify(code, &p, retry) {
             return f.wire();
         }
     }
-    format!("ChatGPT ответил HTTP {status}; причина не подтверждает проблему аккаунта")
+    format!("ChatGPT ответил HTTP {code}; причина не подтверждает проблему аккаунта")
 }
 #[cfg(test)]
 mod tests {
