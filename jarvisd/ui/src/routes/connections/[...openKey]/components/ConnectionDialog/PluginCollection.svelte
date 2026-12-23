@@ -1,4 +1,5 @@
 <script>
+  import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { icon, toast } from "#helpers/core.js";
   import PluginCollection from "./PluginCollection.svelte";
@@ -56,9 +57,20 @@
     }
   });
 
+  function isRangeField(sub) {
+    if (!sub) return false;
+    if (sub.type === "range") return true;
+    if (sub.type !== "number") return false;
+    if (sub.min == null || sub.max == null || sub.min === "" || sub.max === "") return false;
+    const min = Number(sub.min);
+    const max = Number(sub.max);
+    return Number.isFinite(min) && Number.isFinite(max) && max > min;
+  }
+
   function defaultValueFor(sub) {
     if (sub.default !== undefined && sub.default !== null) return clone(sub.default);
     if (sub.type === "bool") return false;
+    if (isRangeField(sub)) return Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0;
     if (sub.type === "number") return null;
     if (sub.type === "select") return sub.options?.[0] ?? "";
     if (isCollection(sub)) return [];
@@ -209,6 +221,13 @@
     </select>
   {:else if sub.type === "bool"}
     <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />
+  {:else if isRangeField(sub)}
+    {@const min = Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0}
+    {@const max = Number.isFinite(Number(sub.max)) && Number(sub.max) > min ? Number(sub.max) : min + 100}
+    {@const step = Number.isFinite(Number(sub.step)) && Number(sub.step) > 0 ? Number(sub.step) : 1}
+    {@const cur = Number.isFinite(Number(val)) ? Math.min(max, Math.max(min, Number(val))) : min}
+    <SettingRange {id} label={sub.label || sub.key} {min} {max} {step} value={cur}
+      format={(v) => `${v}${sub.unit || ""}`} onchange={(next) => onSet(next)} />
   {:else if sub.type === "number"}
     <input
       {id}

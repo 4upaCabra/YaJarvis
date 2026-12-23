@@ -121,6 +121,14 @@ pub struct Setting {
     pub max_items: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
 }
@@ -166,6 +174,28 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
                 }
             }
             "select" => {}
+            "range" => {
+                if let Some(lo) = s.min
+                    && !lo.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный min", s.key));
+                }
+                if let Some(hi) = s.max
+                    && !hi.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный max", s.key));
+                }
+                if let (Some(lo), Some(hi)) = (s.min, s.max)
+                    && hi <= lo
+                {
+                    return Err(format!("settings: «{}»: max должен быть больше min", s.key));
+                }
+                if let Some(st) = s.step
+                    && (!st.is_finite() || st <= 0.0)
+                {
+                    return Err(format!("settings: «{}»: step должен быть > 0", s.key));
+                }
+            }
             kind if is_collection_kind(kind) => {
                 if depth >= MAX_SETTING_DEPTH {
                     return Err(format!(
@@ -231,6 +261,24 @@ fn validate_setting_value(s: &Setting, v: &Value, depth: usize) -> Result<Value,
                 Ok(v.clone())
             } else {
                 Err(format!("«{}»: ожидается число", setting_title(s)))
+            }
+        }
+        "range" => {
+            let num = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("«{}»: ожидается число", setting_title(s)))?;
+            let mut clamped = num;
+            if let Some(lo) = s.min {
+                clamped = clamped.max(lo);
+            }
+            if let Some(hi) = s.max {
+                clamped = clamped.min(hi);
+            }
+            if clamped.fract() == 0.0 {
+                Ok(json!(clamped as i64))
+            } else {
+                Ok(json!(clamped))
             }
         }
         kind if is_collection_kind(kind) => {
@@ -1676,6 +1724,10 @@ impl Host {
                     continue;
                 }
                 if is_collection_kind(&s.kind) {
+                    updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
+                    continue;
+                }
+                if s.kind == "range" {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
                 }
