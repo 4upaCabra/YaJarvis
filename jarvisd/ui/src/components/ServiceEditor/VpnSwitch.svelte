@@ -14,7 +14,7 @@
 {#if describe}
   <div class="cn-vpn">
     {@render toggle()}
-    <small class="muted">{!state.vless?.set ? "Сначала добавьте VPN в разделе «Сеть → VPN»" : checked ? "идёт через ваш VPN" : "напрямую, без VPN"}</small>
+    <small class="muted">{state.vless?.plugin_removed ? "напрямую: плагин VPN удалён" : !state.vless?.set ? "Сначала добавьте VPN в разделе «Сеть → VPN»" : checked ? "идёт через ваш VPN" : "напрямую, без VPN"}</small>
   </div>
 {:else}
   {@render toggle()}

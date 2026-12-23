@@ -250,6 +250,9 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let ha = &s.home_assistant;
     let mut vless = vless_view(&s.vless);
     let (info, verr) = app.proxy.status();
+    if app.proxy.removed() {
+        vless["plugin_removed"] = true.into();
+    }
     if !verr.is_empty() {
         vless["error"] = verr.into();
     }

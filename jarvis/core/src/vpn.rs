@@ -38,6 +38,7 @@ struct St {
     tun: Option<Tunnel>,
     err: String,
     cleared: bool,
+    removed: bool,
 }
 
 pub struct Proxy {
@@ -78,6 +79,9 @@ impl Proxy {
         if st.link != link {
             return Route::Blocked("VPN применяет настройки".into());
         }
+        if st.removed {
+            return Route::Direct;
+        }
         match &st.tun {
             Some(t) => Route::Tunnel(t.clone()),
             None => Route::Blocked(if st.err.is_empty() {
@@ -95,6 +99,11 @@ impl Proxy {
             Route::Tunnel(t) => json!({"socks": t.socks, "user": t.user, "pass": t.pass, "udp":t.udp}),
             Route::Blocked(why) => json!({"error": why}),
         }
+    }
+
+    /// Плагин VPN удалён, сервисы ходят напрямую.
+    pub fn removed(&self) -> bool {
+        self.st.read().unwrap().removed
     }
 
     pub fn status(&self) -> (Option<Value>, String) {
@@ -138,7 +147,12 @@ impl Proxy {
         {
             return;
         }
-        let (tun, err, cleared) = if link.is_empty() {
+        // Плагин VPN удалил сам пользователь: сохранённая ссылка не должна блокировать сеть.
+        // Ссылку и переключатели не трогаем — пригодятся, если плагин вернут.
+        let removed = !link.is_empty() && provider_removed(host);
+        let (tun, err, cleared) = if removed {
+            (None, String::new(), false)
+        } else if link.is_empty() {
             // Clearing the link also closes the module's listener and active streams.
             if let Ok(provider) = vpn_provider(host) {
                 let _ = provider
@@ -170,6 +184,7 @@ impl Proxy {
         st.tun = tun;
         st.err = err;
         st.cleared = cleared;
+        st.removed = removed;
     }
 
     pub async fn run(self: Arc<Self>, host: Arc<Host>) {
@@ -282,6 +297,13 @@ async fn probe_node(provider: &crate::plugins::Runtime, link: &str) -> Option<bo
     Some(value["ok"].as_bool()? && value["code"] == 204)
 }
 
+/// Официальный плагин VPN удалён руками, и другого провайдера нет. Сломанный, выключенный или ещё не
+/// восстановленный из копии плагин сюда не попадает: тогда мимо туннеля не ходим.
+fn provider_removed(host: &Host) -> bool {
+    let g = host.inner.lock().unwrap();
+    !g.plugins.contains_key("vpn") && g.state.get("vpn").is_some_and(|s| s.removed)
+}
+
 /// Включённый плагин с provides "vpn"; официальный «vpn» побеждает.
 pub(crate) fn vpn_provider(host: &Host) -> Result<crate::plugins::Runtime, String> {
     let g = host.inner.lock().unwrap();
@@ -392,6 +414,14 @@ mod tests {
             assert!(proxy.set_link(&host, link).await.is_err());
             host.uninstall("vpn").await.unwrap();
             assert!(vpn_provider(&host).is_err());
+            assert_eq!(store.with(|s| s.vless.clone()), link);
+            proxy.refresh(&host).await;
+            // Обычный (не официальный) плагин не оставляет отметки «удалён» — остаёмся закрытыми.
+            assert!(matches!(proxy.route("openai"), Route::Blocked(_)));
+            host.inner.lock().unwrap().state.insert("vpn".into(), crate::plugins::PluginState { removed: true, official: true, ..Default::default() });
+            proxy.refresh(&host).await;
+            assert!(matches!(proxy.route("openai"), Route::Direct));
+            assert!(proxy.removed() && proxy.status().1.is_empty());
             proxy.set_link(&host, "").await.unwrap();
             assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
             assert!(
