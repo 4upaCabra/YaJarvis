@@ -70,6 +70,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "home_via",
         "home_use",
         "speaker_room",
+        "double_tap_scene",
         "local_domain",
         "dev_mode",
         "language",
@@ -271,6 +272,13 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    let scene = &next.double_tap_scene;
+    if !scene.is_empty()
+        && !(scene.len() <= 255 && scene.starts_with("scene.")
+            && scene.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)))
+    {
+        return Err(invalid("Выберите сцену"));
+    }
     next.local_domain = crate::mdns::sanitize_label(&next.local_domain).map_err(invalid)?;
     for time in [&next.night.from, &next.night.to] {
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
@@ -608,6 +616,17 @@ mod tests {
                 "/api/state не отдаёт настройку {key}"
             );
         }
+    }
+
+    #[test]
+    fn double_tap_takes_only_a_scene() {
+        let mut s = Settings::default();
+        assert!(s.double_tap_scene.is_empty(), "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"double_tap_scene": "scene.evening"})).unwrap();
+        for bad in ["script.open_gate", "lock.front", "scene.a b"] {
+            assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.double_tap_scene, "scene.evening");
     }
 
     #[test]

@@ -52,6 +52,7 @@ mod gemini;
 mod gemini_agent;
 mod heard;
 mod gemini_pool;
+mod ha_scene;
 mod voice_error;
 mod cloud_voice;
 mod classic_voice;
@@ -1089,6 +1090,23 @@ async fn run(f: Flags, store: settings::Store) {
                 }
                 if app.engine.timers.is_ringing() {
                     app.engine.dismiss_timer_button("кнопка");
+                    return;
+                }
+                let (scene, config) = app.store.with(|s| (s.double_tap_scene.clone(), s.home_assistant.clone()));
+                if !scene.is_empty() {
+                    log::info!("кнопка: двойное касание — сцена {scene}");
+                    let (engine, plugins) = (app.engine.clone(), app.plugins.clone());
+                    app.engine.rt.spawn(async move {
+                        let result = ha_scene::run(&plugins, &config, &scene).await;
+                        if let Err(e) = &result {
+                            log::info!("кнопка: сцена {scene}: {e}");
+                            engine.journal.note("кнопка", "двойное касание", e);
+                        }
+                        let ok = result.is_ok();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            engine.play_sound(if ok { sounds::Sound::TurnOn } else { sounds::Sound::Error });
+                        }).await;
+                    });
                     return;
                 }
                 log::info!("кнопка: двойное касание — слушаю без слова активации");
