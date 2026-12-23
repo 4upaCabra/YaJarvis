@@ -4,7 +4,7 @@ use super::{App, bad, ok, reply};
 use crate::settings::rand_hex;
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -19,6 +19,7 @@ use std::{
 
 const COOKIE: &str = "jarvis_session";
 const MONTH: u64 = 30 * 24 * 3600;
+const DAY: u64 = 24 * 3600;
 
 pub struct Fail {
     n: u32,
@@ -46,22 +47,41 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
-pub fn logged_in(app: &App, headers: &HeaderMap) -> bool {
-    let Some(c) = cookie_value(headers, COOKIE) else { return false };
-    let Some((exp, _)) = c.split_once('.') else { return false };
-    let Ok(n) = exp.parse::<i64>() else { return false };
-    if now_unix() > n {
-        return false;
+/// Срок действующего входа. None — cookie нет, она подделана, просрочена или подписана старым ключом.
+fn session_expiry(key: &str, headers: &HeaderMap, now: i64) -> Option<i64> {
+    let c = cookie_value(headers, COOKIE)?;
+    let exp = c.split_once('.')?.0.parse::<i64>().ok()?;
+    if now > exp {
+        return None;
     }
-    let want = app.store.with(|s| sign(&s.session_key, n));
+    let want = sign(key, exp);
     // сравнение за постоянное время
-    want.len() == c.len() && want.bytes().zip(c.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+    (want.len() == c.len() && want.bytes().zip(c.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0).then_some(exp)
+}
+
+pub fn logged_in(app: &App, headers: &HeaderMap) -> bool {
+    app.store.with(|s| session_expiry(&s.session_key, headers, now_unix())).is_some()
+}
+
+/// Панелью пользуются: открыли её или что-то поменяли. Фоновые опросы открытой вкладки (GET раз в пару
+/// секунд, лимиты ChatGPT раз в минуту) не в счёт, иначе забытая вкладка держала бы вход вечно.
+fn is_use(method: &Method, path: &str) -> bool {
+    if method == Method::GET { path == "/api/state" } else { path != "/api/chatgpt/usage" }
+}
+
+/// Новая cookie, если панелью пользуются, а выданной больше суток: срок снова 30 дней.
+/// Подписывается тем же ключом, которым проверили вход: смена пароля гасит и такую.
+fn renewal(key: &str, method: &Method, path: &str, exp: i64, now: i64) -> Option<HeaderValue> {
+    (is_use(method, path) && exp - now < (MONTH - DAY) as i64).then(|| cookie_for(key, now))
+}
+
+fn cookie_for(key: &str, now: i64) -> HeaderValue {
+    let v = sign(key, now + MONTH as i64);
+    HeaderValue::from_str(&format!("{COOKIE}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict")).unwrap()
 }
 
 fn session_cookie(app: &App) -> HeaderValue {
-    let exp = now_unix() + MONTH as i64;
-    let v = app.store.with(|s| sign(&s.session_key, exp));
-    HeaderValue::from_str(&format!("{COOKIE}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict")).unwrap()
+    app.store.with(|s| cookie_for(&s.session_key, now_unix()))
 }
 
 fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
@@ -74,10 +94,20 @@ pub async fn require(State(app): State<App>, req: Request, next: Next) -> Respon
     if app.store.with(|s| s.password_hash.is_empty()) {
         return reply(StatusCode::PRECONDITION_REQUIRED, json!({"setup": true, "error": "Задайте пароль для настроек"}));
     }
-    if !logged_in(&app, req.headers()) {
+    let now = now_unix();
+    let renew = app.store.with(|s| {
+        session_expiry(&s.session_key, req.headers(), now)
+            .map(|exp| renewal(&s.session_key, req.method(), req.uri().path(), exp, now))
+    });
+    let Some(renew) = renew else {
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Нужно войти"}));
+    };
+    let response = next.run(req).await;
+    // Обработчик, выдавший свою cookie (смена пароля), главнее.
+    match renew {
+        Some(cookie) if !response.headers().contains_key(header::SET_COOKIE) => with_cookie(response, cookie),
+        _ => response,
     }
-    next.run(req).await
 }
 
 pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
@@ -252,6 +282,65 @@ mod tests {
         let s = sign("k", 1700000000);
         assert!(s.starts_with("1700000000."));
         assert_eq!(s.len(), "1700000000.".len() + 64);
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn headers(cookie: &HeaderValue) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+        h.insert(header::COOKIE, HeaderValue::from_str(pair).unwrap());
+        h
+    }
+
+    #[test]
+    fn used_session_is_extended_unused_one_expires() {
+        let day = DAY as i64;
+        let month = MONTH as i64;
+        let first = cookie_for("k", NOW);
+        let exp = session_expiry("k", &headers(&first), NOW).unwrap();
+        assert_eq!(exp, NOW + month);
+
+        // Свежий вход не переподписываем: не чаще раза в сутки.
+        assert!(renewal("k", &Method::GET, "/api/state", exp, NOW + day - 60).is_none());
+
+        // Открыли панель на 29-й день — ещё 30 дней с этого момента.
+        let later = NOW + 29 * day;
+        let renewed = renewal("k", &Method::GET, "/api/state", exp, later).unwrap();
+        assert!(renewed.to_str().unwrap().contains("HttpOnly; SameSite=Strict"));
+        assert!(renewed.to_str().unwrap().contains(&format!("Max-Age={MONTH}")));
+        assert_eq!(session_expiry("k", &headers(&renewed), later), Some(later + month));
+
+        // Не пользовались 30 дней — вход кончился, и продлевать нечего.
+        assert_eq!(session_expiry("k", &headers(&first), NOW + month + 1), None);
+    }
+
+    #[test]
+    fn only_opening_and_changing_count_as_use() {
+        let exp = NOW + 10 * DAY as i64;
+        for (method, path, used) in [
+            (Method::GET, "/api/state", true),
+            (Method::POST, "/api/say", true),
+            (Method::PUT, "/api/settings", true),
+            (Method::DELETE, "/api/bio/1", true),
+            (Method::GET, "/api/journal", false),
+            (Method::GET, "/api/home", false),
+            (Method::GET, "/api/home-assistant/panel", false),
+            (Method::POST, "/api/chatgpt/usage", false),
+        ] {
+            assert_eq!(renewal("k", &method, path, exp, NOW).is_some(), used, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn forged_or_old_key_session_is_rejected() {
+        let good = cookie_for("k", NOW);
+        assert!(session_expiry("new-key", &headers(&good), NOW).is_none(), "после смены пароля ключ другой");
+        let forged = HeaderValue::from_str(&format!("{COOKIE}={}.00", NOW + 100)).unwrap();
+        assert!(session_expiry("k", &headers(&forged), NOW).is_none());
+        // Продление, подписанное прежним ключом, после смены пароля не действует.
+        let renewed = renewal("k", &Method::PUT, "/api/settings", NOW + 100, NOW).unwrap();
+        assert!(session_expiry("new-key", &headers(&renewed), NOW).is_none());
     }
 
     #[test]
