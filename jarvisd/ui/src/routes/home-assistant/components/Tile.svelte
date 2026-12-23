@@ -82,7 +82,7 @@
       {/each}
     </div>
   {:else}
-    <span class="tile-st">{#if showRoom && e.area}<span class="dim">{e.area} · </span>{/if}{stateText(e)}{#if extra}<span class="dim"> · {extra}</span>{/if}</span>
+    <span class="tile-st">{#if showRoom && e.area}<span class="dim">{e.area}{" · "}</span>{/if}{stateText(e)}{#if extra}<span class="dim">{" · "}{extra}</span>{/if}</span>
   {/if}
   {#if allExcluded || renamed || hasCustomRoom || more || hasMainLight}
     <div class="tags">

@@ -190,7 +190,7 @@ progress.bar::-moz-progress-bar { background: var(--fg); }
 .f > label, .lbl { color: var(--fg2); font-size: 13px; display: flex; gap: 8px; align-items: center; }
 .f.narrow { max-width: 200px; }
 .f.half { max-width: 312px; }
-input[type=text], input[type=password], input[type=number], select, textarea {
+input[type=text], input[type=password], input[type=number], input[type=url], select, textarea {
   background: var(--card); border: 1px solid var(--line2); border-radius: 8px; padding: 0 12px; height: 36px; width: 100%; outline: none;
   transition: border-color .14s var(--ease), box-shadow .14s var(--ease);
 }
@@ -201,7 +201,7 @@ textarea.big { min-height: 240px; }
 textarea.code { font: 12px/20px var(--mono); word-break: break-all; }
 ::placeholder { color: var(--fg3); opacity: 1; }
 :is(input, select, textarea):hover { border-color: var(--line3); }
-:is(input[type=text], input[type=password], input[type=number], select, textarea):focus { border-color: var(--fg2); box-shadow: 0 0 0 3px rgb(237 237 237 / .08); }
+:is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea):focus { border-color: var(--fg2); box-shadow: 0 0 0 3px rgb(237 237 237 / .08); }
 input[type=range] { width: 100%; height: 20px; margin: 0; accent-color: var(--fg); display: block; }
 .val { color: var(--fg); font-family: var(--mono); font-size: 12px; margin-left: auto; }
 .row > input[type=text], .row > input[type=password] { flex: 1; min-width: 180px; width: auto; }
@@ -352,7 +352,7 @@ details .inner { display: grid; gap: 16px; }
   .b { max-width: 86%; }
   .ring.lg { width: 48px; height: 48px; }
   .ring.lg circle { stroke-width: 3; }
-  .btn, input[type=text], input[type=password], input[type=number], select { height: 40px; }
+  .btn, input[type=text], input[type=password], input[type=number], input[type=url], select { height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ring.talk .arc { animation: none; stroke-dasharray: none; }
@@ -639,11 +639,11 @@ h2 { font-size: 17px; line-height: 22px; font-weight: 800; }
 .ib:hover { background: var(--raise); border-color: var(--acc); color: var(--fg); }
 .ib:active { transform: scale(.92); }
 .ib.on { color: var(--acc-ink); background: var(--acc-soft); border-color: transparent; }
-input[type=text], input[type=password], input[type=number], input[type=time], select, textarea {
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea {
   background: var(--bg0); border: 1px solid var(--line2); border-radius: 10px; padding: 0 12px; height: 40px; width: 100%; outline: none; font-weight: 500;
   transition: border-color .15s, box-shadow .15s; }
 textarea { height: auto; padding: 10px 12px; }
-:is(input[type=text], input[type=password], input[type=number], input[type=time], select, textarea):focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
+:is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea):focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
 input[type=range] { accent-color: var(--acc); }
 .seg { background: var(--raise); border: 0; border-radius: 12px; padding: 3px; gap: 2px; }
 .seg button { height: 34px; padding: 0 14px; border-radius: 9px; font-weight: 600; font-size: 13.5px; color: var(--fg2); }
@@ -791,7 +791,7 @@ progress.bar::-moz-progress-bar { background: var(--acc); }
 .sec { margin-bottom: 16px; }
 .conn { background: var(--soft); border-color: var(--soft-line); border-radius: 18px; }
 .opt, .voice, .vpn, .nr, .upd, .bg-run, .play-led, .rvp { background: rgb(0 0 0 / .2); border-color: var(--soft-line); }
-input[type=text], input[type=password], input[type=number], input[type=time], select, textarea { background: rgb(0 0 0 / .25); border-color: rgb(255 255 255 / .07); }
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea { background: rgb(0 0 0 / .25); border-color: rgb(255 255 255 / .07); }
 .seg { background: rgb(0 0 0 / .25); }
 .nav a:where(:not(.prof)):hover, .navbtn:hover, .prof:hover { background: rgb(255 255 255 / .04); }
 
