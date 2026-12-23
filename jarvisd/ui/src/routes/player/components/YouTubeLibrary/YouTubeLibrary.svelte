@@ -101,18 +101,11 @@
     return subscribeLikes((ids, change) => {
       likedSet = new Set(ids);
       if (change?.id && library) {
-        const currentLiked = library.liked || [];
-        const rest = currentLiked.filter((item) => item.ID !== change.id);
-        let nextLiked = rest;
         if (change.liked) {
-          const entry = {
-            ID: change.id,
-            Title: change.track?.Title || change.id,
-            Author: change.track?.Author || "",
-          };
-          nextLiked = [entry, ...rest];
+          void fetchLibrary();
+        } else {
+          library = { ...library, liked: (library.liked || []).filter((item) => item.ID !== change.id) };
         }
-        library = { ...library, liked: nextLiked };
       }
     });
   });
@@ -276,7 +269,7 @@
     {:else}
       <div class={styles.embedHead}>
         <div>
-          <h2 id="yt-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "playlists" ? "Плейлисты YouTube" : "Мне нравится · YouTube"}</h2>
+          <h2 id="yt-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "playlists" ? "Плейлисты YouTube" : "Мне нравится · YouTube Music"}</h2>
           {#if accountLabel}<span class="meta">{accountLabel}</span>{/if}
         </div>
         <button
@@ -390,7 +383,7 @@
           <p class="empty">По фильтру «{filterText}» в лайках ничего не найдено</p>
         {/if}
       {:else}
-        <p class="empty">Понравившиеся видео пока не найдены в аккаунте YouTube</p>
+        <p class="empty">В «Мне нравится» на YouTube Music пока нет треков</p>
       {/if}
     {:else if selectedPlaylist}
       <div class={styles.toolbar}>
