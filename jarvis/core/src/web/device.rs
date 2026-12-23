@@ -25,6 +25,21 @@ pub struct Preview {
     smooth: bool,
 }
 
+pub async fn battery() -> Response {
+    let (present, battery_percent, charger_connected) = tokio::task::spawn_blocking(|| {
+        // USB presence is independent of charge level and serial response time.
+        #[cfg(target_os = "linux")]
+        let attached = crate::hardware::has_battery() && crate::cradle::riesling();
+        #[cfg(not(target_os = "linux"))]
+        let attached = false;
+        let (level, plugged) = crate::hardware::request_battery();
+        (attached || level.is_some(), level, plugged)
+    }).await.unwrap_or_default();
+    reply(StatusCode::OK, json!({
+        "present": present, "battery_percent": battery_percent, "charger_connected": charger_connected
+    }))
+}
+
 pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
     if !app.engine.leds.available(){return bad("у этой колонки нет подсветки, которой может управлять Джарвис");}
     if input.mode == "eyes" {

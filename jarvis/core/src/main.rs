@@ -25,6 +25,8 @@ mod acoustics;
 mod engine;
 mod fastcmd;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod cradle;
 mod mini1;
 mod home;
 mod jlog;
@@ -548,6 +550,8 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     leds.make_global();
+    #[cfg(target_os = "linux")]
+    cradle::start(&f.data, &leds);
     leds.set_muted(mic.is_muted());
     if leds.display_available() {
         leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));

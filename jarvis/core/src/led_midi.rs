@@ -249,6 +249,7 @@ pub fn ring_gap(a: f64, b: f64) -> f64 {
 pub struct Strip<const PIXELS: usize> {
     file: File,
     channels: [usize; 3],
+    physical_pixels: usize,
     /// Джарвис что-то записал во фреймбуфер — при возврате системе его надо погасить.
     dirty: bool,
     /// Приглушение по освещённости комнаты (1 — как есть).
@@ -267,14 +268,19 @@ impl<const PIXELS: usize> Strip<PIXELS> {
             return None;
         }
         let sys = Path::new("/sys/class/graphics").join(device);
-        for (attr, expected) in [("name", name.to_owned()), ("virtual_size", format!("{PIXELS},1")), ("stride", (PIXELS * 3).to_string())] {
+        let physical_pixels = if PIXELS == RING && name == "ring" && device == "fb1" && crate::hardware::station_model().id == "mini3pro" {
+            16
+        } else {
+            PIXELS
+        };
+        for (attr, expected) in [("name", name.to_owned()), ("virtual_size", format!("{physical_pixels},1")), ("stride", (physical_pixels * 3).to_string())] {
             if fs::read_to_string(sys.join(attr)).ok()?.trim() != expected {
                 return None;
             }
         }
         let file = OpenOptions::new().read(true).write(true).open(Path::new("/dev").join(device)).ok()?;
-        let channels = framebuffer_channels(&file, PIXELS as u32)?;
-        Some(Self { file, channels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None })
+        let channels = framebuffer_channels(&file, physical_pixels as u32)?;
+        Some(Self { file, channels, physical_pixels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None })
     }
 
     /// Что сейчас горит: линейные цвета 0..1 после яркости и перехода.
@@ -298,12 +304,23 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         }
         self.shown = want;
         let mut frame = [[0; 3]; PIXELS];
-        for (pixel, rgb) in frame.iter_mut().zip(&want) {
-            for (color, index) in rgb_pwm(*rgb).into_iter().zip(self.channels) {
+        // Keep the logical animation canvas, sampling it around Pickle's shorter ring.
+        for (i, pixel) in frame[..self.physical_pixels].iter_mut().enumerate() {
+            let pos = i * PIXELS;
+            let source = pos / self.physical_pixels;
+            let rem = pos % self.physical_pixels;
+            let rgb = if rem == 0 {
+                want[source]
+            } else {
+                // A 24 -> 16 conversion lands halfway between samples on odd LEDs.
+                let t = rem as f64 / self.physical_pixels as f64;
+                std::array::from_fn(|c| want[source][c] * (1.0 - t) + want[(source + 1) % PIXELS][c] * t)
+            };
+            for (color, index) in rgb_pwm(rgb).into_iter().zip(self.channels) {
                 pixel[index] = color;
             }
         }
-        self.write_frame(frame.as_flattened());
+        self.write_frame(frame[..self.physical_pixels].as_flattened());
     }
 
     /// Следующие кадры плавно перетекают из того, что горит сейчас.
@@ -341,7 +358,7 @@ impl<const PIXELS: usize> Strip<PIXELS> {
     /// оставалось гореть.
     pub fn restore(&mut self) {
         if self.dirty || self.shown.iter().flatten().any(|&v| v > 0.0) {
-            self.write_frame(&vec![0; PIXELS * 3]);
+            self.write_frame(&vec![0; self.physical_pixels * 3]);
         }
         self.dirty = false;
         self.shown = [[0.0; 3]; PIXELS];
@@ -357,7 +374,7 @@ impl<const PIXELS: usize> Strip<PIXELS> {
 
     /// Погасить то, что могло остаться во фреймбуфере от прошлого запуска.
     pub fn clear(&mut self) {
-        self.write_frame(&vec![0; PIXELS * 3]);
+        self.write_frame(&vec![0; self.physical_pixels * 3]);
         self.shown = [[0.0; 3]; PIXELS];
         self.from = None;
         self.dirty = false;
@@ -855,8 +872,8 @@ const REFRESH: Duration = Duration::from_millis(100);
 const LIVE_FRAME: Duration = Duration::from_millis(33);
 
 pub struct Display {
-    sync: [PathBuf; 2],
-    channels: [PathBuf; SEGMENTS.len()],
+    sync: Vec<PathBuf>,
+    channels: [Option<PathBuf>; SEGMENTS.len()],
     current: Option<Playing>,
     saved: Option<[Option<u8>; SEGMENTS.len()]>,
     last_frame: Option<(usize, Instant)>,
@@ -866,13 +883,33 @@ pub struct Display {
 }
 
 impl Display {
-    pub fn discover() -> Option<Self> {
-        let base = Path::new("/sys/class/leds");
-        let prefix = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
-            .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
-        let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
-        let channels = SEGMENTS.map(|segment| base.join(format!("{prefix}:white:clock-{segment}/brightness")));
-        sync.iter().chain(&channels).all(|p| p.is_file()).then_some(Self {
+    pub(crate) fn discover_at(base: &Path) -> Option<Self> {
+        let pickle = base.join("pickle:sync:clock/brightness");
+        let (sync, channels) = if pickle.is_file() {
+            // Pickle has four zero-based digits, three dots and a degree sign.
+            // Keep the logical Midi frame indices for clips and live animations.
+            let channels = SEGMENTS.map(|segment| {
+                let name = match segment {
+                    "p3" => "DH".to_owned(),
+                    "q3" => "DL".to_owned(),
+                    "m1" => "DM".to_owned(),
+                    "deg" => "DEGREE".to_owned(),
+                    _ => {
+                        let [letter @ b'a'..=b'g', digit @ b'1'..=b'4'] = *segment.as_bytes() else { return None };
+                        format!("{}{}", letter.to_ascii_uppercase() as char, digit - b'1')
+                    }
+                };
+                Some(base.join(format!("pickle:white:clock{name}/brightness")))
+            });
+            (vec![pickle], channels)
+        } else {
+            let prefix = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
+                .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
+            let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
+            let channels = SEGMENTS.map(|segment| Some(base.join(format!("{prefix}:white:clock-{segment}/brightness"))));
+            (sync.to_vec(), channels)
+        };
+        sync.iter().chain(channels.iter().flatten()).all(|p| p.is_file()).then_some(Self {
             sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0,
         })
     }
@@ -926,7 +963,7 @@ impl Display {
     // Idle time uses the same two-controller commit as animations. Do not
     // register a live animation or take an old snapshot of the time.
     pub fn clock(&self, frame: Frame) -> io::Result<()> {
-        self.write_batch(self.channels.iter().zip(frame.map(|v| self.raw(v))))
+        self.write_batch(self.channels.iter().zip(frame).filter_map(|(p, v)| Some((p.as_ref()?, self.raw(v)))))
     }
 
     fn raw(&self, pct: u8) -> u8 {
@@ -956,7 +993,7 @@ impl Display {
 
     fn save(&mut self) {
         self.saved.get_or_insert_with(|| std::array::from_fn(|i| {
-            fs::read_to_string(&self.channels[i]).ok()?.trim().parse().ok()
+            fs::read_to_string(self.channels[i].as_ref()?).ok()?.trim().parse().ok()
         }));
     }
 
@@ -982,7 +1019,7 @@ impl Display {
         let previous = self.last_frame.map(|(i, _)| &clip.frames[i]);
         let updated = clip.frames[index].iter().enumerate()
             .filter(|&(i, &value)| reload || previous.is_none_or(|frame| frame[i] != value))
-            .map(|(i, &value)| (&self.channels[i], self.raw(value)));
+            .filter_map(|(i, &value)| Some((self.channels[i].as_ref()?, self.raw(value))));
         if let Err(error) = self.write_batch(updated) {
             log::warn!("дисплей Миди: не удалось записать кадр: {error}");
             self.current = None;
@@ -1007,7 +1044,7 @@ impl Display {
         let previous = self.live.as_ref().map(|l| l.frame);
         let updated = frame.iter().enumerate()
             .filter(|&(i, &value)| reload || previous.is_none_or(|old| old[i] != value))
-            .map(|(i, &value)| (&self.channels[i], self.raw(value)));
+            .filter_map(|(i, &value)| Some((self.channels[i].as_ref()?, self.raw(value))));
         if let Err(error) = self.write_batch(updated) {
             log::warn!("дисплей Миди: не удалось записать эквалайзер: {error}");
             self.restore();
@@ -1022,7 +1059,7 @@ impl Display {
         self.live = None;
         if let Some(saved) = self.saved.take() {
             let values = self.channels.iter().zip(saved)
-                .filter_map(|(path, value)| value.map(|value| (path, value)));
+                .filter_map(|(path, value)| Some((path.as_ref()?, value?)));
             if let Err(error) = self.write_batch(values) {
                 log::warn!("дисплей Миди: не удалось восстановить сегменты: {error}");
             }
@@ -1062,12 +1099,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pickle_display_maps_digits_and_commits_one_controller() {
+        let dir = std::env::temp_dir().join(format!("pickle-clock-{}", std::process::id()));
+        let node = |name: &str| dir.join(format!("pickle:{name}/brightness"));
+        let create = |name: &str| {
+            let path = node(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "0").unwrap();
+        };
+        create("sync:clock");
+        for letter in 'A'..='H' {
+            for digit in 0..4 {
+                create(&format!("white:clock{letter}{digit}"));
+            }
+        }
+        assert!(Display::discover_at(&dir).is_none());
+        for extra in ["DH", "DM", "DL", "DEGREE"] {
+            create(&format!("white:clock{extra}"));
+        }
+        // Exercise the same initialization and capability check as /api/state.
+        let leds = crate::led::Leds::new_at(Box::new(crate::settings::default_led), &dir);
+        assert!(leds.display_available());
+        drop(leds);
+        let mut display = Display::discover_at(&dir).unwrap();
+        let mut frame = [0; SEGMENTS.len()];
+        for i in [0, 27, 36, 41, 44] { frame[i] = 100; }
+        assert!(display.live(frame, Instant::now()));
+        for name in ["A0", "G3", "DH", "DL", "DEGREE"] {
+            assert_eq!(fs::read_to_string(node(&format!("white:clock{name}"))).unwrap(), "255");
+        }
+        assert_eq!(fs::read_to_string(node("sync:clock")).unwrap(), "0");
+        display.restore();
+        assert_eq!(fs::read_to_string(node("white:clockA0")).unwrap(), "0");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickle_ring_writes_only_sixteen_rgb_pixels() {
+        let path = std::env::temp_dir().join(format!("pickle-ring-{}", std::process::id()));
+        let mut strip = Strip::<RING> {
+            file: File::create(&path).unwrap(), channels: [0, 1, 2], physical_pixels: 16,
+            dirty: false, dim: 1.0, shown: [[0.; 3]; RING], from: None,
+        };
+        let mut pixels = [[0.; 3]; RING];
+        pixels[0][0] = 1.;
+        pixels[23][2] = 1.;
+        strip.paint(&pixels, 1.);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(bytes[0], 255);
+        assert!(bytes[47] > 0 && bytes[47] < 255);
+        strip.clear();
+        assert_eq!(fs::read(&path).unwrap(), [0; 48]);
+        drop(strip);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn idle_clock_rewrites_missing_segments_and_releases_both_controllers() {
         let dir = std::env::temp_dir().join(format!("midi-clock-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut d = Display {
-            channels: SEGMENTS.map(|name| dir.join(name)),
-            sync: [dir.join("sync-a"), dir.join("sync-b")],
+            channels: SEGMENTS.map(|name| Some(dir.join(name))),
+            sync: vec![dir.join("sync-a"), dir.join("sync-b")],
             current: None, saved: None, live: None, last_frame: None, dim: 1.0,
         };
         let mut f = [0; SEGMENTS.len()];
@@ -1078,9 +1172,9 @@ mod tests {
         for level in [1.0, crate::led_scene::DARK_FACTOR] {
             d.set_dim(level);
             d.clock(f).unwrap();
-            fs::write(&d.channels[18], "0").unwrap();
+            fs::write(d.channels[18].as_ref().unwrap(), "0").unwrap();
             d.clock(f).unwrap();
-            for (p, value) in d.channels.iter().zip(f) {
+            for (p, value) in d.channels.iter().flatten().zip(f) {
                 let expected = if value == 0 { 0 } else if level == 1.0 { 255 } else { 2 };
                 assert_eq!(fs::read_to_string(p).unwrap(), expected.to_string());
             }
@@ -1088,11 +1182,11 @@ mod tests {
             assert!(!d.pending());
         }
         let path = d.channels[8].clone();
-        d.channels[8] = dir.join("missing").join("segment");
+        d.channels[8] = Some(dir.join("missing").join("segment"));
         assert!(d.clock(f).is_err());
         for p in &d.sync { assert_eq!(fs::read_to_string(p).unwrap(), "0"); }
         d.channels[8] = path;
-        for p in d.channels.iter().chain(&d.sync) { fs::remove_file(p).unwrap(); }
+        for p in d.channels.iter().flatten().chain(&d.sync) { fs::remove_file(p).unwrap(); }
         fs::remove_dir(dir).unwrap();
     }
 

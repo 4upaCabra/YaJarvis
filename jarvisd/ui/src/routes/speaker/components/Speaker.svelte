@@ -103,6 +103,23 @@
   let language = $derived(settings.language ?? "ru");
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
+  let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let battery = $state.raw(null);
+  let readingBattery = $state(false);
+  async function readBattery() {
+    readingBattery = true;
+    try {
+      battery = await api("POST", "/api/hw/battery", {}, { signal });
+    } catch (e) {
+      if (!signal.aborted) toast(e.message);
+    } finally {
+      readingBattery = false;
+    }
+  }
+  $effect(() => {
+    if (section === "system" && supportsBattery) void readBattery();
+    else battery = null;
+  });
   $effect(() => {
     if (section === "wake") void checkMics();
   });
@@ -467,6 +484,20 @@
   <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
 {/snippet}
 
+{#snippet batteryFields()}
+  <div class="f">
+    <label for="battery-refresh" aria-live="polite">
+      {battery.battery_percent == null ? "Заряд недоступен" : `Уровень заряда · ${battery.battery_percent}%`}
+    </label>
+    <button id="battery-refresh" type="button" class="btn" disabled={readingBattery} onclick={readBattery}>
+      {readingBattery ? "Обновляю…" : "Обновить"}
+    </button>
+    {#if battery.charger_connected != null}
+      <small>{battery.charger_connected ? "Внешнее питание подключено" : "Работа от аккумулятора"}</small>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet diagnosticsFields()}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
@@ -623,10 +654,8 @@
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
-  {#if state.speaker.model_id === "mini3pro"}
-    <p class="note">{state.speaker.battery_percent != null
-      ? "Заряд аккумулятора " + state.speaker.battery_percent + "%"
-      : "Колонка не передаёт уровень заряда аккумулятора."}</p>
+  {#if supportsBattery && battery?.present}
+    {@render settingSection("Аккумулятор", "", batteryFields)}
   {/if}
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}

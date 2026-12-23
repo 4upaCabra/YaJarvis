@@ -165,6 +165,7 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
+        .route("/api/hw/battery", post(device::battery))
         .route("/api/sounds", get(system_sounds::list))
         .route("/api/sounds/{id}", put(system_sounds::replace).delete(system_sounds::reset)
             .layer(DefaultBodyLimit::max(crate::sounds::system::MAX_BYTES)))

@@ -751,6 +751,9 @@ impl Tools {
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
+        if crate::hardware::has_battery() {
+            defs.push(def("get_battery_status"));
+        }
         if crate::home::get().is_some_and(|h| h.has_anything()) {
             defs.push(crate::home::voice::tool_def());
         }
@@ -953,6 +956,10 @@ impl Tools {
             return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
         }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if name == "get_battery_status" && crate::hardware::has_battery() {
+            return tokio::task::spawn_blocking(crate::hardware::battery_status).await
+                .unwrap_or_else(|_| "Не удалось узнать заряд аккумулятора.".into());
+        }
         if name == "set_speaker_volume" {
             // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
             if a.get("level").is_none_or(Value::is_null) {
@@ -1721,7 +1728,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
