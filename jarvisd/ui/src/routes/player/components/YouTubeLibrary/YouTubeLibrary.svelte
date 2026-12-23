@@ -172,10 +172,8 @@
         loadError = error?.message || "Не удалось загрузить медиатеку";
       }
     } finally {
-      if (seq === librarySeq) {
-        if (append) likedPageLoading = false;
-        else loading = false;
-      }
+      if (append) likedPageLoading = false;
+      else if (seq === librarySeq) loading = false;
     }
   }
 
@@ -200,16 +198,14 @@
         playlistError = error?.message || "Не удалось загрузить плейлист";
       }
     } finally {
-      if (seq === playlistSeq) {
-        if (append) playlistPageLoading = false;
-        else playlistLoading = false;
-      }
+      if (append) playlistPageLoading = false;
+      else if (seq === playlistSeq) playlistLoading = false;
     }
   }
 
   async function loadMore() {
-    if (selectedPlaylist) await openPlaylist(selectedPlaylist, false, true);
-    else if (tab === "liked") await fetchLibrary(false, true);
+    if (tab === "liked") await fetchLibrary(false, true);
+    else if (selectedPlaylist) await openPlaylist(selectedPlaylist, false, true);
   }
 
   async function playAction(body) {
@@ -421,6 +417,7 @@
           {#if likedHasMore}<div bind:this={pageSentinel} class="empty">{likedPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
         {:else}
           <p class="empty">По фильтру «{filterText}» в лайках ничего не найдено</p>
+            {#if likedHasMore}<div bind:this={pageSentinel} class="empty">{likedPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
         {/if}
       {:else}
         <p class="empty">В «Мне нравится» на YouTube Music пока нет треков</p>
@@ -517,6 +514,7 @@
         {#if playlistHasMore}<div bind:this={pageSentinel} class="empty">{playlistPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
       {:else if playlistTracks.length}
         <p class="empty">По фильтру «{filterText}» в плейлисте ничего не найдено</p>
+        {#if playlistHasMore}<div bind:this={pageSentinel} class="empty">{playlistPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
       {:else}
         <p class="empty">В этом плейлисте нет доступных видео</p>
       {/if}
