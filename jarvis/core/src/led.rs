@@ -3967,6 +3967,7 @@ mod tests {
         (dir, fb)
     }
 
+    #[cfg(unix)] // имя датчика с двоеточием
     #[test]
     fn station2_first_and_followup_listening_ignore_panel_light() {
         let (dir, fb) = station2_fixture();

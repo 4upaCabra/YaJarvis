@@ -1098,6 +1098,7 @@ mod tests {
     use crate::led::gamma_brightness;
     use super::*;
 
+    #[cfg(unix)] // имена светодиодов с двоеточием
     #[test]
     fn pickle_display_maps_digits_and_commits_one_controller() {
         let dir = std::env::temp_dir().join(format!("pickle-clock-{}", std::process::id()));

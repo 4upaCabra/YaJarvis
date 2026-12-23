@@ -1076,7 +1076,7 @@ impl Host {
         }
     }
 
-    fn last_yandex_accounts(&self) -> YandexAccounts {
+    pub(super) fn last_yandex_accounts(&self) -> YandexAccounts {
         self.yandex_accounts.lock().unwrap().clone().map_or(YandexAccounts::Busy, YandexAccounts::Known)
     }
 

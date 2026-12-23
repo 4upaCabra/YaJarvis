@@ -2367,7 +2367,7 @@ mod tests {
         std::fs::write(pdir.join("plugin.json"), include_str!("testdata/yandex-music/plugin.json")).unwrap();
         std::fs::write(
             pdir.join("main.lua"),
-            "return { music = function(r) if r.op == 'snapshot' then return { value = {} } end error('Неизвестное действие') end, commands = function() end }",
+            "return { music = function(r) if r.op == 'snapshot' then return { value = {} } end error('Неизвестное действие') end, command = function() end, panel_action = function() end }",
         )
         .unwrap();
         std::fs::write(
@@ -2460,9 +2460,9 @@ mod tests {
 
         // 0. Пока плагин занят, отдаётся прошлый список; без ожидания он ещё неизвестен.
         use crate::plugins::YandexAccounts;
-        assert!(matches!(host.yandex_accounts(Duration::ZERO).await, YandexAccounts::Busy));
+        assert!(matches!(host.last_yandex_accounts(), YandexAccounts::Busy));
         assert!(matches!(host.yandex_accounts(Duration::from_secs(5)).await, YandexAccounts::Known(l) if l["accounts"].as_array().unwrap().len() == 2));
-        assert!(matches!(host.yandex_accounts(Duration::ZERO).await, YandexAccounts::Known(_)));
+        assert!(matches!(host.last_yandex_accounts(), YandexAccounts::Known(_)));
 
         // 1. accounts_list must never leak raw tokens.
         let list = p
