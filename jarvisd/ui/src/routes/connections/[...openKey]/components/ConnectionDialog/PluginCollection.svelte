@@ -1,6 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import PluginCollection from "./PluginCollection.svelte";
   import styles from "./PluginCollection.module.css";
 
@@ -15,6 +15,7 @@
   let editingIndex = $state(null);
   let editingRow = $state(null);
   let activeSection = $state("");
+  let importInput = $state(null);
 
   const isCollection = (f) => f?.type === "table" || f?.type === "repeater" || f?.type === "sequence";
   const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
@@ -148,6 +149,48 @@
     if (Array.isArray(val)) return `${val.length} шт.`;
     if (val === null || val === undefined || val === "") return "—";
     return String(val);
+  }
+  function exportJson() {
+    const filename = `${String(field?.key || "list").replace(/[^a-z0-9_-]+/gi, "_")}.json`;
+    const blob = new Blob([JSON.stringify(rows, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleImport(event) {
+    const input = event.currentTarget;
+    const file = input?.files?.[0];
+    if (input) input.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) {
+        toast("Файл должен содержать JSON-массив записей");
+        return;
+      }
+      const normalized = parsed
+        .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+        .slice(0, maxItems)
+        .map((item) => normalizeRow(item));
+      if (!normalized.length && parsed.length > 0) {
+        toast("В файле нет подходящих записей");
+        return;
+      }
+      editingIndex = null;
+      editingRow = null;
+      onchange(normalized);
+      const trimmed = parsed.length > maxItems ? ` (ограничено до ${maxItems})` : "";
+      toast(`Импортировано записей: ${normalized.length}${trimmed}. Нажмите «Сохранить».`);
+    } catch {
+      toast("Не удалось прочитать JSON-файл");
+    }
   }
 </script>
 
@@ -331,5 +374,33 @@
       {@html icon("plus")}
       {field.add_label || (field.type === "sequence" ? "Добавить шаг" : "Добавить запись")}
     </button>
+    {#if depth === 0}
+      <button
+        type="button"
+        class="btn sm ghost"
+        data-col-export={field.key}
+        disabled={!rows.length}
+        onclick={exportJson}
+      >
+        {@html icon("down")}
+        Экспорт JSON
+      </button>
+      <button
+        type="button"
+        class="btn sm ghost"
+        data-col-import={field.key}
+        onclick={() => importInput?.click()}
+      >
+        {@html icon("up")}
+        Импорт JSON
+      </button>
+      <input
+        bind:this={importInput}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onchange={handleImport}
+      />
+    {/if}
   </div>
 </div>
