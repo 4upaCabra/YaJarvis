@@ -924,7 +924,7 @@ impl Tools {
     /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
     /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
-        if !matches!(name, "schedule" | "set_lamp") {
+        if !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -941,7 +941,7 @@ impl Tools {
         }
         let taken = (first.turn_id != 0 && turn.turn_id != first.turn_id)
             || self.speaker_handles(&turn.text)
-            || (name == "schedule" && {
+            || (matches!(name, "schedule" | "delayed_action") && {
                 let key = serde_json::from_str::<Value>(args).unwrap_or_default().to_string();
                 !(ctx.claim_schedule)(key)
             });
