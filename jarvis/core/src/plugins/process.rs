@@ -191,14 +191,15 @@ async fn launch_rpc(
     let input = child.stdin.take().ok_or("Нет stdin плагина")?;
     let output = child.stdout.take().ok_or("Нет stdout плагина")?;
     let m = manifest.clone();
+    let output_stream = Arc::new(tokio::sync::Mutex::new(None));
     let peer = Peer::open(
         output,
         input,
         Box::new(move |_, method, params| {
-            let (host, m) = (host.clone(), m.clone());
+            let (host, m, output_stream) = (host.clone(), m.clone(), output_stream.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
-                host.plugin_rpc(&m, &method, params).await
+                host.plugin_rpc_with_pcm(&m, Some(&output_stream), &method, params).await
             })
         }),
     );
