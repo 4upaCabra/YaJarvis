@@ -32,6 +32,7 @@ impl log::Log for Logger {
         let now = jiff::Timestamp::now().to_zoned(tz().read().unwrap().clone());
         let line = format!("{} {}\n", now.strftime("%Y/%m/%d %H:%M:%S"), r.args());
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        crate::logkeep::push(r.level(), &line);
     }
 
     fn flush(&self) {}

@@ -46,6 +46,7 @@ mod music_meter;
 mod plugin_feed;
 mod plugin_voice;
 mod llm;
+mod logkeep;
 mod mdns;
 mod mic_stats;
 mod gemini;
@@ -283,6 +284,11 @@ fn main() {
     }
     jlog::init();
     let f = flags();
+    // сохранённый и текущий журнал одним текстом без секретов; ничего не меняет
+    if std::env::args().nth(1).as_deref() == Some("logs-export") {
+        print!("{}", logkeep::export(&f.data, &web::diagnostics::log_path(&f.data, "")));
+        return;
+    }
     sounds::system::init(&f.data);
     // проверка слова на колонке без микрофона: jarvis wake-check -data /data/opt/jarvisd файл.wav…
     if std::env::args().nth(1).as_deref() == Some("wake-check") {
@@ -317,6 +323,8 @@ fn main() {
         }
     };
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
+    logkeep::start(&f.data);
+    log::info!("--- запуск {} ---", version());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)
