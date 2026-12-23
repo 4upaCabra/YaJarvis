@@ -117,10 +117,12 @@
 
   async function save() {
     if (saving || !Object.keys(changes).length) return;
-    const values = changes;
+    const values = $state.snapshot(changes);
+    let saved = false;
     saving = true;
     try {
       await saveConnectionPlugin(installed.id, values, null, () => {
+        saved = true;
         for (const { key, type } of fields) {
           if (type === "password" && Object.hasOwn(values, key)) {
             if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
@@ -128,6 +130,12 @@
           }
         }
       });
+      // Колонка могла поправить значение (например, вернуть число в границы) — показываем то, что сохранено.
+      if (saved) for (const field of fields) {
+        const { key, type } = field;
+        if (type === "password" || !Object.hasOwn(values, key)) continue;
+        if (JSON.stringify(settingValue(type, draft[key])) === JSON.stringify(values[key])) draft[key] = initialValue(field);
+      }
     } finally {
       saving = false;
     }
