@@ -53,7 +53,8 @@
       const data = await api("GET", "/api/timers", undefined, {signal});
       if (current !== seq || signal.aborted) return;
       ringing = data.ringing;
-      items = (data.items || []).filter(i => i.id !== ringing?.id && (i.kind === "alarm" || i.enabled || i.paused || i.snooze_at))
+      items = [...(data.items || []), ...(data.delayed || [])]
+        .filter(i => i.id !== ringing?.id && (i.kind === "alarm" || i.enabled || i.paused || i.snooze_at))
         .sort((a,b) => priority(a) - priority(b));
       today = data.today || "";
       nextHour = data.next_hour || "";
@@ -103,7 +104,9 @@
 
 {#snippet symbol(kind)}
   <svg class="symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    {#if kind === "alarm"}
+    {#if kind === "action"}
+      <path d="M13 2 4 14h7l-1 8 9-12h-7Z"/>
+    {:else if kind === "alarm"}
       <circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M2 6l4-4M18 2l4 4M6.5 19l-2 2.5m13-2.5 2 2.5"/>
     {:else if kind === "timer"}
       <circle cx="12" cy="14" r="8"/><path d="M10 2h4M12 6V2m6 6 2-2m-8 8 3-3"/>
@@ -148,6 +151,9 @@
             <button type="button" disabled={busy} aria-label={item.paused ? "Продолжить таймер" : "Пауза таймера"}
               onclick={() => change("PUT",path,{action:item.paused ? "resume" : "pause"})}>{@html icon(item.paused ? "play" : "pause")}</button>
             <button type="button" disabled={busy} aria-label="Отменить таймер" onclick={() => change("DELETE",path)}>{@html icon("x")}</button>
+          {:else if item.kind === "action"}
+            <div class="summary">{@render summary()}</div>
+            <button type="button" disabled={busy} aria-label={"Отменить · " + title} onclick={() => change("DELETE",path)}>{@html icon("x")}</button>
           {:else}
             <button type="button" class="summary" aria-label={"Изменить · " + title + " " + item.time} disabled={busy}
               onclick={() => editor = item}>{@render summary()}</button>

@@ -1244,7 +1244,7 @@ fn sets_timer_and_asks(words: &[&str]) -> bool {
         | ["еще" | "заодно" | "потом", "скажи" | "расскажи" | "ответь" | "подскажи" | "посчитай" | "сколько", ..])
 }
 
-fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
+pub(crate) fn parse_duration_slice(words: &[&str]) -> Option<(i64, usize)> {
     let mut i = 0;
     let mut total = 0i64;
     while i < words.len() {
@@ -1263,7 +1263,7 @@ fn timer_until(now: &jiff::Zoned, hour: u8, minute: u8) -> Option<i64> {
         .then(|| fire - now.timestamp().as_second())
 }
 
-fn timer_clock(words: &[&str]) -> Option<(u8, u8, usize)> {
+pub(crate) fn timer_clock(words: &[&str]) -> Option<(u8, u8, usize)> {
     // «До восьми тридцати вечера», в том числе после удаления двоеточия
     // распознавателем. Не меняем падежи в названии таймера.
     let clock: Vec<_> = words.iter().map(|&w| match w {

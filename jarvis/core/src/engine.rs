@@ -4416,6 +4416,7 @@ impl Engine {
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
                     let should_pre_mute = crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
+                        || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || crate::led_scene::lamp_command(&command).is_some() || is_stop
                         || set_alarm_music
                         || (question.is_none()
@@ -4655,6 +4656,19 @@ impl Engine {
             if let Some(answer)=self.rt.block_on(crate::multiroom::house::command_with_transcript(&cmd, text)){
                 note("колонки",&answer);
                 if answer.ends_with('?') { return HandleResult::Clarify(answer); }
+                return HandleResult::DoneSay(answer);
+            }
+        }
+        // «выключи свет через 30 минут» — раньше умного дома и музыки, иначе выполнится сразу
+        let now = self.store.with(|s| s.now());
+        if crate::delayed::matches(&cmd, &now) {
+            if !x.dialog().claim_local_schedule() {
+                return HandleResult::Pass;
+            }
+            if let Some(answer) = crate::delayed::handle(&cmd, &now) {
+                quiet();
+                log::info!("Джарвис: «{text}» → отложенные действия ({from})");
+                note("отложенное", &answer);
                 return HandleResult::DoneSay(answer);
             }
         }

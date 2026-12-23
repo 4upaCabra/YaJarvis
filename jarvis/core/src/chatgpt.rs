@@ -627,6 +627,7 @@ fn direct_reply(text: &str, name: &str, args: &str, result: &str) -> Option<Stri
         ("schedule", "set_timer") => (r.starts_with("Хорошо, ") && r.ends_with("отсчёт пошёл.")).then(|| r.to_owned()),
         ("schedule", "set_alarm") => r.starts_with("Будильник поставлен на ").then(|| r.to_owned()),
         ("schedule", "set_reminder") => r.starts_with("Напомню ").then(|| r.to_owned()),
+        ("delayed_action", "set") => r.starts_with("Запланировал: ").then(|| r.to_owned()),
         ("home_assistant", "turn_on" | "turn_off") => {
             let (state, done) = if action == "turn_on" { ("включено", "включён") } else { ("выключено", "выключен") };
             // «Свет в комнате «Кухня»: Люстра, Бра (turn_on).» — вслух без перечня и служебного имени.

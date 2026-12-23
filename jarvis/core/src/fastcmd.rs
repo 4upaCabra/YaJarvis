@@ -108,6 +108,10 @@ pub enum AliceSchedule {
 pub fn unfinished(text: &str) -> bool {
     let bare = strip_lead(&norm_text(text));
     let Some(last) = bare.split_whitespace().next_back() else { return false };
+    // «выключи свет через 30» — ещё не сказано, минут или секунд.
+    if matches!(bare.split_whitespace().rev().nth(1), Some("через" | "спустя")) && last.parse::<u32>().is_ok() {
+        return true;
+    }
     matches!(
         last,
         "на" | "в" | "во" | "с" | "со" | "к" | "ко" | "по" | "из" | "от" | "до" | "за" | "для" | "про" | "через"
