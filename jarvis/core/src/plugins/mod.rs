@@ -996,6 +996,16 @@ pub struct Host {
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
+    yandex_accounts: Mutex<Option<Value>>,
+}
+
+/// Аккаунты Яндекс Музыки, как их видит плагин.
+pub enum YandexAccounts {
+    Known(Value),
+    /// Плагин занят (например, грузит трек), а список ещё ни разу не приходил.
+    Busy,
+    /// Плагина нет или его версия хранит один вход в настройках.
+    Single,
 }
 
 pub fn arch() -> &'static str {
@@ -1040,9 +1050,34 @@ impl Host {
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
+            yandex_accounts: Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
+    }
+
+    /// Lua-плагин выполняет запросы по одному. Пока он занят, отдаём прошлый список —
+    /// панель и начало разговора не ждут загрузку трека.
+    pub async fn yandex_accounts(&self, wait: Duration) -> YandexAccounts {
+        let Some(plugin) = self.music_provider("yandex-music") else { return YandexAccounts::Single };
+        let request = plugin.runtime.request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(10));
+        match tokio::time::timeout(wait, request).await {
+            Ok(Ok(reply)) if reply["value"]["accounts"].is_array() => {
+                let list = reply["value"].clone();
+                *self.yandex_accounts.lock().unwrap() = Some(list.clone());
+                YandexAccounts::Known(list)
+            }
+            Ok(Err(error)) if error.contains("занят") => self.last_yandex_accounts(),
+            Err(_) => self.last_yandex_accounts(),
+            Ok(_) => {
+                *self.yandex_accounts.lock().unwrap() = None;
+                YandexAccounts::Single
+            }
+        }
+    }
+
+    fn last_yandex_accounts(&self) -> YandexAccounts {
+        self.yandex_accounts.lock().unwrap().clone().map_or(YandexAccounts::Busy, YandexAccounts::Known)
     }
 
     fn builtin_provider(&self, id: &str) -> Result<Runtime, String> {

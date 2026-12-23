@@ -2360,6 +2360,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yandex_music_before_accounts_keeps_single_login() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-ym-single-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.json"), include_str!("testdata/yandex-music/plugin.json")).unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            "return { music = function(r) if r.op == 'snapshot' then return { value = {} } end error('Неизвестное действие') end, commands = function() end }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::DEFAULT_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
+        )
+        .unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(1)).await, crate::plugins::YandexAccounts::Single));
+        host.load().await;
+        assert!(host.music_provider("yandex-music").is_some());
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(5)).await, crate::plugins::YandexAccounts::Single));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn yandex_music_multi_account_lua_plugin() {
         let dir = std::env::temp_dir().join(format!(
             "jarvis-lua-ym-multi-{}",
@@ -2432,6 +2457,12 @@ mod tests {
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
         let p = host.music_provider("yandex-music").unwrap();
+
+        // 0. Пока плагин занят, отдаётся прошлый список; без ожидания он ещё неизвестен.
+        use crate::plugins::YandexAccounts;
+        assert!(matches!(host.yandex_accounts(Duration::ZERO).await, YandexAccounts::Busy));
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(5)).await, YandexAccounts::Known(l) if l["accounts"].as_array().unwrap().len() == 2));
+        assert!(matches!(host.yandex_accounts(Duration::ZERO).await, YandexAccounts::Known(_)));
 
         // 1. accounts_list must never leak raw tokens.
         let list = p

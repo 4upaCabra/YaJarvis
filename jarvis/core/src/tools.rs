@@ -747,13 +747,8 @@ impl Tools {
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
         b+=&ha;b+=&xiaomi;b+=&smartlife;
-        if let Some(ym) = self.host.music_provider("yandex-music")
-            && let Ok(Ok(v)) = tokio::time::timeout(
-                Duration::from_secs(1),
-                ym.runtime.request("music", json!({"op": "accounts_list", "args": Value::Null}), Duration::from_secs(1)),
-            )
-            .await
-            && let Some(arr) = v.get("value").and_then(|val| val.get("accounts")).and_then(Value::as_array)
+        if let crate::plugins::YandexAccounts::Known(list) = self.host.yandex_accounts(Duration::from_millis(250)).await
+            && let Some(arr) = list["accounts"].as_array()
             && arr.len() > 1
         {
             let items: Vec<String> = arr
@@ -2331,6 +2326,7 @@ mod tests {
                 since_last_user_chunk: Duration::ZERO,
                 has_recent_input: true,
             }),
+            claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
             wake: None,
             speaker: Some(slot),
