@@ -964,6 +964,11 @@ impl Drop for SayLedGuard<'_> {
     }
 }
 
+/// Остаток очереди, который доигрывает обычное закрытие плеера.
+const SAY_TAIL: Duration = Duration::from_millis(400);
+/// Предохранитель от бесконечной речи.
+const SAY_MAX: Duration = Duration::from_secs(300);
+
 struct SayRxOpts {
     limit: Duration,
     retry_after: Duration,
@@ -3929,6 +3934,13 @@ impl Engine {
                 })
             },
             stop_requested: stop_session_flag.clone(),
+            claim_schedule: {
+                let active = active_session.clone();
+                Arc::new(move |key: String| {
+                    active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade)
+                        .is_none_or(|s| s.dialog().claim_cloud_schedule(key))
+                })
+            },
             user_turn: {
                 let active = active_session.clone();
                 Arc::new(move || {
@@ -5585,18 +5597,26 @@ impl Engine {
         let mut recorded = Vec::<i16>::new();
         let mut record_overflow = false;
         let max_record = sess.rate().saturating_mul(opts.max_record_secs.max(1));
-        while quiet_since.elapsed() < opts.silence_done || !heard {
+        let mut closed = false;
+        // Обычный голос отдаёт фразу целиком и сразу: она закончилась, когда доиграла очередь,
+        // а не через фиксированное время после последнего куска (#196).
+        while !heard || (!closed && quiet_since.elapsed() < opts.silence_done) || self.player.lag() > SAY_TAIL {
             if self.speech_epoch.load(Ordering::SeqCst) != epoch {
                 if started {
                     self.player.stop(true);
                 }
                 return Err(INTERRUPTED.into());
             }
-            if t0.elapsed() > opts.limit {
+            // limit отводится на начало речи; дальше она звучит, пока не кончится.
+            if t0.elapsed() > if heard { opts.limit.max(SAY_MAX) } else { opts.limit } {
                 if started {
                     self.player.stop(true);
                 }
                 return Err("голос не успел прозвучать".into());
+            }
+            if closed {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
             if !heard && !retried && say_at.elapsed() >= opts.retry_after {
                 let _ = sess.say(prompt);
@@ -5605,10 +5625,13 @@ impl Engine {
             match out.recv_timeout(Duration::from_millis(100)) {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    if started {
-                        self.player.finish(Duration::from_secs(3));
+                    if !heard {
+                        if started {
+                            self.player.finish(Duration::from_secs(3));
+                        }
+                        return Err("голос не прозвучал".into());
                     }
-                    return if heard { Ok(recorded) } else { Err("голос не прозвучал".into()) };
+                    closed = true;
                 }
                 Ok(pcm) => {
                     let is_loud = loud(&pcm);

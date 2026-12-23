@@ -40,6 +40,8 @@ pub struct VoiceSessionContext {
     pub stop_session: Arc<dyn Fn() + Send + Sync>,
     pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
     pub user_turn: Arc<dyn Fn() -> crate::session::UserTurnSnapshot + Send + Sync>,
+    /// Занять команду расписания за моделью; false — её уже выполняет колонка или она повторная.
+    pub claim_schedule: Arc<dyn Fn(String) -> bool + Send + Sync>,
     pub verify_stop_intent: Option<StopIntentVerifier>,
     pub wake: Option<ActiveWake>,
 }
@@ -912,6 +914,33 @@ impl Tools {
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
 
+    /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
+    /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
+    pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
+        if !matches!(name, "schedule" | "set_lamp") {
+            return None;
+        }
+        let ctx = self.session_ctx.lock().unwrap().clone()?;
+        let first = (ctx.user_turn)();
+        let mut turn = first.clone();
+        for _ in 0..32 {
+            if !turn.text.is_empty()
+                && (turn.user_finalized || turn.turn_complete || turn.since_last_user_chunk >= std::time::Duration::from_millis(750))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            turn = (ctx.user_turn)();
+        }
+        let taken = (first.turn_id != 0 && turn.turn_id != first.turn_id)
+            || self.speaker_handles(&turn.text)
+            || (name == "schedule" && {
+                let key = serde_json::from_str::<Value>(args).unwrap_or_default().to_string();
+                !(ctx.claim_schedule)(key)
+            });
+        taken.then(|| "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".into())
+    }
+
     pub async fn call(&self, name: &str, args: &str) -> String {
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
@@ -1653,9 +1682,41 @@ mod tests {
                 since_last_user_chunk: Duration::MAX,
                 has_recent_input: false,
             }),
+            claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
             wake,
         }
+    }
+
+    #[tokio::test]
+    async fn timer_is_set_once_when_the_speaker_or_the_model_already_took_it() {
+        let dir = std::env::temp_dir().join(format!("jarvis-claim-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+        let args = r#"{"action":"set_timer","minutes":5}"#;
+        assert!(tools.taken_by_speaker("schedule", args).await.is_none(), "вне разговора решает только модель");
+
+        let dialog = Arc::new(crate::session::Dialog::new(Arc::new(crate::journal::Journal::default()), "ChatGPT", ""));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.user_turn = { let d = dialog.clone(); Arc::new(move || d.user_turn_snapshot()) };
+        ctx.claim_schedule = { let d = dialog.clone(); Arc::new(move |key| d.claim_cloud_schedule(key)) };
+        let _guard = tools.enter_voice_session(ctx);
+
+        // модель первая, повтор того же вызова не ставит второй таймер
+        dialog.on_streamed_user_final("поставь таймер на пять минут");
+        assert!(tools.taken_by_speaker("schedule", args).await.is_none());
+        assert!(tools.taken_by_speaker("schedule", args).await.is_some());
+        assert!(!dialog.claim_local_schedule());
+
+        // колонка первая: модель только узнаёт, что команда уже выполнена
+        dialog.finish_for_readback();
+        dialog.on_streamed_user_final("поставь ещё один таймер");
+        assert!(dialog.claim_local_schedule());
+        assert!(tools.taken_by_speaker("schedule", args).await.is_some());
+        assert!(tools.taken_by_speaker("home_assistant", "{}").await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1883,6 +1944,7 @@ mod tests {
                 let s = snap_state.clone();
                 Arc::new(move || s.lock().unwrap().clone())
             },
+            claim_schedule: Arc::new(|_| true),
             verify_stop_intent: Some({
                 let calls = verifier_calls.clone();
                 let res = verifier_result.clone();

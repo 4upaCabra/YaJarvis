@@ -72,6 +72,8 @@ static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" �
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static char diag_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static unsigned int dgram_notes;
+static unsigned int dgram_last;
+static unsigned int dgram_lines;
 static unsigned char seen[16][8];
 
 #define ALSA_SLOTS 8
@@ -295,8 +297,16 @@ static void note_dgram(ssize_t written) {
         case EAGAIN: case ENOBUFS: flag = 8u; break;
         default: flag = 16u; break;
     }
-    if (__atomic_load_n(&dgram_notes, __ATOMIC_RELAXED) & flag) return;
-    if (__atomic_fetch_or(&dgram_notes, flag, __ATOMIC_RELAXED) & flag) return;
+    /* Пишем каждую смену состояния, а не только первую: по последней строке видно, доходит ли звук
+     * после перезапуска jarvisd (#151). Переполнение очереди мигает постоянно — его отмечаем один раз. */
+    if (flag == 8u) {
+        if (__atomic_load_n(&dgram_notes, __ATOMIC_RELAXED) & flag) return;
+        if (__atomic_fetch_or(&dgram_notes, flag, __ATOMIC_RELAXED) & flag) return;
+    } else {
+        if (__atomic_load_n(&dgram_last, __ATOMIC_RELAXED) == flag) return;
+        if (__atomic_exchange_n(&dgram_last, flag, __ATOMIC_RELAXED) == flag) return;
+        if (__atomic_fetch_add(&dgram_lines, 1, __ATOMIC_RELAXED) >= 64) return;
+    }
     char line[64];
     int n = snprintf(line, sizeof line, "socket send errno=%d\n", error);
     if (n > 0) append_diag_line(line, (size_t)n);

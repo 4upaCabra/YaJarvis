@@ -279,14 +279,17 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     };
     s.dialog.note_tool_call();
     s.dialog.working(1);
-    let result = match tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments)).await {
-        Ok(result) => result,
-        Err(_) => {
-            if name == "play_music" {
-                s.tools.cancel_loading_music().await;
+    let result = match s.tools.taken_by_speaker(&name, &arguments).await {
+        Some(reply) => reply,
+        None => match tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments)).await {
+            Ok(result) => result,
+            Err(_) => {
+                if name == "play_music" {
+                    s.tools.cancel_loading_music().await;
+                }
+                "Инструмент не ответил вовремя".into()
             }
-            "Инструмент не ответил вовремя".into()
-        }
+        },
     };
     s.dialog.working(-1);
     log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));

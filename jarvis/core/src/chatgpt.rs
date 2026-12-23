@@ -740,16 +740,24 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             if !defs.iter().any(|d|d["name"]==name){return Err("Модель вызвала необъявленный инструмент".into());}
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
             let limit = if name == "play_music" { 35 } else { 15 };
-            let result = match tokio::time::timeout(Duration::from_secs(limit), tools.call(name, args)).await {
-                Ok(result) => result,
-                Err(_) => {
-                    if name == "play_music" {
-                        tools.cancel_loading_music().await;
+            // В классическом режиме локальный разбор уже отработал до модели.
+            let taken = if p.is_classic() { None } else { tools.taken_by_speaker(name, args).await };
+            let by_speaker = taken.is_some();
+            let result = match taken {
+                Some(reply) => reply,
+                None => match tokio::time::timeout(Duration::from_secs(limit), tools.call(name, args)).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if name == "play_music" {
+                            tools.cancel_loading_music().await;
+                        }
+                        format!("Не успел: инструмент не ответил за {limit} с.")
                     }
-                    format!("Не успел: инструмент не ответил за {limit} с.")
-                }
+                },
             };
-            executed.push(result.clone());
+            if !by_speaker {
+                executed.push(result.clone());
+            }
             match direct_reply(text, name, args, &result) {
                 Some(reply) if direct_ok => direct.push(reply),
                 _ => direct_ok = false,
