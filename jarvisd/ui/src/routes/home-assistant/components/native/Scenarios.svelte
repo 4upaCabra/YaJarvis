@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import { QUESTION, trackDraft } from "#helpers/drafts.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
 
@@ -18,6 +19,18 @@
   let powered = $derived(devices.filter(isPowered));
   let buttons = $derived(devices.filter((d) => d.kind === "button"));
   let draft = $state(null);
+  let origin = "";
+  const changed = () => Boolean(draft) && JSON.stringify(draft) !== origin;
+  onMount(() => trackDraft(changed, (url) => url.pathname === "/home-assistant"));
+
+  function open(scenario) {
+    origin = JSON.stringify(scenario);
+    draft = scenario;
+  }
+
+  function cancel() {
+    if (!changed() || confirm(QUESTION)) draft = null;
+  }
   let saving = $state(false);
   let trying = $state(false);
   let haQuery = $state("");
@@ -59,7 +72,7 @@
   const blank = () => ({ id: "", name: "", enabled: true, triggers: [{ type: "phrase", phrases: [""] }], conditions: [], actions: [], reply: "" });
 
   function edit(s) {
-    draft = JSON.parse(JSON.stringify(s || blank()));
+    open(JSON.parse(JSON.stringify(s || blank())));
   }
 
   function fromTemplate(t) {
@@ -67,7 +80,7 @@
     for (const a of s.actions) if (a.type === "device" && !a.devices.length) a.devices = powered.filter((d) => d.kind === "light").map((d) => d.id);
     // Своих ламп нет — в заготовке появятся устройства Home Assistant, отметить останется вручную.
     if (!powered.length && haEntities.length) s.actions = s.actions.map((a) => a.type === "device" ? { type: "ha", entities: [], command: a.command } : a);
-    draft = s;
+    open(s);
   }
 
   function newTrigger(type) {
@@ -399,7 +412,7 @@
         <button type="button" class="btn ghost sm danger" onclick={() => remove(draft)}>{@html svg("trash", "ti")} Удалить</button>
       {:else}<span></span>{/if}
       <div class="row">
-        <button type="button" class="btn sm" onclick={() => draft = null}>Отмена</button>
+        <button type="button" class="btn sm" onclick={cancel}>Отмена</button>
         <button type="button" class="btn primary sm" disabled={saving} onclick={save}>{saving ? "Сохраняю…" : "Сохранить"}</button>
       </div>
     </div>

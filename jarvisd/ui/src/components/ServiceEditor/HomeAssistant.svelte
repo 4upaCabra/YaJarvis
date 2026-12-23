@@ -3,6 +3,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
+  import { trackDraft } from "#helpers/drafts.js";
 
   /** embedded — настройки внутри страницы «Умный дом»; иначе карточка в «Подключениях» ведёт на страницу. */
   let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {} } = $props();
@@ -70,6 +71,15 @@
   let phrasesErr = $state("");
   let phraseBusy = $state({});
   let savedPhrases = $state([]);
+
+  const phraseEdited = (phrase, index) => phrase.isNew
+    ? Boolean(phrase.text.trim() || phrase.name.trim())
+    : JSON.stringify(phraseValues(phrase)) !== savedPhrases[index];
+  // Внутри самих настроек (другой раздел) ничего не теряется.
+  onMount(() => trackDraft(
+    () => embedded && (connectionChanged || roomsChanged || aliasesChanged || phrases.some(phraseEdited)),
+    (url) => url.pathname === "/home-assistant" && url.searchParams.get("view") === "settings",
+  ));
 
   onMount(() => {
     if (embedded) {
@@ -148,13 +158,14 @@
     }
   }
 
-  async function loadPhrases() {
+  /** replaced — ID сохранённой или удалённой фразы: правки остальных при перечитывании не теряем. */
+  async function loadPhrases(replaced = "") {
     phrasesErr = "";
     try {
       const data = await api("GET", "/api/ha/phrases");
       defaultPhraseVol = data.default_volume || 6;
       phraseProfiles = data.profiles || [];
-      phrases = (data.phrases || []).map((p) => ({
+      const fresh = (data.phrases || []).map((p) => ({
         ...p,
         volume: p.volume || defaultPhraseVol,
         currentVolume: p.volume === 0,
@@ -162,7 +173,18 @@
         chime: Boolean(p.chime),
         respect_night: p.respect_night !== false,
       }));
-      savedPhrases = phrases.map((phrase) => JSON.stringify(phraseValues(phrase)));
+      const idOf = (p) => p.id.trim().toLowerCase();
+      const kept = phrases.filter((p, i) => idOf(p) !== replaced && phraseEdited(p, i));
+      savedPhrases = fresh.map((phrase) => JSON.stringify(phraseValues(phrase)));
+      phrases = [
+        ...fresh.map((phrase) => {
+          const mine = kept.find((p) => !p.isNew && idOf(p) === idOf(phrase));
+          if (!mine) return phrase;
+          const { ready, duration_ms, profile_name } = phrase;
+          return Object.assign(mine, { ready, duration_ms, profile_name });
+        }),
+        ...kept.filter((p) => p.isNew),
+      ];
     } catch (e) {
       phrasesErr = e.message;
     }
@@ -214,7 +236,8 @@
       const res = await api("POST", "/api/ha/phrases", { ...values, generate, force });
       openPhrases.add(values.id);
       savedPhrases[index] = JSON.stringify(values);
-      await loadPhrases();
+      ph.isNew = false;
+      await loadPhrases(values.id);
       toast(
         generate
           ? res.cached
@@ -270,7 +293,7 @@
     phrasesErr = "";
     try {
       await api("DELETE", `/api/ha/phrases/${encodeURIComponent(ph.id)}`);
-      await loadPhrases();
+      await loadPhrases(ph.id.trim().toLowerCase());
       toast("Фраза удалена");
     } catch (e) {
       phrasesErr = e.message;
