@@ -64,6 +64,14 @@
   height: 16px;
 }
 
+.thumbEmpty {
+  width: 36px;
+}
+
+.linkEmpty {
+  width: 30px;
+}
+
 .inputWithPreview {
   display: flex;
   align-items: center;

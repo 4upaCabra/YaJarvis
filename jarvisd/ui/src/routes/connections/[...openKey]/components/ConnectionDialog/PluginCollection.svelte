@@ -35,6 +35,10 @@
           .map((f) => ({ key: f.key, label: f.label || f.key })),
   );
 
+  // Картинка или ссылка хотя бы в одной записи — место под них есть во всех, иначе столбцы разъезжаются.
+  let hasIcons = $derived(rows.some((row) => rowIcon(row)));
+  let hasLinks = $derived(rows.some((row) => rowUrl(row)));
+
   let sections = $derived.by(() => {
     const map = new Map();
     for (const sub of subfields) {
@@ -338,7 +342,7 @@
         {#each rows as row, index (index)}
           {@const href = rowUrl(row)}
           {@const iconUrl = rowIcon(row)}
-          <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: Boolean(iconUrl) }]} role="listitem" data-col-row={index}>
+          <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: hasIcons }]} role="listitem" data-col-row={index}>
             {#if iconUrl}
               {#if !failedIcons[iconUrl]}
                 <img class={styles.thumb} src={iconUrl} alt="" loading="lazy"
@@ -346,6 +350,8 @@
               {:else}
                 <span class={styles.thumbFallback} title="Не удалось загрузить иконку">{@html icon("music")}</span>
               {/if}
+            {:else if hasIcons}
+              <span class={styles.thumbEmpty} aria-hidden="true"></span>
             {/if}
             <div class={styles.cells}>
               {#each columns as col (col.key)}
@@ -361,6 +367,8 @@
                   data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
                   {@html icon("ext")}
                 </a>
+              {:else if hasLinks}
+                <span class={styles.linkEmpty} aria-hidden="true"></span>
               {/if}
               {#if canReorder}
                 <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
