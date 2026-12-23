@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import {
@@ -65,6 +65,9 @@
   let likedCount = $derived(library?.liked_total ?? liked.length);
   let playlists = $derived(library?.playlists || []);
   let needle = $derived(filterText.trim().toLowerCase());
+  let canLoadMore = $derived(signedIn && (tab === "liked"
+    ? library && likedHasMore && !loading && !likedPageLoading && !loadError
+    : selectedPlaylist && playlistHasMore && !playlistLoading && !playlistPageLoading && !playlistError));
   let filteredLiked = $derived(
     liked
       .map((track, index) => ({ track, index }))
@@ -90,6 +93,11 @@
   );
 
   $effect(() => {
+    if (!canLoadMore) return;
+    if (needle) {
+      untrack(() => void loadMore());
+      return;
+    }
     if (!pageSentinel) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) void loadMore();
@@ -146,7 +154,7 @@
 
   async function fetchLibrary(refresh = false, append = false) {
     if (!signedIn) return;
-    if (append && (likedPageLoading || !likedHasMore)) return;
+    if (append && (loading || likedPageLoading || !likedHasMore || loadError)) return;
     const seq = ++librarySeq;
     if (append) likedPageLoading = true;
     else loading = true;
@@ -156,9 +164,9 @@
       const data = await youtubeLibrary(refresh, offset, 50);
       if (seq !== librarySeq) return;
       library = append
-        ? { ...data, ...library, liked: [...(library?.liked || []), ...(data?.liked || [])] }
+        ? { ...library, ...data, liked: [...liked, ...(data?.liked || [])] }
         : data;
-      likedHasMore = library.liked.length < (data?.liked_total ?? library.liked.length);
+      likedHasMore = Boolean(data?.liked?.length) && liked.length < likedCount;
       loadError = data?.error || "";
       onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: data?.liked_total ?? (data?.liked || []).length });
       if (!append && Array.isArray(data?.liked)) {
@@ -179,7 +187,7 @@
 
   async function openPlaylist(pl, refresh = false, append = false) {
     if (!pl?.ID) return;
-    if (append && (playlistPageLoading || !playlistHasMore)) return;
+    if (append && (playlistLoading || playlistPageLoading || !playlistHasMore || playlistError)) return;
     const seq = ++playlistSeq;
     if (!append) {
       selectedPlaylist = pl;
@@ -192,7 +200,7 @@
       const data = await youtubePlaylistItems(pl.ID, refresh, append ? playlistTracks.length : 0, 50);
       if (seq !== playlistSeq) return;
       playlistTracks = append ? [...playlistTracks, ...(data?.tracks || [])] : (data?.tracks || []);
-      playlistHasMore = playlistTracks.length < (data?.total ?? playlistTracks.length);
+      playlistHasMore = Boolean(data?.tracks?.length) && playlistTracks.length < (data?.total ?? playlistTracks.length);
     } catch (error) {
       if (seq === playlistSeq) {
         playlistError = error?.message || "Не удалось загрузить плейлист";
@@ -414,10 +422,11 @@
               </li>
             {/each}
           </ul>
-          {#if likedHasMore}<div bind:this={pageSentinel} class="empty">{likedPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
-        {:else}
+        {:else if !likedHasMore && !loadError}
           <p class="empty">По фильтру «{filterText}» в лайках ничего не найдено</p>
-            {#if likedHasMore}<div bind:this={pageSentinel} class="empty">{likedPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
+        {/if}
+        {#if likedHasMore && !loadError}
+          <div bind:this={pageSentinel} class="empty">{needle ? "Ищу по всему списку…" : likedPageLoading ? "Загружаю ещё…" : ""}</div>
         {/if}
       {:else}
         <p class="empty">В «Мне нравится» на YouTube Music пока нет треков</p>
@@ -511,12 +520,13 @@
             </li>
           {/each}
         </ul>
-        {#if playlistHasMore}<div bind:this={pageSentinel} class="empty">{playlistPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
-      {:else if playlistTracks.length}
+      {:else if playlistTracks.length && !playlistHasMore}
         <p class="empty">По фильтру «{filterText}» в плейлисте ничего не найдено</p>
-        {#if playlistHasMore}<div bind:this={pageSentinel} class="empty">{playlistPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
-      {:else}
+      {:else if !playlistHasMore && !playlistTracks.length}
         <p class="empty">В этом плейлисте нет доступных видео</p>
+      {/if}
+      {#if playlistHasMore && !playlistLoading && !playlistError}
+        <div bind:this={pageSentinel} class="empty">{needle ? "Ищу по всему списку…" : playlistPageLoading ? "Загружаю ещё…" : ""}</div>
       {/if}
     {:else if loading && !library}
       <p class="empty">Загружаю плейлисты…</p>
