@@ -33,6 +33,11 @@
   let playlistTracks = $state.raw([]);
   let playlistLoading = $state(false);
   let playlistError = $state("");
+  let likedPageLoading = $state(false);
+  let playlistPageLoading = $state(false);
+  let likedHasMore = $state(true);
+  let playlistHasMore = $state(true);
+  let pageSentinel = $state(null);
   let busy = $state(false);
   let likedSet = $state.raw(new Set());
   let lastSignedKey = "";
@@ -84,6 +89,15 @@
   );
 
   $effect(() => {
+    if (!pageSentinel) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+    }, { rootMargin: "320px" });
+    observer.observe(pageSentinel);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
     const extKey = externalPlaylist?.key || "";
     if (extKey !== lastExtPlaylistKey) {
       lastExtPlaylistKey = extKey;
@@ -119,6 +133,8 @@
       selectedPlaylist = null;
       playlistTracks = [];
       playlistError = "";
+      likedHasMore = true;
+      playlistHasMore = true;
       return;
     }
     if (key !== lastSignedKey) {
@@ -127,18 +143,24 @@
     }
   });
 
-  async function fetchLibrary(refresh = false) {
+  async function fetchLibrary(refresh = false, append = false) {
     if (!signedIn) return;
+    if (append && (likedPageLoading || !likedHasMore)) return;
     const seq = ++librarySeq;
-    loading = true;
+    if (append) likedPageLoading = true;
+    else loading = true;
     loadError = "";
     try {
-      const data = await youtubeLibrary(refresh);
+      const offset = append ? liked.length : 0;
+      const data = await youtubeLibrary(refresh, offset, 50);
       if (seq !== librarySeq) return;
-      library = data;
+      library = append
+        ? { ...data, ...library, liked: [...(library?.liked || []), ...(data?.liked || [])] }
+        : data;
+      likedHasMore = library.liked.length < (data?.liked_total ?? library.liked.length);
       loadError = data?.error || "";
       onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: (data?.liked || []).length });
-      if (Array.isArray(data?.liked)) {
+      if (!append && Array.isArray(data?.liked)) {
         syncLikedIds(data.liked.map((t) => t.ID));
       }
       if (refresh && selectedPlaylist) {
@@ -149,28 +171,44 @@
         loadError = error?.message || "Не удалось загрузить медиатеку";
       }
     } finally {
-      if (seq === librarySeq) loading = false;
+      if (seq === librarySeq) {
+        if (append) likedPageLoading = false;
+        else loading = false;
+      }
     }
   }
 
-  async function openPlaylist(pl, refresh = false) {
+  async function openPlaylist(pl, refresh = false, append = false) {
     if (!pl?.ID) return;
+    if (append && (playlistPageLoading || !playlistHasMore)) return;
     const seq = ++playlistSeq;
-    selectedPlaylist = pl;
-    playlistTracks = [];
-    playlistError = "";
-    playlistLoading = true;
+    if (!append) {
+      selectedPlaylist = pl;
+      playlistTracks = [];
+      playlistError = "";
+      playlistHasMore = true;
+      playlistLoading = true;
+    } else playlistPageLoading = true;
     try {
-      const data = await youtubePlaylistItems(pl.ID, refresh);
+      const data = await youtubePlaylistItems(pl.ID, refresh, append ? playlistTracks.length : 0, 50);
       if (seq !== playlistSeq) return;
-      playlistTracks = data?.tracks || [];
+      playlistTracks = append ? [...playlistTracks, ...(data?.tracks || [])] : (data?.tracks || []);
+      playlistHasMore = playlistTracks.length < (data?.total ?? playlistTracks.length);
     } catch (error) {
       if (seq === playlistSeq) {
         playlistError = error?.message || "Не удалось загрузить плейлист";
       }
     } finally {
-      if (seq === playlistSeq) playlistLoading = false;
+      if (seq === playlistSeq) {
+        if (append) playlistPageLoading = false;
+        else playlistLoading = false;
+      }
     }
+  }
+
+  async function loadMore() {
+    if (selectedPlaylist) await openPlaylist(selectedPlaylist, false, true);
+    else if (tab === "liked") await fetchLibrary(false, true);
   }
 
   async function playAction(body) {
@@ -379,6 +417,7 @@
               </li>
             {/each}
           </ul>
+          {#if likedHasMore}<div bind:this={pageSentinel} class="empty">{likedPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
         {:else}
           <p class="empty">По фильтру «{filterText}» в лайках ничего не найдено</p>
         {/if}
@@ -474,6 +513,7 @@
             </li>
           {/each}
         </ul>
+        {#if playlistHasMore}<div bind:this={pageSentinel} class="empty">{playlistPageLoading ? "Загружаю ещё…" : ""}</div>{/if}
       {:else if playlistTracks.length}
         <p class="empty">По фильтру «{filterText}» в плейлисте ничего не найдено</p>
       {:else}

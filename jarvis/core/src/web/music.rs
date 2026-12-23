@@ -236,10 +236,12 @@ pub async fn youtube_library(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 50);
     match app
         .engine
         .music
-        .call_provider(&app.plugins, "youtube", "library", json!({"refresh": refresh}))
+        .call_provider(&app.plugins, "youtube", "library", json!({"refresh": refresh, "offset": offset, "limit": limit}))
         .await
     {
         Ok(value) => reply(StatusCode::OK, value),
@@ -266,10 +268,12 @@ pub async fn playlist(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 50);
     let Some(source) = q.get("source").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return bad("Укажите источник");
     };
-    match app.engine.music.call_provider(&app.plugins, source, "playlist_items", json!({"id": id, "refresh": refresh})).await {
+    match app.engine.music.call_provider(&app.plugins, source, "playlist_items", json!({"id": id, "refresh": refresh, "offset": offset, "limit": limit})).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
     }
@@ -281,6 +285,8 @@ pub async fn youtube_playlist(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 50);
     match app
         .engine
         .music
@@ -288,7 +294,7 @@ pub async fn youtube_playlist(
             &app.plugins,
             "youtube",
             "playlist_items",
-            json!({"id": id, "refresh": refresh}),
+            json!({"id": id, "refresh": refresh, "offset": offset, "limit": limit}),
         )
         .await
     {
