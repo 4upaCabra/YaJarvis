@@ -184,19 +184,16 @@
 
 {#if !draft}
   <div class="bar">
-    <p class="lead">Сценарии работают на колонке без Home Assistant и интернета: по фразе, по времени, по нажатию кнопки или по датчику.</p>
-    <button type="button" class="btn primary sm" onclick={() => edit(null)}>{@html svg("plus", "ti")} Новый сценарий</button>
+    <p class="lead"><b>На колонке</b> — работают без Home Assistant и интернета.</p>
+    <button type="button" class="btn sm" onclick={() => edit(null)}>{@html svg("plus", "ti")} Новый сценарий</button>
   </div>
 
   {#if scenarios.length === 0}
-    <div class="empty">
-      <b>Сценариев пока нет</b>
-      <p>Начните с готового:</p>
-      <div class="tpl">
-        {#each data.templates || [] as t (t.name)}
-          <button type="button" class="btn sm" onclick={() => fromTemplate(t)}>{t.name}</button>
-        {/each}
-      </div>
+    <div class="tpl">
+      <span class="lead">Готовые:</span>
+      {#each data.templates || [] as t (t.name)}
+        <button type="button" class="btn ghost sm" onclick={() => fromTemplate(t)}>{t.name}</button>
+      {/each}
     </div>
   {:else}
     <div class="list">
@@ -410,14 +407,11 @@
 {/if}
 
 <style>
-  .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; margin-bottom: 12px; }
   .bar :global(.ti), .sc-a :global(.ti), .row :global(.ti) { width: 14px; height: 14px; }
   .lead { margin: 0; color: var(--fg2); font-size: 13px; max-width: 560px; }
-  .empty { padding: 32px 20px; border-radius: 16px; border: 1px dashed var(--line2); text-align: center; display: grid; gap: 8px; color: var(--fg2); }
-  .empty b { color: var(--fg); font-size: 15px; }
-  .empty p { margin: 0; font-size: 13px; }
-  .tpl { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
-  .list { display: grid; gap: 10px; }
+  .tpl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .list { display: grid; gap: 10px; padding: 0; }
   .sc { position: relative; display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--line2); }
   .sc.off { opacity: .6; }
   .hit { position: absolute; inset: 0; border: 0; background: none; border-radius: inherit; cursor: pointer; }
