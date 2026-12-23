@@ -228,6 +228,14 @@
   box-sizing: border-box;
 }
 
+.subField :global(.rng) {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  max-width: 360px;
+}
+
 .subField > small {
   font-size: 12px;
   color: var(--fg3);

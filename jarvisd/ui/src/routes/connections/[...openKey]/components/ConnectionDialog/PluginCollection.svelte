@@ -496,7 +496,6 @@
         disabled={!rows.length}
         onclick={exportJson}
       >
-        {@html icon("down")}
         Экспорт JSON
       </button>
       <button
@@ -505,7 +504,6 @@
         data-col-import={field.key}
         onclick={() => importInput?.click()}
       >
-        {@html icon("up")}
         Импорт JSON
       </button>
       <input
