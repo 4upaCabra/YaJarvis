@@ -328,6 +328,8 @@ details .inner { display: grid; gap: 16px; }
   transition: opacity .2s var(--ease), transform .2s var(--ease); pointer-events: none; z-index: 99; max-width: calc(100vw - 32px); box-shadow: 0 8px 24px rgb(0 0 0 / .4); }
 .toast.show { opacity: 1; }
 .toast.bad { border-color: color-mix(in srgb, var(--bad) 60%, transparent); }
+.offline { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 32px);
+  background: var(--bad-soft); color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 60%, transparent); border-radius: 12px; padding: 8px 16px; font-weight: 600; z-index: 100; }
 
 /* ---------- широкий экран: состояние и настройка — справа ---------- */
 @media (min-width: 1200px) {

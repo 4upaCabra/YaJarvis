@@ -232,6 +232,7 @@
   async function setDevicesHidden(hidden) {
     const ids = hidden ? deviceEntities.filter((e) => !e.excluded).map((e) => e.entity_id) : lastHidden;
     if (visibilityBusy || !ids.length) return;
+    if (hidden && !confirm(`Скрыть все устройства (${ids.length})? Они пропадут из списка и перестанут управляться голосом.`)) return;
     visibilityBusy = true;
     try {
       await api("POST", "/api/home-assistant/device", { entity_ids: ids, hidden });

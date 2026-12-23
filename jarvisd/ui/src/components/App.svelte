@@ -27,6 +27,8 @@
   let fastPoll;
   let checkedBuild = Date.now();
   let lost = false;
+  let misses = 0;
+  let offline = $state(false);
 
   setPanel({ poll, onPoll });
 
@@ -53,7 +55,7 @@
       void poll();
     });
 
-    void start().catch(() => {});
+    void connect();
     return () => {
       lifetime.abort();
       stopPolling();
@@ -77,6 +79,21 @@
   async function start() {
     await reload(lifetime.signal);
     access.set({ status: "active" });
+  }
+
+  // Первая загрузка: пока колонка не отвечает, ждём и пробуем снова, а не оставляем пустую страницу.
+  async function connect() {
+    while (!lifetime.signal.aborted) {
+      try {
+        await start();
+        offline = false;
+        return;
+      } catch (error) {
+        if (!error.offline) return;
+        offline = true;
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
   }
 
   async function login(setup, password) {
@@ -121,10 +138,15 @@
     const view = navigation;
     try {
       if (!await readJournal(signal) || signal.aborted) return;
-    } catch {
-      if (!signal.aborted) lost = true;
+    } catch (error) {
+      if (signal.aborted) return;
+      lost = true;
+      // Один сорвавшийся опрос — ещё не повод пугать: показываем после двух подряд.
+      if (error.offline && ++misses >= 2) offline = true;
       return;
     }
+    misses = 0;
+    offline = false;
     // После перезапуска колонки проверяем сборку сразу, без обрыва — раз в минуту.
     if (lost || Date.now() - checkedBuild > 60_000) {
       checkedBuild = Date.now();
@@ -151,6 +173,10 @@
     {/key}
   {/if}
 </Shell>
+
+{#if offline}
+  <div class="offline" role="alert">Нет связи с колонкой, пробую снова…</div>
+{/if}
 
 {#if $access.status === "active" && $wizardRequest && Wizard}
   <Wizard request={$wizardRequest} />
