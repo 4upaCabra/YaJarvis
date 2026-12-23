@@ -623,6 +623,7 @@ impl Updater {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(800)).await;
             let _ = tokio::time::timeout(Duration::from_secs(5), host.stop_all()).await;
+            crate::led::release_for_exit();
             std::process::exit(0);
         });
         Ok(())

@@ -570,6 +570,27 @@ fn ring_factor(dim: f64, lamp: bool) -> f64 {
     dim.clamp(if lamp { 0.35 } else { 0.26 }, 1.0)
 }
 
+/// В темноте автояркость опускается почти до нуля. Для часов это нужно, а разговор и громкость должны
+/// остаться видны (#153): RGB-каналы умножаются до гаммы, сегменты часов — после.
+const ACTIVE_RING_DIM: f64 = 0.45;
+const ACTIVE_CLOCK_DIM: f64 = 0.12;
+
+fn active_dim(dim: f64, floor: f64, active: bool) -> f64 {
+    if active { dim.max(floor) } else { dim }
+}
+
+#[test]
+fn dialog_stays_visible_in_the_dark() {
+    let dark = crate::led_scene::DARK_FACTOR;
+    assert_eq!(active_dim(dark, ACTIVE_RING_DIM, false), dark);
+    // яркость 45 % из #153: было 0–1 из 255
+    let ring = gamma_brightness(0.45 * active_dim(dark, ACTIVE_RING_DIM, true), 255);
+    assert!((5..=20).contains(&ring), "{ring}");
+    let segment = clock_brightness(0.72, 255, active_dim(dark, ACTIVE_CLOCK_DIM, true));
+    assert!((10..=30).contains(&segment), "{segment}");
+    assert_eq!(active_dim(1.0, ACTIVE_RING_DIM, true), 1.0);
+}
+
 fn clock_brightness(v: f64, max: i64, dim: f64) -> i64 {
     let raw = gamma_brightness(v, max);
     if raw == 0 { 0 } else { ((raw as f64 * dim).round() as i64).max(1) }
@@ -804,6 +825,50 @@ fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
     (current_trigger(trigger_raw) == "none"
         && trigger_raw.split_whitespace().any(|t| t == expected))
         .then_some(expected)
+}
+
+/// Мини 3: каналы кольца штатно ведёт ядро через ledfb-logo. Если прошлый запуск завершился с красным
+/// кадром «микрофон выключен», триггер остаётся снятым и кольцо горит до перезагрузки (#154).
+fn mini3_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    (!lower.starts_with("cucumber:")
+        && lower.contains("logo")
+        && !lower.contains("sync")
+        && ["red", "green", "blue"].iter().any(|c| lower.contains(c))
+        && current_trigger(trigger_raw) == "none"
+        && trigger_raw.split_whitespace().any(|t| t == "ledfb-logo"))
+        .then_some("ledfb-logo")
+}
+
+fn ensure_mini3_triggers(sys: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut restored = 0;
+    for e in dir.flatten() {
+        let trig_path = e.path().join("trigger");
+        if let Ok(raw) = std::fs::read_to_string(&trig_path)
+            && let Some(expected) = mini3_fb_trigger_fix(&e.file_name().to_string_lossy(), &raw)
+        {
+            let _ = std::fs::write(e.path().join("brightness"), "0");
+            restored += usize::from(std::fs::write(&trig_path, expected).is_ok());
+        }
+    }
+    restored
+}
+
+/// Вызывать прямо перед выходом из процесса: отдаёт кольцо ядру, чтобы наш кадр не остался гореть.
+pub fn release_for_exit() {
+    let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return };
+    let mut st = inner.st.lock().unwrap_or_else(|p| p.into_inner());
+    if st.mode == Mode::Off {
+        st.finish_idle_overlay();
+    } else {
+        for c in &mut st.chans {
+            write(&c.path, 0);
+        }
+        st.restore_triggers();
+    }
+    // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
+    std::mem::forget(st);
 }
 
 fn ensure_midi_fb_triggers(sys: &Path) -> usize {
@@ -1681,9 +1746,15 @@ impl St {
         self.frames += 1;
         let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
         let rewrite = self.frames % 12 == 0;
+        // Здесь яркость умножается после гаммы, поэтому нижняя граница своя.
+        let dim = if self.auto_dim && self.midi.ring.is_none() && self.midi.display.is_none() {
+            active_dim(self.ambient.factor(Instant::now()), ACTIVE_CLOCK_DIM, true)
+        } else {
+            self.dim
+        };
         for c in self.clock.iter_mut() {
             let s = Self::clock_shape_at(mode, one_based, level, hear, &c.color, t);
-            let v = clock_brightness(k * s, c.max, self.dim);
+            let v = clock_brightness(k * s, c.max, dim);
             c.write_segment(v, rewrite);
         }
     }
@@ -1707,6 +1778,11 @@ impl St {
         })
     }
 
+    /// Кольцо что-то сообщает: разговор, громкость, будильник.
+    fn active(&self) -> bool {
+        self.mode != Mode::Off || self.vol_flash.is_some()
+    }
+
     fn frame(&mut self) {
         self.dim = if self.auto_dim {
             let k = self.ambient.factor(Instant::now());
@@ -1714,6 +1790,7 @@ impl St {
                 crate::led_scene::midi_dim(k, self.ambient.has_sample())
             } else { k }
         } else { 1.0 };
+        self.dim = active_dim(self.dim, ACTIVE_RING_DIM, self.active() && self.midi.ring.is_none() && self.midi.display.is_none());
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
         }
@@ -1999,6 +2076,11 @@ impl Leds {
                 let name = c.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
                 !name.contains(":ring") && !name.contains(":logo")
             });
+        } else {
+            let restored = ensure_mini3_triggers(Path::new("/sys/class/leds"));
+            if restored > 0 {
+                log::info!("подсветка: вернул кольцо под управление ядра ({restored})");
+            }
         }
         // Кольцо могло остаться гореть от прошлого запуска (перезапуск посреди музыки) — гасим.
         if let Some(strip) = &mut ring { strip.clear(); }
@@ -3650,6 +3732,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("lite2_red_ring0").join("brightness")).unwrap(), "75");
         assert_eq!(std::fs::read_to_string(dir.join("micro_blue_ring1").join("brightness")).unwrap(), "0");
         assert_eq!(std::fs::read_to_string(dir.join("micro_blue_ring2").join("brightness")).unwrap(), "12");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mini3_ring_returns_to_kernel_after_a_leftover_red_frame() {
+        let raw = "[none] rfkill-any ledfb-logo ledfb-logo-sync";
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", raw), Some("ledfb-logo"));
+        assert_eq!(mini3_fb_trigger_fix("red:logo0", raw), Some("ledfb-logo"));
+        assert_eq!(mini3_fb_trigger_fix("logo:sync", raw), None);
+        assert_eq!(mini3_fb_trigger_fix("cucumber:red:logo0", raw), None);
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", "none [ledfb-logo]"), None);
+        assert_eq!(mini3_fb_trigger_fix("bergamot:red:logo0", "[none] timer"), None);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-mini3-trig-{}", crate::settings::rand_hex(6)));
+        for (name, value) in [("bergamot_red_logo0", "25"), ("bergamot_blue_logo0", "0")] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("trigger"), raw).unwrap();
+            std::fs::write(dir.join(name).join("brightness"), value).unwrap();
+        }
+        assert_eq!(ensure_mini3_triggers(&dir), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("bergamot_red_logo0/trigger")).unwrap(), "ledfb-logo");
+        assert_eq!(std::fs::read_to_string(dir.join("bergamot_red_logo0/brightness")).unwrap(), "0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

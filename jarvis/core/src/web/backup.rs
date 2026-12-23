@@ -393,6 +393,7 @@ pub async fn restore(State(app): State<App>, body: Bytes) -> Response {
                     tokio::spawn(async move {
                         let _guard = guard;
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        crate::led::release_for_exit();
                         std::process::exit(0);
                     });
                 } else {

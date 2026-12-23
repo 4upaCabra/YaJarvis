@@ -484,6 +484,7 @@ async fn run(f: Flags, store: settings::Store) {
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             host.stop_all().await;
+            led::release_for_exit();
             std::process::exit(0);
         });
     }
@@ -495,6 +496,7 @@ async fn run(f: Flags, store: settings::Store) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
                 host.stop_all().await;
+                led::release_for_exit();
                 std::process::exit(0);
             }
         });
