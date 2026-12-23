@@ -271,7 +271,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
     let vqe_active = vqe_st.is_some();
     // После сбоя VQE могут отсутствовать оба процесса. Перезагрузка нужна лишь при конфликте режимов.
     let alice_running = !vqe_active && crate::alice::voice_daemon_running();
-    let yandex_music = super::music::yandex_music_state(&app).await;
+    let mut yandex_music = super::music::yandex_music_state(&app).await;
+    yandex_music["login"] = super::yandex_login::status();
     let active_link = s.vless.trim();
     let vpn_subscriptions: Vec<Value> = s
         .vpn_subscriptions

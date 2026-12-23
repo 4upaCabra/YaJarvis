@@ -81,8 +81,8 @@ export function connDefs() {
     { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
       about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
       more: "Добавьте один или несколько аккаунтов Яндекса — можно переключать голосом или по слепку",
-      on: ymCount > 0, need: ymCount === 0,
-      state: ymCount > 1
+      on: ymCount > 0, need: ymCount === 0, wait: Boolean(ym.login?.code),
+      state: ym.login?.code ? "ждёт код" : ymCount > 1
         ? `${ymCount} ${plural(ymCount, "аккаунт", "аккаунта", "аккаунтов")}${ymActiveName ? " · " + ymActiveName : ""}`
         : ymCount === 1
           ? (ymActiveName || ym.status || "вход сохранён")
@@ -210,7 +210,7 @@ function drawConns() {
   clearTimeout(view.wait);
   if (!view.checking && services.some((service) => service.wait)) {
     view.wait = setTimeout(async () => {
-      const was = { cg: S.chatgpt.signed_in, yt: S.youtube?.account?.signed_in, xm: S.xiaomi?.signed_in, sl: S.smartlife?.signed_in };
+      const was = { cg: S.chatgpt.signed_in, yt: S.youtube?.account?.signed_in, xm: S.xiaomi?.signed_in, sl: S.smartlife?.signed_in, ym: S.yandex_music?.login?.code };
       view.checking = true;
       try {
         await reload();
@@ -219,6 +219,8 @@ function drawConns() {
         if (!was.xm && S.xiaomi?.signed_in) toast("Xiaomi Home подключён — ищу устройства");
         if (!was.cg && S.chatgpt.signed_in) toast("ChatGPT подключён");
         if (!was.yt && S.youtube?.account?.signed_in) toast("YouTube подключён");
+        const ym = S.yandex_music;
+        if (was.ym && ym?.configured && !ym.login?.code && !ym.login?.error) toast("Аккаунт Яндекс Музыки подключён");
       } catch (error) {
         if (connectionView === view) toast(error.message, true);
       } finally {
@@ -607,6 +609,12 @@ export async function serviceAction(t, root, redraw) {
       return saveInput(btn, input, () => api("PUT", "/api/youtube", { cookies: txt }), "YouTube принял вход");
     }
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
+    case "ym-login": {
+      const label = field("#ym-label")?.value.trim() || "";
+      const voiceprint_id = field("#ym-voiceprint")?.value || "";
+      return act(btn, async () => { await api("POST", "/api/yandex-music/login", { label, voiceprint_id }); await redraw(); });
+    }
+    case "ym-cancel": return act(btn, async () => { await api("DELETE", "/api/yandex-music/login"); await redraw(); });
     case "ym-save": {
       const input = field("#ym-token");
       const labelInput = field("#ym-label");
