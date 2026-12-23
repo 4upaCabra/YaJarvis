@@ -413,8 +413,10 @@ export async function playMusicQuery(query, source = "") {
   return playMusicAction(source ? { action: "play", query, source } : { action: "play", query });
 }
 
-export function youtubeLibrary(refresh = false) {
-  return api("GET", refresh ? "/api/youtube/library?refresh=1" : "/api/youtube/library");
+export function youtubeLibrary(refresh = false, offset = 0, limit = 50) {
+  const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  if (refresh) params.set("refresh", "1");
+  return api("GET", `/api/youtube/library?${params}`);
 }
 
 /** Медиатека музыкального плагина (Яндекс Музыка и др.): плейлисты. */
@@ -437,9 +439,11 @@ export async function musicPlaylistItems(source, id, refresh = false) {
   return { ...value, tracks: mediaList(value?.tracks ?? value?.items ?? value, source) };
 }
 
-export function youtubePlaylistItems(id, refresh = false) {
+export function youtubePlaylistItems(id, refresh = false, offset = 0, limit = 50) {
   const cleanId = String(id || "").trim().replace(/^VL(?=[A-Za-z0-9_-]{2,})/, "");
-  return api("GET", `/api/youtube/playlist/${encodeURIComponent(cleanId)}${refresh ? "?refresh=1" : ""}`);
+  const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  if (refresh) params.set("refresh", "1");
+  return api("GET", `/api/youtube/playlist/${encodeURIComponent(cleanId)}?${params}`);
 }
 
 export async function musicSearch({
