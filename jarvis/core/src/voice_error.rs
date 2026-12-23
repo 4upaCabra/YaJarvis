@@ -695,6 +695,7 @@ pub fn classify(
         || lower.contains("permission_denied")
         || lower.contains("region")
         || lower.contains("access denied")
+        || lower.contains("аккаунту недоступен")
     {
         return mk(Stage::Auth, FailureKind::AccessDenied, None, "Проверьте права аккаунта, регион и маршрут VPN в «Подключениях».", false);
     }
@@ -805,6 +806,8 @@ mod tests {
         assert!(busy.retryable);
         let perm = classify("gemini", Stage::Connect, "gemini ответил 403: PERMISSION_DENIED", None, false);
         assert_eq!(perm.kind, FailureKind::AccessDenied);
+        let cg_access = classify("chatgpt", Stage::Connect, "Аккаунту недоступен этот сервис ChatGPT", None, false);
+        assert_eq!(cg_access.kind, FailureKind::AccessDenied);
 
         // Обычный таймаут БЕЗ подтверждения от Proxy::route не должен винить VPN!
         let timeout = classify("openai", Stage::Connect, "Провайдер не ответил вовремя", None, false);
