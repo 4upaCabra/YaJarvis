@@ -80,7 +80,7 @@
 :is(#view.settings-list,.schedule-sheet .settings-list) .device-body .editor h3 {font-weight:620}
 .pref-group {min-width:0;padding:18px 0;border-top:1px solid var(--soft-line)}
 .pref-title {margin-bottom:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .pref-title {margin-bottom:12px}
+:is(#view.settings-list,.schedule-sheet .settings-list) .pref-title:has(+ .row) {margin-bottom:12px}
 :is(#view.settings-list,.schedule-sheet .settings-list) .alarm-dialog {width:min(580px,94vw);max-height:88dvh;overflow:auto;overscroll-behavior:contain;border:var(--pref-line);border-radius:16px;padding:22px;background:var(--bg);color:var(--fg)}
 .alarm-dialog::backdrop {background:#0008;backdrop-filter:blur(5px)}
 /* Единая строка поиска во всех разделах настроек. */

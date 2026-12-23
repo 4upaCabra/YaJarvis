@@ -144,8 +144,8 @@
       <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
     <section class="pref-group">
-      <h3 class="pref-title">Добавить аккаунт</h3>
-      {@render yandexSignIn()}
+      <h3 class="pref-title">Войти в другой аккаунт</h3>
+      {@render yandexSignIn(false)}
     </section>
     <section class="pref-group">
       <h3 class="pref-title">Качество звука</h3>
@@ -218,25 +218,28 @@
   <VpnSwitch {id} state={snapshot} {action} />
 {/if}
 
-{#snippet yandexSignIn()}
+{#snippet yandexSignIn(several = true)}
   <div class="row">
     <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
   </div>
   <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
-  <div class="f">
-    <label for="ym-label">Имя владельца (необязательно)</label>
-    <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
-  </div>
-  {#if voiceprints.length > 0}
+  <!-- Плагин до 1.1.4 помнит один аккаунт: имя и голос ему задать нельзя. -->
+  {#if several}
     <div class="f">
-      <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
-      <select id="ym-voiceprint">
-        <option value="">Не привязан</option>
-        {#each voiceprints as vp (vp.id)}
-          <option value={vp.id}>{vp.name}</option>
-        {/each}
-      </select>
+      <label for="ym-label">Имя владельца (необязательно)</label>
+      <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
     </div>
+    {#if voiceprints.length > 0}
+      <div class="f">
+        <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
+        <select id="ym-voiceprint">
+          <option value="">Не привязан</option>
+          {#each voiceprints as vp (vp.id)}
+            <option value={vp.id}>{vp.name}</option>
+          {/each}
+        </select>
+      </div>
+    {/if}
   {/if}
   <div class="f">
     <label for="ym-token">Ссылка после входа</label>

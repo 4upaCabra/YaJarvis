@@ -78,6 +78,9 @@ impl Engine {
             if let Some(answer) = crate::delayed::handle(command, &s.now()) {
                 return Ok(answer);
             }
+            if let Some(answer) = self.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &s.now())) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
