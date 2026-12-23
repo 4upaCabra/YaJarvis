@@ -4,6 +4,7 @@
 
 pub mod hci;
 pub mod library;
+pub mod manage;
 pub mod scenarios;
 pub mod voice;
 pub mod zcl;

@@ -757,6 +757,9 @@ impl Tools {
         if crate::home::get().is_some_and(|h| h.has_anything()) {
             defs.push(crate::home::voice::tool_def());
         }
+        if crate::home::get().is_some() {
+            defs.push(crate::home::manage::tool_def());
+        }
         let dialog_id = self.store.dialog_profile_id();
         let use_gemini_agent = self.store.with(|s| {
             let p = dialog_id
@@ -917,6 +920,7 @@ impl Tools {
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || crate::delayed::matches(text, &self.store.now())
+            || crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, text))
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
@@ -966,7 +970,7 @@ impl Tools {
         }
         // Просьбу с отсрочкой модель не должна выполнить сейчас другим инструментом.
         if matches!(name, "home_assistant" | "xiaomi_home" | "smart_life" | "smart_home" | "home_control"
-                | "alice_command" | "music_control" | "set_lamp")
+                | "alice_command" | "music_control" | "set_lamp" | "speaker_scenario")
             && self.session_ctx.lock().unwrap().as_ref()
                 .is_some_and(|c| crate::delayed::matches(&(c.user_turn)().text, &self.store.now()))
         {
@@ -1023,6 +1027,10 @@ impl Tools {
         if name == "home_control" {
             let Some(home) = crate::home::get() else { return "Умный дом Джарвиса не запущен.".into() };
             return tokio::task::spawn_blocking(move || crate::home::voice::tool(&home, &a)).await.unwrap_or_else(|_| "Не получилось.".into());
+        }
+        if name == "speaker_scenario" {
+            let Some(home) = crate::home::get() else { return "Умный дом Джарвиса не запущен.".into() };
+            return tokio::task::spawn_blocking(move || crate::home::manage::tool(&home, &a)).await.unwrap_or_else(|_| "Не получилось.".into());
         }
         if name == "ask_gemini_agent" {
             let query = field("query");

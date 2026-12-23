@@ -59,7 +59,7 @@ pub fn state_brief(d: &Device) -> String {
 }
 
 /// Основа слова для сравнения с падежами: «спальня» ~ «спальне», «лампа» ~ «лампу».
-fn stem(w: &str) -> String {
+pub(super) fn stem(w: &str) -> String {
     let n = w.chars().count();
     let keep = if n >= 6 { n - 2 } else if n >= 4 { n - 1 } else { n };
     w.chars().take(keep).collect()
@@ -273,6 +273,10 @@ pub fn fast(home: &Home, text: &str, speaker_room: &str) -> Option<Reply> {
         } else {
             Reply { answer: s.reply.clone(), ok: true, silent: false }
         });
+    }
+    // «отключи сценарий …», «удали сценарий …»
+    if let Some(reply) = super::manage::voice(home, text) {
+        return Some(reply);
     }
     let n = norm_text(text);
     let words: Vec<&str> = n.split_whitespace().collect();
