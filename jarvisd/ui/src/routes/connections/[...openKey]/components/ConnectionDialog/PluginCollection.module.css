@@ -32,6 +32,49 @@
   min-width: 0;
 }
 
+.row.hasThumb {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.thumb,
+.previewThumb,
+.thumbFallback {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  flex: none;
+  border: 1px solid var(--soft-line);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+
+.thumb,
+.previewThumb {
+  object-fit: cover;
+  display: block;
+}
+
+.thumbFallback {
+  display: grid;
+  place-items: center;
+  color: var(--fg3);
+}
+
+.thumbFallback :global(.ic) {
+  width: 16px;
+  height: 16px;
+}
+
+.inputWithPreview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inputWithPreview > input {
+  flex: 1 1 auto;
+}
+
 .row.editing {
   border-color: color-mix(in srgb, var(--acc) 55%, transparent);
   background: color-mix(in srgb, var(--acc) 7%, transparent);
@@ -252,6 +295,14 @@
   .row {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
+  }
+
+  .row.hasThumb {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .row.hasThumb .actions {
+    grid-column: 1 / -1;
   }
 
   .actions {

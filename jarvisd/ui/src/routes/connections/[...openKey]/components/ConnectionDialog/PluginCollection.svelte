@@ -17,6 +17,7 @@
   let editingRow = $state(null);
   let activeSection = $state("");
   let importInput = $state(null);
+  let failedIcons = $state({});
 
   const isCollection = (f) => f?.type === "table" || f?.type === "repeater" || f?.type === "sequence";
   const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
@@ -204,6 +205,45 @@
       toast("Не удалось прочитать JSON-файл");
     }
   }
+
+  function normalizeHttpUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) return "";
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function isImageField(sub) {
+    if (!sub || isCollection(sub)) return false;
+    if (sub.type === "image") return true;
+    const isText = !sub.type || sub.type === "text";
+    return isText && /^(icon|art|thumb|cover|image|logo)$/i.test(String(sub.key || ""));
+  }
+
+  function rowIcon(row) {
+    if (!row || typeof row !== "object") return "";
+    for (const key of ["icon", "art", "thumb", "cover", "image", "logo"]) {
+      const found = normalizeHttpUrl(row[key]);
+      if (found) return found;
+    }
+    for (const sub of subfields) {
+      if (!isImageField(sub)) continue;
+      const found = normalizeHttpUrl(row[sub.key]);
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function markIconFailed(url) {
+    if (url && !failedIcons[url]) {
+      failedIcons = { ...failedIcons, [url]: true };
+    }
+  }
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
@@ -246,6 +286,25 @@
       value={val ?? ""}
       oninput={(e) => onSet(e.currentTarget.value)}
     ></textarea>
+  {:else if isImageField(sub)}
+    {@const previewUrl = normalizeHttpUrl(val)}
+    <div class={styles.inputWithPreview}>
+      {#if previewUrl && !failedIcons[previewUrl]}
+        <img class={styles.previewThumb} src={previewUrl} alt="" loading="lazy"
+          referrerpolicy="no-referrer" onerror={() => markIconFailed(previewUrl)} />
+      {:else if previewUrl}
+        <span class={styles.thumbFallback} title="Не удалось загрузить изображение">{@html icon("music")}</span>
+      {/if}
+      <input
+        {id}
+        type="text"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        value={val ?? ""}
+        oninput={(e) => onSet(e.currentTarget.value)}
+      />
+    </div>
   {:else}
     <input
       {id}
@@ -264,7 +323,16 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
-          <div class={[styles.row, { [styles.editing]: editingIndex === index }]} role="listitem" data-col-row={index}>
+          {@const iconUrl = rowIcon(row)}
+          <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: Boolean(iconUrl) }]} role="listitem" data-col-row={index}>
+            {#if iconUrl}
+              {#if !failedIcons[iconUrl]}
+                <img class={styles.thumb} src={iconUrl} alt="" loading="lazy"
+                  referrerpolicy="no-referrer" onerror={() => markIconFailed(iconUrl)} />
+              {:else}
+                <span class={styles.thumbFallback} title="Не удалось загрузить иконку">{@html icon("music")}</span>
+              {/if}
+            {/if}
             <div class={styles.cells}>
               {#each columns as col (col.key)}
                 <div class={styles.cell}>
