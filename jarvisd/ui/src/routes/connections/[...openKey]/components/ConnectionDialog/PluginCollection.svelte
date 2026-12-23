@@ -244,6 +244,19 @@
       failedIcons = { ...failedIcons, [url]: true };
     }
   }
+
+  function rowUrl(row) {
+    if (!row || typeof row !== "object") return "";
+    const direct = normalizeHttpUrl(row.url);
+    if (direct) return direct;
+    for (const sub of subfields) {
+      // адрес обложки — не ссылка на саму запись
+      if (isCollection(sub) || isImageField(sub)) continue;
+      const found = normalizeHttpUrl(row[sub.key]);
+      if (found) return found;
+    }
+    return "";
+  }
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
@@ -323,6 +336,7 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
+          {@const href = rowUrl(row)}
           {@const iconUrl = rowIcon(row)}
           <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: Boolean(iconUrl) }]} role="listitem" data-col-row={index}>
             {#if iconUrl}
@@ -342,6 +356,12 @@
               {/each}
             </div>
             <div class={styles.actions}>
+              {#if href}
+                <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                  data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                  {@html icon("ext")}
+                </a>
+              {/if}
               {#if canReorder}
                 <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                   aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
@@ -410,12 +430,19 @@
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
+          {@const href = rowUrl(row)}
           <div class={styles.cardItem} role="listitem" data-col-item={index}>
             <div class={styles.cardHead}>
               <span class={styles.cardTitle}>
                 {field.item_label || (field.type === "sequence" ? "Шаг" : "Элемент")} #{index + 1}
               </span>
               <div class={styles.actions}>
+                {#if href}
+                  <a class={styles.iconBtn} {href} target="_blank" rel="noopener noreferrer"
+                    data-col-open={index} aria-label="Открыть ссылку в браузере" title="Открыть в браузере">
+                    {@html icon("ext")}
+                  </a>
+                {/if}
                 {#if canReorder}
                   <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
                     aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
