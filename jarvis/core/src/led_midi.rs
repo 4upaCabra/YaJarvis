@@ -1,4 +1,4 @@
-use crate::led::gamma_brightness;
+use crate::led::rgb_pwm;
 use crate::music_meter::{BANDS, Sound};
 use crate::settings::{AliceSpectrum, MusicDisplayStyle, MusicLedMode};
 use serde::Deserialize;
@@ -260,15 +260,6 @@ pub struct Strip<const PIXELS: usize> {
 
 /// Переход между картинками кольца (громкость, настроение, состояние, музыка) — секунд.
 pub const RING_FADE: f64 = 0.45;
-
-// Apply the minimum PWM to the pixel, not each component. For example, a
-// dim orange [0.05, 0.019, 0.005] used to turn into white [1, 1, 1].
-fn rgb_pwm(rgb: Rgb) -> [u8; 3] {
-    let peak = rgb.into_iter().fold(0.0, f64::max);
-    let level = gamma_brightness(peak, 255);
-    if level == 0 { return [0; 3]; }
-    rgb.map(|channel| ((channel / peak).powf(2.2) * level as f64).round() as u8)
-}
 
 impl<const PIXELS: usize> Strip<PIXELS> {
     pub fn discover(device: &str, name: &str) -> Option<Self> {
@@ -1067,6 +1058,7 @@ impl Display {
 
 #[cfg(test)]
 mod tests {
+    use crate::led::gamma_brightness;
     use super::*;
 
     #[test]

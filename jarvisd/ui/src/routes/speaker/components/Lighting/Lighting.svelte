@@ -46,6 +46,8 @@
 
   let { clockFields, clockOn, brightness } = $props();
   let available = $derived(($speaker?.speaker || S.speaker).leds);
+  let station2 = $derived(($speaker?.speaker || S.speaker).model_id === "station2");
+  let brightnessLabel = $derived(station2 ? "Яркость панели" : "Яркость кольца");
   const controller = new AbortController();
   const { signal } = controller;
   const led = S.settings.led || {};
@@ -130,11 +132,11 @@
     }
   }
 
-  async function previewEyes() {
+  async function preview(mode) {
     if (saving) return;
-    saving = "eyes_preview";
+    saving = "preview";
     try {
-      await api("POST", "/api/leds/preview", { mode: "eyes" }, { signal });
+      await api("POST", "/api/leds/preview", { mode }, { signal });
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
@@ -143,29 +145,35 @@
   }
 </script>
 
-<div class={styles.lighting}>
-  <section class="sec">
-    <div class="sec-h"><h2>Часы</h2></div>
-    <div class="sec-b">
-      {@render clockFields(!autoBrightness || lightSensor === false)}
-      {#if lightSensor}
-        <div class="f">
-          <label for="led-auto-brightness">Автояркость</label>
-          <SettingSelect id="led-auto-brightness" label="Автояркость" value={autoBrightness} disabled={!!saving}
-            onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
-          <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}Часы и подсветка подстраиваются под освещение.</small>
-        </div>
-      {/if}
+{#snippet autoBrightnessField()}
+  {#if lightSensor}
+    <div class="f">
+      <label for="led-auto-brightness">Автояркость</label>
+      <SettingSelect id="led-auto-brightness" label="Автояркость" value={autoBrightness} disabled={!!saving}
+        onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
+      <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
     </div>
-  </section>
-  {#if !available && S.speaker.model_id === "mini3pro"}
+  {/if}
+{/snippet}
+
+<div class={styles.lighting}>
+  {#if !station2}
+    <section class="sec">
+      <div class="sec-h"><h2>Часы</h2></div>
+      <div class="sec-b">
+        {@render clockFields(!autoBrightness || lightSensor === false)}
+        {@render autoBrightnessField()}
+      </div>
+    </section>
+  {/if}
+  {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
   {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsDisplay}
     <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
   {/if}
   {#if available}
-    {#if withAlice}
+    {#if withAlice && !station2}
       <section class="sec">
         <div class="sec-h"><h2>Алиса</h2></div>
         <div class="sec-b">
@@ -182,7 +190,7 @@
       </section>
     {/if}
     <section class="sec">
-      <div class="sec-h"><h2>Кольцо</h2></div>
+      <div class="sec-h"><h2>{station2 ? "Световая панель" : "Кольцо"}</h2></div>
       <div class="sec-b">
         <div class="f">
           <label for="led-enabled">Подсветка во время разговора</label>
@@ -190,25 +198,37 @@
             onchange={(next) => toggle(next, "enabled", (v) => enabled = v, "Подсветка включена", "Подсветка выключена")} />
         </div>
         {#if enabled}
+          {#if station2}
+            <div class="f">
+              <label for="led-listen-preview">Проверить подсветку</label>
+              <button id="led-listen-preview" type="button" class="btn" disabled={!!saving} onclick={() => preview("listening")}>Показать</button>
+              <small>Панель покажет штатную анимацию «Слушаю» на 3 секунды. Цвет можно изменить в профиле ассистента.</small>
+            </div>
+          {:else}
+            <div class="f">
+              <label for="led-style">Стиль анимаций</label>
+              <SettingSelect id="led-style" label="Стиль анимаций" options={styleOptions.map(([key, title]) => [key, title, (key === "system" || key === "native") && !ledPatterns.available])} value={style} disabled={!!saving}
+                onchange={(id) => change("style", { style: id }, () => style = id)} />
+              <small>
+                {#if style === "native"}Оригинальные анимации и цвета Алисы из прошивки.
+                {:else}Собственная анимация Джарвиса в цвете выбранного ассистента.{/if}
+              </small>
+            </div>
+          {/if}
           <div class="f">
-            <label for="led-style">Стиль анимаций</label>
-            <SettingSelect id="led-style" label="Стиль анимаций" options={styleOptions.map(([key, title]) => [key, title, (key === "system" || key === "native") && !ledPatterns.available])} value={style} disabled={!!saving}
-              onchange={(id) => change("style", { style: id }, () => style = id)} />
-            <small>
-              {#if style === "native"}Оригинальные анимации и цвета Алисы из прошивки.
-              {:else}Собственная анимация Джарвиса в цвете выбранного ассистента.{/if}
-            </small>
-          </div>
-          <div class="f">
-            <label for="led-ring-brightness">Яркость кольца</label>
-            <SettingRange id="led-ring-brightness" label="Яркость кольца" min={5} max={100} step={5} value={ringBrightness} format={percent}
+            <label for="led-ring-brightness">{brightnessLabel}</label>
+            <SettingRange id="led-ring-brightness" label={brightnessLabel} min={5} max={100} step={5} value={ringBrightness} format={percent}
               onchange={(value) => change("brightness", { brightness: value }, () => ringBrightness = value)} />
           </div>
-          <div class="f">
-            <label for="led-moods">Цвет по настроению ответа</label>
-            <SettingSelect id="led-moods" label="Цвет по настроению ответа" value={moodsOn} disabled={!!saving}
-              onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
-          </div>
+          {#if station2}
+            {@render autoBrightnessField()}
+          {:else}
+            <div class="f">
+              <label for="led-moods">Цвет по настроению ответа</label>
+              <SettingSelect id="led-moods" label="Цвет по настроению ответа" value={moodsOn} disabled={!!saving}
+                onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
+            </div>
+          {/if}
         {/if}
       </div>
     </section>
@@ -297,7 +317,7 @@
               <span class="ctl">
                 <SettingSelect id="led-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
                   onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
-                <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={previewEyes}>Показать</button>
+                <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={() => preview("eyes")}>Показать</button>
               </span>
               <small>{eyeStyle === "wave" ? "Бегущие тирешки вместо глаз, как в версии 0.10.39. " : ""}Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
             </div>
