@@ -62,6 +62,7 @@
       : "",
   );
   let liked = $derived(library?.liked || []);
+  let likedCount = $derived(library?.liked_total ?? liked.length);
   let playlists = $derived(library?.playlists || []);
   let needle = $derived(filterText.trim().toLowerCase());
   let filteredLiked = $derived(
@@ -159,7 +160,7 @@
         : data;
       likedHasMore = library.liked.length < (data?.liked_total ?? library.liked.length);
       loadError = data?.error || "";
-      onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: (data?.liked || []).length });
+      onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: data?.liked_total ?? (data?.liked || []).length });
       if (!append && Array.isArray(data?.liked)) {
         syncLikedIds(data.liked.map((t) => t.ID));
       }
@@ -278,7 +279,7 @@
               pickedTab = "liked";
             }}
           >
-            Мне нравится{#if liked.length}<small>{liked.length}</small>{/if}
+            Мне нравится{#if likedCount}<small>{likedCount}</small>{/if}
           </button>
           <button
             type="button"

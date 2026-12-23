@@ -94,7 +94,7 @@
               if (data && !data.error) {
                 recordLibrary("youtube", {
                   playlists: data.playlists || [],
-                  likedCount: (data.liked || []).length,
+                  likedCount: data.liked_total ?? (data.liked || []).length,
                 });
               }
             })
@@ -115,14 +115,17 @@
 
   function normalizeLibrary(data) {
     const rawPlaylists = data?.playlists || data?.items || [];
-    const likedCount = Array.isArray(data?.liked)
-      ? data.liked.length
+    const likedCount = typeof data?.liked_total === "number"
+      ? data.liked_total
+      : Array.isArray(data?.liked)
+        ? data.liked.length
       : typeof data?.liked_count === "number"
         ? data.liked_count
         : 0;
     const hasLiked = Boolean(
       data?.liked === true
         || (Array.isArray(data?.liked) && data.liked.length > 0)
+        || typeof data?.liked_total === "number"
         || typeof data?.liked_count === "number"
         || rawPlaylists.some((pl) => pl.Liked),
     );
