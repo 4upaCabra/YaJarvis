@@ -86,6 +86,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "native_timers",
         "alarm_button_only",
         "alarm_repeat",
+        "maintenance",
         "music_source",
         "offline_home_commands",
         "bio_enabled",

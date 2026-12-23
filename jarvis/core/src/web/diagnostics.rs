@@ -1261,6 +1261,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
         ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
+        ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];

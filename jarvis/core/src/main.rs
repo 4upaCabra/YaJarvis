@@ -47,6 +47,7 @@ mod plugin_feed;
 mod plugin_voice;
 mod llm;
 mod logkeep;
+mod maintenance;
 mod mdns;
 mod mic_stats;
 mod gemini;
@@ -1005,6 +1006,7 @@ async fn run(f: Flags, store: settings::Store) {
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
+    maintenance::spawn(&app);
     #[cfg(target_os = "linux")]
     if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
         let device = app.clone();
