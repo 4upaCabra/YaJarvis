@@ -26,6 +26,7 @@ jobs:
           printf '%s\n' "$syms" | grep -q 'snd_pcm_readn@@ALSA_0.9'
           printf '%s\n' "$syms" | grep -q 'snd_pcm_close@@ALSA_0.9'
           printf '%s\n' "$syms" | grep -E 'YandexVqeC_GetOutputChannelData($|[[:space:]])' | grep -qv '@@ALSA_'
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/flac-fix station/tests/flac_fix.c && /tmp/flac-fix /tmp/vqe_tap.so
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-bio station/jarvis_bio.c -ldl -lm
       - run: rustup update stable

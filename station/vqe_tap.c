@@ -11,6 +11,8 @@
  *    и пересылает выбранный канал (по умолчанию vqe_0 = 6 для >=7 каналов, иначе автовыбор активного
  *    или JARVIS_MIC_CHANNEL="alsa:<ch>") в тот же сокет 10 мс s16le 16 кГц.
  *
+ * 3) На прошивках без FLAC не даёт настройкам с сервера уронить Алису (см. flac_fix.h).
+ *
  * Правила: оригинальный результат, буфер и errno не меняются; отправка неблокирующая —
  * если jarvisd не запущен или не успевает, штатная Алиса этого не замечает.
  *
@@ -22,14 +24,18 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "flac_fix.h"
 
 typedef void *(*vqe_output_fn)(void *, unsigned int, unsigned int, const float **, size_t *);
 typedef int (*alsa_open_fn)(void **, const char *, int, int);
@@ -255,12 +261,65 @@ static void ensure_setup(void) {
     }
 }
 
+struct ff_image {
+    uintptr_t base;
+    int count;
+    struct ff_seg segs[8];
+};
+
+/* Первым dl_iterate_phdr отдаёт саму программу — её и берём. */
+static int main_image(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct ff_image *image = data;
+    image->base = info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum && image->count < 8; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_R) || (ph->p_flags & PF_W)) continue;
+        struct ff_seg *seg = &image->segs[image->count++];
+        seg->vaddr = ph->p_vaddr;
+        seg->data = (const unsigned char *)(info->dlpi_addr + ph->p_vaddr);
+        seg->size = ph->p_filesz;
+        seg->exec = (ph->p_flags & PF_X) != 0;
+    }
+    return 1;
+}
+
+static int write_code(unsigned char *at, const unsigned char *bytes, size_t len) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -1;
+    uintptr_t from = (uintptr_t)at & ~(uintptr_t)(page - 1);
+    size_t size = (uintptr_t)at + len - from;
+    if (mprotect((void *)from, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return -1;
+    memcpy(at, bytes, len);
+    __builtin___clear_cache((char *)at, (char *)at + len);
+    mprotect((void *)from, size, PROT_READ | PROT_EXEC);
+    return 0;
+}
+
+/* Потоков ещё нет: конструктор идёт до main, настройки с сервера придут позже. */
+static void fix_flac_format(void) {
+    struct ff_image image = {0};
+    struct ff_patch patch;
+    dl_iterate_phdr(main_image, &image);
+    const char *result;
+    switch (ff_find(image.segs, image.count, sizeof(void *) == 8, &patch)) {
+        case FF_FOUND:
+            result = write_code((unsigned char *)(image.base + patch.vaddr), patch.bytes, patch.len) == 0
+                ? "flac fixed\n" : "flac write_failed\n";
+            break;
+        case FF_UNKNOWN: result = "flac unknown_code\n"; break;
+        default: result = "flac not_needed\n"; break;
+    }
+    append_diag_line(result, strlen(result));
+}
+
 __attribute__((constructor)) static void vqe_tap_ctor(void) {
     const char *path = getenv("JARVIS_MIC_SOCKET");
     if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
     if (!path || !*path) return;
     ensure_setup();
     if (!active_proc) return;
+    fix_flac_format();
     resolve_alsa_syms();
     char line[96];
     int n = snprintf(line, sizeof line, "init vqe_sym=%d force_alsa=%d alsa=%d%d%d\n",
