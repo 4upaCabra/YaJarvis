@@ -268,7 +268,10 @@ int main(int argc, char **argv) {
     *(void **)&err_msg = dlsym(lib, "spotter_error_get_message");
     *(void **)&err_free = dlsym(lib, "spotter_error_free");
     *(void **)&sp_reset_timings = dlsym(lib, "spotter_reset_timings");
-    *(void **)&sp_destroy = dlsym(lib, "spotter_destroy");
+    /* Ограничиваем обход утечки конкретной библиотекой, независимо от каталога прошивки. */
+    const char *base = strrchr(used, '/');
+    if (strcmp(base ? base + 1 : used, "libyandex_spotter.so") == 0)
+        *(void **)&sp_destroy = dlsym(lib, "spotter_destroy");
 
     P err = NULL;
     P conf = conf_read(model, &err);

@@ -35,19 +35,24 @@ void spotter_submit_raw_data(P sp, const void *buf, size_t size, P *err) {
 int spotter_get_next_event(P sp, P *err) { int hit = event; event = 0; return hit ? 2 : 0; }
 const char *spotter_get_current_phrase(P sp, P *err) { return "test"; }
 EOF
-export JARVIS_SPOTTER_LIB="$tmp/mock.so"
+export JARVIS_SPOTTER_LIB="$tmp/libyandex_spotter.so"
 check() {
     "$tmp/spotcmd" model <"$tmp/input" >"$tmp/out" 2>"$tmp/log"
     test "$(cat "$tmp/out")" = "HIT test"
     grep -E '^(create|destroy) ' "$tmp/log" >"$tmp/events"
     printf '%s\n' "$@" | diff -u - "$tmp/events"
 }
-cc -shared -fPIC "$tmp/mock.c" -o "$tmp/mock.so"
+cc -shared -fPIC "$tmp/mock.c" -o "$JARVIS_SPOTTER_LIB"
 dd if=/dev/zero of="$tmp/input" bs=32000 count=340 2>/dev/null
 check 'create 0' 'create 30049' 'destroy 30049'
 FAIL_ONCE=1 check 'create 0' 'create 30049' 'create 33098' 'destroy 33098'
+# Другие библиотеки не пересоздаём, даже если они экспортируют spotter_destroy.
+for name in libyandex_evil.so libyandex_spotter.so.bak other_libyandex_spotter.so; do
+    cp "$JARVIS_SPOTTER_LIB" "$tmp/$name"
+    JARVIS_SPOTTER_LIB="$tmp/$name" check 'create 0'
+done
 # Постоянный шум в трёхканальном потоке: срабатывает крайний срок.
 dd if=/dev/zero bs=96000 count=340 2>/dev/null | tr '\000' '\100' >"$tmp/input"
 JARVIS_SPOT_CH3=1 check 'create 0' 'create 33000' 'destroy 33000'
-cc -shared -fPIC -DNO_DESTROY "$tmp/mock.c" -o "$tmp/mock.so"
+cc -shared -fPIC -DNO_DESTROY "$tmp/mock.c" -o "$JARVIS_SPOTTER_LIB"
 JARVIS_SPOT_CH3=1 check 'create 0'
