@@ -701,13 +701,65 @@ async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Respon
         if !speaker.root || speaker.installed.is_empty() {
             return Err("Джарвис на колонке не найден".into());
         }
-        work.shell(
-            input.adb_address,
-            "start-stop-daemon -S -b -x /bin/sh -- /data/opt/jarvisd/jarvisd.sh uninstall",
-        )
-        .await?;
-        Ok(String::new())
+        let before = work.shell(input.adb_address, UNINSTALL_PROBE).await?;
+        work.shell(input.adb_address, UNINSTALL_RUN).await?;
+        // Раньше «удалено» показывалось сразу после запуска, даже если удаление не началось.
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = work.adb(&["connect", &input.adb_address.to_string()], 5).await;
+            let probe = work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await;
+            match uninstall_step(&before, probe.as_deref().ok()) {
+                Uninstall::Wait => {}
+                Uninstall::Done => return Ok(String::new()),
+                Uninstall::Failed => return Err("Колонка перезагрузилась, но Джарвис остался. Попробуйте ещё раз".into()),
+            }
+        }
+        // Сетевой ADB после удаления может не подняться: файлы стираются до перезагрузки, поэтому
+        // пропавшая связь — ожидаемый конец, а ответ «всё на месте» — нет.
+        match work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await {
+            Ok(_) => Err("Удаление не завершилось: Джарвис всё ещё на колонке. Перезагрузите её и попробуйте ещё раз".into()),
+            Err(_) => {
+                work.log("Колонка ушла в перезагрузку и пока не отвечает по ADB. Проверить удаление не удалось.");
+                Ok(String::new())
+            }
+        }
     })
+}
+
+/// С `-p` busybox проверяет только свой pid-файл. Без него запуск отказывает, если на колонке уже
+/// работает любой другой скрипт `/bin/sh`, и удаление не начинается.
+const UNINSTALL_RUN: &str = "rm -f /tmp/jarvisd-uninstall.pid; start-stop-daemon -S -b -m -p /tmp/jarvisd-uninstall.pid -x /bin/sh -- /data/opt/jarvisd/jarvisd.sh uninstall";
+const UNINSTALL_PROBE: &str = "cat /proc/sys/kernel/random/boot_id; if [ -e /data/opt/jarvisd/jarvisd ] || [ -e /data/opt/jarvisd/jarvisd.sh ]; then echo present; else echo gone; fi";
+
+#[derive(Debug, PartialEq)]
+enum Uninstall {
+    Wait,
+    Done,
+    Failed,
+}
+
+fn uninstall_step(before: &str, now: Option<&str>) -> Uninstall {
+    let parse = |s: &str| {
+        let mut lines = s.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+        Some((lines.next()?, lines.next()?))
+    };
+    match (parse(before), now.and_then(parse)) {
+        (_, Some((_, state))) if state == "gone" => Uninstall::Done,
+        (Some((old, _)), Some((boot, state))) if state == "present" && boot != old => Uninstall::Failed,
+        _ => Uninstall::Wait,
+    }
+}
+
+#[test]
+fn uninstall_is_reported_only_after_files_are_gone() {
+    let before = "boot-a\npresent";
+    assert_eq!(uninstall_step(before, None), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\r\npresent")), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\npresent")), Uninstall::Failed);
+    assert_eq!(uninstall_step(before, Some("")), Uninstall::Wait);
+    assert!(UNINSTALL_RUN.contains(" -p "));
 }
 
 async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {

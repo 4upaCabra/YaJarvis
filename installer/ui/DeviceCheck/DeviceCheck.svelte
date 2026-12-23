@@ -57,6 +57,13 @@
     uninstalling = true;
     try {
       await api("POST", "/api/uninstall", { ip: adbAddress });
+      // Ждём, пока установщик проверит, что файлов на колонке больше нет.
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const job = await api("GET", "/api/job");
+        if (job.error) throw new Error(job.error);
+        if (job.done) break;
+      }
       onUninstalled();
     } catch (error) {
       alert(error.message);
@@ -161,7 +168,7 @@
           {restoring ? "Проверяю бэкап…" : "Восстановить из бэкапа…"}
           <input type="file" accept=".zip,application/zip" disabled={uninstalling || restoring} onchange={pickBackup}>
         </label>
-        <button class="btn danger" type="button" onclick={uninstall} disabled={uninstalling || restoring}>Удалить Джарвиса</button>
+        <button class="btn danger" type="button" onclick={uninstall} disabled={uninstalling || restoring}>{uninstalling ? "Удаляю, это до минуты…" : "Удалить Джарвиса"}</button>
       </div>
       {#if restoreError}
         <p class={styles.restoreError} role="alert">{restoreError}</p>
