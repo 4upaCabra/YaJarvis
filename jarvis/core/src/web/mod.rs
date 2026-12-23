@@ -283,6 +283,7 @@ pub fn router(app: App) -> Router {
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))
         .route("/api/music/library", get(music::library))
+        .route("/api/yandex-music/accounts", get(music::yandex_music_accounts_get).post(music::yandex_music_accounts_post))
         .route("/api/music/playlist/{id}", get(music::playlist))
         .route("/api/youtube/playlist/{id}", get(music::youtube_playlist))
         .route("/api/youtube/like", post(music::youtube_like))

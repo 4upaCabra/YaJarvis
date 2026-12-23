@@ -796,10 +796,19 @@ impl Runtime {
     }
     /// Как command_outcome, плюс `state` из ответа: музыкальный плагин сообщает, что включил сам (#58).
     pub async fn command_outcome_state(&self, text: &str) -> (CommandOutcome, Option<Value>) {
+        self.command_outcome_state_with_speaker(text, None).await
+    }
+    pub async fn command_outcome_state_with_speaker(
+        &self,
+        text: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<Value>) {
         let raw = match self {
             Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => return (n.command_outcome_with_speaker(text, speaker).await, None),
             _ => return (self.command_outcome(text).await, None),
         };
         match raw {
@@ -1587,6 +1596,15 @@ impl Host {
         text: &str,
         skip_id: Option<&str>,
     ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        self.command_outcome_detail_with_speaker(text, skip_id, None).await
+    }
+
+    pub async fn command_outcome_detail_with_speaker(
+        &self,
+        text: &str,
+        skip_id: Option<&str>,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
         let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
@@ -1599,7 +1617,7 @@ impl Host {
             let request = if id == "weather" {
                 crate::fastcmd::home_weather(text).unwrap_or(text)
             } else { text };
-            match rt.command_outcome_state(request).await {
+            match rt.command_outcome_state_with_speaker(request, speaker).await {
                 (CommandOutcome::Handled(a), state) => {
                     if id == "weather" {
                         crate::led::show_weather_text(&a);

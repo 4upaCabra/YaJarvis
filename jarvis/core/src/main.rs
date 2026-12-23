@@ -684,7 +684,7 @@ async fn run(f: Flags, store: settings::Store) {
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
-        *target = Some(Arc::new(move |q, source| {
+        *target = Some(Arc::new(move |req: tools::MusicPlayRequest| {
             let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
             Box::pin(async move {
                 if !queue {
@@ -695,7 +695,18 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                     .await;
                 }
-                music.play_with_source(&host, &q, source.as_deref(), queue).await
+                music
+                    .play_with_options(
+                        &host,
+                        &req.query,
+                        music::MusicPlayOpts {
+                            source: req.source.as_deref(),
+                            account: req.account.as_deref(),
+                            speaker: req.speaker.as_ref(),
+                        },
+                        queue,
+                    )
+                    .await
             })
         }));
     }

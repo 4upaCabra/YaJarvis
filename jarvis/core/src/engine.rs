@@ -3824,7 +3824,9 @@ impl Engine {
             return None;
         }
         let mut speaker = None;
-        if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000 {
+        let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000 {
+            let slot = crate::bio::SpeakerSlot::pending();
+            let slot_tx = slot.clone();
             let bio = self.bio.clone();
             let bio_clip = clip.clone();
             let threshold = crate::bio::profile_threshold(&s, &p.id);
@@ -3833,19 +3835,26 @@ impl Engine {
                 speaker = Some(rx);
             }
             std::thread::spawn(move || {
-                let Some(a) = bio.analyze(&bio_clip) else { return };
+                let Some(a) = bio.analyze(&bio_clip) else {
+                    slot_tx.finish(None);
+                    return;
+                };
                 let found = bio.match_speaker(&a.emb, threshold);
                 if let Some(m) = &found {
                     log::info!("биометрия: голос «{}» (сходство {:.2}, уверен={})", m.name, m.score, m.confident);
                 } else if crate::bio::is_child(a.age) {
                     log::info!("биометрия: детский голос (age {:.2})", a.age);
                 }
+                slot_tx.finish(found.clone());
                 let _ = tx.send(match found {
                     Some(m) if m.confident => crate::bio::Heard::Known(m.name),
                     _ => crate::bio::Heard::Unknown,
                 });
             });
-        }
+            slot
+        } else {
+            crate::bio::SpeakerSlot::ready(None)
+        };
         let provider_id = if p.is_classic() {
             "classic"
         } else {
@@ -3990,6 +3999,7 @@ impl Engine {
                 })
             }),
             wake: wake_ctx,
+            speaker: Some(speaker_slot.clone()),
         });
         let _ = sure;
 
@@ -4471,7 +4481,7 @@ impl Engine {
                             log::info!("уточнение команды: {error}");
                         }
                     } else {
-                        match self.handle_with_phrase(&x, &text, "модель", &wake_phrase, &p) {
+                        match self.handle_with_phrase(&x, &text, "модель", &wake_phrase, &p, &speaker_slot) {
                             HandleResult::Pass => {
                                 if pre_muted {
                                     x.dialog().unmute();
@@ -4623,7 +4633,8 @@ impl Engine {
     #[cfg_attr(not(test), allow(dead_code))]
     fn handle(&self, x: &Arc<dyn Session>, text: &str, from: &str) -> HandleResult {
         let p = self.store.get().active_profile();
-        self.handle_with_phrase(x, text, from, &self.listener.phrase(), &p)
+        let speaker = crate::bio::SpeakerSlot::ready(None);
+        self.handle_with_phrase(x, text, from, &self.listener.phrase(), &p, &speaker)
     }
 
     fn handle_with_phrase(
@@ -4633,6 +4644,7 @@ impl Engine {
         from: &str,
         wake_phrase: &str,
         profile: &Profile,
+        speaker_slot: &crate::bio::SpeakerSlot,
     ) -> HandleResult {
         let cmd = fastcmd::command_for_phrase(text, wake_phrase);
         let quiet = || {
@@ -4798,11 +4810,15 @@ impl Engine {
             note("музыка", &answer);
             return HandleResult::DoneSay(answer);
         }
+        let speaker = rt.block_on(speaker_slot.wait(Duration::from_millis(600)));
         let (outcome, by) = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(20), self.host.command_outcome_detail(&cmd, None))
-                .await
-                .ok()
-                .unwrap_or((crate::plugins::CommandOutcome::None, None))
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                self.host.command_outcome_detail_with_speaker(&cmd, None, speaker.as_ref()),
+            )
+            .await
+            .ok()
+            .unwrap_or((crate::plugins::CommandOutcome::None, None))
         });
         match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => {

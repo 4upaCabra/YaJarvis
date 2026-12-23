@@ -207,7 +207,11 @@ impl Classic {
         }
         let mut close_after = false;
         crate::lat::mark("быстрые проверки пройдены, плагины");
-        let outcome = context.host.command_outcome(command, None).await;
+        let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
+        let (outcome, _) = context
+            .host
+            .command_outcome_detail_with_speaker(command, None, speaker.as_ref())
+            .await;
         crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,

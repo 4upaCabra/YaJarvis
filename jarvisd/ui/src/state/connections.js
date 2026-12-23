@@ -33,6 +33,11 @@ export function connDefs() {
   const chatgpt = S.chatgpt;
   const youtube = S.youtube || {};
   const ym = S.yandex_music || {};
+  const ymAccounts = Array.isArray(ym.accounts) ? ym.accounts : [];
+  const ymActiveId = ym.default_account_id || ym.active_id || ym.active_account_id || "";
+  const ymActive = ymAccounts.find((a) => a.id === ymActiveId) || ymAccounts[0];
+  const ymActiveName = ymActive?.label || ymActive?.display_name || ymActive?.login || "";
+  const ymCount = ymAccounts.length || (ym.configured ? 1 : 0);
   const account = youtube.account || {};
   const ytLabel = [
     account.name && account.name !== "Аккаунт Google" ? account.name : "",
@@ -75,9 +80,13 @@ export function connDefs() {
       state: account.signed_in ? (ytLabel || "вход выполнен") : youtube.set ? (ytLabel ? `${ytLabel} · куки` : "куки загружены") : account.code ? "ждёт код" : "не подключено" },
     { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
       about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
-      more: "Войдите в аккаунт Яндекса, чтобы открыть свою музыку",
-      on: Boolean(ym.configured), need: !ym.configured,
-      state: ym.configured ? (ym.status || "вход сохранён") : "войдите в Яндекс" },
+      more: "Добавьте один или несколько аккаунтов Яндекса — можно переключать голосом или по слепку",
+      on: ymCount > 0, need: ymCount === 0,
+      state: ymCount > 1
+        ? `${ymCount} ${plural(ymCount, "аккаунт", "аккаунта", "аккаунтов")}${ymActiveName ? " · " + ymActiveName : ""}`
+        : ymCount === 1
+          ? (ymActiveName || ym.status || "вход сохранён")
+          : "войдите в Яндекс" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
       about: "Выберите способ подключения и сервисы Джарвиса. Алиса подключается напрямую.",
       on: Boolean(vpn.set) && !vpn.error && (vpn.handshake === true || vpn.tcp_tunnel_health?.status === "traffic_ok"), bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
@@ -515,6 +524,65 @@ export async function serviceAction(t, root, redraw) {
       await redraw();
     }, quality === "normal" ? "Качество: 192 кбит/с" : "Качество: до 320 кбит/с");
   }
+  if (t.id === "ym-bio-enabled") {
+    const enabled = t.value === "true";
+    try {
+      await api("PUT", "/api/settings", { bio_enabled: enabled });
+      await redraw();
+      toast(enabled ? "Узнавание по голосу включено" : "Узнавание по голосу выключено");
+    } catch (error) {
+      t.value = String(!enabled);
+      toast(error.message, true);
+    }
+    return;
+  }
+  const ymBtn = t.closest("[data-ym-select], [data-ym-update], [data-ym-remove], [data-ym-check], [data-ym-wave]");
+  if (ymBtn) {
+    if (ymBtn.dataset.ymSelect !== undefined) {
+      const id = ymBtn.dataset.ymSelect;
+      return act(ymBtn, async () => {
+        const r = await api("POST", "/api/yandex-music/accounts", { action: "select", id });
+        await redraw();
+        if (r?.message) toast(r.message);
+      }, "Основной аккаунт выбран");
+    }
+    if (ymBtn.dataset.ymUpdate !== undefined) {
+      const id = ymBtn.dataset.ymUpdate;
+      const card = ymBtn.closest("[data-ym-card]");
+      const label = card?.querySelector('[data-ym-field="label"]')?.value.trim() || "";
+      const aliases = card?.querySelector('[data-ym-field="aliases"]')?.value.trim() || "";
+      const voiceprint_id = card?.querySelector('[data-ym-field="voiceprint_id"]')?.value || "";
+      return act(ymBtn, async () => {
+        const r = await api("POST", "/api/yandex-music/accounts", { action: "update", id, label, aliases, voiceprint_id });
+        await redraw();
+        if (r?.message) toast(r.message);
+      }, "Аккаунт обновлён");
+    }
+    if (ymBtn.dataset.ymRemove !== undefined) {
+      const id = ymBtn.dataset.ymRemove;
+      if (!confirm("Удалить этот аккаунт Яндекс Музыки с колонки?")) return;
+      return act(ymBtn, async () => {
+        await api("POST", "/api/yandex-music/accounts", { action: "remove", id });
+        await redraw();
+      }, "Аккаунт удалён");
+    }
+    if (ymBtn.dataset.ymCheck !== undefined) {
+      const id = ymBtn.dataset.ymCheck;
+      return act(ymBtn, async () => {
+        const r = await api("POST", "/api/yandex-music/accounts", { action: "check", id });
+        await redraw();
+        if (r?.message) toast(r.message);
+      });
+    }
+    if (ymBtn.dataset.ymWave !== undefined) {
+      const id = ymBtn.dataset.ymWave;
+      return act(ymBtn, async () => {
+        const r = await api("POST", "/api/yandex-music/accounts", { action: "wave", id });
+        await redraw();
+        if (r?.message) toast(r.message);
+      });
+    }
+  }
   const btn = t.closest("button[id]");
   if (!btn) return;
   switch (btn.id) {
@@ -541,7 +609,11 @@ export async function serviceAction(t, root, redraw) {
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
     case "ym-save": {
       const input = field("#ym-token");
+      const labelInput = field("#ym-label");
+      const voiceSelect = field("#ym-voiceprint");
       const pasted = input?.value.trim() || "";
+      const label = labelInput?.value.trim() || "";
+      const voiceprint_id = voiceSelect?.value || "";
       let token = pasted.replace(/^(OAuth|Bearer)\s+/i, "");
       if (pasted.startsWith("https://")) {
         try {
@@ -553,31 +625,27 @@ export async function serviceAction(t, root, redraw) {
         return toast("Войдите в Яндекс и скопируйте всю ссылку из адресной строки после входа.", true);
       }
       return act(btn, async () => {
-        await api("POST", "/api/plugins/yandex-music/settings", { token });
-        input.value = "";
-        try {
-          const result = await api("POST", "/api/plugins/yandex-music/actions/check", {});
-          toast(result?.message || "Вход в Яндекс Музыку проверен");
-        } catch {
-          toast("Вход сохранён, но Яндекс Музыка его не подтвердила. Проверьте связь или войдите заново.", true);
-        } finally {
-          await redraw();
-        }
+        const result = await api("POST", "/api/yandex-music/accounts", { action: "add", token, label, voiceprint_id });
+        if (input) input.value = "";
+        if (labelInput) labelInput.value = "";
+        if (voiceSelect) voiceSelect.value = "";
+        await redraw();
+        toast(result?.message || "Аккаунт Яндекс Музыки добавлен");
       });
     }
     case "ym-check": return act(btn, async () => {
-      const r = await api("POST", "/api/plugins/yandex-music/actions/check", {});
+      const r = await api("POST", "/api/yandex-music/accounts", { action: "check" });
       await redraw();
       if (r?.message) toast(r.message);
     });
     case "ym-wave": return act(btn, async () => {
-      const r = await api("POST", "/api/plugins/yandex-music/actions/wave", {});
+      const r = await api("POST", "/api/yandex-music/accounts", { action: "wave" });
       await redraw();
       if (r?.message) toast(r.message);
     });
-    case "ym-clear": if (confirm("Выйти из Яндекс Музыки на колонке?")) {
+    case "ym-clear": if (confirm("Выйти из всех аккаунтов Яндекс Музыки на колонке?")) {
       return act(btn, async () => {
-        await api("POST", "/api/plugins/yandex-music/settings", { token: null });
+        await api("POST", "/api/yandex-music/accounts", { action: "clear" });
         await redraw();
       }, "Вышли из Яндекс Музыки");
     } return;

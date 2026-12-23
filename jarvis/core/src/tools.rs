@@ -21,7 +21,15 @@ fn def(name: &str) -> Value {
     DEFS.get(name).cloned().unwrap_or(Value::Null)
 }
 
-pub type MusicPlayFn = Arc<dyn Fn(String, Option<String>) -> crate::plugins::BoxFut<String> + Send + Sync>;
+#[derive(Clone, Debug, Default)]
+pub struct MusicPlayRequest {
+    pub query: String,
+    pub source: Option<String>,
+    pub account: Option<String>,
+    pub speaker: Option<crate::bio::SpeakerMatch>,
+}
+
+pub type MusicPlayFn = Arc<dyn Fn(MusicPlayRequest) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFn = Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+Send+Sync>;
 
@@ -44,6 +52,7 @@ pub struct VoiceSessionContext {
     pub claim_schedule: Arc<dyn Fn(String) -> bool + Send + Sync>,
     pub verify_stop_intent: Option<StopIntentVerifier>,
     pub wake: Option<ActiveWake>,
+    pub speaker: Option<crate::bio::SpeakerSlot>,
 }
 
 pub struct VoiceSessionGuard {
@@ -368,6 +377,16 @@ impl Tools {
 
     pub fn has_voice_session(&self) -> bool {
         self.session_ctx.lock().unwrap().is_some()
+    }
+
+    pub async fn wait_session_speaker(&self, timeout: Duration) -> Option<crate::bio::SpeakerMatch> {
+        let slot = self
+            .session_ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|ctx| ctx.speaker.clone())?;
+        slot.wait(timeout).await
     }
 
     pub fn is_stop_requested(&self) -> bool {
@@ -728,6 +747,56 @@ impl Tools {
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
         b+=&ha;b+=&xiaomi;b+=&smartlife;
+        if let Some(ym) = self.host.music_provider("yandex-music")
+            && let Ok(Ok(v)) = tokio::time::timeout(
+                Duration::from_secs(1),
+                ym.runtime.request("music", json!({"op": "accounts_list", "args": Value::Null}), Duration::from_secs(1)),
+            )
+            .await
+            && let Some(arr) = v.get("value").and_then(|val| val.get("accounts")).and_then(Value::as_array)
+            && arr.len() > 1
+        {
+            let items: Vec<String> = arr
+                .iter()
+                .map(|acc| {
+                    let label = acc["label"].as_str().unwrap_or("").trim();
+                    let display = acc["display_name"].as_str().unwrap_or("").trim();
+                    let login = acc["login"].as_str().unwrap_or("").trim();
+                    let name = if !label.is_empty() {
+                        label
+                    } else if !display.is_empty() {
+                        display
+                    } else if !login.is_empty() {
+                        login
+                    } else {
+                        "Аккаунт"
+                    };
+                    let mut meta = Vec::new();
+                    if acc["active"] == true {
+                        meta.push("основной".to_string());
+                    }
+                    if let Some(aliases) = acc["aliases"].as_array() {
+                        let al: Vec<&str> = aliases
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
+                        if !al.is_empty() {
+                            meta.push(format!("алиасы: {}", al.join(", ")));
+                        }
+                    }
+                    if meta.is_empty() {
+                        format!("«{name}»")
+                    } else {
+                        format!("«{name}» ({})", meta.join(", "))
+                    }
+                })
+                .collect();
+            b += &format!(
+                "\nАккаунты Яндекс Музыки (передавай в play_music.account при явном упоминании владельца): {}.",
+                items.join(", ")
+            );
+        }
         if let Some(home) = crate::home::get() {
             b += &home.context();
         }
@@ -824,6 +893,7 @@ impl Tools {
                     json!({
                         "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «моя волна», или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "source": {"type": "string", "description": format!("id источника музыки, если указан конкретный сервис (доступны: {})", ids_list.join(", "))},
+                        "account": {"type": "string", "description": "имя владельца/аккаунта, если пользователь явно назвал чей аккаунт, волну, лайки или плейлист включить (например, «Аня» для «включи волну Ани»). Если не указано — не передавай."},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
                         "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
                     }),
@@ -1115,12 +1185,25 @@ impl Tools {
             }
             let src = field("source");
             let source = (!src.is_empty()).then_some(src);
+            let acc = field("account");
+            let account = (!acc.is_empty()).then_some(acc);
+            let speaker = if account.is_none() {
+                self.wait_session_speaker(Duration::from_millis(600)).await
+            } else {
+                None
+            };
+            let req = MusicPlayRequest {
+                query: normalized,
+                source,
+                account,
+                speaker,
+            };
             if a.get("queue").and_then(Value::as_bool) == Some(true)
                 && let Some(mq) = &self.music_queue
             {
-                return mq(normalized, source).await;
+                return mq(req).await;
             }
-            return m(normalized, source).await;
+            return m(req).await;
         }
         if name == "music_control"
             && let Some(m) = &self.music_ctl
@@ -1718,6 +1801,7 @@ mod tests {
             claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
             wake,
+            speaker: None,
         }
     }
 
@@ -1991,6 +2075,7 @@ mod tests {
                 })
             }),
             wake: None,
+            speaker: None,
         });
         assert!(tools.definitions().await.iter().any(|d| d["name"] == "end_conversation"));
 
@@ -2205,6 +2290,73 @@ mod tests {
         let mut labeled = json!({"action": "set_timer", "hours": 1, "label": "разбуди меня"});
         assert!(normalize_schedule_args(&mut labeled, None));
         assert_eq!(labeled["action"], "set_alarm");
+    }
+
+    #[tokio::test]
+    async fn play_music_forwards_explicit_account_and_speaker_fallback() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ym-tool-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let mut tools = Tools::new(host, store);
+        let seen = Arc::new(Mutex::new(Vec::<MusicPlayRequest>::new()));
+        tools.music = Some({
+            let seen = seen.clone();
+            Arc::new(move |req| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push(req);
+                    "Ок.".to_string()
+                })
+            })
+        });
+
+        let slot = crate::bio::SpeakerSlot::ready(Some(crate::bio::SpeakerMatch {
+            id: "vp-dima".into(),
+            name: "Дима".into(),
+            profile_id: String::new(),
+            score: 0.92,
+            confident: true,
+        }));
+        let _guard = tools.enter_voice_session(VoiceSessionContext {
+            close_after_reply: Arc::new(|| {}),
+            stop_session: Arc::new(|| {}),
+            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                turn_id: 1,
+                text: "включи мою волну".into(),
+                user_turns: 1,
+                turn_complete: false,
+                user_finalized: true,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            }),
+            verify_stop_intent: None,
+            wake: None,
+            speaker: Some(slot),
+        });
+
+        // Explicit account wins over detected speaker.
+        let r1 = tools
+            .call(
+                "play_music",
+                r#"{"query":"моя волна","source":"yandex-music","account":"Аня"}"#,
+            )
+            .await;
+        assert_eq!(r1, "Ок.");
+        // Without explicit account, confident speaker is forwarded.
+        let r2 = tools
+            .call("play_music", r#"{"query":"моя волна","source":"yandex-music"}"#)
+            .await;
+        assert_eq!(r2, "Ок.");
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].account.as_deref(), Some("Аня"));
+        assert!(calls[0].speaker.is_none());
+        assert!(calls[1].account.is_none());
+        assert_eq!(calls[1].speaker.as_ref().map(|s| s.id.as_str()), Some("vp-dima"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
