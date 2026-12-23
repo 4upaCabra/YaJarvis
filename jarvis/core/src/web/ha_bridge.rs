@@ -47,6 +47,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
     let active_prof = s.active_profile();
     let model = crate::hardware::station_model();
     let e = &app.engine;
+    let track = music.get("track").or_else(|| music.get("cur")).unwrap_or(&Value::Null);
     let talking = e.talking();
     let phase = if talking { e.leds.phase().name() } else { "idle" };
     let last_turn = e.journal.items(1).into_iter().next();
@@ -76,8 +77,8 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "music": {
             "playing": music["playing"].as_bool().unwrap_or(false),
             "paused": music["paused"].as_bool().unwrap_or(false),
-            "title": music["cur"]["title"].as_str().unwrap_or(""),
-            "author": music["cur"]["author"].as_str().unwrap_or(""),
+            "title": track["Title"].as_str().unwrap_or(""),
+            "author": track["Author"].as_str().unwrap_or(""),
             "source": music["source"].as_str().unwrap_or(""),
         },
         "timers_count": app.timers.list().into_iter().filter(|i| i.enabled).count(),
