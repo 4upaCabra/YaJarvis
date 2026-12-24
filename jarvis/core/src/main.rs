@@ -10,6 +10,7 @@ mod audio;
 mod bio;
 mod bluetooth;
 mod chatgpt;
+mod clock_sync;
 mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
@@ -758,6 +759,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let mic_bt = mic.clone();
         bluetooth::spawn_supervisor(store.clone(), mic_bt);
+        clock_sync::start();
     }
     let engine = engine::Engine::new(
         tokio::runtime::Handle::current(),

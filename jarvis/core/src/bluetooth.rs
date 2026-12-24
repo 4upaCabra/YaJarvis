@@ -881,7 +881,7 @@ fn dbus(args: &[&str]) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn has_running_comm(names: &[&str]) -> bool {
+pub(crate) fn has_running_comm(names: &[&str]) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else { return false };
     for entry in entries.flatten() {
         let pid_name = entry.file_name();
