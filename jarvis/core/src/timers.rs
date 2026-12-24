@@ -690,8 +690,9 @@ impl Timers {
         if items.is_empty() { return "Подходящих таймеров нет.".into(); }
         if action == "remaining" {
             self.show_item(&items[0]);
-            return items.iter().map(|i| format!("Таймер {}{} — осталось {}.",
-                i.label, if i.paused_s.is_some() { " на паузе" } else { "" },
+            return items.iter().map(|i| format!("Таймер{}{}{} — осталось {}.",
+                if i.label.is_empty() { "" } else { " " }, i.label,
+                if i.paused_s.is_some() { " на паузе" } else { "" },
                 format_duration_spoken_ru(i.remaining(now)))).collect::<Vec<_>>().join(" ");
         }
         if items.len() != 1 { return "Уточните название таймера.".into(); }
