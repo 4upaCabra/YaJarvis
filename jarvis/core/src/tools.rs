@@ -1182,6 +1182,13 @@ impl Tools {
             let source = (!src.is_empty()).then_some(src);
             let acc = field("account");
             let account = (!acc.is_empty()).then_some(acc);
+            let queue = a.get("queue").and_then(Value::as_bool) == Some(true);
+            if source.is_none() && account.is_none() && !queue
+                && self.store.with(|s| s.music_source.trim() == "alice" && s.alice_music_enabled())
+                && alice_plays_by_default(&self.host.music_providers(), &normalized, user_text.as_deref())
+            {
+                return "Музыку по умолчанию включает Алиса, здесь ничего не запущено. Сразу вызови alice_command с этой же просьбой, например «включи музыку».".into();
+            }
             let speaker = if account.is_none() {
                 self.wait_session_speaker(Duration::from_millis(600)).await
             } else {
@@ -1193,7 +1200,7 @@ impl Tools {
                 account,
                 speaker,
             };
-            if a.get("queue").and_then(Value::as_bool) == Some(true)
+            if queue
                 && let Some(mq) = &self.music_queue
             {
                 return mq(req).await;
@@ -1692,6 +1699,15 @@ pub(crate) fn normalize_music_control_command(command: &str, user_text: Option<&
         .replace("отмотай", "перемотай вперёд")
         .replace("назад", forward);
     fixed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
+/// или просят лайки либо плейлист.
+fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &str, user_text: Option<&str>) -> bool {
+    crate::music::parse_query_intent(query).is_none()
+        && !query.contains("://")
+        && [Some(query), user_text].into_iter().flatten()
+            .all(|t| !fastcmd::youtube_request(t) && crate::music::match_source_hint(providers, t).is_none())
 }
 
 /// Не даёт модели потерять признак плейлиста или раздела любимых треков при передаче `query` в `play_music`.
@@ -2346,8 +2362,22 @@ mod tests {
             .await;
         assert_eq!(r2, "Ок.");
 
+        // Источник по умолчанию — Алиса: без названного плагина музыку отдаём ей.
+        tools.store.update::<std::io::Error>(|s| { s.music_source = "alice".into(); Ok(()) }).unwrap();
+        let r3 = tools.call("play_music", r#"{"query":"моя волна","source":""}"#).await;
+        assert!(r3.contains("alice_command"), "{r3}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        for args in [
+            r#"{"query":"моя волна","source":"youtube"}"#,
+            r#"{"query":"мои лайки"}"#,
+            r#"{"query":"плейлист В дорогу"}"#,
+            r#"{"query":"https://youtu.be/dQw4w9WgXcQ"}"#,
+        ] {
+            assert_eq!(tools.call("play_music", args).await, "Ок.", "{args}");
+        }
+
         let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 6);
         assert_eq!(calls[0].account.as_deref(), Some("Аня"));
         assert!(calls[0].speaker.is_none());
         assert!(calls[1].account.is_none());
