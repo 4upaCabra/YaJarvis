@@ -112,10 +112,14 @@
       + manualEntities.filter((e) => e.excluded).length,
   );
 
+  $effect(() => {
+    if (showHidden && hiddenCount === 0) showHidden = false;
+  });
+
   let visibleAutomations = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return mergedAutomations
-      .filter((a) => showHidden || !a.excluded)
+      .filter((a) => Boolean(a.excluded) === showHidden)
       .filter((a) => {
         if (filter === "manual") return false;
         if (filter === "voice" && !a.isVoice) return false;
@@ -139,14 +143,14 @@
     if (filter === "voice" || filter === "auto") return [];
     const q = query.trim().toLowerCase();
     return manualEntities
-      .filter((e) => showHidden || !e.excluded)
+      .filter((e) => Boolean(e.excluded) === showHidden)
       .filter((e) => !q || e.name.toLowerCase().includes(q) || (e.area || "").toLowerCase().includes(q))
       .sort((a, b) => a.name.localeCompare(b.name, "ru"));
   });
 
   let counts = $derived.by(() => {
-    const visAutos = mergedAutomations.filter((a) => showHidden || !a.excluded);
-    const visManual = manualEntities.filter((e) => showHidden || !e.excluded);
+    const visAutos = mergedAutomations.filter((a) => Boolean(a.excluded) === showHidden);
+    const visManual = manualEntities.filter((e) => Boolean(e.excluded) === showHidden);
     const voice = visAutos.filter((a) => a.isVoice).length;
     const auto = visAutos.length - voice;
     return {
@@ -543,11 +547,16 @@
   </div>
 {:else if (autosLoaded || filter === "manual") && visibleAutomations.length === 0 && visibleManual.length === 0}
   <div class="empty">
-    <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
-    {#if counts.all !== 0}
-      <p>Попробуйте сбросить поиск или выбрать другой фильтр.</p>
-    {:else if editable}
-      <p>Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило.</p>
+    {#if !showHidden && counts.all === 0 && hiddenCount > 0}
+      <b>Все сценарии скрыты</b>
+      <p>Включите переключатель «Скрытые», чтобы посмотреть их.</p>
+    {:else}
+      <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
+      {#if counts.all !== 0}
+        <p>Попробуйте сбросить поиск или выбрать другой фильтр.</p>
+      {:else if editable}
+        <p>Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило.</p>
+      {/if}
     {/if}
   </div>
 {:else}
@@ -677,6 +686,7 @@
         <article class="mcard" class:hidden-rule={e.excluded}>
           <div class="mc-h">
             <span class="mc-type">{d === "scene" ? "Сцена" : "Скрипт"}</span>
+            {#if e.excluded}<span class="tag-warn">скрыт от голоса</span>{/if}
             {#if e.area}<span class="mc-area">{e.area}</span>{/if}
           </div>
           <button type="button" class="mc-open" onclick={() => onopen(e)}>
@@ -798,7 +808,7 @@
   .sec-title { margin: 24px 0 12px; font-size: 15px; font-weight: 600; color: var(--fg2); }
   .manual-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
   .mcard { display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
-  .mc-h { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--fg3); }
+  .mc-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--fg3); }
   .mc-type { padding: 1px 8px; border-radius: 999px; background: var(--raise); color: var(--fg2); }
   .mc-open { text-align: left; background: none; border: 0; padding: 0; cursor: pointer; display: grid; gap: 2px; }
   .mc-open b { font-size: 14.5px; color: var(--fg); overflow-wrap: anywhere; }
