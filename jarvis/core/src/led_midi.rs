@@ -4,7 +4,7 @@ use crate::settings::{AliceSpectrum, MusicDisplayStyle, MusicLedMode};
 use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -257,6 +257,8 @@ pub struct Strip<const PIXELS: usize> {
     /// Что сейчас горит (линейно, уже с яркостью) — от этого начинается плавный переход.
     shown: [Rgb; PIXELS],
     from: Option<([Rgb; PIXELS], std::time::Instant)>,
+    /// Последний записанный нами кадр: по нему видно, успела ли прошивка нарисовать своё.
+    sent: Vec<u8>,
 }
 
 /// Переход между картинками кольца (громкость, настроение, состояние, музыка) — секунд.
@@ -280,7 +282,7 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         }
         let file = OpenOptions::new().read(true).write(true).open(Path::new("/dev").join(device)).ok()?;
         let channels = framebuffer_channels(&file, physical_pixels as u32)?;
-        Some(Self { file, channels, physical_pixels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None })
+        Some(Self { file, channels, physical_pixels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None, sent: Vec::new() })
     }
 
     /// Что сейчас горит: линейные цвета 0..1 после яркости и перехода.
@@ -320,7 +322,10 @@ impl<const PIXELS: usize> Strip<PIXELS> {
                 pixel[index] = color;
             }
         }
-        self.write_frame(frame[..self.physical_pixels].as_flattened());
+        let frame = frame[..self.physical_pixels].as_flattened();
+        self.sent.clear();
+        self.sent.extend_from_slice(frame);
+        self.write_frame(frame);
     }
 
     /// Следующие кадры плавно перетекают из того, что горит сейчас.
@@ -365,8 +370,15 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         self.from = None;
     }
 
-    /// Отдаём полосу обратно прошивке без обнуления кадра — чтобы не погасить анимацию Алисы.
+    /// Отдаём полосу обратно прошивке. Анимацию Алисы не трогаем, но свой кадр гасим:
+    /// в покое она ничего не рисует, и кольцо так и оставалось гореть цветом Джарвиса.
     pub fn yield_to_system(&mut self) {
+        if self.dirty {
+            let mut now = vec![0; self.sent.len()];
+            if self.file.rewind().and_then(|_| self.file.read_exact(&mut now)).is_ok() && now == self.sent {
+                self.write_frame(&vec![0; self.physical_pixels * 3]);
+            }
+        }
         self.dirty = false;
         self.shown = [[0.0; 3]; PIXELS];
         self.from = None;
@@ -1140,7 +1152,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pickle-ring-{}", std::process::id()));
         let mut strip = Strip::<RING> {
             file: File::create(&path).unwrap(), channels: [0, 1, 2], physical_pixels: 16,
-            dirty: false, dim: 1.0, shown: [[0.; 3]; RING], from: None,
+            dirty: false, dim: 1.0, shown: [[0.; 3]; RING], from: None, sent: Vec::new(),
         };
         let mut pixels = [[0.; 3]; RING];
         pixels[0][0] = 1.;
@@ -1152,6 +1164,25 @@ mod tests {
         assert!(bytes[47] > 0 && bytes[47] < 255);
         strip.clear();
         assert_eq!(fs::read(&path).unwrap(), [0; 48]);
+        drop(strip);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn yielding_the_ring_clears_our_frame_but_not_the_one_alice_drew() {
+        let path = std::env::temp_dir().join(format!("yield-ring-{}", std::process::id()));
+        fs::write(&path, [0; 72]).unwrap();
+        let mut strip = Strip::<RING> {
+            file: OpenOptions::new().read(true).write(true).open(&path).unwrap(), channels: [0, 1, 2], physical_pixels: RING,
+            dirty: false, dim: 1.0, shown: [[0.; 3]; RING], from: None, sent: Vec::new(),
+        };
+        strip.paint(&[[1.; 3]; RING], 1.);
+        strip.yield_to_system();
+        assert_eq!(fs::read(&path).unwrap(), [0; 72]);
+        strip.paint(&[[1.; 3]; RING], 1.);
+        fs::write(&path, [7; 72]).unwrap();
+        strip.yield_to_system();
+        assert_eq!(fs::read(&path).unwrap(), [7; 72]);
         drop(strip);
         fs::remove_file(path).unwrap();
     }
