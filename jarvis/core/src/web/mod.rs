@@ -424,8 +424,28 @@ fn normalize_bind(addr: &str) -> String {
     if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() }
 }
 
+/// Панель может быть привязана к адресу Wi-Fi, а после включения колонки сеть поднимается позже ядра (#205).
+/// Выходить нельзя: вместе с панелью перезапускался бы и голос.
 async fn bind_listener(addr: &str, explicit: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
-    bind_listener_for(addr, explicit, crate::hardware::station_model().id).await
+    let model = crate::hardware::station_model().id;
+    let mut waiting = false;
+    loop {
+        match bind_listener_for(addr, explicit, model).await {
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                if !waiting {
+                    waiting = true;
+                    log::info!("веб-настройки: адреса {addr} пока нет, жду сеть");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            result => {
+                if waiting && result.is_ok() {
+                    log::info!("веб-настройки: сеть появилась, панель открыта на {addr}");
+                }
+                return result;
+            }
+        }
+    }
 }
 
 async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
@@ -490,6 +510,13 @@ pub fn empty(code: StatusCode) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bind_listener_waits_for_an_address_that_is_not_up_yet() {
+        // 203.0.113.0/24 — адреса для примеров, на машине их нет: раньше ядро сразу выходило.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), bind_listener("203.0.113.1:0", true));
+        assert!(wait.await.is_err());
+    }
 
     #[tokio::test]
     async fn bind_listener_falls_back_when_primary_port_is_busy() {
