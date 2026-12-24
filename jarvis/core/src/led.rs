@@ -6,6 +6,8 @@
 
 #[path = "led_station2.rs"]
 mod station2;
+#[path = "led_station3.rs"]
+mod station3;
 
 use crate::settings::{LedSettings, MusicLedMode};
 use std::{
@@ -179,6 +181,7 @@ struct St {
     chans: Vec<Chan>,
     mini1: Option<crate::mini1::Ring>,
     station2: Option<station2::Panel>,
+    station3: Option<station3::Screen>,
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
@@ -585,7 +588,7 @@ fn ring_factor(dim: f64, lamp: bool) -> f64 {
 
 /// В темноте автояркость опускается почти до нуля. Для часов это нужно, а разговор и громкость должны
 /// остаться видны (#153): RGB-каналы умножаются до гаммы, сегменты часов — после.
-const ACTIVE_RING_DIM: f64 = 0.45;
+const ACTIVE_RING_DIM: f64 = 0.6;
 const ACTIVE_CLOCK_DIM: f64 = 0.12;
 
 fn active_dim(dim: f64, floor: f64, active: bool) -> f64 {
@@ -596,9 +599,9 @@ fn active_dim(dim: f64, floor: f64, active: bool) -> f64 {
 fn dialog_stays_visible_in_the_dark() {
     let dark = crate::led_scene::DARK_FACTOR;
     assert_eq!(active_dim(dark, ACTIVE_RING_DIM, false), dark);
-    // яркость 45 % из #153: было 0–1 из 255
+    // яркость 45 % из #153: было 0–1 из 255, при пороге 0,45 — 7–8, и кольцо всё ещё еле видно
     let ring = gamma_brightness(0.45 * active_dim(dark, ACTIVE_RING_DIM, true), 255);
-    assert!((5..=20).contains(&ring), "{ring}");
+    assert!((12..=20).contains(&ring), "{ring}");
     let segment = clock_brightness(0.72, 255, active_dim(dark, ACTIVE_CLOCK_DIM, true));
     assert!((10..=30).contains(&segment), "{segment}");
     assert_eq!(active_dim(1.0, ACTIVE_RING_DIM, true), 1.0);
@@ -943,7 +946,7 @@ fn current_trigger(raw: &str) -> &str {
 impl St {
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.midi.display.is_some() || self.mini1.is_some()
-            || self.station2.is_some()
+            || self.station2.is_some() || self.station3.is_some()
     }
 
     fn read_clock(&self) -> Option<ClockReading> {
@@ -1735,6 +1738,19 @@ impl St {
         }
     }
 
+    fn draw_station3_clock(&mut self) {
+        if self.station3.is_none() { return; }
+        let time = self.read_clock();
+        let (dim, screen) = (self.dim, self.station3.as_mut().unwrap());
+        match time {
+            Some(time) => {
+                let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
+                screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
+            }
+            None => screen.forget(),
+        }
+    }
+
     fn mini2_display(&self) -> bool {
         self.clock_one_based && self.clock.iter().any(|c| {
             c.path.parent().and_then(Path::file_name)
@@ -1824,6 +1840,7 @@ impl St {
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
         }
+        self.draw_station3_clock();
         if self.midi.ring.is_some() {
             self.midi_frame();
             return;
@@ -2151,6 +2168,7 @@ impl Leds {
                 chans,
                 mini1,
                 station2: station2::Panel::discover(),
+                station3: station3::Screen::discover(),
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
@@ -2214,6 +2232,7 @@ impl Leds {
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
+                            if let Some(screen) = &mut st.station3 { screen.clear(); }
                             if let Some(display) = &mut st.midi.display { display.restore(); }
                             break;
                         }
@@ -2235,7 +2254,7 @@ impl Leds {
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
-                            if auto || (st.clock_fn.is_some() && !st.clock.is_empty()) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
+                            if auto || (st.clock_fn.is_some() && (!st.clock.is_empty() || st.station3.is_some())) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
                                 st.frame();
                                 let now = Instant::now();
                                 let wait = if auto { st.ambient.next_frame(now) } else { Duration::from_secs(1) };
@@ -2314,6 +2333,8 @@ impl Leds {
             "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
             "station2_yielded": st.station2.as_ref().is_some_and(station2::Panel::yielded),
             "station2_lit_pixels": lit_pixels,
+            "station3_clock": st.station3.is_some(),
+            "station3_errors": st.station3.as_ref().map_or(0, |s| s.errors),
             "mini1_ring": st.mini1.is_some(),
             "mini1_errors": st.mini1.as_ref().map_or(0, |r| r.errors),
             "light_sensor": st.ambient.available(),
@@ -3316,6 +3337,7 @@ mod tests {
                 clock: vec![],
                 mini1: None,
                 station2: None,
+                station3: None,
                 clock_one_based: false,
                 saved: HashMap::new(),
                 idle_overlay: None,
@@ -3410,6 +3432,7 @@ mod tests {
                     clock: vec![],
                     mini1: None,
                     station2: None,
+                    station3: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                 idle_overlay: None,
@@ -3523,6 +3546,7 @@ mod tests {
             clock: vec![],
             mini1: None,
             station2: None,
+            station3: None,
             clock_one_based: false,
             saved: HashMap::new(),
                 idle_overlay: None,
@@ -3627,6 +3651,7 @@ mod tests {
                     clock: vec![],
                     mini1: None,
                     station2: None,
+                    station3: None,
                     clock_one_based: false,
                     saved: HashMap::new(),
                     idle_overlay: None,
@@ -3725,6 +3750,7 @@ mod tests {
                     chans: vec![],
                     mini1: None,
                     station2: None,
+                    station3: None,
                     clock: vec![],
                     clock_one_based: false,
                     saved: HashMap::new(),
@@ -3917,6 +3943,7 @@ mod tests {
             chans: vec![],
             mini1: None,
             station2: None,
+            station3: None,
             clock,
             clock_one_based: true,
             saved: HashMap::new(),
