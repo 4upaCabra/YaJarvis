@@ -370,6 +370,28 @@ def check_library(browser, width):
     print(f"Library {width}px OK", flush=True)
 
 
+def check_main_source(browser, width):
+    """Чужая медиатека не уводит поиск с основного источника из настроек."""
+    fixture = Player()
+    fixture.music.update(preferred="youtube", sources=[
+        dict(id="youtube", name="YouTube"), dict(id="yandex-music", name="Яндекс Музыка")])
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.set_default_timeout(5000)
+    page.goto(panel.ORIGIN + "/player")
+    sections = page.locator(".dj-mtabs button" if width <= 860 else ".dj-tree .dj-item")
+    if width <= 860:
+        sections.nth(2).click()
+    page.locator('[data-tree-item="albums"]').first.click()
+    sections.nth(1).click()
+    service = page.get_by_role("group", name="Музыкальный сервис")
+    expect(service.get_by_role("button", name="YouTube")).to_have_attribute("aria-pressed", "true")
+    service.get_by_role("button", name="Яндекс Музыка").click()
+    expect(service.get_by_role("button", name="Яндекс Музыка")).to_have_attribute("aria-pressed", "true")
+    page.close()
+    print(f"Main source {width}px OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel")
@@ -382,4 +404,5 @@ if __name__ == "__main__":
             check(browser, width)
         for width in (390, 1440):
             check_library(browser, width)
+            check_main_source(browser, width)
         browser.close()

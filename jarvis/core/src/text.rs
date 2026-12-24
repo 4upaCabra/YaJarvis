@@ -125,7 +125,7 @@ impl Engine {
                         rules::TEXT_RULES,
                         rules::BACKEND_RULES
                     );
-                    return crate::llm::ask_with_pool(
+                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                         &self.host,
                         &s,
                         &p,
@@ -134,7 +134,7 @@ impl Engine {
                         &self.tools,
                         defs,
                         Some(&self.gemini_pool),
-                    )
+                    ))
                     .await;
                 }
                 crate::plugins::CommandOutcome::None => {}
@@ -209,7 +209,7 @@ impl Engine {
                 rules::TEXT_RULES,
                 rules::BACKEND_RULES
             );
-            crate::llm::ask_with_pool(
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                 &self.host,
                 &s,
                 &p,
@@ -218,7 +218,7 @@ impl Engine {
                 &self.tools,
                 defs,
                 Some(&self.gemini_pool),
-            )
+            ))
             .await
         };
         let result = tokio::select! {

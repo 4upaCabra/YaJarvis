@@ -145,6 +145,34 @@ fn default_provider(providers: Vec<MusicProvider>, preferred: &str) -> MusicProv
         .unwrap_or_else(|| providers[0].clone())
 }
 
+/// Подборка источника на просьбу без названия.
+fn default_query(provider: &str) -> &'static str {
+    match provider {
+        "yandex-music" => "Моя волна",
+        "youtube" => "Популярные музыкальные хиты",
+        _ => "Музыка",
+    }
+}
+
+/// «Моя волна» без уточнений: это подборка Яндекс Музыки, в других сервисах такого запроса нет.
+pub(crate) fn wave_query(query: &str) -> bool {
+    matches!(fastcmd::strip_lead(&fastcmd::norm_text(query)).as_str(),
+        "моя волна" | "мою волну" | "включи мою волну" | "поставь мою волну" | "запусти мою волну")
+}
+
+/// Просят просто музыку, без названия, исполнителя и сервиса. Начало фразы не важно:
+/// распознаватель часто искажает слово активации.
+pub(crate) fn plain_music_query(text: &str) -> bool {
+    let norm = fastcmd::norm_text(text);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    let tail = words.iter()
+        .rposition(|w| matches!(*w, "включи" | "включай" | "включите" | "поставь" | "запусти" | "вруби" | "сыграй"))
+        .map_or(&words[..], |i| &words[i + 1..]);
+    tail.iter().any(|w| matches!(*w, "музыка" | "музыку" | "музычку"))
+        && tail.iter().all(|w| matches!(*w, "музыка" | "музыку" | "музычку" | "мне" | "нам" | "пожалуйста"
+            | "какую" | "нибудь" | "любую" | "просто" | "давай" | "уже"))
+}
+
 fn is_unsupported_op(err: &str) -> bool {
     let lower = err.to_lowercase();
     [
@@ -679,6 +707,19 @@ impl Music {
         Ok(default_provider(providers, &preferred))
     }
 
+    /// Куда идёт новый запуск, если сервис не назвали: в основной источник из настроек.
+    /// Чужой трек на паузе его не перебивает, очередь остаётся за тем, кто играет.
+    fn resolve_start(&self, host: &Host, requested: Option<&str>, queue: bool) -> Result<MusicProvider, String> {
+        if !queue
+            && requested.is_none_or(|s| s.trim().is_empty())
+            && let Some(id) = self.preferred.get().map(|f| f()).filter(|s| !s.is_empty())
+            && let Some(main) = host.music_providers().into_iter().find(|p| p.id == id)
+        {
+            return Ok(main);
+        }
+        self.resolve_provider(host, requested)
+    }
+
     /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
     /// старыми плагинами, новые могут выбрать собственную подборку по autoplay.
     pub async fn start_default(&self, host: &Host) -> Result<(), String> {
@@ -688,10 +729,13 @@ impl Music {
         if self.local_playing() {
             return Ok(());
         }
-        if self.state().paused || self.use_alice() {
+        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        // На паузе не основной источник: просят музыку, а не продолжение старого трека.
+        let other_paused = self.active_provider_id().is_some_and(|id| id != preferred)
+            && host.music_providers().iter().any(|p| p.id == preferred);
+        if (self.state().paused && !other_paused) || self.use_alice() {
             return self.transport_with_source(host, None, "resume", Value::Null).await;
         }
-        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         if preferred == "alice" {
             tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
                 .await
@@ -713,12 +757,7 @@ impl Music {
         let cancel = self.cancel.subscribe();
         let mut first_error = None;
         for provider in providers {
-            let query = match provider.id.as_str() {
-                "yandex-music" => "Моя волна",
-                "youtube" => "Популярные музыкальные хиты",
-                _ => "Музыка",
-            };
-            let args = json!({"query":query,"autoplay":true});
+            let args = json!({"query":default_query(&provider.id),"autoplay":true});
             match self.call_resolved(host, provider, "play", args, true).await {
                 Ok(_) => return Ok(()),
                 Err(error) => {
@@ -1491,7 +1530,9 @@ impl Music {
         } else {
             None
         };
-        let effective_source = opts.source.or(inferred_source.as_deref());
+        let wave = wave_query(query);
+        let effective_source = opts.source.or(inferred_source.as_deref())
+            .or_else(|| (wave && providers.iter().any(|p| p.id == "yandex-music")).then_some("yandex-music"));
         let effective_opts = MusicPlayOpts {
             source: effective_source,
             account: opts.account,
@@ -1515,10 +1556,12 @@ impl Music {
                 }
             };
         }
-        let provider = match self.resolve_provider(host, effective_source) {
+        let provider = match self.resolve_start(host, effective_source, queue) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
+        let autoplay = !queue && (plain_music_query(query) || (wave && provider.id == "youtube"));
+        let query = if autoplay { default_query(&provider.id) } else { query };
         let propose = recommendation(query);
         let mut used_propose = propose && !queue;
         let op = if queue {
@@ -1529,6 +1572,9 @@ impl Music {
             "play"
         };
         let mut args = json!({"query": query});
+        if autoplay {
+            args["autoplay"] = true.into();
+        }
         attach_target_args(&mut args, &effective_opts);
         let result = self
             .call_resolved(host, provider.clone(), op, args.clone(), !queue)
@@ -1588,7 +1634,7 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, opts.source) {
+        let provider = match self.resolve_start(host, opts.source, queue) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
@@ -1654,7 +1700,7 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, opts.source) {
+        let provider = match self.resolve_start(host, opts.source, queue) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
@@ -3805,6 +3851,88 @@ mod tests {
         assert_eq!(music.state().cur["Title"], "Моя подборка");
         music.transport(&host, "stop", Value::Null).await.unwrap();
         assert_eq!(music.start_default(&host).await.unwrap_err(), "Нет доступа");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_music_and_wave_queries() {
+        for text in ["музыка", "включи музыку", "занимаюсь. Включи музыку.", "Джарвис, включи мне какую-нибудь музыку, пожалуйста"] {
+            assert!(plain_music_query(text), "{text}");
+        }
+        for text in ["", "включи", "включи музыку для сна", "музыка нас связала", "включи музыку на ютубе", "включи мою волну"] {
+            assert!(!plain_music_query(text), "{text}");
+        }
+        assert!(wave_query("моя волна") && wave_query("Включи мою волну"));
+        assert!(!wave_query("моя волна кино"));
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn main_source_wins_over_a_paused_one() {
+        let dir = std::env::temp_dir().join(format!("jarvis-main-{}", crate::settings::rand_hex(6)));
+        let mut installed = json!({});
+        for id in ["youtube", "yandex-music"] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            installed[id] = json!({"enabled":true});
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({"id":id,"name":id,"version":"0.1.0","kind":"lua","category":"media",
+                    "main":"main.lua","provides":["music"]}).to_string(),
+            ).unwrap();
+            std::fs::write(pdir.join("main.lua"), format!(r#"
+                local s = {{}}
+                return {{ music = function(req)
+                    local op = req.op
+                    if op == "play" or op == "play_liked" or op == "play_playlist" then
+                        s = {{active=true, playing=true, cur={{ID="{id}", Title=req.args.query or op}}}}
+                        return {{state=s, value={{ID="{id}", Title=s.cur.Title}}}}
+                    elseif op == "enqueue" then return {{state=s, value={{ID="{id}", Title="{id}"}}}}
+                    elseif op == "pause" then s.playing = false; s.paused = true
+                    elseif op == "stop" then s = {{active=false}} end
+                    return {{state=s}}
+                end }}
+            "#)).unwrap();
+        }
+        std::fs::write(dir.join("plugins.json"), installed.to_string()).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let music = Music::default();
+        let main = Arc::new(Mutex::new("youtube".to_string()));
+        {
+            let main = main.clone();
+            music.set_preferred_source(Box::new(move || main.lock().unwrap().clone()));
+        }
+        let played = |m: &Music| (m.active_provider_id().unwrap(), m.state().cur["Title"].as_str().unwrap().to_string());
+        let hits = ("youtube".to_string(), "Популярные музыкальные хиты".to_string());
+        // «Моя волна» есть только в Яндекс Музыке, поэтому названная прямо идёт туда.
+        for query in ["музыка", "Кино", "мои лайки", "плейлист В дорогу"] {
+            music.play(&host, "моя волна", false).await;
+            assert_eq!(played(&music), ("yandex-music".into(), "моя волна".into()));
+            music.transport(&host, "pause", Value::Null).await.unwrap();
+            // Очередь остаётся за тем, чей трек стоит на паузе.
+            assert!(music.play(&host, "Кино", true).await.contains("yandex-music"));
+            music.play(&host, query, false).await;
+            assert_eq!(music.active_provider_id().as_deref(), Some("youtube"), "{query}");
+        }
+        music.play(&host, "включи музыку", false).await;
+        assert_eq!(played(&music), hits);
+        // Просто «включи музыку»: паузу основного источника продолжаем, чужую нет.
+        music.transport(&host, "pause", Value::Null).await.unwrap();
+        music.start_default(&host).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("youtube"));
+        music.play(&host, "моя волна", false).await;
+        music.transport(&host, "pause", Value::Null).await.unwrap();
+        music.start_default(&host).await.unwrap();
+        assert_eq!(played(&music), hits);
+        // В YouTube «Моей волны» нет: вместо поиска по этим словам играет подборка.
+        music.play_with_source(&host, "моя волна", Some("youtube"), false).await;
+        assert_eq!(played(&music), hits);
+        // Удалённый основной источник не мешает: дальше решает прежний порядок.
+        *main.lock().unwrap() = "gone".into();
+        music.play(&host, "Кино", false).await;
+        assert_eq!(music.active_provider_id().as_deref(), Some("youtube"));
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
