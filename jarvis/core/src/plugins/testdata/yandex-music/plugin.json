@@ -23,7 +23,7 @@
     "*.yandex.ru"
   ],
   "author": "YaJarvis",
-  "min_core": "0.10.35",
+  "min_core": "0.11.3",
   "settings": [
     {
       "key": "token",
