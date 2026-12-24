@@ -103,8 +103,8 @@
       "kind": "rust",
       "category": "media",
       "name": "YouTube",
-      "version": "1.1.16",
-      "size": 2208559,
+      "version": "1.1.17",
+      "size": 2209474,
       "icon": "music",
       "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
       "min_core": "0.10.0"
