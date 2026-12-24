@@ -730,6 +730,12 @@ impl InputActivity {
     }
 }
 
+/// С выключенным «Перебивать голосом» микрофон закрыт, только пока ответ слышен из динамика.
+/// Плеер открыт весь разговор, поэтому судить по нему нельзя: модель получала бы одну тишину.
+fn hides_answer_echo(barge_enabled: bool, answer_sounds: bool) -> bool {
+    !barge_enabled && answer_sounds
+}
+
 /// Копия звука с усилением db (с ограничением по краям шкалы).
 pub fn boost(pcm: &[i16], db: i64) -> Vec<i16> {
     if db <= 0 {
@@ -1925,27 +1931,25 @@ impl Engine {
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
-                            } else if playback_active {
-                                if barge_enabled {
-                                    if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
-                                        log::info!(
-                                            "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
-                                            proc_stats.erle_db,
-                                            proc_stats.delay_ms,
-                                            proc_stats.in_rms,
-                                            proc_stats.out_rms,
-                                            if e.human_speaking() { ", детектор речи" } else { "" }
-                                        );
-                                        live.dialog().confirmed_speech(Instant::now());
-                                        live.speech_onset();
-                                    }
-                                    // The detector can interrupt playback, but waiting for it
-                                    // must not erase the first consonant of a short command.
-                                    feed_voice(&*live, &clean, boost_db);
-                                } else {
-                                    let _ = double_talk.reset();
-                                    feed_silence(&*live, clean.len());
+                            } else if hides_answer_echo(barge_enabled, muted_input) {
+                                let _ = double_talk.reset();
+                                feed_silence(&*live, clean.len());
+                            } else if playback_active && barge_enabled {
+                                if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                                    log::info!(
+                                        "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
+                                        proc_stats.erle_db,
+                                        proc_stats.delay_ms,
+                                        proc_stats.in_rms,
+                                        proc_stats.out_rms,
+                                        if e.human_speaking() { ", детектор речи" } else { "" }
+                                    );
+                                    live.dialog().confirmed_speech(Instant::now());
+                                    live.speech_onset();
                                 }
+                                // The detector can interrupt playback, but waiting for it
+                                // must not erase the first consonant of a short command.
+                                feed_voice(&*live, &clean, boost_db);
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
@@ -6502,6 +6506,13 @@ mod tests {
             assert!(detector.observe(&quiet_speech, true, 0));
         }
         assert!(!detector.observe(&background, true, 0));
+    }
+
+    #[test]
+    fn switched_off_barge_in_closes_the_microphone_only_while_the_answer_sounds() {
+        assert!(super::hides_answer_echo(false, true));
+        assert!(!super::hides_answer_echo(false, false), "команда после слова должна дойти до модели");
+        assert!(!super::hides_answer_echo(true, true));
     }
 
     #[test]
