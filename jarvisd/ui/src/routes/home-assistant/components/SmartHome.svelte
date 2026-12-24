@@ -250,13 +250,20 @@
 
   let openedEntity = $derived(entities.find((x) => x.entity_id === openedId) || null);
   let deviceEntities = $derived(entities.filter((e) => !SCENARIO.includes(domain(e))));
-  let hiddenCount = $derived(deviceEntities.filter((e) => e.excluded).length);
-  let serviceCount = $derived(deviceEntities.filter((e) => isService(e)).length);
+  let hiddenCount = $derived(
+    deviceEntities.filter((e) => e.excluded && (showService || !isService(e))).length,
+  );
+  let serviceCount = $derived(
+    deviceEntities.filter((e) => isService(e) && Boolean(e.excluded) === showHidden).length,
+  );
+  let hiddenServiceCount = $derived(
+    deviceEntities.filter((e) => e.excluded && isService(e)).length,
+  );
   let extraFiltersOn = $derived((showService ? 1 : 0) + (showHidden ? 1 : 0));
   let scenarioCount = $derived(entities.filter((e) => SCENARIO.includes(domain(e)) && !e.excluded).length);
 
   let baseDevices = $derived(
-    deviceEntities.filter((e) => (showHidden || !e.excluded) && (showService || !isService(e))),
+    deviceEntities.filter((e) => Boolean(e.excluded) === showHidden && (showService || !isService(e))),
   );
 
   let splitSet = $derived(new Set(splitDevices));
@@ -282,6 +289,14 @@
     if (room === "all") return units;
     if (room === "__none__") return units.filter((u) => !u.area);
     return units.filter((u) => u.area === room);
+  });
+
+  $effect(() => {
+    if (showHidden && hiddenCount === 0) showHidden = false;
+  });
+
+  $effect(() => {
+    if (room !== "all" && roomUnits.length === 0) room = "all";
   });
 
   const unitOn = (u) => (u.controls.length ? u.controls.some(isOn) : isOn(u.primary));
@@ -416,7 +431,7 @@
 
     {#if filtersOpen && deviceEntities.length > 0}
       <div class="toggles toggles-pop">
-        {#if serviceCount > 0}
+        {#if serviceCount > 0 || showService || (!showHidden && hiddenCount === 0 && hiddenServiceCount > 0)}
           <label class="sw">
             <input type="checkbox" bind:checked={showService}><span class="tr"></span>
             <span>Служебные ({serviceCount})</span>
@@ -428,7 +443,7 @@
             <span>Скрытые ({hiddenCount})</span>
           </label>
         {/if}
-        {#if deviceEntities.some((e) => !e.excluded)}
+        {#if !showHidden && deviceEntities.some((e) => !e.excluded)}
           <button type="button" class="btn ghost sm" disabled={visibilityBusy}
             data-tip="Скрывает устройства во всех комнатах. Сценарии остаются видимыми."
             onclick={() => setDevicesHidden(true)}>Скрыть всё</button>
@@ -463,8 +478,13 @@
       </div>
     {:else if visibleUnits.length === 0}
       <div class="empty">
-        <b>{deviceEntities.length === 0 ? "Устройств не найдено" : "По фильтру пусто"}</b>
-        <p>{deviceEntities.length === 0 ? "Проверьте подключение в настройках (шестерёнка вверху)." : "Попробуйте выбрать другую комнату или показать скрытые и служебные сущности."}</p>
+        {#if !showHidden && units.length === 0 && hiddenCount > 0}
+          <b>Все устройства скрыты</b>
+          <p>Откройте «Фильтры» и включите «Скрытые», чтобы посмотреть их.</p>
+        {:else}
+          <b>{deviceEntities.length === 0 ? "Устройств не найдено" : "По фильтру пусто"}</b>
+          <p>{deviceEntities.length === 0 ? "Проверьте подключение в настройках (шестерёнка вверху)." : "Попробуйте выбрать другую комнату или показать скрытые и служебные сущности."}</p>
+        {/if}
       </div>
     {:else}
       <div class="groups">
