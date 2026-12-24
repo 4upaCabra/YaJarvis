@@ -22,7 +22,12 @@ const QUIET: Duration = Duration::from_millis(400);
 enum State {
     Idle,
     Showing(Frame),
-    Yielded { observed: Frame, changed: Instant },
+    Yielded {
+        observed: Frame,
+        changed: Instant,
+        // По последнему кадру Джарвиса определяем, какие зоны ещё можно погасить.
+        ours: Frame,
+    },
 }
 
 struct Clip {
@@ -66,10 +71,20 @@ impl Clip {
 pub(super) struct Panel {
     file: File,
     clips: HashMap<Mode, Clip>,
+    // После прослушивания и ответа прошивка использует разные анимации затухания.
+    exit_clips: HashMap<Mode, Clip>,
+    exit: Option<Exit>,
     pub(super) frames: u64,
     state: State,
     pub(super) handoffs: u64,
     pub(super) errors: u64,
+}
+
+struct Exit {
+    mode: Mode,
+    color: Rgbw,
+    dim: f64,
+    started: Instant,
 }
 
 impl Panel {
@@ -99,7 +114,13 @@ impl Panel {
     pub(super) fn open(model: &str, sys: &Path, dev: &Path) -> Option<Self> {
         Self::open_with(model, sys, dev, |name| {
             let width = if name.starts_with("panel/") { PANEL } else { LOGO };
-            crate::led_pattern::parse_led(&format!("loop\n{}20", "000000ff ".repeat(width))).map(Arc::new)
+            let px = "000000ff ".repeat(width);
+            let led = if name.contains("_out") {
+                format!("{px}20\n{}20", "00000000 ".repeat(width))
+            } else {
+                format!("loop\n{px}20")
+            };
+            crate::led_pattern::parse_led(&led).map(Arc::new)
         })
     }
 
@@ -135,9 +156,18 @@ impl Panel {
         if clips.is_empty() {
             return None;
         }
+        let exit_clips: HashMap<_, _> = [
+            (Mode::Listening, "alice_listening_out"),
+            (Mode::Speaking, "alice_speaking_out"),
+        ]
+        .into_iter()
+        .filter_map(|(mode, name)| Some((mode, Clip::load(name, &load)?)))
+        .collect();
         Some(Self {
             file,
             clips,
+            exit_clips,
+            exit: None,
             state: State::Idle,
             frames: 0,
             handoffs: 0,
@@ -190,6 +220,7 @@ impl Panel {
     }
 
     pub(super) fn paint(&mut self, mode: Mode, color: Rgbw, elapsed: Duration, dim: f64) {
+        self.exit = None;
         if let Some(frame) = self
             .clips
             .get(&mode)
@@ -210,11 +241,11 @@ impl Panel {
                 (State::Showing(last), Some(current)) if current != *last => {
                     let last = *last;
                     let observed = self.clear_ours(&last, current);
-                    self.state = State::Yielded { observed, changed: now };
+                    self.state = State::Yielded { observed, changed: now, ours: last };
                     self.handoffs += 1;
                     return;
                 }
-                (State::Yielded { observed, changed }, Some(current)) => {
+                (State::Yielded { observed, changed, .. }, Some(current)) => {
                     if current != *observed {
                         *observed = current;
                         *changed = now;
@@ -234,10 +265,48 @@ impl Panel {
     }
 
     pub(super) fn release(&mut self) {
-        if let State::Showing(last) = std::mem::replace(&mut self.state, State::Idle) {
-            if let Some(current) = self.read() {
-                self.clear_ours(&last, current);
+        self.exit = None;
+        // Алиса могла обновить только одну зону. В другой мог остаться наш кадр.
+        let ours = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Idle => return,
+            State::Showing(ours) | State::Yielded { ours, .. } => ours,
+        };
+        if let Some(current) = self.read() {
+            self.clear_ours(&ours, current);
+        }
+    }
+
+    /// Запускаем затухание, только пока на панели остаётся наш последний кадр.
+    pub(super) fn begin_exit(&mut self, mode: Mode, color: Rgbw, dim: f64) {
+        let last = match &self.state {
+            State::Showing(last) => *last,
+            _ => {
+                self.release();
+                return;
             }
+        };
+        if !self.exit_clips.contains_key(&mode) || self.read() != Some(last) {
+            self.release();
+            return;
+        }
+        self.exit = Some(Exit { mode, color, dim, started: Instant::now() });
+    }
+
+    pub(super) fn exiting(&self) -> bool {
+        self.exit.is_some()
+    }
+
+    pub(super) fn step_exit(&mut self, now: Instant) {
+        let Some(exit) = &self.exit else { return };
+        let ms = now.saturating_duration_since(exit.started).as_millis() as u64;
+        // Даже если пользовательский файл содержит loop, затухание проигрываем один раз.
+        let frame = self.exit_clips.get(&exit.mode)
+            .filter(|clip| ms < clip.panel.total_ms)
+            .and_then(|clip| clip.frame(ms, exit.color, exit.dim));
+        if let Some(frame) = frame {
+            self.present(frame, now);
+        } else {
+            self.release();
         }
     }
 }
@@ -269,6 +338,68 @@ mod tests {
         assert_eq!(panel.handoffs, 1);
         panel.release();
         assert_eq!(panel.lit_pixels(), Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_clip_fades_then_hands_the_panel_back() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let speaking = [[0, 0, 30, 0]; PIXELS];
+        panel.present(speaking, Instant::now());
+        panel.begin_exit(Mode::Speaking, [0.0, 0.0, 1.0, 0.0], 1.0);
+        let now = panel.exit.as_ref().unwrap().started;
+        panel.step_exit(now);
+        assert_eq!(panel.lit_pixels(), Some(PIXELS));
+        // После последнего кадра освобождаем обе зоны.
+        panel.step_exit(now + Duration::from_millis(60));
+        assert!(!panel.exiting());
+        assert!(!panel.active());
+        assert_eq!(panel.lit_pixels(), Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_loop_stops_after_one_pass() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open_with("station2", &dir, &fb, |name| {
+            let width = if name.starts_with("panel/") { PANEL } else { LOGO };
+            crate::led_pattern::parse_led(&format!("loop\n{}20", "000000ff ".repeat(width))).map(Arc::new)
+        }).unwrap();
+        panel.present([[0, 0, 30, 0]; PIXELS], Instant::now());
+        panel.begin_exit(Mode::Speaking, [0.0, 0.0, 1.0, 0.0], 1.0);
+        panel.step_exit(Instant::now() + Duration::from_millis(40));
+        assert!(!panel.exiting());
+        assert_eq!(panel.lit_pixels(), Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_cancelled_by_new_dialogue() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        panel.present([[0, 0, 30, 0]; PIXELS], Instant::now());
+        panel.begin_exit(Mode::Speaking, [0.0, 0.0, 1.0, 0.0], 1.0);
+        assert!(panel.exiting());
+        panel.paint(Mode::Listening, [0.0, 1.0, 0.0, 0.0], Duration::ZERO, 1.0);
+        assert!(!panel.exiting());
+        assert!(panel.active());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_skipped_when_alice_holds_the_panel() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let now = Instant::now();
+        let ours = [[0, 0, 30, 0]; 89];
+        panel.present(ours, now);
+        // Если Алиса сменила кадр до завершения диалога, её анимация продолжается.
+        let alice = [[80, 0, 120, 0]; 89];
+        fs::write(&fb, alice.as_flattened()).unwrap();
+        panel.begin_exit(Mode::Speaking, [0.0, 0.0, 1.0, 0.0], 1.0);
+        assert!(!panel.exiting());
+        assert_eq!(panel.read(), Some(alice));
         fs::remove_dir_all(dir).unwrap();
     }
 

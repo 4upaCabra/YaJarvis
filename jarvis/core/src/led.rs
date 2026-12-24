@@ -886,8 +886,9 @@ pub fn release_for_exit() {
             write(&c.path, 0);
         }
         st.restore_triggers();
-        if let Some(panel) = &mut st.station2 { panel.release(); }
     }
+    // При остановке процесса затухание может ещё идти, хотя режим уже Off.
+    if let Some(panel) = &mut st.station2 { panel.release(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
 }
@@ -1851,6 +1852,9 @@ impl St {
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
             }
+            if let Some(panel) = &mut self.station2 {
+                panel.release();
+            }
             return;
         }
         let music_allowed = self.mode == Mode::Off && self.vol_flash.is_none() && !self.muted;
@@ -1931,6 +1935,13 @@ impl St {
             }
         }
         if self.mode == Mode::Off {
+            if let Some(panel) = &mut self.station2 {
+                if self.muted {
+                    panel.release();
+                } else {
+                    panel.step_exit(now);
+                }
+            }
             if muted {
                 if let Some(mini1) = &mut self.mini1 {
                     let v = gamma_brightness(0.35 * self.dim, 255) as u8;
@@ -2246,7 +2257,9 @@ impl Leds {
                             }
                             let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some();
-                            if clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
+                            // В режиме Off продолжаем обновлять панель до конца затухания.
+                            let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
+                            if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 let wait = st.next_frame_wait(crate::music_meter::FRAME);
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
@@ -2332,6 +2345,7 @@ impl Leds {
             "station2_errors": st.station2.as_ref().map_or(0, |p| p.errors),
             "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
             "station2_yielded": st.station2.as_ref().is_some_and(station2::Panel::yielded),
+            "station2_exiting": st.station2.as_ref().is_some_and(station2::Panel::exiting),
             "station2_lit_pixels": lit_pixels,
             "station3_clock": st.station3.is_some(),
             "station3_errors": st.station3.as_ref().map_or(0, |s| s.errors),
@@ -2909,6 +2923,9 @@ impl Inner {
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
         }
+        if force && mode == Mode::Off && st.mode == Mode::Off {
+            if let Some(panel) = &mut st.station2 { panel.release(); }
+        }
         if mode == st.mode || !st.available() || (st.off && mode != Mode::Off && !force) {
             return;
         }
@@ -2986,7 +3003,15 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
-            if let Some(panel) = &mut st.station2 { panel.release(); }
+            // При отключении подсветки в настройках гасим панель сразу.
+            let (exit_color, exit_dim) = (st.palette.get(previous), st.dim);
+            if let Some(panel) = &mut st.station2 {
+                if force {
+                    panel.release();
+                } else {
+                    panel.begin_exit(previous, exit_color, exit_dim);
+                }
+            }
             if let Some(mini1) = &mut st.mini1 {
                 mini1.release();
             }
@@ -4067,13 +4092,24 @@ mod tests {
         assert_ne!(read(), original);
         leds.set(Mode::Speaking);
         leds.set(Mode::Off);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        assert_ne!(read(), [0; 356]);
+        leds.inner.st.lock().unwrap().station2.as_mut().unwrap()
+            .step_exit(Instant::now() + Duration::from_millis(60));
         assert_eq!(read(), [0; 356]);
+        assert_eq!(leds.hardware_status()["station2_exiting"], false);
         assert_eq!(leds.hardware_status()["station2_lit_pixels"], 0);
         leds.set(Mode::Listening);
         std::fs::write(&fb, [5u8; 356]).unwrap();
         leds.set(Mode::Off);
         leds.flash_volume(4);
         assert_eq!(read(), [5u8; 356]);
+        leds.set(Mode::Listening);
+        leds.set(Mode::Off);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        leds.inner.set_inner(Mode::Off, true);
+        assert_eq!(leds.hardware_status()["station2_exiting"], false);
+        assert_eq!(read(), [0; 356]);
         leds.set(Mode::Listening);
         leds.configure(&LedSettings { enabled: false, ..crate::settings::default_led() });
         assert_eq!(read(), [0; 356]);
