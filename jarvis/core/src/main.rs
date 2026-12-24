@@ -487,7 +487,7 @@ async fn run(f: Flags, store: settings::Store) {
         }
         tokio::spawn(async move {
             if !installing {
-                host.load().await;
+                host.load_at_boot().await;
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;

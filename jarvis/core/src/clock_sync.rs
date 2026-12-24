@@ -29,6 +29,11 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
+/// Похоже ли время на настоящее: без сети колонка включается в 1970 году.
+pub fn is_set() -> bool {
+    now() >= EARLIEST
+}
+
 fn ask(server: SocketAddr) -> Option<f64> {
     let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
     socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;

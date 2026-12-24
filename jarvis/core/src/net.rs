@@ -7,6 +7,22 @@ pub fn user_agent() -> String {
     format!("jarvisd/{}", crate::version())
 }
 
+/// Есть ли уже сеть: маршрут по умолчанию и настоящие часы (с 1970 годом не проходит ни один сертификат).
+pub fn ready() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    crate::clock_sync::is_set() && std::fs::read_to_string("/proc/net/route").map_or(true, |table| has_default_route(&table))
+}
+
+fn has_default_route(table: &str) -> bool {
+    table.lines().skip(1).any(|line| {
+        let mut cols = line.split_whitespace().skip(1);
+        let (to, flags) = (cols.next(), cols.nth(1));
+        to == Some("00000000") && flags.and_then(|f| u32::from_str_radix(f, 16).ok()).is_some_and(|f| f & 1 != 0)
+    })
+}
+
 /// Прямой клиент (без VPN): GitHub, каталог плагинов, обновления.
 pub fn direct() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -107,4 +123,18 @@ pub fn short(e: &reqwest::Error) -> String {
         src = x.source();
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_route_means_the_network_is_up() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        assert!(!has_default_route(head));
+        assert!(!has_default_route(&format!("{head}wlan0\t0064A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")));
+        assert!(!has_default_route(&format!("{head}wlan0\t00000000\t0164A8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0\n")));
+        assert!(has_default_route(&format!("{head}wlan0\t00000000\t0164A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n")));
+    }
 }
