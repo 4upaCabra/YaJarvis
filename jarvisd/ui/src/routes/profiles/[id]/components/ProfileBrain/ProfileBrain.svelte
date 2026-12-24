@@ -77,7 +77,7 @@
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
     return {
       backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
-      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : "",
+      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
       geminiModels,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
@@ -180,6 +180,14 @@
         <select id="p-eleven-rtmodel" bind:value={draft.realtime} onchange={onchange}>
           {@render options(models.realtime)}
         </select>
+      </div>
+    {:else if engineReady && profile.engine === "openai"}
+      <div class="f">
+        <label for="p-live-model">Разговорная модель</label>
+        <select id="p-live-model" bind:value={draft.live} onchange={onchange}>
+          {@render options(models.live)}
+        </select>
+        <small class="meta">Ведёт разговор голосом. Поиск, музыку и поручения выполняет текстовая модель ниже.</small>
       </div>
     {:else if engineReady && profile.engine === "gemini"}
       <div class="f wide">

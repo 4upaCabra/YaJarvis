@@ -247,7 +247,7 @@ impl Voice {
         let model = if p.live_model.is_empty() {
             match self.id.as_str() {
                 "grok" => "grok-voice-latest",
-                _ => "gpt-live-1",
+                _ => LIVE_MODEL,
             }
         } else {
             &p.live_model
@@ -670,6 +670,7 @@ impl Voice {
         let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending_calls = Vec::<Value>::new();
+        let mut backend = BackendWork::default();
         let mut music_turn = crate::music::MusicTurnTracker::default();
         let mut music_turn_id = 0i64;
         let mut up = jarvis_dsp::audio::Upsampler::new(3);
@@ -750,7 +751,8 @@ impl Voice {
                         value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
                     }
                     send(&mut socket, value).await?;
-                    if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {
+                    // GPT-Live и ElevenLabs продолжают ответ, только когда вернулись результаты всех вызовов.
+                    if self.id != "gemini" && (!matches!(self.id.as_str(), "elevenlabs" | "openai") || tasks.is_empty()) {
                         send(&mut socket, json!({"type":"response.create"})).await?;
                     }
                 },
@@ -853,6 +855,10 @@ impl Voice {
                             .and_then(Value::as_str)
                             .unwrap_or("Провайдер отклонил голосовую сессию");
                         let msg: String = message.replace(key, "***").chars().take(240).collect();
+                        if self.id == "openai" && started && live_error_is_minor(&event) {
+                            log::warn!("openai: {msg}");
+                            continue;
+                        }
                         let st = if started { Stage::Stream } else { Stage::Connect };
                         let failure = classify(&self.id, st, &msg, None, vpn_blocked());
                         if let Some((pool, key_idx)) = &gemini_ctx
@@ -986,14 +992,10 @@ impl Voice {
                         }
                     }
                     if kind == "session.delegation.created" {
-                        self.dialog.working(1);
                         self.dialog.note_tool_call();
                     }
-                    if kind == "response.event" {
-                        let inner = event["event"]["type"].as_str().unwrap_or("");
-                        if ["response.completed", "response.failed", "response.cancelled", "response.incomplete"].contains(&inner) {
-                            self.dialog.working(-1);
-                        }
+                    if let Some(delta) = backend.step(&event) {
+                        self.dialog.working(delta);
                     }
                     let mut calls = vec![];
                     if kind == "response.event" && event["event"]["type"] == "response.output_item.done" && event["event"]["item"]["type"] == "function_call" {
@@ -1098,7 +1100,7 @@ impl Voice {
                             log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
                                 "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
-                                _ => json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":call["call_id"],"output":result}}),
+                                _ => tool_output(&id, &call["call_id"], &result),
                             };
                             (name, arguments, result, payload)
                         });
@@ -1150,6 +1152,59 @@ impl Voice {
             }
         }
         Ok(())
+    }
+}
+
+/// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
+pub const LIVE_MODEL: &str = "gpt-live-1.2";
+
+/// Ответ инструмента. У GPT-Live своё имя события: `conversation.item.create` она отвергает и закрывает разговор (#209).
+fn tool_output(provider: &str, call_id: &Value, output: &str) -> Value {
+    let kind = if provider == "openai" { "response.item.create" } else { "conversation.item.create" };
+    json!({"type":kind,"item":{"type":"function_call_output","call_id":call_id,"output":output}})
+}
+
+/// Ошибка GPT-Live, после которой сервер продолжает разговор.
+fn live_error_is_minor(event: &Value) -> bool {
+    matches!(
+        event.pointer("/error/code").and_then(Value::as_str),
+        Some("responses_validation_failed" | "tool_outputs_required" | "function_call_outputs_required" | "immutable_field_update")
+    )
+}
+
+/// Какие ответы бэкенда GPT-Live ещё готовятся. После результата инструмента приходит новый ответ уже без
+/// `session.delegation.created`, поэтому считаем по их ID, а не по событиям.
+#[derive(Default)]
+struct BackendWork(std::collections::HashSet<String>);
+
+impl BackendWork {
+    /// На сколько изменилось число ответов в работе.
+    fn step(&mut self, event: &Value) -> Option<i32> {
+        let inner = &event["event"];
+        let id = |v: &Value| v.as_str().unwrap_or("").to_string();
+        match event["type"].as_str()? {
+            "session.delegation.created" => {
+                let delegation = &event["delegation"];
+                let response = if delegation["response_id"].is_string() { &delegation["response_id"] } else { &event["response_id"] };
+                self.0.insert(id(response)).then_some(1)
+            }
+            "response.event" => match inner["type"].as_str()? {
+                "response.created" => {
+                    let response = id(&inner["response"]["id"]);
+                    // Делегирование пришло без ID ответа: это он и есть.
+                    if self.0.remove("") {
+                        self.0.insert(response);
+                        return None;
+                    }
+                    self.0.insert(response).then_some(1)
+                }
+                "response.completed" | "response.failed" | "response.cancelled" | "response.incomplete" => {
+                    (self.0.remove(&id(&inner["response"]["id"])) || self.0.remove("")).then_some(-1)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -1406,6 +1461,34 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_tool_results_use_the_live_event() {
+        let id = json!("call_1");
+        let live = tool_output("openai", &id, "Включил");
+        assert_eq!(live["type"], "response.item.create");
+        assert_eq!(live["item"], json!({"type":"function_call_output","call_id":"call_1","output":"Включил"}));
+        assert_eq!(tool_output("grok", &id, "")["type"], "conversation.item.create");
+        assert!(live_error_is_minor(&json!({"type":"error","error":{"code":"tool_outputs_required"}})));
+        assert!(!live_error_is_minor(&json!({"type":"error","error":{"message":"Invalid value"}})));
+    }
+
+    #[test]
+    fn live_backend_stays_busy_until_the_answer_after_a_tool() {
+        let mut work = BackendWork::default();
+        let inner = |kind: &str, id: &str| json!({"type":"response.event","delegation_id":"d","event":{"type":kind,"response":{"id":id}}});
+        assert_eq!(work.step(&json!({"type":"session.delegation.created","delegation":{"id":"d","response_id":"r1"}})), Some(1));
+        assert_eq!(work.step(&inner("response.created", "r1")), None);
+        assert_eq!(work.step(&inner("response.completed", "r1")), Some(-1));
+        assert_eq!(work.step(&inner("response.completed", "r1")), None);
+        assert_eq!(work.step(&inner("response.created", "r2")), Some(1), "продолжение после инструмента");
+        assert_eq!(work.step(&inner("response.completed", "r2")), Some(-1));
+        // Делегирование без ID ответа не считаем дважды.
+        assert_eq!(work.step(&json!({"type":"session.delegation.created","delegation":{"id":"e"}})), Some(1));
+        assert_eq!(work.step(&inner("response.created", "r3")), None);
+        assert_eq!(work.step(&inner("response.failed", "r3")), Some(-1));
+        assert!(work.0.is_empty());
+    }
+
     #[test]
     fn eleven_config_preserves_voice_instructions_and_tools() {
         let p = Profile {
