@@ -1112,7 +1112,7 @@ fn start_sta_daemons(wpa_conf: &Path) {
             "-x",
             "/usr/sbin/wpa_supplicant",
             "--",
-            "-sd",
+            // Без -s и -d: на Мини 3 Про wpa_supplicant собран без вывода в syslog и с -s сразу выходит.
             "-B",
             "-Dnl80211",
             "-iwlan0",
