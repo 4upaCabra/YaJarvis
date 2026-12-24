@@ -16,6 +16,9 @@ pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
+    /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:
+    /// сами по себе они не начинают фразу. Важно только движкам со своим поиском речи.
+    fn expect_reply_echo(&self, _samples: usize) {}
     /// Голос модели (забрать один раз); канал закрывается, когда разговор оборвался.
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>>;
     /// Частота голоса модели.

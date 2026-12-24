@@ -70,6 +70,7 @@ struct St {
     busy: bool,
     holding: bool,   // разговора с моделью ещё нет — звук с момента слова копится в hold
     hold: Vec<i16>,  // уйдёт модели целиком, когда разговор откроется
+    hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
     local_epoch: u64,  // чей распознаватель сейчас в `local_turn`: старый поток не сбросит новый
@@ -352,6 +353,15 @@ fn handoff_initial_audio(
 
     if heard_input {
         session.dialog().heard_input(Instant::now());
+    }
+    // Отклик слышен микрофоном без подавления эха, а без отклика первым идёт хвост «…арвис».
+    // Если человек ещё не заговорил, ни то ни другое не должно считаться его фразой.
+    let echo = match std::mem::take(&mut st.hold_echo) {
+        0 if heard_input => 0,
+        held => preroll_slice.len() + held,
+    };
+    if echo > 0 {
+        session.expect_reply_echo(echo);
     }
     if !first.is_empty() {
         session.feed(&boost(&first, mic_boost_db));
@@ -2784,6 +2794,7 @@ impl Engine {
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
             st.hold.clear();
+            st.hold_echo = 0;
             st.holding = true;
             // Reserve the epoch with the turn so mute can cancel it before the worker starts.
             let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4036,6 +4047,9 @@ impl Engine {
                 }
                 self.play_wake_cue(&cue, &p.engine, opening_at);
                 reply_played = true;
+                // Отклик доиграл; остался его хвост в комнате и в буферах микрофона.
+                let mut st = self.st.lock().unwrap();
+                st.hold_echo = st.hold.len() + RATE * ECHO_TAIL.as_millis() as usize / 1000;
             }
             if by_word {
                 self.wait_for_local_turn(opening_at);
@@ -6630,6 +6644,7 @@ mod tests {
         dialog: crate::session::Dialog,
         fed: std::sync::Mutex<Vec<Vec<i16>>>,
         heard_before_first_feed: std::sync::Mutex<Option<bool>>,
+        echo: std::sync::atomic::AtomicUsize,
         opened_at: std::time::Instant,
     }
 
@@ -6640,6 +6655,7 @@ mod tests {
                 dialog: crate::session::Dialog::new(journal, "chatgpt", "gpt-live"),
                 fed: std::sync::Mutex::default(),
                 heard_before_first_feed: std::sync::Mutex::new(None),
+                echo: Default::default(),
                 opened_at,
             })
         }
@@ -6657,6 +6673,7 @@ mod tests {
             }
             self.fed.lock().unwrap().push(pcm.to_vec());
         }
+        fn expect_reply_echo(&self, samples: usize) { self.echo.store(samples, std::sync::atomic::Ordering::SeqCst); }
         fn take_audio(&self) -> Option<std::sync::mpsc::Receiver<Vec<i16>>> { None }
         fn rate(&self) -> usize { super::RATE }
         fn ready(&self, _timeout: std::time::Duration) -> Result<(), String> { Ok(()) }
@@ -6853,6 +6870,32 @@ mod tests {
 
         let expected: Vec<i16> = frames.into_iter().flatten().collect();
         assert_eq!(spy.all_samples(), expected);
+    }
+
+    #[test]
+    fn handoff_marks_wake_tail_and_reply_as_not_a_phrase() {
+        let opening_at = std::time::Instant::now();
+        let preroll = vec![77i16; super::RATE];
+        // (отклик, человек заговорил, сколько отсчётов не считать фразой)
+        for (hold_echo, heard, expected) in [
+            (0, false, super::RATE / 4),
+            (0, true, 0),
+            (8000, false, 8000),
+            (8000, true, super::RATE / 4 + 8000),
+        ] {
+            let mut st = super::St {
+                holding: true,
+                hold: vec![20; 6000],
+                hold_echo,
+                input_at: heard.then_some(opening_at),
+                ..Default::default()
+            };
+            let spy = SpySession::new(opening_at);
+            let sess: std::sync::Arc<dyn crate::session::Session> = spy.clone();
+            super::handoff_initial_audio(&mut st, "classic", &preroll, opening_at, 0, hold_echo > 0, &sess);
+            assert_eq!(spy.echo.load(std::sync::atomic::Ordering::SeqCst), expected);
+            assert_eq!(st.hold_echo, 0);
+        }
     }
 
     #[test]
