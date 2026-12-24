@@ -686,6 +686,12 @@ impl InputActivity {
         self.background
     }
 
+    /// Ровный шум уже измерен: это и есть фон.
+    pub(crate) fn settle(&mut self, level: f32) {
+        self.background = level.max(4.0);
+        self.sustained = 0;
+    }
+
     pub(crate) fn observe(&mut self, pcm: &[i16], listening: bool, boost_db: i64) -> bool {
         const SUSTAINED_NOISE_FRAMES: u32 = 200; // 4.0 с непрерывного фона без пауз (слово «Джарвис» ~0.7 с)
         let scale = if boost_db > 0 {
@@ -2251,6 +2257,7 @@ impl Engine {
             if e.local_command_turn(&wake, epoch, start, &preroll, true) {
                 e.claim_ha_phrase(epoch, false);
             }
+            crate::lat::mark("команда на колонке: решено");
             let mut st = e.st.lock().unwrap();
             if st.local_epoch == epoch { st.local_turn = LocalTurn::Idle; }
         });
