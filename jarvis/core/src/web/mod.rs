@@ -424,13 +424,33 @@ fn normalize_bind(addr: &str) -> String {
     if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() }
 }
 
+/// Нужен ли порт 8080 самой прошивке. Ядро стартует раньше неё и заняло бы порт первым.
+/// Станция Стрит держит его всегда (#37). Остальные только до привязки к «Дому с Алисой»: приложение
+/// настраивает Wi-Fi через firstrund, а с чужим сервером на его порту привязка срывается (#210).
+fn system_needs_8080(model_id: &str, no_alice: bool, root: &std::path::Path) -> bool {
+    if model_id == "street" {
+        return true;
+    }
+    let data = root.join("data/quasar/data");
+    if no_alice || !data.is_dir() || data.join("user_config.dat").exists() {
+        return false;
+    }
+    std::fs::read(root.join("system/vendor/quasar/quasar.cfg"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|cfg| cfg["firstrund"]["httpPort"] == 8080)
+}
+
 /// Панель может быть привязана к адресу Wi-Fi, а после включения колонки сеть поднимается позже ядра (#205).
 /// Выходить нельзя: вместе с панелью перезапускался бы и голос.
-async fn bind_listener(addr: &str, explicit: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
-    let model = crate::hardware::station_model().id;
+async fn bind_listener(addr: &str, explicit: bool, no_alice: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
+    let reserved = system_needs_8080(crate::hardware::station_model().id, no_alice, std::path::Path::new("/"));
+    if reserved && !explicit {
+        log::info!("веб-настройки: порт 8080 нужен прошивке, панель откроется на запасном");
+    }
     let mut waiting = false;
     loop {
-        match bind_listener_for(addr, explicit, model).await {
+        match bind_listener_for(addr, explicit, reserved).await {
             Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
                 if !waiting {
                     waiting = true;
@@ -448,12 +468,10 @@ async fn bind_listener(addr: &str, explicit: bool) -> std::io::Result<(tokio::ne
     }
 }
 
-async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
+async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
     let primary = normalize_bind(addr);
     let host = primary.rsplit_once(':').map(|(h, _)| h).unwrap_or("0.0.0.0");
-    // На Станции Стрит порт 8080 занимает штатный maind --platformd; при загрузке S98jarvisd стартует раньше
-    // S99quasar, поэтому без этого правила порт прыгает с 8088 на 8080 и перехватывает порт у системы (#37).
-    if !explicit && model_id == "street" && primary.ends_with(":8080") {
+    if !explicit && reserved && primary.ends_with(":8080") {
         for &port in FALLBACK_PORTS {
             if let Ok(listener) = tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
                 return Ok((listener, port, true));
@@ -478,7 +496,7 @@ async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::i
 }
 
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
-    let (listener, port, fallback) = bind_listener(addr, explicit).await?;
+    let (listener, port, fallback) = bind_listener(addr, explicit, app.data_dir.join("no-alice").exists()).await?;
     remote_access::restore(&app.data_dir).await;
     crate::multiroom::restore(&app).await;
     crate::multiroom::house::start(&app);
@@ -514,7 +532,7 @@ mod tests {
     #[tokio::test]
     async fn bind_listener_waits_for_an_address_that_is_not_up_yet() {
         // 203.0.113.0/24 — адреса для примеров, на машине их нет: раньше ядро сразу выходило.
-        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), bind_listener("203.0.113.1:0", true));
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), bind_listener("203.0.113.1:0", true, false));
         assert!(wait.await.is_err());
     }
 
@@ -524,18 +542,37 @@ mod tests {
         let busy_port = busy.local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{busy_port}");
         // Явно заданный порт не подменяется.
-        assert!(bind_listener(&addr, true).await.is_err());
+        assert!(bind_listener(&addr, true, false).await.is_err());
         // Автовыбор при занятом порте уходит на запасной свободный порт.
-        let (listener, bound_port, fallback) = bind_listener(&addr, false).await.unwrap();
+        let (listener, bound_port, fallback) = bind_listener(&addr, false, false).await.unwrap();
         assert!(fallback);
         assert!(FALLBACK_PORTS.contains(&bound_port));
         drop(listener);
         drop(busy);
 
-        // На Станции Стрит порт 8080 пропускается заранее, чтобы не перехватывать его у maind --platformd при загрузке.
-        let (street_listener, street_port, street_fallback) = bind_listener_for("127.0.0.1:8080", false, "street").await.unwrap();
+        // Порт, который нужен прошивке, пропускаем заранее.
+        let (street_listener, street_port, street_fallback) = bind_listener_for("127.0.0.1:8080", false, true).await.unwrap();
         assert!(street_fallback);
         assert!(FALLBACK_PORTS.contains(&street_port));
         drop(street_listener);
+    }
+
+    #[test]
+    fn port_8080_is_left_to_the_firmware_until_the_speaker_is_linked() {
+        let root = std::env::temp_dir().join(format!("jarvis-port-{}", crate::settings::rand_hex(4)));
+        assert!(system_needs_8080("street", true, &root));
+        assert!(!system_needs_8080("midi", false, &root), "не колонка: папок прошивки нет");
+        let (data, cfg) = (root.join("data/quasar/data"), root.join("system/vendor/quasar"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("quasar.cfg"), r#"{"firstrund":{"httpPort":8080,"port":9884}}"#).unwrap();
+        assert!(system_needs_8080("midi", false, &root));
+        assert!(!system_needs_8080("midi", true, &root), "без Алисы порт никому не нужен");
+        std::fs::write(data.join("user_config.dat"), "{}").unwrap();
+        assert!(!system_needs_8080("midi", false, &root), "привязанная колонка остаётся на 8080");
+        std::fs::remove_file(data.join("user_config.dat")).unwrap();
+        std::fs::write(cfg.join("quasar.cfg"), r#"{"firstrund":{"httpPort":9090}}"#).unwrap();
+        assert!(!system_needs_8080("midi", false, &root));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
