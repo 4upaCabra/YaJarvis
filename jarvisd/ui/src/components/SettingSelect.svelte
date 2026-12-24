@@ -17,6 +17,8 @@
   }
 
   function keydown(event) {
+    // Enter и пробел уже открыли общий список панели (SelectMenu): второй, встроенный, не нужен.
+    if (event.defaultPrevented) return;
     const field = event.currentTarget;
     if (event.key === "Escape" && draft !== null) {
       event.preventDefault();

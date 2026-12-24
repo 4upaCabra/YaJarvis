@@ -692,5 +692,4 @@
 
 <style>
   .f.off :global(.rng) {opacity:.4}
-  .device-body > :global(.schedule-section) {display:flex;flex-direction:column;gap:16px}
 </style>
