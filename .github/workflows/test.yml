@@ -30,6 +30,16 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-bio station/jarvis_bio.c -ldl -lm
       - run: rustup update stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Build the on-speaker command recognizer (Midi)
+        run: |
+          rustup target add armv7-unknown-linux-gnueabihf
+          printf '%s\n' '#!/bin/sh' 'exec python3 station/rnnt_link.py "$@"' > /tmp/rnnt-link
+          chmod +x /tmp/rnnt-link
+          rustc --edition 2021 --target armv7-unknown-linux-gnueabihf -C linker=/tmp/rnnt-link -C opt-level=3 -C panic=abort -C strip=symbols station/rnnt.rs -o /tmp/rnnt-midi
+          readelf -h /tmp/rnnt-midi | grep -q 'Machine:.*ARM'
       - run: cargo test --locked --workspace --all-features
         working-directory: jarvis
       - run: cargo check --locked -p jarvis --no-default-features
