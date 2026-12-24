@@ -86,6 +86,54 @@ pub struct Voice {
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
     last_failure: Mutex<Option<VoiceFailure>>,
+    mic_level: Mutex<MicLevel>,
+}
+
+/// Усиление тихого микрофона для ElevenLabs. Конец фразы там ищет сервер, и на тихой записи он слышит
+/// только её начало: разговор молча висит до тайм-аута. Мерка — первый голос в записи, обычно само слово активации.
+#[derive(Default)]
+struct MicLevel {
+    heard: Vec<i16>,
+    gain: Option<f32>,
+}
+
+impl MicLevel {
+    fn gain(&mut self, pcm: &[i16]) -> f32 {
+        if let Some(gain) = self.gain {
+            return gain;
+        }
+        self.heard.extend_from_slice(pcm);
+        let extra = self.heard.len().saturating_sub(3 * crate::audio::MIC_RATE as usize);
+        self.heard.drain(..extra);
+        self.gain = quiet_mic_gain(&self.heard);
+        if let Some(gain) = self.gain {
+            self.heard = Vec::new();
+            if gain > 1.0 {
+                log::info!("elevenlabs: микрофон тихий, усиливаю в {gain:.1} раза");
+            }
+        }
+        self.gain.unwrap_or(1.0)
+    }
+}
+
+/// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
+fn quiet_mic_gain(pcm: &[i16]) -> Option<f32> {
+    const FRAME: usize = crate::audio::MIC_RATE as usize / 50;
+    const VOICED: usize = 10;
+    let mut levels: Vec<f32> = pcm
+        .chunks_exact(FRAME)
+        .map(|f| (f.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / FRAME as f32).sqrt())
+        .collect();
+    if levels.len() < 25 {
+        return None;
+    }
+    levels.sort_by(f32::total_cmp);
+    let room = levels[levels.len() / 10];
+    let loudest = &levels[levels.len() - VOICED..];
+    if loudest[0] < (room * 4.0).max(40.0) {
+        return None;
+    }
+    Some((2500.0 * VOICED as f32 / loudest.iter().sum::<f32>()).clamp(1.0, 20.0))
 }
 
 impl Voice {
@@ -143,6 +191,7 @@ impl Voice {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             last_failure: Mutex::new(None),
+            mic_level: Default::default(),
         });
         let run = me.clone();
         rt.spawn(async move {
@@ -1490,6 +1539,29 @@ mod tests {
     }
 
     #[test]
+    fn quiet_microphone_is_raised_by_the_wake_word_level() {
+        // 2 с комнаты и 0,7 с слова; громкость в RMS.
+        let record = |room: f32, voice: f32| -> Vec<i16> {
+            (0..43_200).map(|i| {
+                let level = if i < 32_000 { room } else { voice };
+                ((i as f32 * 0.07).sin() * level * std::f32::consts::SQRT_2) as i16
+            }).collect()
+        };
+        assert!((quiet_mic_gain(&record(2.0, 250.0)).unwrap() - 10.0).abs() < 0.5);
+        assert_eq!(quiet_mic_gain(&record(80.0, 4000.0)), Some(1.0), "громкий микрофон не трогаем");
+        assert_eq!(quiet_mic_gain(&record(60.0, 90.0)), None, "шум без голоса");
+        assert_eq!(quiet_mic_gain(&record(2.0, 60.0)), Some(20.0), "предел");
+        // Без начала записи (играл отклик) мерка — первая фраза; найденное усиление больше не меняется.
+        let mut level = MicLevel::default();
+        let quiet = record(2.0, 250.0);
+        assert_eq!(level.gain(&quiet[..32_000]), 1.0);
+        for chunk in quiet[32_000..].chunks(320) { level.gain(chunk); }
+        let gain = level.gain(&[0; 320]);
+        assert!(gain > 8.0, "{gain}");
+        assert_eq!(level.gain(&record(80.0, 4000.0)), gain);
+    }
+
+    #[test]
     fn eleven_config_preserves_voice_instructions_and_tools() {
         let p = Profile {
             live_model: "eleven_realtime_v1_max".into(),
@@ -1519,6 +1591,7 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             last_failure: Mutex::default(),
+            mic_level: Default::default(),
         };
         voice.dialog.on_user("Вопрос");
         voice.dialog.on_bot("Ответ");
@@ -1663,7 +1736,17 @@ impl Session for Voice {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }
     fn feed(&self, pcm: &[i16]) {
-        queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        let gain = if self.id == "elevenlabs" {
+            self.mic_level.lock().unwrap().gain(pcm)
+        } else {
+            1.0
+        };
+        if gain > 1.0 {
+            let louder: Vec<i16> = pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect();
+            queue_mic(&mut self.pending.lock().unwrap(), &louder);
+        } else {
+            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.audio.lock().unwrap().take()
