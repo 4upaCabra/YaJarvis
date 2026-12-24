@@ -347,7 +347,7 @@
             {@render commandRow(a)}
           {:else if a.type === "ha"}
             {#if haEntities.length > 8}
-              <input type="search" bind:value={haQuery} placeholder="Найти по названию или комнате" aria-label="Найти устройство">
+              <input type="text" bind:value={haQuery} placeholder="Найти по названию или комнате" aria-label="Найти устройство">
             {/if}
             <div class="checks ha-list">
               {#each haShown(a.entities) as e (e.entity_id)}
@@ -456,6 +456,7 @@
   .ha-list { max-height: 240px; overflow-y: auto; }
   .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
   .chk { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .chk input[type="checkbox"] { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--acc); }
   .chk small { color: var(--fg3); }
   .danger { color: var(--bad); }
   textarea { resize: vertical; }

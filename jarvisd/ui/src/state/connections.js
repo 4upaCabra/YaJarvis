@@ -80,7 +80,7 @@ export function connDefs() {
       state: account.signed_in ? (ytLabel || "вход выполнен") : youtube.set ? (ytLabel ? `${ytLabel} · куки` : "куки загружены") : account.code ? "ждёт код" : "не подключено" },
     { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
       about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
-      more: "Добавьте один или несколько аккаунтов Яндекса — можно переключать голосом или по слепку",
+      more: "Войдите в свой аккаунт Яндекса по коду или по ссылке",
       on: ymCount > 0, need: ymCount === 0, wait: Boolean(ym.login?.code),
       state: ym.login?.code ? "ждёт код" : ymCount > 1
         ? `${ymCount} ${plural(ymCount, "аккаунт", "аккаунта", "аккаунтов")}${ymActiveName ? " · " + ymActiveName : ""}`
