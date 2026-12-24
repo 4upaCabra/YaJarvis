@@ -106,8 +106,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 }
 @media(max-width:860px) {
   .app .view {padding-top:calc(14px + env(safe-area-inset-top))}
-  .app .side {padding-top:calc(20px + env(safe-area-inset-top))}
-  .app .side .nav a {min-height:44px}
   .app .ph-row {gap:8px;margin-bottom:14px}
   .dashboard {grid-template-columns:minmax(0,1fr);grid-template-areas:"player" "agenda" "chat" "logs" "metrics";gap:12px}
   .dashboard .tg {min-height:0;height:clamp(290px,calc(100dvh - 465px),540px)}
@@ -346,10 +344,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .app .side .nav .open-preferences{display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}
-/* На телефоне «Умный дом» — в нижней панели, в меню «Ещё» он не повторяется. */
-@media(max-width:860px){.app .side .nav a[data-page="home-assistant"]{display:none}}
 @media(min-width:861px){
-  .app .side .nav .mobile-setting{display:none}
   .app .side .nav .open-preferences{display:flex}
   .app .side .nav .nav-sep{margin:14px 12px}
   .app{--inset-top:max(0px,(100dvh - 1060px)/2);--heading-y:clamp(8px,1.42dvh,20px);max-width:1764px;margin-inline:auto}

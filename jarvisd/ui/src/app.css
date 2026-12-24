@@ -340,8 +340,8 @@ details .inner { display: grid; gap: 16px; }
 /* ---------- телефон ---------- */
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }
-  .side { position: fixed; inset: 0 auto 0 0; width: 272px; z-index: 40; transform: translateX(-100%); transition: transform .3s var(--ease); }
-  .side.open { transform: none; box-shadow: 0 0 0 100vw rgb(0 0 0 / .6); }
+  /* на телефоне вместо бокового меню нижняя панель */
+  .side { display: none; }
   .mbar { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 30; }
   .view { padding: 24px 16px 96px; }
   h1 { font-size: 24px; line-height: 28px; }
@@ -1107,17 +1107,8 @@ h1 { font-size: 34px; line-height: 40px; }
 .cn-f .st { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cn-f .char-edit { flex: none; }
 .cn-grid { grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr)); }
-.scrim { display: none; border: 0; padding: 0; }
 .modal-card { max-height: calc(100dvh - 40px); overscroll-behavior: contain; }
 @media (max-width: 860px) {
-  /* меню — плотная шторка поверх страницы (раньше просвечивало: правило «прозрачное меню» шло ниже мобильного) */
-  .side { background: var(--bg0); backdrop-filter: none; border-right: 1px solid var(--line); width: min(300px, 86vw); height: 100dvh;
-    padding: calc(20px + env(safe-area-inset-top)) 14px calc(16px + env(safe-area-inset-bottom)); overscroll-behavior: contain; z-index: 90; }
-  .side.open { box-shadow: 24px 0 60px rgb(0 0 0 / .5); }
-  .scrim { display: block; position: fixed; inset: 0; z-index: 85; background: rgb(5 5 8 / .62); backdrop-filter: blur(4px);
-    opacity: 0; pointer-events: none; transition: opacity .25s ease; }
-  body.menu-open .scrim { opacity: 1; pointer-events: auto; }
-  body.menu-open { overflow: hidden; }
   .mbar { height: calc(56px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); z-index: 50; }
   /* окна — шторкой снизу: на всю ширину, листаются внутри, не уходят за край */
   .modal { padding: 0; place-items: end stretch; }

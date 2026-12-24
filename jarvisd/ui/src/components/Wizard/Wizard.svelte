@@ -53,7 +53,7 @@
   let enabledPluginCount = $derived((snap?.plugins?.enabled || []).length);
 
   const stepMeta = [
-    { short: "Колонка", title: "Колонка и микрофоны", targets: ["#nav .open-preferences", ".phone-dock a[href='/speaker']", ".mobile-setting"], route: () => "/" },
+    { short: "Колонка", title: "Колонка и микрофоны", targets: ["#nav .open-preferences", ".phone-dock a[href='/speaker']"], route: () => "/" },
     { short: "Сеть", title: "VPN по желанию", targets: ["#vless", "#wg-file", ".vpn-choices", "#plugin-enabled", ".cat-search input"], route: () => vpnPlugin?.enabled ? "/plugins/vpn" : "/plugins" },
     { short: "Голос", title: "Подключите ассистента", targets: ["#cg-in", ".cn-body input", "#svc-chatgpt", "#svc-gemini", "#conns button"], route: () => "/connections" },
     { short: "Проверка", title: "Проверьте связь", targets: ["#conn-net"], route: () => "/connections" },

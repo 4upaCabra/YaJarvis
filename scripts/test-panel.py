@@ -624,7 +624,10 @@ def check(browser, width):
         click('.choose:has-text("Атлас")')
         page.locator("dialog.assistant-sheet").wait_for(state="hidden")
         assert fixture.routes["/api/state"]["active"] == "second"
-        click("#menu")
+        assert not page.locator("#menu").count() and page.locator(".phone-dock a").count() == 5
+        assert not page.locator("#side").is_visible()
+        click('.phone-dock a[href="/speaker"]')
+        expect(page.locator("#phone-logout")).to_be_visible()
     assert not page.locator(".finder").count()
     page.keyboard.press("Control+k")
     field = page.locator("dialog[open] input[type=search]")
