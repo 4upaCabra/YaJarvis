@@ -95,7 +95,7 @@
 - `id`: regex `^[a-z0-9][a-z0-9-]{1,31}$` (2..32 символа, латиница в нижнем регистре, цифры, дефис). НЕ из списка официальных ID.
 - `name`: непустая строка (до 120 знаков).
 - `version`: SemVer (`"1.0.0"`), увеличивается при каждом релизе.
-- `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()`, `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode` и `"0.11.2"` для `jarvis.plugins`, `jarvis.music.spectrum`, `jarvis.udp`, своей SVG-иконки, Rust `api: 2` и `provides: ["realtime"]`, `"0.11.3"` для поля настроек `range` и права `music.pcm`.
+- `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()`, `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode` и `"0.11.2"` для `jarvis.plugins`, `jarvis.music.spectrum`, `jarvis.udp`, своей SVG-иконки, Rust `api: 2` и `provides: ["realtime"]`, `"0.11.3"` для поля настроек `range` и права `music.pcm`, `"0.11.5"` для `jarvis.online()`.
 - `kind`: `"lua"` или `"rust"`.
 - `main`:
   - для Lua: `"main.lua"` (или имя файла без `..`, `/`, `\`);
@@ -208,6 +208,7 @@
     - Возвращает `{ status = number, ok = boolean, body = string }` (или `body_base64` при `response_encoding = "base64"`).
     - **Важно:** HTTP 4xx/5xx НЕ бросают исключение (`res.ok == false`), а ошибки сети/VPN/таймаута/редиректа/allowlist БРОСАЮТ Lua-ошибку -> всегда оборачивай `jarvis.fetch` и `jarvis.json.decode` в `pcall`!
     - Редиректы: до 5 для `GET`/`HEAD`, запрещён переход `https -> http`, запрещён редирект с пользовательскими `headers` на другой origin, запрещены URL с `user:pass@`.
+    - **Старт после включения (`0.11.5+`):** плагины с правом `"network"` ядро запускает, когда у колонки есть сеть и верное время, но ждёт не дольше 60 с. `jarvis.online()` -> `true|false` говорит, есть ли сеть и время сейчас. Если при старте вернулось `false`, не считай вход сброшенным и не проси пользователя подключиться заново: повтори запрос по таймеру.
   - **`jarvis.audio.*`** (автоматически доступен при `"provides": ["music"]` и `"network"` в `permissions`, `min_core: "0.10.35"`):
     - `jarvis.audio.play(url, { start_sec?, duration? })` -> `{ ok = true, generation = <u64> }` - потоковое декодирование MP3 (`nanomp3`) -> 48 кГц. **В `0.11.0+`** автоматически поддерживает Bluetooth A2DP Source, мультирум/стереопару, 3-полосный EQ + 5-полосный Room EQ и Станцию Мини 1 (`mini1-pcm`). URL проверяется по `network_allow` на всех редиректах (до 5, без понижения `HTTPS -> HTTP` и без `user:pass@`), трафик идёт через VPN-маршрут «Плагины»; `connect_timeout = 10 с`, `read_timeout = 20 с`, без общего таймаута на весь поток, 1x автопереподключение по `Range`; при `start_sec > 0.5` и `duration > 1.0` выполняет `Range`-перемотку.
     - `jarvis.audio.stop()` -> `true` (также вызывается ядром автоматически при отключении/остановке плагина и уничтожении VM).
