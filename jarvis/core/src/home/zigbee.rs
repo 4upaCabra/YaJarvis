@@ -70,6 +70,23 @@ fn known_profile(p: u16) -> bool {
 /// Входящее сообщение от устройства. Раскладку Яндекс не документирует: ищем поле длины,
 /// совпадающее с хвостом, а перед ним — профиль и кластер (в том же порядке, что и при отправке 0x0901).
 pub fn parse_incoming(d: &[u8]) -> Option<Incoming> {
+    parse_ncp_incoming(d).or_else(|| find_incoming(d))
+}
+
+/// Раскладка с живой Станции 3 (#198): [02][src][02][dst][эп 1→1][профиль][кластер][длина][zcl][до 4 байт хвоста].
+/// Поиск ниже на ней ошибался: кластер 0006 он принимал за длину, а src брал из чужого поля.
+fn parse_ncp_incoming(d: &[u8]) -> Option<Incoming> {
+    let word = |i: usize| Some(u16::from_be_bytes([*d.get(i)?, *d.get(i + 1)?]));
+    let (profile, cluster, len) = (word(8)?, word(10)?, usize::from(word(12)?));
+    let data = d.get(14..14 + len)?;
+    let trail = &d[14 + len..];
+    if d[0] != 2 || !(1..=3).contains(&d[3]) || !known_profile(profile) || data.is_empty() || trail.len() > 4 {
+        return None;
+    }
+    Some(Incoming { src: word(1)?, src_ep: d[6], dst_ep: d[7], profile, cluster, data: data.to_vec(), lqi: trail.first().copied() })
+}
+
+fn find_incoming(d: &[u8]) -> Option<Incoming> {
     for k in 6..=14usize.min(d.len().saturating_sub(2)) {
         let len = u16::from_be_bytes([d[k], d[k + 1]]) as usize;
         let rest = d.len().checked_sub(k + 2)?;
@@ -739,6 +756,22 @@ mod tests {
         let m = parse_incoming(&d).unwrap();
         assert_eq!((m.src, m.src_ep, m.profile, m.cluster), (0x1234, 1, 0x0104, 0x0402));
         assert_eq!(m.data.len(), 8);
+    }
+
+    #[test]
+    fn incoming_frames_from_station_3() {
+        // Кадры 0x8902 из #198: датчики двери, движения и освещённости.
+        for (frame, src, cluster, data) in [
+            ("024edb020000010101040500000909d3000100000100006ac0", 0x4edb, 0x0500, "09d300010000010000"),
+            ("024edb020000010101040006000301d4016dc1", 0x4edb, 0x0006, "01d401"),
+            ("024f69020000010101040406000718940a0000180173c3", 0x4f69, 0x0406, "18940a00001801"),
+            ("024f69020000010101040400000818950a000021513b7fc7", 0x4f69, 0x0400, "18950a000021513b"),
+            ("024f6902000001010104000600030196016ac0", 0x4f69, 0x0006, "019601"),
+        ] {
+            let m = parse_incoming(&hex(frame)).unwrap();
+            assert_eq!((m.src, m.src_ep, m.dst_ep, m.profile, m.cluster), (src, 1, 1, 0x0104, cluster), "{frame}");
+            assert_eq!(m.data, hex(data), "{frame}");
+        }
     }
 
     #[test]
