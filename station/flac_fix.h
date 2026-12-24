@@ -155,6 +155,21 @@ static int ff_a64_midi_2024(const struct ff_seg *s, uintptr_t text, struct ff_pa
     return 1;
 }
 
+/* Станция 3 (Orion) 0.13.1.36.3322101745.20250823, maind MD5 275ade8a0b05795739fb03a14346a56a (#201).
+ * Адрес концовки проверен на живой колонке. Самого файла у нас нет, поэтому рядом обязана быть ссылка на строку ошибки. */
+static int ff_a64_orion_2025(const struct ff_seg *s, uintptr_t text, struct ff_patch *out) {
+    const uintptr_t zero = 0x1d3c354, reach = 0x400;
+    if (s->vaddr > zero - reach || s->vaddr + s->size < zero + 4) return 0;
+    if (ff_u32(s->data + (zero - s->vaddr)) != 0x2a1f03e0) return 0;
+    int near = 0;
+    for (uintptr_t at = zero - reach; at < zero; at += 4) near |= ff_a64_ref(s->data, s->vaddr, at - s->vaddr, text);
+    if (!near) return 0;
+    out->vaddr = zero;
+    memcpy(out->bytes, "\x40\x00\x80\x52", 4);
+    out->len = 4;
+    return 1;
+}
+
 static enum ff_result ff_find(const struct ff_seg *segs, int count, int a64, struct ff_patch *out) {
     static const char error[] = "\0 Invalid SoundFormat string value '";
     static const char flac[] = "GstFlacSoundEncoder";
@@ -174,7 +189,7 @@ static enum ff_result ff_find(const struct ff_seg *segs, int count, int a64, str
     }
     if (!found && a64)
         for (int i = 0; i < count; i++)
-            if (segs[i].exec) found += ff_a64_midi_2024(&segs[i], text, out);
+            if (segs[i].exec) found += ff_a64_midi_2024(&segs[i], text, out) + ff_a64_orion_2025(&segs[i], text, out);
     return found == 1 ? FF_FOUND : FF_UNKNOWN;
 }
 
