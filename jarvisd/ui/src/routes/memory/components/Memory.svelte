@@ -204,7 +204,7 @@
       <div class="f">
         <label for="mem-mode">Запоминать разговоры</label>
         <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
-          options={[["shared", "Общая память"], ["separate", "Отдельно для каждого"], ["off", "Не запоминать"]]}
+          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["off", "Не запоминать"]]}
           disabled={busy || !!editor} onchange={(mode) => changeSettings({
             off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
           })} />

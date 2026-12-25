@@ -8,6 +8,7 @@ import os
 import argparse
 import base64
 import json
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -422,9 +423,13 @@ def check_wake_keyboard(page, fixture):
     expect(reply).to_be_focused()
     expect(reply).to_have_value("alice")
     page.keyboard.press("Enter")
+    menu = page.locator(".sm-panel")
+    expect(menu).to_be_visible()
+    assert reply.evaluate("el => el.size <= 1"), "The field must not expand next to the menu"
     page.keyboard.press("ArrowUp")
-    expect(reply).to_have_value("voice")
+    expect(menu.locator("[data-active]")).to_have_text("Голосом («угу»)")
     page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
     expect(reply).to_be_focused()
     expect(reply).to_have_value("alice")
     assert reply.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
@@ -435,6 +440,7 @@ def check_wake_keyboard(page, fixture):
     # A second Enter confirms the draft exactly once.
     page.keyboard.press("Tab")
     page.keyboard.press("Enter")
+    expect(menu).to_be_focused()
     page.keyboard.press("ArrowUp")
     assert changes == []
     with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"):
@@ -618,7 +624,10 @@ def check(browser, width):
         click('.choose:has-text("Атлас")')
         page.locator("dialog.assistant-sheet").wait_for(state="hidden")
         assert fixture.routes["/api/state"]["active"] == "second"
-        click("#menu")
+        assert not page.locator("#menu").count() and page.locator(".phone-dock a").count() == 5
+        assert not page.locator("#side").is_visible()
+        click('.phone-dock a[href="/speaker"]')
+        expect(page.locator("#phone-logout")).to_be_visible()
     assert not page.locator(".finder").count()
     page.keyboard.press("Control+k")
     field = page.locator("dialog[open] input[type=search]")
@@ -858,26 +867,46 @@ def check(browser, width):
         layout()
     visit("/speaker#alarms")
     page.wait_for_url("**/#alarms")
-    page.locator("dialog.schedule-sheet[open] [data-section=alarms] .schedule-tabs").wait_for()
-    click('button:has-text("Добавить будильник")')
-    page.locator("dialog[open] #alarm-new-time").wait_for()
-    assert page.locator("#alarm-new-volume").input_value() == "7"
+    sheet = "dialog.schedule-sheet[open] "
+    page.locator(sheet + "[data-list=alarm]").wait_for()
+    page.locator("#alarm-repeat").wait_for(state="attached")
+    # A toggled alarm keeps its place: nothing moves under the finger.
+    base = dict(id="alarm", kind="alarm", time="07:30", label="", repeat_days=[], enabled=True, remaining_s=3600)
+    extra = [dict(base, id=f"extra{i}", time=f"0{i}:00", label="", enabled=False, snooze_at=None) for i in range(1, 6)]
+    fixture.routes["/api/timers"]["items"].extend(extra := [base, *extra])
+    page.locator(sheet + 'button:has-text("Ещё выключенных: 2")').wait_for(timeout=9000)
+    first = page.locator(sheet + "[data-list=alarm] .item").first
+    text = first.locator("time").inner_text()
+    first.locator(".sw").click()
+    expect(first).to_have_class(re.compile(r"\boff\b"))
+    page.wait_for_timeout(200)
+    assert first.locator("time").inner_text() == text == "07:30" and not base["enabled"]
+    first.locator(".sw").click()
+    expect(first.locator("input")).to_be_checked()
+    fixture.routes["/api/timers"]["items"][:] = [i for i in fixture.routes["/api/timers"]["items"] if i not in extra]
+    click(sheet + 'button:has-text("Новый будильник")')
+    page.locator("dialog.alarm-editor #quick-alarm").wait_for()
+    assert page.get_by_label("Громкость будильника",exact=True).input_value() == "7"
     assert page.get_by_label("Нарастание громкости",exact=True).input_value() == "61"
     page.keyboard.press("Escape")
-    page.locator(".alarm-dialog").wait_for(state="detached")
-    click('button:has-text("Таймеры")')
-    click('.schedule-tabs button:has-text("Напоминания")')
-    page.locator("#reminder-text").fill("Проверить почту")
-    click("#reminder-submit")
-    click('.reminder-item button:has-text("Изменить")')
-    page.locator("#reminder-date").fill("2026-12-15")
-    page.locator("#reminder-time").fill("08:45")
-    click("#reminder-submit")
-    page.locator('.reminder-item time:has-text("08:45")').wait_for()
+    page.locator("dialog.alarm-editor").wait_for(state="detached")
+    click(sheet + '.tabs button:has-text("Таймеры")')
+    page.locator(sheet + "[data-list=timer]").wait_for()
+    click(sheet + '.tabs button:has-text("Напоминания")')
+    click(sheet + 'button:has-text("Новое напоминание")')
+    page.locator("#note-subject").fill("Проверить почту")
+    click('dialog.schedule-dialog button[type=submit]')
+    page.locator("dialog.schedule-dialog").wait_for(state="detached")
+    click(sheet + "[data-list=reminder] button.main")
+    page.locator("dialog.schedule-dialog input[type=date]").fill("2026-12-15")
+    page.locator("dialog.schedule-dialog input[type=time]").fill("08:45")
+    click('dialog.schedule-dialog button[type=submit]')
+    page.locator(sheet + '[data-list=reminder] time:has-text("08:45")').wait_for()
     assert fixture.timer_changes[-1] == ("PUT", "/api/timers/reminder",
         dict(kind="reminder", date="2026-12-15", time="08:45", label="Проверить почту"))
-    click('.reminder-item button:has-text("Удалить")')
-    page.locator(".reminder-item").wait_for(state="detached")
+    page.once("dialog", lambda d: d.accept())
+    click(sheet + '[data-list=reminder] [aria-label="Удалить"]')
+    page.locator(sheet + "[data-list=reminder] .item").wait_for(state="detached")
     visit("/profiles/demo")
     assert not page.locator("#p-active").count()
     if mobile:
@@ -890,7 +919,7 @@ def check(browser, width):
     for tab in ("characters", "connections", "plugins", "plugins/weather", "plugins/training", "security", "security#updates", "security#backup", "logs", "console", "memory", "charts", "home-assistant"):
         visit("/" + tab)
         page.locator("main h1").first.wait_for()
-        assert not page.locator("main details, main summary").count(), (tab, width)
+        assert not page.locator("main details:not(.fold), main :not(.fold) > summary").count(), (tab, width)
         if tab == "plugins":
             music = page.locator(".cat-t b a:text-is('Яндекс Музыка')")
             expect(music).to_have_attribute("href", "https://github.com/newfpv/yajarvis-plugin-yandex-music")
@@ -1276,7 +1305,7 @@ def check(browser, width):
         fixture.routes["/api/journal"].pop("last_profile")
     visit("/speaker#reminders")
     page.wait_for_url("**/#reminders")
-    page.locator("dialog.schedule-sheet[open] #reminder-text").wait_for()
+    page.locator("dialog.schedule-sheet[open] [data-list=reminder]").wait_for()
     page.keyboard.press("Escape")
     page.locator("dialog.schedule-sheet").wait_for(state="detached")
     visit("/speaker")

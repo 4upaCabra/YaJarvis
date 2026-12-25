@@ -881,7 +881,7 @@ fn dbus(args: &[&str]) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn has_running_comm(names: &[&str]) -> bool {
+pub(crate) fn has_running_comm(names: &[&str]) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else { return false };
     for entry in entries.flatten() {
         let pid_name = entry.file_name();
@@ -895,6 +895,53 @@ fn has_running_comm(names: &[&str]) -> bool {
         }
     }
     false
+}
+
+/// Время запуска процесса в тиках с загрузки: 22-е поле `/proc/<pid>/stat`. Имя процесса может содержать пробелы.
+#[cfg(any(unix, test))]
+fn start_ticks(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Штатный агент, который разрешает телефонам подключаться к колонке, регистрируется в bluetoothd один раз.
+/// Если bluetoothd перезапустился позже, новый демон про агента не знает и молча сбрасывает подключения (#202).
+#[cfg(any(unix, test))]
+fn agent_is_stale(daemon: Option<u64>, agent: Option<u64>) -> bool {
+    daemon.is_some_and(|daemon| agent.is_none_or(|agent| agent < daemon))
+}
+
+#[cfg(unix)]
+fn started_at(exe: &str) -> Option<u64> {
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        entry.file_name().to_str()?.parse::<u32>().ok()?;
+        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+        let arg0 = cmdline.split(|b| *b == 0).next()?;
+        if arg0.rsplit(|b| *b == b'/').next()? != exe.as_bytes() {
+            return None;
+        }
+        start_ticks(&std::fs::read_to_string(entry.path().join("stat")).ok()?)
+    })
+}
+
+/// Перезапустить устаревшего агента. Для одного и того же bluetoothd — не больше раза,
+/// чтобы сломанный агент не перезапускался по кругу.
+#[cfg(unix)]
+fn ensure_pairing_agent() {
+    const INIT: &str = "/etc/init.d/S54default-bluez-agent";
+    static FIXED_FOR: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    if !std::path::Path::new(INIT).exists() {
+        return;
+    }
+    let mut fixed = FIXED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    let daemon = started_at("bluetoothd");
+    if *fixed == daemon || !agent_is_stale(daemon, started_at("just-works-bluez-agent")) {
+        return;
+    }
+    *fixed = daemon;
+    log::info!("bluetooth: bluetoothd перезапускался, заново регистрирую агент сопряжения");
+    if !Command::new("sh").args([INIT, "restart"]).output().is_ok_and(|o| o.status.success()) {
+        log::warn!("bluetooth: агент сопряжения не перезапустился");
+    }
 }
 
 #[cfg(unix)]
@@ -1019,6 +1066,7 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
             if !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
                 let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "start"]).output();
             }
+            ensure_pairing_agent();
             return Ok("sink".into());
         }
 
@@ -1640,6 +1688,7 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
             }
             let mut sco: Option<ScoMicBridge> = None;
             let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+            let mut agent_checked: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let s = store.get();
@@ -1650,6 +1699,10 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
                     }
                     if let Ok(mut rt) = RUNTIME.write() {
                         rt.set_output(None);
+                    }
+                    if agent_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                        ensure_pairing_agent();
+                        agent_checked = Some(Instant::now());
                     }
                     continue;
                 }
@@ -1769,6 +1822,18 @@ pub use adapter::{disable, enable_pairing};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_older_than_bluetoothd_is_stale() {
+        // Живые строки с Миди: демон 229, агент 700 — агент зарегистрирован.
+        let daemon = start_ticks("289 (bluetoothd) S 1 288 288 0 -1 4210944 120 0 22 0 1321 411 0 0 20 0 1 0 229 4943872 838");
+        let agent = start_ticks("411 (just-works blue) S 1 410 410 0 -1 4210688 89 0 1 0 280 354 0 0 20 0 1 0 700 4120576 130");
+        assert_eq!((daemon, agent), (Some(229), Some(700)));
+        assert!(!agent_is_stale(daemon, agent));
+        assert!(agent_is_stale(Some(120_000), agent));
+        assert!(agent_is_stale(daemon, None));
+        assert!(!agent_is_stale(None, agent));
+    }
 
     #[test]
     fn parses_bt_voice_commands() {

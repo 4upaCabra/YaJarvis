@@ -107,9 +107,8 @@
   function keydown(event){
     if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
     if($wizardRequest){event.preventDefault();closeWizard();return;}
-    if(modal)closeSettings();else closeMenu();
+    if(modal)closeSettings();
   }
-  let menuOpen = $state(false);
   let dockHidden = $state(false);
   let dragged = $state("");
   let playing = $state(false);
@@ -127,7 +126,7 @@
   onMount(() => {
     const sc = { target: null, last: 0, anchor: 0, dir: 0 };
     const handleScroll = (target, rawPos, maxScroll) => {
-      if (desktop || menuOpen) { dockHidden = false; return; }
+      if (desktop) { dockHidden = false; return; }
       if (maxScroll < 120) return;
       const pos = Math.max(0, Math.min(rawPos, maxScroll));
       if (sc.target !== target) {
@@ -189,16 +188,6 @@
 
   onMount(() => subscribeMusic((state) => { playing = !!state?.playing && !state.paused; }));
 
-  $effect(() => {
-    document.body.classList.toggle("menu-open", menuOpen);
-  });
-
-  $effect(() => {
-    if (navigation) closeMenu();
-  });
-
-  function closeMenu() { menuOpen = false; }
-
   function startDrag(event, id) {
     dragged = id;
     event.dataTransfer.setData("text/plain", id);
@@ -222,13 +211,11 @@
 
 <Gate {access} {login} />
 <div id="app" class="app" class:hidden={!active}>
-  <aside inert={modal} class="side" class:open={menuOpen} id="side">
+  <aside inert={modal} class="side" id="side">
     <a class="brand" href="/"><span class="orb" id="orb" data-s={orb.state} role="img" aria-label={orb.text} title={orb.text}><i></i></span><span class="brand-t"><b>YaJarvis</b><small id="ver">v{sidebar?.version ?? "…"}</small></span></a>
-    {#if active}<QuickFind {profiles} training={sidebar?.training} {closeMenu}/>{/if}
     <nav class="nav" id="nav">
       <a href="/" data-page="home" class:on={page === "home"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/></svg>Главная</a>
       <a href="/player" data-page="player" class:on={page === "player"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
-      <a href="/speaker" data-page="speaker" class="mobile-setting" class:on={!!current}>{@html icon("tune")}Настройки</a>
       <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Умный дом</a>
       {#if desktop}
         {#each pins as url (url)}
@@ -258,12 +245,13 @@
     <div class="spacer"></div>
     <button class="navbtn" id="logout" type="button" onclick={logout}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Выйти</button>
   </aside>
-  <nav class={["phone-dock", { "dock-hidden": dockHidden && !menuOpen }]} aria-label="Быстрый доступ">
-    <a href="/" class:on={page==="home"}>{@html icon("home")}Главная</a>
+  {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
+  <nav class={["phone-dock", { "dock-hidden": dockHidden }]} aria-label="Быстрый доступ">
+    <a href="/" class:on={page==="home"}>{@html icon("grid")}Главная</a>
     <a href="/player" class:on={page==="player"}>{@html icon("music")}Плеер</a>
-    <a href="/speaker" class:on={!!current}>{@html icon("tune")}Настройки</a>
+    <a href="/home-assistant" aria-label="Умный дом" class:on={page==="home-assistant"}>{@html icon("home")}Дом</a>
+    <a href="/speaker" class:on={!!current}>{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot" role="img" aria-label="Есть обновление"></span>{/if}</a>
     <a id="assistant-picker" href={profilePath(assistant?.id||"new")} class:on={page.startsWith("p:")}>{@html icon("mic")}Ассистент</a>
-    <button id="menu" type="button" aria-expanded={menuOpen} aria-controls="side" onclick={() => menuOpen = !menuOpen}>{@html icon("list")}Ещё</button>
   </nav>
   <dialog class="assistant-sheet" bind:this={chooser} aria-labelledby="who-title">
     <div class="sheet-head"><h2 id="who-title">Ассистент по умолчанию</h2>
@@ -323,6 +311,10 @@
       {#if index}
         <header class="ph"><h1>Настройки</h1></header>
         {@render preferences()}
+        <footer class="phone-foot">
+          <button class="btn ghost" id="phone-logout" type="button" onclick={logout}>Выйти из панели</button>
+          <small>YaJarvis v{sidebar?.version ?? "…"}</small>
+        </footer>
       {:else}
         {#if current && !desktop}<a class="pref-back" href="/speaker">{@html icon("right")}Все настройки</a>{/if}
         {@render children?.()}
@@ -332,16 +324,19 @@
   {#if active}<HouseCall />{/if}
 </div>
 <div id="toast" class="toast" role="status" popover="manual"></div>
-<button type="button" class="scrim" tabindex="-1" aria-label="Закрыть меню" onclick={closeMenu}></button>
 
 <style>
   .phone-dock {display:none}
+  .phone-foot {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:28px;color:var(--fg3);font-size:13px}
+  .phone-foot .btn {min-height:44px;margin-left:-12px}
   :global(.preferences .pref-row .dot) {width:7px;height:7px;border-radius:50%;background:var(--acc);margin-left:auto;box-shadow:0 0 0 3px var(--acc-soft);flex:none}
   @media(max-width:860px) {
     .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:rgb(37 37 44 / .64);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid #ffffff20;box-shadow:0 8px 26px #0004,inset 0 1px #ffffff0a;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}
     .phone-dock a,.phone-dock button {min-width:0;display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:center;border-radius:16px;min-height:54px;background:transparent;border:none;text-decoration:none;color:var(--fg2);font:650 clamp(9px,2.7vw,12px)/1.3 var(--sans);padding:0}
     .phone-dock :global(.ic) {width:22px;height:22px}
+    .phone-dock a {position:relative}
+    .phone-dock .dot {position:absolute;top:7px;left:calc(50% + 9px);width:7px;height:7px;border-radius:50%;background:var(--acc)}
     .phone-dock .on {color:var(--acc-ink);background:#ff99441f}
     .phone-dock :is(a,button):active {background:var(--raise);border-radius:14px}
   }

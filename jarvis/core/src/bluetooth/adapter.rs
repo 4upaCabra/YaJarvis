@@ -166,6 +166,7 @@ pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
     {
         let mut opened = PAIRING.lock().unwrap();
         set_flag("Powered", true, "power");
+        super::ensure_pairing_agent();
         if let Some(name) = alias.and_then(super::clean_name) {
             let _ = dbus_prop_set("Alias", "string", &name);
         }

@@ -78,6 +78,9 @@ impl Engine {
             if let Some(answer) = crate::delayed::handle(command, &s.now()) {
                 return Ok(answer);
             }
+            if let Some(answer) = self.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &s.now())) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
@@ -122,7 +125,7 @@ impl Engine {
                         rules::TEXT_RULES,
                         rules::BACKEND_RULES
                     );
-                    return crate::llm::ask_with_pool(
+                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                         &self.host,
                         &s,
                         &p,
@@ -131,7 +134,7 @@ impl Engine {
                         &self.tools,
                         defs,
                         Some(&self.gemini_pool),
-                    )
+                    ))
                     .await;
                 }
                 crate::plugins::CommandOutcome::None => {}
@@ -206,7 +209,7 @@ impl Engine {
                 rules::TEXT_RULES,
                 rules::BACKEND_RULES
             );
-            crate::llm::ask_with_pool(
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                 &self.host,
                 &s,
                 &p,
@@ -215,7 +218,7 @@ impl Engine {
                 &self.tools,
                 defs,
                 Some(&self.gemini_pool),
-            )
+            ))
             .await
         };
         let result = tokio::select! {

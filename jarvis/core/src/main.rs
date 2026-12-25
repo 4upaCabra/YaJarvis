@@ -10,6 +10,7 @@ mod audio;
 mod bio;
 mod bluetooth;
 mod chatgpt;
+mod clock_sync;
 mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
@@ -47,6 +48,7 @@ mod plugin_feed;
 mod plugin_voice;
 mod llm;
 mod logkeep;
+mod maintenance;
 mod mdns;
 mod mic_stats;
 mod gemini;
@@ -485,7 +487,7 @@ async fn run(f: Flags, store: settings::Store) {
         }
         tokio::spawn(async move {
             if !installing {
-                host.load().await;
+                host.load_at_boot().await;
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
@@ -757,6 +759,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let mic_bt = mic.clone();
         bluetooth::spawn_supervisor(store.clone(), mic_bt);
+        clock_sync::start();
     }
     let engine = engine::Engine::new(
         tokio::runtime::Handle::current(),
@@ -866,6 +869,8 @@ async fn run(f: Flags, store: settings::Store) {
                 })
                 .ok();
         }));
+        let repeat_store = store.clone();
+        timers.set_repeat_alarms(move || repeat_store.with(|s| s.alarm_repeat));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {
@@ -1003,6 +1008,7 @@ async fn run(f: Flags, store: settings::Store) {
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
+    maintenance::spawn(&app);
     #[cfg(target_os = "linux")]
     if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
         let device = app.clone();

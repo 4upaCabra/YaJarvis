@@ -24,6 +24,8 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .app dialog input[type=search]:focus-visible {outline:none}
 .app dialog .find-top:focus-within {box-shadow:inset 0 -2px var(--acc)}
 .app :focus-visible {outline:2px solid var(--acc-ink);outline-offset:3px}
+.app .jelly:focus-visible {border-radius:10px}
+.app .jelly:focus-visible .j-track {outline:none}
 .app :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]),select,textarea):focus-visible {outline:none}
 .app .section-pills {background:#ffffff08;border:1px solid var(--soft-line);border-radius:16px}
 .app .section-pills button.on {background:#ffffff10;border-color:#ffffff08;color:var(--fg);box-shadow:0 2px 6px #0002}
@@ -104,8 +106,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 }
 @media(max-width:860px) {
   .app .view {padding-top:calc(14px + env(safe-area-inset-top))}
-  .app .side {padding-top:calc(20px + env(safe-area-inset-top))}
-  .app .side .nav a {min-height:44px}
   .app .ph-row {gap:8px;margin-bottom:14px}
   .dashboard {grid-template-columns:minmax(0,1fr);grid-template-areas:"player" "agenda" "chat" "logs" "metrics";gap:12px}
   .dashboard .tg {min-height:0;height:clamp(290px,calc(100dvh - 465px),540px)}
@@ -189,8 +189,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .view input[type=date] {height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:inherit;color-scheme:dark}
 .view[data-route=speaker] .vol-card {border-radius:var(--radius)}
 @media(max-width:860px) {
-  .view .schedule-section .section-pills {display:grid;grid-template-columns:1fr .85fr 1.16fr}
-  .view .schedule-section .section-pills button {padding-inline:1px;min-width:0;font-size:clamp(11px,3.2vw,14px)}
 }
 @media(min-width:861px) {
   .app .view[data-route=home] {
@@ -347,7 +345,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}
 @media(min-width:861px){
-  .app .side .nav .mobile-setting{display:none}
   .app .side .nav .open-preferences{display:flex}
   .app .side .nav .nav-sep{margin:14px 12px}
   .app{--inset-top:max(0px,(100dvh - 1060px)/2);--heading-y:clamp(8px,1.42dvh,20px);max-width:1764px;margin-inline:auto}
@@ -372,7 +369,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .view.pinned-page[data-route=logs]>section.card{flex:1 1 auto;height:auto;min-height:380px}
   .app .view.pinned-page :is(.grid,.colors,.actions,.seg){max-width:100%;flex-wrap:wrap}
   .app .view.pinned-page :is(.f,input,select,textarea,.sec-b){min-width:0;max-width:100%}
-  .app .view[data-route^="p:"] .savebar{background:color-mix(in srgb,var(--bg0) 88%,transparent);backdrop-filter:blur(10px);border-top-color:var(--soft-line);margin-top:12px}
+  .app .view[data-route^="p:"] .savebar{border-top-color:var(--soft-line);margin-top:12px}
   .app .view[data-route=player] #plh{border-radius:18px}
   .app .view[data-route=home] .project-links{display:none}
   .app .view[data-route=home] .dashboard{grid-template-columns:minmax(0,1.58fr) minmax(345px,1fr)}
@@ -384,7 +381,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .settings-frame.overlay{position:fixed;inset:0;z-index:102;margin:auto;display:grid;grid-template-columns:clamp(195px,19vw,234px) minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);width:min(1140px,94vw);height:min(820px,90dvh);background:#17171b;border:1px solid #ffffff14;box-shadow:0 28px 100px #0009;border-radius:16px;overflow:hidden;--radius:9px;--pad:18px;--card:#1f1f24;--line:#34343b;--raise:#28282e;--bg:#18181c;--fg2:#aaaab4;--space:14px}
   .app .overlay .view{min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:20px clamp(24px,3vw,44px) 48px;container-type:inline-size}
   .app .overlay .view[data-route=console]{padding-bottom:20px}
-  .app .overlay .view .savebar{bottom:0}
   /* Логи: окно не прокручивается, прокручивается только сам журнал. */
   .app .overlay .view[data-route=logs]{display:flex;flex-direction:column;overflow:hidden;padding-bottom:24px}
   .app .overlay .view[data-route=logs]>section.card{flex:1 1 auto;height:auto;min-height:0}
@@ -431,33 +427,33 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 }
 
 /* Shared settings list for modal and mobile; pinned/profile desktop routes keep Main-Menu surfaces. */
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.sec,.sec-b,.note,.plg-warn,.notice,.security-group,.editor>.surface,.editor>.live):not(dialog:not(.schedule-sheet) *) {
+:is(#view.settings-list) :is(.sec,.sec-b,.note,.plg-warn,.notice,.security-group,.editor>.surface,.editor>.live):not(dialog:not(.schedule-sheet) *) {
   border-radius:0;background:none;box-shadow:none;border:0;padding-inline:0
 }
-:is(.overlay #view.settings-list,.schedule-sheet .settings-list) :is(.card:not([data-surface]),.section-pills):not(dialog:not(.schedule-sheet) *),
+:is(.overlay #view.settings-list) :is(.card:not([data-surface]),.section-pills):not(dialog:not(.schedule-sheet) *),
 :is(#view.settings-list:not(.pinned-page):not([data-route^="p:"])) :is(.card:not([data-surface]),.section-pills):not(dialog:not(.schedule-sheet) *) {
   border-radius:0;background:none;box-shadow:none;border:0;padding-inline:0
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.card:not([data-surface]),.editor>.live):not(dialog:not(.schedule-sheet) *){
+:is(#view.settings-list) :is(.card:not([data-surface]),.editor>.live):not(dialog:not(.schedule-sheet) *){
   border-top:1px solid var(--soft-line)
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.card,.sec)::after {display:none}
-:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"]),.schedule-sheet .settings-list) .section-pills {gap:16px;border-bottom:1px solid var(--soft-line)}
-:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"]),.schedule-sheet .settings-list) .section-pills button {padding-inline:1px;border-radius:0;background:none;box-shadow:none;border-bottom:2px solid transparent}
-:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"]),.schedule-sheet .settings-list) .section-pills button.on {color:var(--acc-ink);border-bottom-color:currentColor}
+:is(#view.settings-list) :is(.card,.sec)::after {display:none}
+:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"])) .section-pills {gap:16px;border-bottom:1px solid var(--soft-line)}
+:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"])) .section-pills button {padding-inline:1px;border-radius:0;background:none;box-shadow:none;border-bottom:2px solid transparent}
+:is(.overlay #view.settings-list,#view.settings-list:not(.pinned-page):not([data-route^="p:"])) .section-pills button.on {color:var(--acc-ink);border-bottom-color:currentColor}
 @media(max-width:860px) {
   #view.settings-list :is(.card,.section-pills):not(dialog *) {border-radius:0;background:none;box-shadow:none;border:0;padding-inline:0}
   #view.settings-list .section-pills {gap:16px;border-bottom:1px solid var(--soft-line)}
   #view.settings-list .section-pills button {padding-inline:1px;border-radius:0;background:none;box-shadow:none;border-bottom:2px solid transparent}
   #view.settings-list .section-pills button.on {color:var(--acc-ink);border-bottom-color:currentColor}
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) .cn-grid {grid-template-columns:minmax(0,1fr);gap:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .card.cn {min-height:0;padding-block:14px;transform:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) .cn-t {min-height:0}
+:is(#view.settings-list) .cn-grid {grid-template-columns:minmax(0,1fr);gap:0}
+:is(#view.settings-list) .card.cn {min-height:0;padding-block:14px;transform:none}
+:is(#view.settings-list) .cn-t {min-height:0}
 @media(min-width:861px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) .card.cn.plg {grid-template-columns:minmax(0,1fr) auto}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .card.cn.plg .plg-meta {grid-column:1}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .card.cn.plg .cn-f {grid-row:1/4}
+  :is(#view.settings-list) .card.cn.plg {grid-template-columns:minmax(0,1fr) auto}
+  :is(#view.settings-list) .card.cn.plg .plg-meta {grid-column:1}
+  :is(#view.settings-list) .card.cn.plg .cn-f {grid-row:1/4}
 }
 .modal-card.cn-card {background:#17171b;border:1px solid #ffffff14;border-radius:16px;box-shadow:0 28px 90px #0009}
 

@@ -454,6 +454,41 @@ mod tests {
     }
 
     #[test]
+    fn first_short_cue_after_the_wake_word_is_removed_without_training() {
+        // Как после слова активации: 3 с комнаты одним куском, затем сигнал отклика 300 мс.
+        let (cue_at, cue_len, delay) = (4_800usize, 4_800usize, 2_240usize);
+        let mut rng = 0x1234_5678u32;
+        let mut room = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            f32::from((rng >> 16) as i16) * 0.003
+        };
+        let tone = |i: usize| {
+            let t = i as f32 / 16_000.0;
+            9000.0 * (-t * 6.0).exp() * (t * 800.0 * std::f32::consts::TAU).sin()
+        };
+        let before: Vec<i16> = (0..48_000).map(|_| room() as i16).collect();
+        let total = 512 * 32;
+        let render: Vec<i16> = (0..total)
+            .map(|i| if (cue_at..cue_at + cue_len).contains(&i) { tone(i - cue_at) as i16 } else { 0 })
+            .collect();
+        let mic: Vec<i16> = (0..total)
+            .map(|i| (room() + if i >= delay { 0.35 * f32::from(render[i - delay]) } else { 0.0 }) as i16)
+            .collect();
+        let mut vp = VoiceProcessor::new();
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        vp.process_capture(&before, &mut scratch, false);
+        assert!(scratch.len() > before.len() - FRAME_SAMPLES);
+        for (r, m) in render.chunks_exact(512).zip(mic.chunks_exact(512)) {
+            vp.feed_render(r);
+            vp.process_capture(m, &mut scratch, true);
+            out.extend_from_slice(&scratch);
+        }
+        let heard = cue_at + delay..cue_at + delay + cue_len;
+        let (echo, left) = (rms(&mic[heard.clone()]), rms(&out[heard]));
+        assert!(left < echo * 0.1, "cue is still audible: {echo:.0} -> {left:.0}");
+    }
+
+    #[test]
     fn handles_arbitrary_chunk_sizes_like_midi_160_and_32() {
         let total = 160 * 160;
         let (render, capture, _) = synth_room(total, 0..0, 0.01);

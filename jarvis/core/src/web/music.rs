@@ -289,14 +289,7 @@ pub async fn yandex_music_state(app: &App) -> Value {
         .and_then(|p| p["status"].as_str().map(str::to_owned))
         .unwrap_or_default();
     let plugin = app.plugins.music_provider("yandex-music").is_some();
-    if plugin
-        && let Ok(mut state) = app
-            .engine
-            .music
-            .call_provider(&app.plugins, "yandex-music", "accounts_list", Value::Null)
-            .await
-        && state.is_object()
-    {
+    if let crate::plugins::YandexAccounts::Known(mut state) = app.plugins.yandex_accounts(std::time::Duration::from_millis(400)).await {
         let accounts_len = state.get("accounts").and_then(Value::as_array).map_or(0, Vec::len);
         state["plugin"] = json!(true);
         state["configured"] = json!(accounts_len > 0 || !ym_token.is_empty());
@@ -321,6 +314,40 @@ pub async fn yandex_music_state(app: &App) -> Value {
 
 pub async fn yandex_music_accounts_get(State(app): State<App>) -> Response {
     reply(StatusCode::OK, yandex_music_state(&app).await)
+}
+
+const YM_NOT_CONFIRMED: &str = "Вход сохранён, но Яндекс Музыка его не подтвердила. Проверьте связь или войдите заново.";
+
+/// Плагин до 1.1.4: один вход, токен лежит в настройках плагина.
+async fn yandex_music_single_account(app: &App, action: &str, v: &Value) -> Response {
+    if app.plugins.music_provider("yandex-music").is_none() {
+        return bad("Установите и включите плагин «Яндекс Музыка» на странице «Плагины».");
+    }
+    let mut message = Value::Null;
+    match action {
+        "add" => {
+            let mut map = serde_json::Map::new();
+            map.insert("token".into(), json!(v["token"].as_str().unwrap_or("").trim()));
+            if let Err(error) = app.plugins.set_settings("yandex-music", &map) {
+                return bad(error);
+            }
+            message = match app.plugins.card_action("yandex-music", "check", Default::default()).await {
+                Ok(checked) => checked["message"].clone(),
+                Err(_) => json!(YM_NOT_CONFIRMED),
+            };
+        }
+        "check" | "wave" => match app.plugins.card_action("yandex-music", action, Default::default()).await {
+            Ok(checked) => message = checked["message"].clone(),
+            Err(error) => return bad(error),
+        },
+        "clear" => clear_legacy_ym_token(app),
+        _ => return bad("Несколько аккаунтов появятся после обновления плагина «Яндекс Музыка» в каталоге"),
+    }
+    let mut state = yandex_music_state(app).await;
+    if message.is_string() {
+        state["message"] = message;
+    }
+    reply(StatusCode::OK, state)
 }
 
 fn clear_legacy_ym_token(app: &App) {
@@ -389,17 +416,29 @@ pub async fn yandex_music_accounts_post(State(app): State<App>, Json(v): Json<Va
         ),
         _ => return bad("Неизвестное действие с аккаунтом"),
     };
-    let result = match app
-        .engine
-        .music
-        .call_provider(&app.plugins, "yandex-music", op, args)
-        .await
-    {
+    if matches!(app.plugins.yandex_accounts(std::time::Duration::from_secs(10)).await, crate::plugins::YandexAccounts::Single) {
+        return yandex_music_single_account(&app, action, &v).await;
+    }
+    let music = &app.engine.music;
+    let mut result = match music.call_provider(&app.plugins, "yandex-music", op, args).await {
         Ok(r) => r,
         Err(error) => return bad(error),
     };
     if clear_legacy {
         clear_legacy_ym_token(&app);
+    }
+    if action == "add" {
+        // Плагин только сохраняет токен — сразу проверяем, что Яндекс его принимает.
+        let id = result["account"]["id"].clone();
+        result["message"] = match music.call_provider(&app.plugins, "yandex-music", "account_check", json!({"id": id})).await {
+            Ok(checked) => {
+                if checked["account"].is_object() {
+                    result["account"] = checked["account"].clone();
+                }
+                checked["message"].clone()
+            }
+            Err(_) => json!(YM_NOT_CONFIRMED),
+        };
     }
     let mut state = yandex_music_state(&app).await;
     if let Some(msg) = result.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()) {

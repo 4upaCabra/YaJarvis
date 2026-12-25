@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { icon } from "#helpers/core.js";
   import { profilePath } from "#helpers/paths.js";
-  let {profiles,training,closeMenu}= $props();
+  let {profiles,training}= $props();
   let dialog=$state(), field=$state(), query=$state("");
   import { destinations, matches, pluginNav } from "#helpers/preferences.js";
   import { reveal } from "#helpers/reveal.js";
@@ -20,7 +20,7 @@
   ].filter(([name,,,keys])=>matches(query,name,keys)));
   let assistant=$derived(profiles.find(p=>p.active)||profiles[0]);
   let found=$derived(findSettings(query,assistant&&profilePath(assistant.id)));
-  async function show(){closeMenu();query="";dialog.showModal();await tick();field.focus()}
+  async function show(){query="";dialog.showModal();await tick();field.focus()}
   function key(e){
     if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();if(dialog.open)dialog.close();else show();return}
     if(!dialog?.open)return;

@@ -395,6 +395,36 @@ pub struct Manifest {
     pub tls_roots: Vec<String>,
 }
 
+/// Сколько сетевые плагины ждут сеть после включения. Дальше запускаются как есть.
+const NETWORK_WAIT: Duration = Duration::from_secs(60);
+
+/// Lua не отличает пустой список от пустого объекта: `required = {}` приходит как `{}`. Gemini из-за
+/// одного такого инструмента отклоняет весь разговор («value at top-level must be a list»), поэтому
+/// схемы плагинов приводим в порядок до отправки.
+fn tidy_schema(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else { return };
+    map.retain(|key, value| match key.as_str() {
+        "required" => value.is_array(),
+        "enum" | "anyOf" | "oneOf" | "allOf" | "prefixItems" => value.as_array().is_some_and(|list| !list.is_empty()),
+        _ => true,
+    });
+    for (key, value) in map.iter_mut() {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" | "patternProperties" => {
+                if !value.is_object() {
+                    *value = json!({});
+                }
+                value.as_object_mut().into_iter().flat_map(|m| m.values_mut()).for_each(tidy_schema);
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                value.as_array_mut().into_iter().flatten().for_each(tidy_schema);
+            }
+            "items" | "additionalProperties" | "not" => tidy_schema(value),
+            _ => {}
+        }
+    }
+}
+
 /// Своя иконка плагина (#146) не больше этого.
 pub const ICON_MAX: usize = 16 * 1024;
 
@@ -996,6 +1026,16 @@ pub struct Host {
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
+    yandex_accounts: Mutex<Option<Value>>,
+}
+
+/// Аккаунты Яндекс Музыки, как их видит плагин.
+pub enum YandexAccounts {
+    Known(Value),
+    /// Плагин занят (например, грузит трек), а список ещё ни разу не приходил.
+    Busy,
+    /// Плагина нет или его версия хранит один вход в настройках.
+    Single,
 }
 
 pub fn arch() -> &'static str {
@@ -1040,9 +1080,34 @@ impl Host {
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
+            yandex_accounts: Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
+    }
+
+    /// Lua-плагин выполняет запросы по одному. Пока он занят, отдаём прошлый список —
+    /// панель и начало разговора не ждут загрузку трека.
+    pub async fn yandex_accounts(&self, wait: Duration) -> YandexAccounts {
+        let Some(plugin) = self.music_provider("yandex-music") else { return YandexAccounts::Single };
+        let request = plugin.runtime.request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(10));
+        match tokio::time::timeout(wait, request).await {
+            Ok(Ok(reply)) if reply["value"]["accounts"].is_array() => {
+                let list = reply["value"].clone();
+                *self.yandex_accounts.lock().unwrap() = Some(list.clone());
+                YandexAccounts::Known(list)
+            }
+            Ok(Err(error)) if error.contains("занят") => self.last_yandex_accounts(),
+            Err(_) => self.last_yandex_accounts(),
+            Ok(_) => {
+                *self.yandex_accounts.lock().unwrap() = None;
+                YandexAccounts::Single
+            }
+        }
+    }
+
+    pub(super) fn last_yandex_accounts(&self) -> YandexAccounts {
+        self.yandex_accounts.lock().unwrap().clone().map_or(YandexAccounts::Busy, YandexAccounts::Known)
     }
 
     fn builtin_provider(&self, id: &str) -> Result<Runtime, String> {
@@ -1090,6 +1155,51 @@ impl Host {
 
     /// Прочитать установленные плагины и запустить включённые.
     pub async fn load(self: &Arc<Self>) {
+        for id in self.scan() {
+            self.start(&id).await;
+        }
+    }
+
+    /// То же при включении колонки. Wi-Fi и часы появляются позже ядра, и плагины, которые сразу идут в
+    /// интернет, падали с ошибкой или просили войти заново (#211). Такие запускаем, когда появится сеть.
+    pub async fn load_at_boot(self: &Arc<Self>) {
+        let mut waiting = vec![];
+        for id in self.scan() {
+            if !crate::net::ready() && self.needs_network(&id) {
+                if let Some(p) = self.inner.lock().unwrap().plugins.get_mut(&id) {
+                    p.err = "запустится, когда появится сеть".into();
+                }
+                waiting.push(id);
+            } else {
+                self.start(&id).await;
+            }
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        log::info!("плагины: ждут сеть: {}", waiting.join(", "));
+        let host = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while !crate::net::ready() && started.elapsed() < NETWORK_WAIT {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let _operation = host.install_lock.lock().await;
+            for id in waiting {
+                // Пока ждали, плагин могли выключить, удалить или включить руками.
+                if host.fallen().contains(&id) {
+                    host.start(&id).await;
+                }
+            }
+        });
+    }
+
+    fn needs_network(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().plugins.get(id).is_some_and(|p| p.manifest.permissions.iter().any(|x| x == "network"))
+    }
+
+    /// Прочитать установленные плагины; вернуть те, что пора запустить.
+    fn scan(self: &Arc<Self>) -> Vec<String> {
         let state: BTreeMap<String, Option<PluginState>> =
             std::fs::read(self.state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let builtins = modules::manifests();
@@ -1189,9 +1299,7 @@ impl Host {
             self.save(&g);
             self.sync_wake_training(&g);
         }
-        for id in to_start {
-            self.start(&id).await;
-        }
+        to_start
     }
 
     pub async fn start(self: &Arc<Self>, id: &str) {
@@ -1222,10 +1330,10 @@ impl Host {
                 if let Some(entry) = custom {
                     native_addon::Native::start(entry, &m, self, id, dir, settings).map(|n| Runtime::Native(Arc::new(n)))
                 } else {
-                    Err("?????????? ????? ?? ???????????? ????????".into())
+                    Err("Эта сборка не включает встроенный модуль".into())
                 }
                 #[cfg(not(feature = "native-plugins"))]
-                Err("?????????? ????? ?? ???????????? ????????".into())
+                Err("Эта сборка не включает встроенный модуль".into())
             },
             #[cfg(feature = "lua")]
             "lua" if modules::official_lua_service(&m.id) && !self.official(id) => {
@@ -1253,6 +1361,39 @@ impl Host {
             }
         }
         self.sync_wake_training(&g);
+    }
+
+    /// Ночное обслуживание: поднять включённые, но не работающие плагины и убрать недокачанные архивы.
+    /// Возвращает поднятые и так и не поднявшиеся.
+    pub async fn night_care(self: &Arc<Self>) -> (Vec<String>, Vec<String>) {
+        let _operation = self.install_lock.lock().await;
+        for entry in std::fs::read_dir(self.dir()).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let (mut revived, mut dead) = (Vec::new(), Vec::new());
+        for id in self.fallen() {
+            self.stop(&id).await;
+            self.start(&id).await;
+            if self.fallen().contains(&id) { dead.push(id) } else { revived.push(id) }
+        }
+        (revived, dead)
+    }
+
+    /// Включённые плагины, которые должны работать, но не работают.
+    fn fallen(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.plugins
+            .iter()
+            .filter(|(id, p)| {
+                g.state.get(*id).is_some_and(|s| s.enabled)
+                    && !p.manifest.needs_newer_core()
+                    && !p.err.starts_with("плагин повреждён")
+                    && !p.rt.as_ref().is_some_and(Runtime::running)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub async fn stop(&self, id: &str) {
@@ -1558,7 +1699,8 @@ impl Host {
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
         for rt in running {
-            for t in rt.tools() {
+            for mut t in rt.tools() {
+                tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
                     out.push(t);
@@ -1970,6 +2112,25 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_lua_lists_do_not_break_tool_schemas() {
+        let mut schema = json!({"type":"object","required":{},"properties":{
+            "required":{"type":"string","enum":{}},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":[],"required":{}}}
+        },"anyOf":[]});
+        tidy_schema(&mut schema);
+        assert_eq!(schema, json!({"type":"object","properties":{
+            "required":{"type":"string"},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":{}}}
+        }}));
+        let good = json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false});
+        let mut same = good.clone();
+        tidy_schema(&mut same);
+        assert_eq!(same, good);
+    }
+
     #[test]
     fn plugin_svg_icons_are_names_in_root_and_inert() {
         assert!(icon_file("icon.svg") && icon_file("tree-lights_2.svg"));

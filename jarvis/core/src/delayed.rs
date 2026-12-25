@@ -481,6 +481,25 @@ fn after(words: &[&str]) -> Option<Result<(i64, usize, usize), ()>> {
     None
 }
 
+/// Убрать обращение и вежливые слова перед командой. Имя колонки распознаётся и латиницей, и с ошибкой:
+/// «tarros tarros можешь пожалуйста мне свет выключить». «tv выключи» остаётся как есть.
+fn strip_address(rest: &mut Vec<&str>) {
+    const POLITE: &[&str] = &["и", "а", "ну", "можешь", "можете", "можно", "мне", "нам", "ты", "вы", "бы", "давай"];
+    rest.retain(|w| *w != "пожалуйста");
+    let latin = |w: &str| w.chars().all(|c| c.is_ascii_alphabetic());
+    let doubled = rest.len() > 2 && rest[0] == rest[1];
+    if doubled {
+        rest.remove(0);
+    }
+    // «Свет, свет выключи» — оговорка, слово нужно; дважды сказанное латиницей или перед «можешь» — имя.
+    if rest.len() > 2 && (doubled && latin(rest[0]) || matches!(rest[1], "можешь" | "можете" | "можно" | "ты") && !is_verb(rest[0])) {
+        rest.remove(0);
+    }
+    while rest.len() > 1 && POLITE.contains(&rest[0]) {
+        rest.remove(0);
+    }
+}
+
 fn parse_set(words: &[&str], now: &jiff::Zoned) -> Option<Cmd> {
     let day = words.iter().position(|w| matches!(*w, "сегодня" | "завтра" | "послезавтра"));
     let relative = after(words);
@@ -508,10 +527,8 @@ fn parse_set(words: &[&str], now: &jiff::Zoned) -> Option<Cmd> {
     if verbs > 1 && !rest.iter().any(|w| matches!(*w, "поставь" | "сделай")) {
         return Some(Cmd::Clarify("Скажите команды по одной, каждую со своим временем."));
     }
-    while rest.first().is_some_and(|w| matches!(*w, "и" | "а" | "пожалуйста")) {
-        rest.remove(0);
-    }
-    while rest.last().is_some_and(|w| matches!(*w, "и" | "а" | "пожалуйста")) {
+    strip_address(&mut rest);
+    while rest.last().is_some_and(|w| matches!(*w, "и" | "а")) {
         rest.pop();
     }
     let mut command = rest.join(" ");
@@ -574,6 +591,15 @@ mod tests {
             ("выключи музыку через 20 минут", "выключи музыку", 1200),
             ("через полтора часа запусти пылесос на кухне", "запусти пылесос на кухне", 5400),
             ("можешь выключить свет через 10 секунд", "выключить свет", 10),
+            ("Tarros, Tarros, можешь пожалуйста мне свет выключить через 30 секунд?", "свет выключить", 30),
+            ("Charles, можешь выключить пожалуйста свет через час", "выключить свет", 3600),
+            ("ты можешь мне через час включить чайник", "включить чайник", 3600),
+            ("свет, свет выключи через час", "свет выключи", 3600),
+            ("Чарльз, Чарльз, можешь выключить свет через час", "выключить свет", 3600),
+            ("свет и телевизор выключи через час", "свет и телевизор выключи", 3600),
+            ("tv выключи через час", "tv выключи", 3600),
+            ("led ленту выключи через час", "led ленту выключи", 3600),
+            ("свет на кухне выключи через час", "свет на кухне выключи", 3600),
         ] {
             assert_eq!(set(text), (command.to_string(), secs), "{text}");
         }

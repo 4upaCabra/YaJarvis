@@ -747,13 +747,8 @@ impl Tools {
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
         b+=&ha;b+=&xiaomi;b+=&smartlife;
-        if let Some(ym) = self.host.music_provider("yandex-music")
-            && let Ok(Ok(v)) = tokio::time::timeout(
-                Duration::from_secs(1),
-                ym.runtime.request("music", json!({"op": "accounts_list", "args": Value::Null}), Duration::from_secs(1)),
-            )
-            .await
-            && let Some(arr) = v.get("value").and_then(|val| val.get("accounts")).and_then(Value::as_array)
+        if let crate::plugins::YandexAccounts::Known(list) = self.host.yandex_accounts(Duration::from_millis(250)).await
+            && let Some(arr) = list["accounts"].as_array()
             && arr.len() > 1
         {
             let items: Vec<String> = arr
@@ -854,9 +849,13 @@ impl Tools {
         let only_youtube = music_providers.len() == 1 && music_providers[0].id == "youtube";
         let standalone = self.store.with(|s| s.standalone_no_alice);
         let has_yandex_music = music_providers.iter().any(|p| p.id == "yandex-music");
+        let main_source = self.store.with(|s| s.music_source.clone());
+        let main_music = music_providers.iter().find(|p| p.id == main_source);
         if self.music.is_some() && has_music {
             let who = if standalone {
-                if has_yandex_music {
+                if let Some(main) = main_music {
+                    format!("Режим без Алисы: любую музыку, лайки и плейлисты включай инструментом play_music. Основной сервис хозяина: {}. Играй в нём и не передавай source, пока хозяин сам не назвал другой сервис.", main.name)
+                } else if has_yandex_music {
                     "Режим без Алисы: для любой музыки, «Моей волны», лайков и плейлистов используй play_music (по умолчанию — «Яндекс Музыка»; если просят YouTube — передай source: \"youtube\").".to_string()
                 } else {
                     "Режим без Алисы: любую музыку, песню или радио включай только инструментом play_music.".to_string()
@@ -868,13 +867,14 @@ impl Tools {
                     "Обычную музыку на Яндексе включает Алиса. Но если просят любой установленный музыкальный плагин, свои лайки/понравившиеся или плейлист (и не упомянули Яндекс/Алису), всегда используй play_music, а не alice_command.".to_string()
                 }
             } else {
-                "Яндекс Музыка выключена в настройках: любую музыку, песню или радио включай только этим инструментом, сразу, запрос придумай сам, если не назвали.".to_string()
+                let main = main_music.map(|p| format!(" Основной сервис хозяина: {}. Играй в нём и не передавай source, пока хозяин сам не назвал другой сервис.", p.name)).unwrap_or_default();
+                format!("Музыка через Алису выключена в настройках: любую музыку, песню или радио включай только этим инструментом, сразу.{main}")
             };
             let (desc, props) = if only_youtube {
                 (
-                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"моя волна\" или \"мои лайки\". Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
+                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
                     json!({
-                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «моя волна», или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «музыка» для просьбы без названия, «моя волна», только если её назвали, или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
                         "keep_talking": {"type": "boolean", "description": "true — если кроме включения музыки хозяин попросил ещё о чём-то (ответить на вопрос, рассказать, не отключаться)"}
                     }),
@@ -887,11 +887,11 @@ impl Tools {
                 let ids_list: Vec<&str> = music_providers.iter().map(|p| p.id.as_str()).collect();
                 (
                     format!(
-                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе вместо плейлиста найдётся отдельный трек с похожим названием. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"моя волна\" или \"мои лайки\". Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
+                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе вместо плейлиста найдётся отдельный трек с похожим названием. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
                         sources_list.join(", ")
                     ),
                     json!({
-                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «моя волна», или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
+                        "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «музыка» для просьбы без названия, «моя волна», только если её назвали, или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "source": {"type": "string", "description": format!("id источника музыки, если указан конкретный сервис (доступны: {})", ids_list.join(", "))},
                         "account": {"type": "string", "description": "имя владельца/аккаунта, если пользователь явно назвал чей аккаунт, волну, лайки или плейлист включить (например, «Аня» для «включи волну Ани»). Если не указано — не передавай."},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
@@ -1168,12 +1168,12 @@ impl Tools {
             if q.is_empty() {
                 return "Не понял, что включить.".into();
             }
-            let user_text = self
+            let user_text = ASKED.try_with(String::clone).ok().or_else(|| self
                 .session_ctx
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|ctx| (ctx.user_turn)().text);
+                .map(|ctx| (ctx.user_turn)().text));
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
             if normalized != q
                 && let Some(u) = user_text.as_deref()
@@ -1184,9 +1184,27 @@ impl Tools {
                 );
             }
             let src = field("source");
-            let source = (!src.is_empty()).then_some(src);
+            let mut source = (!src.is_empty()).then_some(src);
             let acc = field("account");
             let account = (!acc.is_empty()).then_some(acc);
+            let mut normalized = normalized;
+            if account.is_none()
+                && let Some(user) = user_text.as_deref()
+                && let Some(drop_source) = guessed_music(&self.host.music_providers(), &normalized, user)
+            {
+                log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
+                normalized = "музыка".into();
+                if drop_source {
+                    source = None;
+                }
+            }
+            let queue = a.get("queue").and_then(Value::as_bool) == Some(true);
+            if source.is_none() && account.is_none() && !queue
+                && self.store.with(|s| s.music_source.trim() == "alice" && s.alice_music_enabled())
+                && alice_plays_by_default(&self.host.music_providers(), &normalized, user_text.as_deref())
+            {
+                return "Музыку по умолчанию включает Алиса, здесь ничего не запущено. Сразу вызови alice_command с этой же просьбой, например «включи музыку».".into();
+            }
             let speaker = if account.is_none() {
                 self.wait_session_speaker(Duration::from_millis(600)).await
             } else {
@@ -1198,7 +1216,7 @@ impl Tools {
                 account,
                 speaker,
             };
-            if a.get("queue").and_then(Value::as_bool) == Some(true)
+            if queue
                 && let Some(mq) = &self.music_queue
             {
                 return mq(req).await;
@@ -1697,6 +1715,32 @@ pub(crate) fn normalize_music_control_command(command: &str, user_text: Option<&
         .replace("отмотай", "перемотай вперёд")
         .replace("назад", forward);
     fixed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
+/// или просят лайки либо плейлист.
+tokio::task_local! {
+    /// Просьба из текстового чата. В разговоре голосом её хранит `session_ctx`.
+    pub(crate) static ASKED: String;
+}
+
+/// Модель подставила «Мою волну» или лайки, хотя их не называли. `true` — сервис тоже не называли,
+/// источник модели догадка.
+fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user: &str) -> Option<bool> {
+    let plain = crate::music::plain_music_query(user);
+    let wave = crate::music::wave_query(query);
+    let liked = matches!(crate::music::parse_query_intent(query), Some(crate::music::PlayIntent::Liked { .. }));
+    if plain && (wave || liked || crate::music::plain_music_query(query)) {
+        return Some(crate::music::match_source_hint(providers, user).is_none());
+    }
+    (wave && !user.trim().is_empty() && !fastcmd::norm_text(user).contains("волн")).then_some(false)
+}
+
+fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &str, user_text: Option<&str>) -> bool {
+    crate::music::parse_query_intent(query).is_none()
+        && !query.contains("://")
+        && [Some(query), user_text].into_iter().flatten()
+            .all(|t| !fastcmd::youtube_request(t) && crate::music::match_source_hint(providers, t).is_none())
 }
 
 /// Не даёт модели потерять признак плейлиста или раздела любимых треков при передаче `query` в `play_music`.
@@ -2292,6 +2336,17 @@ mod tests {
         assert_eq!(labeled["action"], "set_alarm");
     }
 
+    #[test]
+    fn plain_music_request_drops_the_models_guess() {
+        assert_eq!(guessed_music(&[], "моя волна", "занимаюсь. Включи музыку."), Some(true));
+        assert_eq!(guessed_music(&[], "мои лайки", "Включи музыку"), Some(true));
+        assert_eq!(guessed_music(&[], "моя волна", "Включи YouTube"), Some(false));
+        assert_eq!(guessed_music(&[], "моя волна", "Включи мою волну"), None);
+        assert_eq!(guessed_music(&[], "моя волна", ""), None);
+        assert_eq!(guessed_music(&[], "мои лайки", "Поставь моё любимое"), None);
+        assert_eq!(guessed_music(&[], "Кино", "Включи музыку"), None);
+    }
+
     #[tokio::test]
     async fn play_music_forwards_explicit_account_and_speaker_fallback() {
         let dir = std::env::temp_dir().join(format!("jarvis-ym-tool-{}", crate::settings::rand_hex(6)));
@@ -2331,6 +2386,7 @@ mod tests {
                 since_last_user_chunk: Duration::ZERO,
                 has_recent_input: true,
             }),
+            claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
             wake: None,
             speaker: Some(slot),
@@ -2350,8 +2406,22 @@ mod tests {
             .await;
         assert_eq!(r2, "Ок.");
 
+        // Источник по умолчанию — Алиса: без названного плагина музыку отдаём ей.
+        tools.store.update::<std::io::Error>(|s| { s.music_source = "alice".into(); Ok(()) }).unwrap();
+        let r3 = tools.call("play_music", r#"{"query":"моя волна","source":""}"#).await;
+        assert!(r3.contains("alice_command"), "{r3}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        for args in [
+            r#"{"query":"моя волна","source":"youtube"}"#,
+            r#"{"query":"мои лайки"}"#,
+            r#"{"query":"плейлист В дорогу"}"#,
+            r#"{"query":"https://youtu.be/dQw4w9WgXcQ"}"#,
+        ] {
+            assert_eq!(tools.call("play_music", args).await, "Ок.", "{args}");
+        }
+
         let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 6);
         assert_eq!(calls[0].account.as_deref(), Some("Аня"));
         assert!(calls[0].speaker.is_none());
         assert!(calls[1].account.is_none());

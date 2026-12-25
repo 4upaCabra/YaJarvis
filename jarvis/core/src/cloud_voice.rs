@@ -86,6 +86,54 @@ pub struct Voice {
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
     last_failure: Mutex<Option<VoiceFailure>>,
+    mic_level: Mutex<MicLevel>,
+}
+
+/// Усиление тихого микрофона для ElevenLabs. Конец фразы там ищет сервер, и на тихой записи он слышит
+/// только её начало: разговор молча висит до тайм-аута. Мерка — первый голос в записи, обычно само слово активации.
+#[derive(Default)]
+struct MicLevel {
+    heard: Vec<i16>,
+    gain: Option<f32>,
+}
+
+impl MicLevel {
+    fn gain(&mut self, pcm: &[i16]) -> f32 {
+        if let Some(gain) = self.gain {
+            return gain;
+        }
+        self.heard.extend_from_slice(pcm);
+        let extra = self.heard.len().saturating_sub(3 * crate::audio::MIC_RATE as usize);
+        self.heard.drain(..extra);
+        self.gain = quiet_mic_gain(&self.heard);
+        if let Some(gain) = self.gain {
+            self.heard = Vec::new();
+            if gain > 1.0 {
+                log::info!("elevenlabs: микрофон тихий, усиливаю в {gain:.1} раза");
+            }
+        }
+        self.gain.unwrap_or(1.0)
+    }
+}
+
+/// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
+fn quiet_mic_gain(pcm: &[i16]) -> Option<f32> {
+    const FRAME: usize = crate::audio::MIC_RATE as usize / 50;
+    const VOICED: usize = 10;
+    let mut levels: Vec<f32> = pcm
+        .chunks_exact(FRAME)
+        .map(|f| (f.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / FRAME as f32).sqrt())
+        .collect();
+    if levels.len() < 25 {
+        return None;
+    }
+    levels.sort_by(f32::total_cmp);
+    let room = levels[levels.len() / 10];
+    let loudest = &levels[levels.len() - VOICED..];
+    if loudest[0] < (room * 4.0).max(40.0) {
+        return None;
+    }
+    Some((2500.0 * VOICED as f32 / loudest.iter().sum::<f32>()).clamp(1.0, 20.0))
 }
 
 impl Voice {
@@ -143,6 +191,7 @@ impl Voice {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             last_failure: Mutex::new(None),
+            mic_level: Default::default(),
         });
         let run = me.clone();
         rt.spawn(async move {
@@ -247,7 +296,7 @@ impl Voice {
         let model = if p.live_model.is_empty() {
             match self.id.as_str() {
                 "grok" => "grok-voice-latest",
-                _ => "gpt-live-1",
+                _ => LIVE_MODEL,
             }
         } else {
             &p.live_model
@@ -670,6 +719,7 @@ impl Voice {
         let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending_calls = Vec::<Value>::new();
+        let mut backend = BackendWork::default();
         let mut music_turn = crate::music::MusicTurnTracker::default();
         let mut music_turn_id = 0i64;
         let mut up = jarvis_dsp::audio::Upsampler::new(3);
@@ -750,7 +800,8 @@ impl Voice {
                         value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
                     }
                     send(&mut socket, value).await?;
-                    if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {
+                    // GPT-Live и ElevenLabs продолжают ответ, только когда вернулись результаты всех вызовов.
+                    if self.id != "gemini" && (!matches!(self.id.as_str(), "elevenlabs" | "openai") || tasks.is_empty()) {
                         send(&mut socket, json!({"type":"response.create"})).await?;
                     }
                 },
@@ -853,6 +904,10 @@ impl Voice {
                             .and_then(Value::as_str)
                             .unwrap_or("Провайдер отклонил голосовую сессию");
                         let msg: String = message.replace(key, "***").chars().take(240).collect();
+                        if self.id == "openai" && started && live_error_is_minor(&event) {
+                            log::warn!("openai: {msg}");
+                            continue;
+                        }
                         let st = if started { Stage::Stream } else { Stage::Connect };
                         let failure = classify(&self.id, st, &msg, None, vpn_blocked());
                         if let Some((pool, key_idx)) = &gemini_ctx
@@ -986,14 +1041,10 @@ impl Voice {
                         }
                     }
                     if kind == "session.delegation.created" {
-                        self.dialog.working(1);
                         self.dialog.note_tool_call();
                     }
-                    if kind == "response.event" {
-                        let inner = event["event"]["type"].as_str().unwrap_or("");
-                        if ["response.completed", "response.failed", "response.cancelled", "response.incomplete"].contains(&inner) {
-                            self.dialog.working(-1);
-                        }
+                    if let Some(delta) = backend.step(&event) {
+                        self.dialog.working(delta);
                     }
                     let mut calls = vec![];
                     if kind == "response.event" && event["event"]["type"] == "response.output_item.done" && event["event"]["item"]["type"] == "function_call" {
@@ -1098,7 +1149,7 @@ impl Voice {
                             log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
                                 "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
-                                _ => json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":call["call_id"],"output":result}}),
+                                _ => tool_output(&id, &call["call_id"], &result),
                             };
                             (name, arguments, result, payload)
                         });
@@ -1150,6 +1201,59 @@ impl Voice {
             }
         }
         Ok(())
+    }
+}
+
+/// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
+pub const LIVE_MODEL: &str = "gpt-live-1.2";
+
+/// Ответ инструмента. У GPT-Live своё имя события: `conversation.item.create` она отвергает и закрывает разговор (#209).
+fn tool_output(provider: &str, call_id: &Value, output: &str) -> Value {
+    let kind = if provider == "openai" { "response.item.create" } else { "conversation.item.create" };
+    json!({"type":kind,"item":{"type":"function_call_output","call_id":call_id,"output":output}})
+}
+
+/// Ошибка GPT-Live, после которой сервер продолжает разговор.
+fn live_error_is_minor(event: &Value) -> bool {
+    matches!(
+        event.pointer("/error/code").and_then(Value::as_str),
+        Some("responses_validation_failed" | "tool_outputs_required" | "function_call_outputs_required" | "immutable_field_update")
+    )
+}
+
+/// Какие ответы бэкенда GPT-Live ещё готовятся. После результата инструмента приходит новый ответ уже без
+/// `session.delegation.created`, поэтому считаем по их ID, а не по событиям.
+#[derive(Default)]
+struct BackendWork(std::collections::HashSet<String>);
+
+impl BackendWork {
+    /// На сколько изменилось число ответов в работе.
+    fn step(&mut self, event: &Value) -> Option<i32> {
+        let inner = &event["event"];
+        let id = |v: &Value| v.as_str().unwrap_or("").to_string();
+        match event["type"].as_str()? {
+            "session.delegation.created" => {
+                let delegation = &event["delegation"];
+                let response = if delegation["response_id"].is_string() { &delegation["response_id"] } else { &event["response_id"] };
+                self.0.insert(id(response)).then_some(1)
+            }
+            "response.event" => match inner["type"].as_str()? {
+                "response.created" => {
+                    let response = id(&inner["response"]["id"]);
+                    // Делегирование пришло без ID ответа: это он и есть.
+                    if self.0.remove("") {
+                        self.0.insert(response);
+                        return None;
+                    }
+                    self.0.insert(response).then_some(1)
+                }
+                "response.completed" | "response.failed" | "response.cancelled" | "response.incomplete" => {
+                    (self.0.remove(&id(&inner["response"]["id"])) || self.0.remove("")).then_some(-1)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -1407,6 +1511,57 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 mod tests {
     use super::*;
     #[test]
+    fn live_tool_results_use_the_live_event() {
+        let id = json!("call_1");
+        let live = tool_output("openai", &id, "Включил");
+        assert_eq!(live["type"], "response.item.create");
+        assert_eq!(live["item"], json!({"type":"function_call_output","call_id":"call_1","output":"Включил"}));
+        assert_eq!(tool_output("grok", &id, "")["type"], "conversation.item.create");
+        assert!(live_error_is_minor(&json!({"type":"error","error":{"code":"tool_outputs_required"}})));
+        assert!(!live_error_is_minor(&json!({"type":"error","error":{"message":"Invalid value"}})));
+    }
+
+    #[test]
+    fn live_backend_stays_busy_until_the_answer_after_a_tool() {
+        let mut work = BackendWork::default();
+        let inner = |kind: &str, id: &str| json!({"type":"response.event","delegation_id":"d","event":{"type":kind,"response":{"id":id}}});
+        assert_eq!(work.step(&json!({"type":"session.delegation.created","delegation":{"id":"d","response_id":"r1"}})), Some(1));
+        assert_eq!(work.step(&inner("response.created", "r1")), None);
+        assert_eq!(work.step(&inner("response.completed", "r1")), Some(-1));
+        assert_eq!(work.step(&inner("response.completed", "r1")), None);
+        assert_eq!(work.step(&inner("response.created", "r2")), Some(1), "продолжение после инструмента");
+        assert_eq!(work.step(&inner("response.completed", "r2")), Some(-1));
+        // Делегирование без ID ответа не считаем дважды.
+        assert_eq!(work.step(&json!({"type":"session.delegation.created","delegation":{"id":"e"}})), Some(1));
+        assert_eq!(work.step(&inner("response.created", "r3")), None);
+        assert_eq!(work.step(&inner("response.failed", "r3")), Some(-1));
+        assert!(work.0.is_empty());
+    }
+
+    #[test]
+    fn quiet_microphone_is_raised_by_the_wake_word_level() {
+        // 2 с комнаты и 0,7 с слова; громкость в RMS.
+        let record = |room: f32, voice: f32| -> Vec<i16> {
+            (0..43_200).map(|i| {
+                let level = if i < 32_000 { room } else { voice };
+                ((i as f32 * 0.07).sin() * level * std::f32::consts::SQRT_2) as i16
+            }).collect()
+        };
+        assert!((quiet_mic_gain(&record(2.0, 250.0)).unwrap() - 10.0).abs() < 0.5);
+        assert_eq!(quiet_mic_gain(&record(80.0, 4000.0)), Some(1.0), "громкий микрофон не трогаем");
+        assert_eq!(quiet_mic_gain(&record(60.0, 90.0)), None, "шум без голоса");
+        assert_eq!(quiet_mic_gain(&record(2.0, 60.0)), Some(20.0), "предел");
+        // Без начала записи (играл отклик) мерка — первая фраза; найденное усиление больше не меняется.
+        let mut level = MicLevel::default();
+        let quiet = record(2.0, 250.0);
+        assert_eq!(level.gain(&quiet[..32_000]), 1.0);
+        for chunk in quiet[32_000..].chunks(320) { level.gain(chunk); }
+        let gain = level.gain(&[0; 320]);
+        assert!(gain > 8.0, "{gain}");
+        assert_eq!(level.gain(&record(80.0, 4000.0)), gain);
+    }
+
+    #[test]
     fn eleven_config_preserves_voice_instructions_and_tools() {
         let p = Profile {
             live_model: "eleven_realtime_v1_max".into(),
@@ -1436,6 +1591,7 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             last_failure: Mutex::default(),
+            mic_level: Default::default(),
         };
         voice.dialog.on_user("Вопрос");
         voice.dialog.on_bot("Ответ");
@@ -1580,7 +1736,17 @@ impl Session for Voice {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }
     fn feed(&self, pcm: &[i16]) {
-        queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        let gain = if self.id == "elevenlabs" {
+            self.mic_level.lock().unwrap().gain(pcm)
+        } else {
+            1.0
+        };
+        if gain > 1.0 {
+            let louder: Vec<i16> = pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect();
+            queue_mic(&mut self.pending.lock().unwrap(), &louder);
+        } else {
+            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.audio.lock().unwrap().take()

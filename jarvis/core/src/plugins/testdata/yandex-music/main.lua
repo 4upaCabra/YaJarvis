@@ -2189,10 +2189,14 @@ local function parse_fast_command(raw)
   end
   local explicit_account = ""
   local function extract_explicit_clause(s)
+    local named = true
     local head, acc_part = s:match("^(.-)%s+для%s+аккаунта%s+(.+)$")
-    if not acc_part then head, acc_part = s:match("^(.-)%s+для%s+(.+)$") end
     if not acc_part then head, acc_part = s:match("^(.-)%s+аккаунта%s+(.+)$") end
     if not acc_part then head, acc_part = s:match("^(.-)%s+аккаунт%s+(.+)$") end
+    if not acc_part then
+      head, acc_part = s:match("^(.-)%s+для%s+(.+)$")
+      named = false
+    end
     if acc_part then
       local cleaned_acc = trim(acc_part)
       for _, suf in ipairs({ " на яндекс музыке", " в яндекс музыке", " через яндекс музыку", " яндекс музыка", " яндекс музыку", " яндекс", " вперемешку", " перемешай" }) do
@@ -2200,7 +2204,8 @@ local function parse_fast_command(raw)
           cleaned_acc = trim(cleaned_acc:sub(1, #cleaned_acc - #suf))
         end
       end
-      if cleaned_acc ~= "" then
+      -- «плейлист для бега», «волну для сна» — не владелец, пока такого аккаунта нет
+      if cleaned_acc ~= "" and (named or match_configured_account_silent(cleaned_acc)) then
         return trim(head), cleaned_acc
       end
     end

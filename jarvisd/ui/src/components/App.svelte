@@ -5,6 +5,7 @@
   import SelectMenu from "#components/SelectMenu.svelte";
   import Shell from "#components/Shell/Shell.svelte";
   import { api, dirty, setDirty, toast } from "#helpers/core.js";
+  import { QUESTION, hasDrafts } from "#helpers/drafts.js";
   import { legacyHashPath } from "#helpers/paths.js";
   import { setPanel } from "#state/panelContext.js";
   import { S, access, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
@@ -32,8 +33,8 @@
 
   setPanel({ poll, onPoll });
 
-  beforeNavigate(({ willUnload, cancel }) => {
-    if (!willUnload && dirty && !confirm("Есть несохранённые изменения. Уйти без сохранения?")) cancel();
+  beforeNavigate(({ to, willUnload, cancel }) => {
+    if (!willUnload && (dirty || hasDrafts(to?.url)) && !confirm(QUESTION)) cancel();
   });
   afterNavigate(() => setDirty(false));
 
@@ -116,7 +117,7 @@
   // Колонку обновили, а вкладка открыта со старой панелью (номер версии мог не измениться): перечитываем
   // страницу. Несохранённые правки не теряем: ждём, пока их сохранят или бросят.
   function reloadOutdated() {
-    if (!updated.current || dirty) return;
+    if (!updated.current || dirty || hasDrafts()) return;
     const key = "yajarvis.reloaded";
     try {
       if (Date.now() - Number(sessionStorage.getItem(key)) < 60_000) return;
@@ -163,7 +164,7 @@
   }
 </script>
 
-<svelte:window onbeforeunload={(event) => { if (dirty) event.preventDefault(); }} />
+<svelte:window onbeforeunload={(event) => { if (dirty || hasDrafts()) event.preventDefault(); }} />
 
 <SelectMenu />
 <Shell access={$access} {login} {logout} {sidebar} {orb} {navigation}>

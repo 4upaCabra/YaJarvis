@@ -39,81 +39,79 @@
 }
 
 /* Each destination owns one heading, followed by open, flat groups of rows. */
-:is(#view.settings-list,.schedule-sheet .settings-list) {--pref-space:22px;--pref-ctl:280px;--pref-h:34px;--pref-r:8px;--pref-line:1px solid var(--soft-line);overflow-wrap:anywhere}
-:is(#view.settings-list,.schedule-sheet .settings-list)>.ph {margin:0 0 var(--pref-space);align-items:center;gap:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) h1 {font-size:24px;font-weight:680;letter-spacing:-.03em;line-height:1.24}
-:is(#view.settings-list,.schedule-sheet .settings-list) .ph .sub {font-size:13.5px;line-height:1.5;margin:5px 0 0;color:var(--fg2)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin:0;padding:0 0 var(--pref-space);border:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-h {position:static;padding:0;min-width:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.sec-h h2,.cn-gh h2,.pref-title),.pref-title {font:640 16px/1.38 var(--sans);letter-spacing:-.015em;color:var(--fg);margin:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-h p {margin:3px 0 0;color:var(--fg2);font-size:13px;line-height:1.45}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b {display:flex;flex-direction:column;min-width:0;gap:0;padding:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>:not(.hidden,.seg) {border-top:var(--pref-line);padding-block:11px;min-width:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>:is(.muted,.note) {border:0;padding-top:0;font-size:13px;line-height:1.5;color:var(--fg2)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.sw,:is(#view.settings-list,.schedule-sheet .settings-list) .f>.sw,:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .sw:not(:has(>input[aria-label])) {display:flex;align-items:center;justify-content:space-between;width:100%;gap:16px;font-size:14px;line-height:1.45;font-weight:500}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .sw {min-height:34px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sw:has(>input[aria-label]) {width:auto;flex:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) .jelly {overflow-x:clip;overflow-clip-margin:8px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sw .tr {order:2;flex:none;width:34px;height:20px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sw .tr::after {width:16px;height:16px;left:2px;top:2px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sw input:checked+.tr::after {transform:translateX(14px)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sw input:focus-visible+.tr {outline:2px solid var(--acc-ink);outline-offset:3px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .f>label:not(.sw) {font-size:14px;font-weight:520;color:var(--fg);line-height:1.45;margin:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .f .val {font-size:13px;font-weight:550;color:var(--fg2);font-variant-numeric:tabular-nums}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.f,input,select,textarea,.sec-b,.row,.grid,.seg) {min-width:0;max-width:100%}
-:is(#view.settings-list,.schedule-sheet .settings-list) input[type=range] {width:100%;margin:0;accent-color:var(--acc);cursor:pointer}
-:is(#view.settings-list,.schedule-sheet .settings-list) .btn {display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 13px;border-radius:var(--pref-r);min-height:var(--pref-h);height:auto;font-size:13.5px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(select,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file],[type=search]),textarea) {border-radius:var(--pref-r);box-shadow:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(select,input[type=text],input[type=password],input[type=url]) {height:var(--pref-h);min-height:var(--pref-h);font-size:13.5px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.seg {max-width:100%;width:fit-content;flex-wrap:wrap;margin:6px 0 14px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .seg {border-radius:var(--pref-r)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .seg button {border-radius:calc(var(--pref-r) - 2px)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .seg button.on {background:var(--raise2);color:var(--fg)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .seg button {white-space:normal;line-height:1.35}
-:is(#view.settings-list,.schedule-sheet .settings-list) .btn.primary {box-shadow:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) .section-pills button.on {color:var(--acc-ink)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .pref-row a {position:relative}
-:is(#view.settings-list,.schedule-sheet .settings-list) .pref-row a::after {content:"";position:absolute;inset:0 -16px 0 0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body input[type=range] {min-height:24px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .editor {grid-template-columns:minmax(0,1fr)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .editor .live .sw {width:auto}
-:is(#view.settings-list,.schedule-sheet .settings-list) .device-body .editor h3 {font-weight:620}
+:is(#view.settings-list) {--pref-space:22px;--pref-ctl:280px;--pref-h:34px;--pref-r:8px;--pref-line:1px solid var(--soft-line);overflow-wrap:anywhere}
+:is(#view.settings-list)>.ph {margin:0 0 var(--pref-space);align-items:center;gap:12px}
+:is(#view.settings-list) h1 {font-size:24px;font-weight:680;letter-spacing:-.03em;line-height:1.24}
+:is(#view.settings-list) .ph .sub {font-size:13.5px;line-height:1.5;margin:5px 0 0;color:var(--fg2)}
+:is(#view.settings-list) .sec {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin:0;padding:0 0 var(--pref-space);border:0}
+:is(#view.settings-list) .sec-h {position:static;padding:0;min-width:0}
+:is(#view.settings-list) :is(.sec-h h2,.cn-gh h2,.pref-title),.pref-title {font:640 16px/1.38 var(--sans);letter-spacing:-.015em;color:var(--fg);margin:0}
+:is(#view.settings-list) .sec-h p {margin:3px 0 0;color:var(--fg2);font-size:13px;line-height:1.45}
+:is(#view.settings-list) .sec-b {display:flex;flex-direction:column;min-width:0;gap:0;padding:0}
+:is(#view.settings-list) .sec-b>:not(.hidden,.seg) {border-top:var(--pref-line);padding-block:11px;min-width:0}
+:is(#view.settings-list) .sec-b>:is(.muted,.note) {border:0;padding-top:0;font-size:13px;line-height:1.5;color:var(--fg2)}
+:is(#view.settings-list) .sec-b>.sw,:is(#view.settings-list) .f>.sw,:is(#view.settings-list) .device-body .sw:not(:has(>input[aria-label])) {display:flex;align-items:center;justify-content:space-between;width:100%;gap:16px;font-size:14px;line-height:1.45;font-weight:500}
+:is(#view.settings-list) .device-body .sw {min-height:34px}
+:is(#view.settings-list) .sw:has(>input[aria-label]) {width:auto;flex:none}
+:is(#view.settings-list) .jelly {overflow-x:clip;overflow-clip-margin:8px}
+:is(#view.settings-list) .sw .tr {order:2;flex:none;width:34px;height:20px}
+:is(#view.settings-list) .sw .tr::after {width:16px;height:16px;left:2px;top:2px}
+:is(#view.settings-list) .sw input:checked+.tr::after {transform:translateX(14px)}
+:is(#view.settings-list) .sw input:focus-visible+.tr {outline:2px solid var(--acc-ink);outline-offset:3px}
+:is(#view.settings-list) .f>label:not(.sw) {font-size:14px;font-weight:520;color:var(--fg);line-height:1.45;margin:0}
+:is(#view.settings-list) .f .val {font-size:13px;font-weight:550;color:var(--fg2);font-variant-numeric:tabular-nums}
+:is(#view.settings-list) :is(.f,input,select,textarea,.sec-b,.row,.grid,.seg) {min-width:0;max-width:100%}
+:is(#view.settings-list) input[type=range] {width:100%;margin:0;accent-color:var(--acc);cursor:pointer}
+:is(#view.settings-list) .btn {display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 13px;border-radius:var(--pref-r);min-height:var(--pref-h);height:auto;font-size:13.5px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
+:is(#view.settings-list) :is(select,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file],[type=search]),textarea) {border-radius:var(--pref-r);box-shadow:none}
+:is(#view.settings-list) :is(select,input[type=text],input[type=password],input[type=url]) {height:var(--pref-h);min-height:var(--pref-h);font-size:13.5px}
+:is(#view.settings-list) .sec-b>.seg {max-width:100%;width:fit-content;flex-wrap:wrap;margin:6px 0 14px}
+:is(#view.settings-list) .device-body .seg {border-radius:var(--pref-r)}
+:is(#view.settings-list) .seg button {border-radius:calc(var(--pref-r) - 2px)}
+:is(#view.settings-list) .device-body .seg button.on {background:var(--raise2);color:var(--fg)}
+:is(#view.settings-list) .device-body .seg button {white-space:normal;line-height:1.35}
+:is(#view.settings-list) .btn.primary {box-shadow:none}
+:is(#view.settings-list) .section-pills button.on {color:var(--acc-ink)}
+:is(#view.settings-list) .pref-row a {position:relative}
+:is(#view.settings-list) .pref-row a::after {content:"";position:absolute;inset:0 -16px 0 0}
+:is(#view.settings-list) .device-body input[type=range] {min-height:24px}
+:is(#view.settings-list) .device-body .editor {grid-template-columns:minmax(0,1fr)}
+:is(#view.settings-list) .device-body .editor .live .sw {width:auto}
+:is(#view.settings-list) .device-body .editor h3 {font-weight:620}
 .pref-group {min-width:0;padding:18px 0;border-top:1px solid var(--soft-line)}
 .pref-title {margin-bottom:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .pref-title {margin-bottom:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .alarm-dialog {width:min(580px,94vw);max-height:88dvh;overflow:auto;overscroll-behavior:contain;border:var(--pref-line);border-radius:16px;padding:22px;background:var(--bg);color:var(--fg)}
-.alarm-dialog::backdrop {background:#0008;backdrop-filter:blur(5px)}
+:is(#view.settings-list) .pref-title:has(+ .row) {margin-bottom:12px}
 /* Единая строка поиска во всех разделах настроек. */
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.cat-search,.service-search,.cx-search) {
+:is(#view.settings-list) :is(.cat-search,.service-search,.cx-search) {
   display:flex;align-items:center;gap:8px;height:var(--pref-h);min-height:var(--pref-h);padding:0 11px;margin:0;
   border:1px solid var(--line2);border-radius:var(--pref-r);background:color-mix(in srgb,var(--fg) 3.5%,transparent);color:var(--fg2)
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.cat-search,.service-search,.cx-search):focus-within {border-color:var(--acc)}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.cat-search,.service-search,.cx-search) .ic {position:static;flex:none;width:15px;height:15px;color:var(--fg2)}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(.cat-search,.service-search,.cx-search) input {position:static;flex:1;min-width:0;width:100%;height:100%;min-height:0;padding:0;border:0;background:none;box-shadow:none;font-size:13.5px;color:var(--fg)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .service-search {max-width:440px;margin-bottom:14px}
+:is(#view.settings-list) :is(.cat-search,.service-search,.cx-search):focus-within {border-color:var(--acc)}
+:is(#view.settings-list) :is(.cat-search,.service-search,.cx-search) .ic {position:static;flex:none;width:15px;height:15px;color:var(--fg2)}
+:is(#view.settings-list) :is(.cat-search,.service-search,.cx-search) input {position:static;flex:1;min-width:0;width:100%;height:100%;min-height:0;padding:0;border:0;background:none;box-shadow:none;font-size:13.5px;color:var(--fg)}
+:is(#view.settings-list) .service-search {max-width:440px;margin-bottom:14px}
 /* Строки как в настройках T3 Code: слева название и пояснение, справа элемент управления.
    Переносится только пояснение; название и элемент управления — в одну строку. */
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>:not(.hidden,.seg):first-child {border-top:0}
+:is(#view.settings-list) .sec-b>:not(.hidden,.seg):first-child {border-top:0}
 /* Группы как в T3 Code: заголовок снаружи, строки на мягкой скруглённой подложке. */
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec>.sec-b:not(:has(.sec)):not(dialog *) {
+:is(#view.settings-list) .sec>.sec-b:not(:has(.sec)):not(dialog *) {
   background:color-mix(in srgb,var(--fg) 2.8%,transparent);border:1px solid color-mix(in srgb,var(--fg) 5%,transparent);
   border-radius:12px;padding:0 18px
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec>.sec-b:not(:has(>*)) {display:none}
+:is(#view.settings-list) .sec>.sec-b:not(:has(>*)) {display:none}
 /* Настройки сервиса внутри страницы плагина: редактор занимает всю ширину группы. */
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec>.sec-b.svc-inline {padding:16px 18px;gap:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b.svc-inline .cn-about {margin:0;font-size:13.5px;line-height:1.5;color:var(--fg2)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b.svc-inline .cn-body {display:grid;gap:12px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b.svc-inline .cn-foot {margin-top:4px;padding-top:12px;border-top:1px solid var(--soft-line)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b .btn:not(.sm) {min-height:var(--pref-h);border-radius:var(--pref-r);font-size:13.5px}
+:is(#view.settings-list) .sec>.sec-b.svc-inline {padding:16px 18px;gap:12px}
+:is(#view.settings-list) .sec-b.svc-inline .cn-about {margin:0;font-size:13.5px;line-height:1.5;color:var(--fg2)}
+:is(#view.settings-list) .sec-b.svc-inline .cn-body {display:grid;gap:12px}
+:is(#view.settings-list) .sec-b.svc-inline .cn-foot {margin-top:4px;padding-top:12px;border-top:1px solid var(--soft-line)}
+:is(#view.settings-list) .sec-b .btn:not(.sm) {min-height:var(--pref-h);border-radius:var(--pref-r);font-size:13.5px}
 /* Многострочные поля плагина: под названием, на всю ширину. */
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f.wide {display:grid;gap:8px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f.wide textarea {width:100%;min-height:96px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>:is(.f,.muted,.note,.err,p) {padding-block:11px}
+:is(#view.settings-list) .sec-b>.f.wide {display:grid;gap:8px}
+:is(#view.settings-list) .sec-b>.f.wide textarea {width:100%;min-height:96px}
+:is(#view.settings-list) .sec-b>:is(.f,.muted,.note,.err,p) {padding-block:11px}
 @media (min-width:861px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b :is(select,input[type=text],input[type=password],input[type=url],input[type=time],input[type=number]) {height:var(--pref-h);min-height:var(--pref-h);border-radius:var(--pref-r);font-size:13.5px}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f .btn {min-height:var(--pref-h);padding:0 13px;border-radius:var(--pref-r);white-space:nowrap}
+  :is(#view.settings-list) .sec-b :is(select,input[type=text],input[type=password],input[type=url],input[type=time],input[type=number]) {height:var(--pref-h);min-height:var(--pref-h);border-radius:var(--pref-r);font-size:13.5px}
+  :is(#view.settings-list) .sec-b>.f .btn {min-height:var(--pref-h);padding:0 13px;border-radius:var(--pref-r);white-space:nowrap}
   /* Главный стиль для закреплённых вкладок (?pin) и профилей (/profiles/*) на десктопе. */
   /* Название уже есть в боковом меню. В шапке оставляем подсказки и элементы управления. */
   .pinned-page > .ph:has(> h1:only-child), .pinned-page > .ph h1 {display:none}
@@ -139,62 +137,62 @@
     background:#ffffff12;border-color:#ffffff0a;color:var(--fg);box-shadow:0 2px 6px #0002
   }
 }
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>:is(small,.muted,.note,.err) {font-size:12.5px;line-height:1.45;color:var(--fg2);margin:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>small a {color:var(--acc-ink)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>small .err {color:var(--err,#ff6b6b)}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw) {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px 20px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw)>.sw {grid-column:2;grid-row:1}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw):has(>:is(small,.muted,.note,.err))>.sw {grid-row:1/span 2}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw)>:is(small,.muted,.note,.err) {grid-column:1}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl {display:flex;align-items:center;gap:8px;color:var(--fg2);flex-wrap:wrap;justify-content:flex-end;margin:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl input[type=time] {width:112px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl select {width:240px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl :is(input[type=text],input[type=password],input[type=url]) {width:200px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:is(.rng,:has(>input[type=range])) {flex-wrap:nowrap;gap:14px;width:100%}
-:is(#view.settings-list,.schedule-sheet .settings-list) .ctl:is(.rng,:has(>input[type=range]))>:is(.jelly,input[type=range]) {flex:1;min-width:0;width:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .ctl:is(.rng,:has(>input[type=range])) .val {flex:none;min-width:52px;text-align:right;font:500 13px/1 var(--sans);color:var(--fg2);font-variant-numeric:tabular-nums;margin-left:0}
-:is(#view.settings-list,.schedule-sheet .settings-list) .rng :is(.j-drop,.j-label) {display:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) :is(select,input,textarea):focus:not(:focus-visible) {box-shadow:none;border-color:var(--line2)}
-:is(#view.settings-list,.schedule-sheet .settings-list) select:focus {box-shadow:none;border-color:var(--line2);outline:none}
-:is(#view.settings-list,.schedule-sheet .settings-list) select:focus-visible {outline:2px solid var(--acc-ink);outline-offset:3px}
-:is(#view.settings-list,.schedule-sheet .settings-list) select[size] {background-image:none;padding:4px}
-:is(#view.settings-list,.schedule-sheet .settings-list) select[size] option {padding:4px 8px}
-:is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.btn {white-space:nowrap;min-width:112px;justify-content:center}
+:is(#view.settings-list) .sec-b>.f>:is(small,.muted,.note,.err) {font-size:12.5px;line-height:1.45;color:var(--fg2);margin:0}
+:is(#view.settings-list) .sec-b>.f>small a {color:var(--acc-ink)}
+:is(#view.settings-list) .sec-b>.f>small .err {color:var(--err,#ff6b6b)}
+:is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw) {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px 20px}
+:is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw)>.sw {grid-column:2;grid-row:1}
+:is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw):has(>:is(small,.muted,.note,.err))>.sw {grid-row:1/span 2}
+:is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw)>:is(small,.muted,.note,.err) {grid-column:1}
+:is(#view.settings-list) .sec-b>.f>.ctl {display:flex;align-items:center;gap:8px;color:var(--fg2);flex-wrap:wrap;justify-content:flex-end;margin:0}
+:is(#view.settings-list) .sec-b>.f>.ctl input[type=time] {width:112px}
+:is(#view.settings-list) .sec-b>.f>.ctl select {width:240px}
+:is(#view.settings-list) .sec-b>.f>.ctl :is(input[type=text],input[type=password],input[type=url]) {width:200px}
+:is(#view.settings-list) .sec-b>.f>.ctl:is(.rng,:has(>input[type=range])) {flex-wrap:nowrap;gap:14px;width:100%}
+:is(#view.settings-list) .ctl:is(.rng,:has(>input[type=range]))>:is(.jelly,input[type=range]) {flex:1;min-width:0;width:0}
+:is(#view.settings-list) .ctl:is(.rng,:has(>input[type=range])) .val {flex:none;min-width:52px;text-align:right;font:500 13px/1 var(--sans);color:var(--fg2);font-variant-numeric:tabular-nums;margin-left:0}
+:is(#view.settings-list) .rng :is(.j-drop,.j-label) {display:none}
+:is(#view.settings-list) :is(select,input,textarea):focus:not(:focus-visible) {box-shadow:none;border-color:var(--line2)}
+:is(#view.settings-list) select:focus {box-shadow:none;border-color:var(--line2);outline:none}
+:is(#view.settings-list) select:focus-visible {outline:2px solid var(--acc-ink);outline-offset:3px}
+:is(#view.settings-list) select[size] {background-image:none;padding:4px}
+:is(#view.settings-list) select[size] option {padding:4px 8px}
+:is(#view.settings-list) .sec-b>.f>.btn {white-space:nowrap;min-width:112px;justify-content:center}
 @container (min-width:520px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child))) {display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,auto);align-items:center;gap:2px 24px;min-height:56px}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>label:first-child {grid-column:1;grid-row:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>:not(:first-child,:is(small,.muted,.note,.err)) {grid-column:2;grid-row:1;justify-self:end}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child))):has(>:is(small,.muted,.note,.err))>:not(:first-child,:is(small,.muted,.note,.err)) {grid-row:1/span 2}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>:is(small,.muted,.note,.err) {grid-column:1}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>select {width:var(--pref-ctl)}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:is(.rng,:has(>input[type=range])) {width:var(--pref-ctl)}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=time],[type=file]) {width:var(--pref-ctl)}
+  :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child))) {display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,auto);align-items:center;gap:2px 24px;min-height:56px}
+  :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>label:first-child {grid-column:1;grid-row:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>:not(:first-child,:is(small,.muted,.note,.err)) {grid-column:2;grid-row:1;justify-self:end}
+  :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child))):has(>:is(small,.muted,.note,.err))>:not(:first-child,:is(small,.muted,.note,.err)) {grid-row:1/span 2}
+  :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)):has(>:is(select,input,.sw,.jelly,.ctl,.btn,label:not(:first-child)))>:is(small,.muted,.note,.err) {grid-column:1}
+  :is(#view.settings-list) .sec-b>.f>select {width:var(--pref-ctl)}
+  :is(#view.settings-list) .sec-b>.f>.ctl:is(.rng,:has(>input[type=range])) {width:var(--pref-ctl)}
+  :is(#view.settings-list) .sec-b>.f>input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=time],[type=file]) {width:var(--pref-ctl)}
   /* Составные строки (.ctl с input/select + кнопкой) ровняются строго по краю колонки --pref-ctl. */
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(:is(input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select)):not(.rng) {
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(:is(input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select)):not(.rng) {
     width:var(--pref-ctl);flex-wrap:nowrap;justify-content:flex-end;gap:8px
   }
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(:is(input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select))>:is(input:not(.num,[type=time],[type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select) {
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(:is(input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select))>:is(input:not(.num,[type=time],[type=checkbox],[type=radio],[type=range],[type=color],[type=file]),select) {
     flex:1 1 0;min-width:0;width:0
   }
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl input.num {width:58px;flex:none;text-align:center}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl input[type=time] {flex:1 1 0;min-width:96px;width:0}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl>span:not(.st) {flex:none}
+  :is(#view.settings-list) .sec-b>.f>.ctl input.num {width:58px;flex:none;text-align:center}
+  :is(#view.settings-list) .sec-b>.f>.ctl input[type=time] {flex:1 1 0;min-width:96px;width:0}
+  :is(#view.settings-list) .sec-b>.f>.ctl>span:not(.st) {flex:none}
 }
 /* Узкая строка: список и кнопка рядом на всю ширину, а не кнопка отдельной строкой.
    На телефоне у строк нет контейнера запросов, поэтому то же правило и по ширине экрана. */
 @media (max-width:860px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn) {flex-wrap:nowrap;width:100%;justify-content:stretch}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>select {flex:1 1 0;min-width:0;width:0}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>.btn {flex:none}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn) {flex-wrap:nowrap;width:100%;justify-content:stretch}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>select {flex:1 1 0;min-width:0;width:0}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>.btn {flex:none}
 }
 @container (max-width:519.98px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn) {flex-wrap:nowrap;width:100%;justify-content:stretch}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>select {flex:1 1 0;min-width:0;width:0}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>.btn {flex:none}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn) {flex-wrap:nowrap;width:100%;justify-content:stretch}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>select {flex:1 1 0;min-width:0;width:0}
+  :is(#view.settings-list) .sec-b>.f>.ctl:has(>select):has(>.btn)>.btn {flex:none}
 }
 @media (max-width:860px) {
-  :is(#view.settings-list,.schedule-sheet .settings-list) {--pref-space:20px}
-  :is(#view.settings-list,.schedule-sheet .settings-list) :is(select,input[type=text],input[type=password]) {font-size:16px;min-height:42px}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .btn {min-height:40px}
-  :is(#view.settings-list,.schedule-sheet .settings-list) .sec-b>.f {gap:9px}
+  :is(#view.settings-list) {--pref-space:20px}
+  :is(#view.settings-list) :is(select,input[type=text],input[type=password]) {font-size:16px;min-height:42px}
+  :is(#view.settings-list) .btn {min-height:40px}
+  :is(#view.settings-list) .sec-b>.f {gap:9px}
 }

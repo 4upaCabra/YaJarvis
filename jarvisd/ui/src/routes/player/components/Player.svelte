@@ -24,6 +24,7 @@
   let sources = $state.raw([]);
   let picked = $state("");
   let userPicked = false;
+  let searchPicked = $state("");
   let lastConfigured = "";
   let musicState = $state.raw(null);
   let libraries = $state({});
@@ -63,7 +64,14 @@
   let queueCount = $derived(yandexActive ? 0 : Math.max(musicState?.queue || 0, queueNext.length));
   let searchAll = $state(false);
   let all = $derived(searchAll && sources.length > 1);
-  let searchSource = $derived(all ? { id: "all", name: "Все" } : current);
+  // Просмотр чужой медиатеки не меняет сервис поиска: он остаётся основным, пока его не сменили в самом поиске.
+  let searchCurrent = $derived(
+    sources.find((s) => s.id === searchPicked)
+      || sources.find((s) => s.id === configuredSource)
+      || sources.find((s) => s.id === musicState?.preferred)
+      || current,
+  );
+  let searchSource = $derived(all ? { id: "all", name: "Все" } : searchCurrent);
   let needle = $derived(treeFilter.trim().toLowerCase());
 
   onMount(() => {
@@ -155,6 +163,7 @@
       lastConfigured = configured;
       userPicked = false;
       picked = configured;
+      searchPicked = "";
     }
   });
 
@@ -164,6 +173,12 @@
     try {
       localStorage.setItem(storageKey, id);
     } catch {}
+  }
+
+  function pickSearch(id) {
+    searchAll = false;
+    searchPicked = id;
+    if (!configuredSource) pick(id);
   }
 
   function recordLibrary(sourceId, info) {
@@ -444,7 +459,7 @@
           <div class="sources" role="group" aria-label="Музыкальный сервис">
             <button type="button" aria-pressed={all} onclick={() => searchAll = true}>Все</button>
             {#each sources as source (source.id)}
-              <button type="button" aria-pressed={!all && current?.id === source.id} onclick={() => { searchAll = false; pick(source.id); }}>
+              <button type="button" aria-pressed={!all && searchCurrent?.id === source.id} onclick={() => pickSearch(source.id)}>
                 {source.name || source.id}
               </button>
             {/each}

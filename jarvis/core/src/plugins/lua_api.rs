@@ -308,6 +308,7 @@ pub fn install(
         api.set("store", store)?;
     }
     if m.permissions.iter().any(|p| p == "network") {
+        api.set("online", lua.create_function(|_, ()| Ok(crate::net::ready()))?)?;
         let allowed = m.network_allow.clone();
         let stop = stopped.clone();
         let plugin_id = m.id.clone();

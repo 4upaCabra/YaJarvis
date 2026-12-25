@@ -58,6 +58,8 @@ assert(choose(1,"z").ID=="z" and #state.related==0)
 fn player_resume_keeps_the_track_and_uses_the_shared_mp3_decoder() {
     run(r#"
 state.radio=false
+state.accounts={{id="a",token="test",label="",aliases={},voiceprint_id=""}}
+state.default_account_id="a"
 api_track_by_id=function(id) return { ID=id, Title="Test", Duration=90 } end
 resolve_stream_url=function(id) return "https://music.example/"..id end
 record_history=function() end

@@ -43,6 +43,9 @@ if [ -d "$(rustc --print target-libdir --target armv7-unknown-linux-gnueabihf)" 
     chmod +x "$tools/rnnt-link"
     rustc --edition 2021 --target armv7-unknown-linux-gnueabihf -C "linker=$tools/rnnt-link" -C opt-level=3 -C panic=abort -C strip=symbols station/rnnt.rs -o "$tools/rnnt-midi"
     export JARVIS_RNNT_PATH="$tools/rnnt-midi"
+else
+    echo 'No Rust target armv7-unknown-linux-gnueabihf: Midi will not recognise commands on the speaker' >&2
+    test -z "${CI:-}"
 fi
 export JARVIS_SPOTCMD_ARM64_PATH="$tools/spotcmd-arm64"
 export JARVIS_SPOTCMD_ARMHF_PATH="$tools/spotcmd"

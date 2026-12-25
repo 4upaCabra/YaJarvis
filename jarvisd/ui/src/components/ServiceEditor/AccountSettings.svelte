@@ -144,8 +144,8 @@
       <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
     <section class="pref-group">
-      <h3 class="pref-title">Добавить аккаунт</h3>
-      {@render yandexSignIn()}
+      <h3 class="pref-title">Войти в другой аккаунт</h3>
+      {@render yandexSignIn(false)}
     </section>
     <section class="pref-group">
       <h3 class="pref-title">Качество звука</h3>
@@ -218,35 +218,53 @@
   <VpnSwitch {id} state={snapshot} {action} />
 {/if}
 
-{#snippet yandexSignIn()}
-  <div class="row">
-    <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
-  </div>
-  <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
-  <div class="f">
-    <label for="ym-label">Имя владельца (необязательно)</label>
-    <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
-  </div>
-  {#if voiceprints.length > 0}
-    <div class="f">
-      <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
-      <select id="ym-voiceprint">
-        <option value="">Не привязан</option>
-        {#each voiceprints as vp (vp.id)}
-          <option value={vp.id}>{vp.name}</option>
-        {/each}
-      </select>
-    </div>
+{#snippet yandexSignIn(several = true)}
+  {#if ym.login?.code}
+    <ol class="how cn-steps">
+      <li>Откройте <a href={ym.login.url} target="_blank" rel="noopener noreferrer">{ym.login.url.replace("https://", "")}</a> и войдите в свой аккаунт.</li>
+      <li>Введите код: <b class="code-big">{ym.login.code}</b></li>
+    </ol>
+    <div class="row"><button type="button" class="btn" id="ym-cancel" onclick={action}>Отмена</button></div>
+  {:else}
+    {#if ym.login?.error}<p class="err">{ym.login.error}</p>{/if}
+    <!-- Плагин до 1.1.4 помнит один аккаунт: имя и голос ему задать нельзя. -->
+    {#if several}
+      <div class="f">
+        <label for="ym-label">Имя владельца (необязательно)</label>
+        <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
+      </div>
+      {#if voiceprints.length > 0}
+        <div class="f">
+          <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
+          <select id="ym-voiceprint">
+            <option value="">Не привязан</option>
+            {#each voiceprints as vp (vp.id)}
+              <option value={vp.id}>{vp.name}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
+    {/if}
+    <div class="row"><button type="button" class="btn primary" id="ym-login" onclick={action}>Войти по коду</button></div>
+    <details class="ym-link">
+      <summary>Войти по ссылке</summary>
+      <div class="row">
+        <a class="btn" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Открыть Яндекс</a>
+      </div>
+      <p class="note">Разрешите доступ, скопируйте всю ссылку из адресной строки и вставьте её сюда.</p>
+      <div class="f">
+        <label for="ym-token">Ссылка после входа</label>
+        <div class="row">
+          <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
+          <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
+        </div>
+      </div>
+    </details>
   {/if}
-  <div class="f">
-    <label for="ym-token">Ссылка после входа</label>
-    <div class="row">
-      <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
-      <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
-    </div>
-  </div>
 {/snippet}
 
 <style>
 .cg-accounts,.ym-accounts {display:grid;gap:8px;margin-bottom:18px}
+.ym-link {margin-top:12px}
+.ym-link summary {cursor:pointer;margin-bottom:10px}
 </style>

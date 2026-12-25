@@ -9,6 +9,7 @@ pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,stop:tokio::sync::Notify,
+    reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
 struct Context {
@@ -26,7 +27,7 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
@@ -54,6 +55,7 @@ impl Classic {
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
+                    vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
                     let (started,finished)=vad.feed_chunks(&pcm);
                     if vad.speaking {
                         actor.dialog.confirmed_speech(std::time::Instant::now());
@@ -454,6 +456,7 @@ impl Classic {
 impl Session for Classic {
     fn handles_commands(&self)->bool{true}
     fn feed(&self,pcm:&[i16]){if !self.closed.load(Ordering::SeqCst){let _=self.frames.try_send(pcm.to_vec());}}
+    fn expect_reply_echo(&self,samples:usize){self.reply_echo.store(samples,Ordering::SeqCst);}
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
@@ -463,6 +466,13 @@ impl Session for Classic {
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }
+/// Сколько звука до начала речи уходит в распознавание: 0,3 с.
+const PREROLL: usize = 4800;
+/// Пауза, после которой звук поверх отклика можно выбросить: 0,2 с.
+const ECHO_GAP: usize = 3200;
+/// Полсекунды кусками по 20 мс: за это время громкость речи успевает заметно упасть, а ровного шума — нет.
+const STEADY_CHUNKS: usize = 25;
+
 pub(crate) struct Capture {
     preroll: Vec<i16>,
     speech: Vec<i16>,
@@ -473,6 +483,9 @@ pub(crate) struct Capture {
     use_peak: bool,
     boost_db: i64,
     activity: crate::engine::InputActivity,
+    echo: usize,   // ещё столько отсчётов может звучать отклик
+    quiet: usize,  // тишина подряд перед речью: по ней видно, что поверх отклика никто не говорит
+    levels: std::collections::VecDeque<f32>, // громкость последних кусков, только для местных команд
 }
 
 impl Default for Capture {
@@ -494,11 +507,35 @@ impl Capture {
             use_peak: true,
             boost_db,
             activity: crate::engine::InputActivity::with_background(initial_background),
+            echo: 0,
+            quiet: ECHO_GAP,
+            levels: Default::default(),
         }
     }
 
     pub(crate) fn local(silence_s: f64, background: f32, boost_db: i64) -> Self {
         Self { use_peak: false, ..Self::new(silence_s, background, boost_db) }
+    }
+
+    /// Фраза не начнётся, пока звучит отклик. Сам звук сохраняется: если человек заговорил
+    /// поверх «Да?» и продолжает, начало его фразы не потеряется.
+    fn expect_echo(&mut self, samples: usize) {
+        if samples > 0 {
+            self.echo = samples;
+            self.quiet = 0;
+        }
+    }
+
+    /// Шум, который стал громче запомненного фона (чайник, вентилятор), иначе выглядит как речь без конца:
+    /// пока «человек говорит», фон не переучивается, и модель зря ждёт решения распознавателя.
+    fn steady_noise(&mut self, chunk: &[i16]) -> bool {
+        if self.use_peak || chunk.len() < 320 { return false; }
+        if self.levels.len() == STEADY_CHUNKS { self.levels.pop_front(); }
+        self.levels.push_back(chunk.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / chunk.len() as f32);
+        let (min, max) = self.levels.iter().fold((f32::MAX, 0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        if self.levels.len() < STEADY_CHUNKS || max >= min * 2.0 { return false; }
+        self.activity.settle(self.levels.iter().sum::<f32>() / STEADY_CHUNKS as f32);
+        true
     }
 
     pub(crate) fn in_speech(&self) -> bool { self.speaking }
@@ -520,10 +557,15 @@ impl Capture {
         for chunk in pcm.chunks(320) {
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
                 || (self.use_peak && crate::engine::loud(chunk));
-            if !self.speaking && !voiced {
+            let steady = self.steady_noise(chunk);
+            let voiced = voiced && !steady;
+            let echo = self.echo > 0;
+            self.echo = self.echo.saturating_sub(chunk.len());
+            if !self.speaking && (!voiced || echo) {
+                self.quiet = if voiced { 0 } else { self.quiet + chunk.len() };
                 self.preroll.extend_from_slice(chunk);
-                let keep = if self.use_peak { 4800 } else { 1600 };
-                if self.preroll.len() > keep {
+                let keep = if self.use_peak { PREROLL } else { 1600 };
+                if self.quiet >= ECHO_GAP && self.preroll.len() > keep {
                     let drop_n = self.preroll.len() - keep;
                     self.preroll.drain(..drop_n);
                 }
@@ -544,6 +586,7 @@ impl Capture {
                 self.voiced_frames += 1;
             } else {
                 self.silence += chunk.len();
+                if steady { self.silence = self.silence.max(STEADY_CHUNKS * 320); }
             }
             if self.silence >= self.silence_limit || self.speech.len() >= 16000 * 45 {
                 self.speaking = false;
@@ -652,6 +695,30 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     }
 
     #[test]
+    fn local_capture_does_not_take_a_louder_room_for_speech() {
+        // фон был 6, включили чайник: ровный шум около 60 с обычным разбросом
+        let mut seed = 7u32;
+        let mut noise = |chunks: usize| (0..chunks * 320).map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 16) % 241) as i16 - 120
+        }).collect::<Vec<_>>();
+        let mut capture = Capture::local(0.55, 6.0, 12);
+        let finished = capture.feed_chunks(&noise(40)).1;
+        assert!(!capture.in_speech(), "шум принят за речь");
+        assert!(finished.len() <= 1);
+        // команда поверх этого шума слышна и заканчивается по паузе
+        let mut command = noise(25);
+        for word in 0..4 {
+            let voice = sine_wave(4000, 2500 + word * 300);
+            command.extend(voice.iter().zip(noise(13)).map(|(v, n)| v + n));
+            command.extend(noise(5));
+        }
+        assert!(capture.feed_chunks(&command).0);
+        assert!(capture.in_speech());
+        assert_eq!(capture.feed_chunks(&noise(35)).1.len(), 1);
+    }
+
+    #[test]
     fn capture_hears_quiet_speech_below_loud_threshold() {
         let wave = sine_wave(16000, 140);
         assert!(!crate::engine::loud(&wave));
@@ -672,6 +739,43 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&noise).1.is_empty());
         assert!(!capture.speaking);
         assert!(capture.feed_chunks(&vec![0; 16000]).1.is_empty());
+    }
+
+    #[test]
+    fn wake_reply_echo_is_not_a_phrase_of_its_own() {
+        let quiet = |ms: usize| vec![10i16; ms * 16];
+        let voice = |ms: usize| sine_wave(ms * 16, 3000);
+        // Записано на Миди: «Да?» 0,2–0,6 с, тишина; человек отвечает через секунду.
+        let mut hold = quiet(200);
+        hold.extend(voice(400));
+        hold.extend(quiet(100));
+        let mut capture = Capture::new(0.7, 24.0, 0);
+        capture.expect_echo(hold.len() + 4000);
+        assert_eq!(capture.feed_chunks(&hold), (false, vec![]));
+        assert_eq!(capture.feed_chunks(&quiet(1000)), (false, vec![]));
+        assert!(capture.feed_chunks(&voice(800)).0);
+        let utts = capture.feed_chunks(&quiet(700)).1;
+        assert_eq!(utts.len(), 1);
+        // 0,3 с до речи, сама речь и пауза — без отклика
+        assert_eq!(utts[0].len(), PREROLL + (800 + 700) * 16);
+        assert!(utts[0][..PREROLL].iter().all(|v| *v == 10));
+
+        // Без пометки тот же отклик уходил в распознавание отдельной фразой.
+        let mut before = Capture::new(0.7, 24.0, 0);
+        before.feed_chunks(&hold);
+        assert_eq!(before.feed_chunks(&quiet(1000)).1.len(), 1);
+    }
+
+    #[test]
+    fn speech_started_over_wake_reply_keeps_its_beginning() {
+        let mut hold = vec![10i16; 3200];
+        hold.extend(sine_wave(16000, 3000));
+        let mut capture = Capture::new(0.7, 24.0, 0);
+        capture.expect_echo(12000);
+        assert!(capture.feed_chunks(&hold).0);
+        let utts = capture.feed_chunks(&vec![10; 11200]).1;
+        assert_eq!(utts.len(), 1);
+        assert_eq!(utts[0].len(), hold.len() + 11200);
     }
 
     #[test]

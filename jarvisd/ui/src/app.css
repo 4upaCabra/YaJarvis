@@ -190,7 +190,7 @@ progress.bar::-moz-progress-bar { background: var(--fg); }
 .f > label, .lbl { color: var(--fg2); font-size: 13px; display: flex; gap: 8px; align-items: center; }
 .f.narrow { max-width: 200px; }
 .f.half { max-width: 312px; }
-input[type=text], input[type=password], input[type=number], select, textarea {
+input[type=text], input[type=password], input[type=number], input[type=url], select, textarea {
   background: var(--card); border: 1px solid var(--line2); border-radius: 8px; padding: 0 12px; height: 36px; width: 100%; outline: none;
   transition: border-color .14s var(--ease), box-shadow .14s var(--ease);
 }
@@ -201,7 +201,7 @@ textarea.big { min-height: 240px; }
 textarea.code { font: 12px/20px var(--mono); word-break: break-all; }
 ::placeholder { color: var(--fg3); opacity: 1; }
 :is(input, select, textarea):hover { border-color: var(--line3); }
-:is(input[type=text], input[type=password], input[type=number], select, textarea):focus { border-color: var(--fg2); box-shadow: 0 0 0 3px rgb(237 237 237 / .08); }
+:is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea):focus { border-color: var(--fg2); box-shadow: 0 0 0 3px rgb(237 237 237 / .08); }
 input[type=range] { width: 100%; height: 20px; margin: 0; accent-color: var(--fg); display: block; }
 .val { color: var(--fg); font-family: var(--mono); font-size: 12px; margin-left: auto; }
 .row > input[type=text], .row > input[type=password] { flex: 1; min-width: 180px; width: auto; }
@@ -322,7 +322,7 @@ details .inner { display: grid; gap: 16px; }
 @keyframes fade { from { opacity: 0; } }
 
 /* ---------- сохранение и сообщения ---------- */
-.savebar { position: sticky; bottom: 0; z-index: 5; display: flex; gap: 8px; align-items: center; padding: 16px 0; background: var(--bg); border-top: 1px solid var(--line); }
+.savebar { display: flex; gap: 8px; align-items: center; padding: 16px 0; border-top: 1px solid var(--line); }
 .savebar .dirty { color: var(--warn); font-size: 13px; margin-left: 8px; }
 .toast { position: fixed; margin: 0; inset: auto; width: max-content; color: inherit; overflow-wrap: anywhere; background: var(--raise); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 16px; opacity: 0;
   transition: opacity .2s var(--ease), transform .2s var(--ease); pointer-events: none; z-index: 99; max-width: calc(100vw - 32px); box-shadow: 0 8px 24px rgb(0 0 0 / .4); }
@@ -340,8 +340,8 @@ details .inner { display: grid; gap: 16px; }
 /* ---------- телефон ---------- */
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }
-  .side { position: fixed; inset: 0 auto 0 0; width: 272px; z-index: 40; transform: translateX(-100%); transition: transform .3s var(--ease); }
-  .side.open { transform: none; box-shadow: 0 0 0 100vw rgb(0 0 0 / .6); }
+  /* на телефоне вместо бокового меню нижняя панель */
+  .side { display: none; }
   .mbar { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 30; }
   .view { padding: 24px 16px 96px; }
   h1 { font-size: 24px; line-height: 28px; }
@@ -352,7 +352,7 @@ details .inner { display: grid; gap: 16px; }
   .b { max-width: 86%; }
   .ring.lg { width: 48px; height: 48px; }
   .ring.lg circle { stroke-width: 3; }
-  .btn, input[type=text], input[type=password], input[type=number], select { height: 40px; }
+  .btn, input[type=text], input[type=password], input[type=number], input[type=url], select { height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ring.talk .arc { animation: none; stroke-dasharray: none; }
@@ -639,11 +639,11 @@ h2 { font-size: 17px; line-height: 22px; font-weight: 800; }
 .ib:hover { background: var(--raise); border-color: var(--acc); color: var(--fg); }
 .ib:active { transform: scale(.92); }
 .ib.on { color: var(--acc-ink); background: var(--acc-soft); border-color: transparent; }
-input[type=text], input[type=password], input[type=number], input[type=time], select, textarea {
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea {
   background: var(--bg0); border: 1px solid var(--line2); border-radius: 10px; padding: 0 12px; height: 40px; width: 100%; outline: none; font-weight: 500;
   transition: border-color .15s, box-shadow .15s; }
 textarea { height: auto; padding: 10px 12px; }
-:is(input[type=text], input[type=password], input[type=number], input[type=time], select, textarea):focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
+:is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea):focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
 input[type=range] { accent-color: var(--acc); }
 .seg { background: var(--raise); border: 0; border-radius: 12px; padding: 3px; gap: 2px; }
 .seg button { height: 34px; padding: 0 14px; border-radius: 9px; font-weight: 600; font-size: 13.5px; color: var(--fg2); }
@@ -669,7 +669,6 @@ input[type=range] { accent-color: var(--acc); }
 .colors button.on, .swatch.on { outline-color: var(--acc); }
 .av { border-radius: 9px; font-weight: 800; }
 .vpn, .nr, .upd, .bg-run, .play-led, .rvp { border-radius: 14px; background: var(--bg0); }
-.savebar { background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(10px); }
 progress.bar::-webkit-progress-value { background: var(--acc); }
 progress.bar::-moz-progress-bar { background: var(--acc); }
 .spin { border-top-color: var(--acc); }
@@ -792,7 +791,7 @@ progress.bar::-moz-progress-bar { background: var(--acc); }
 .sec { margin-bottom: 16px; }
 .conn { background: var(--soft); border-color: var(--soft-line); border-radius: 18px; }
 .opt, .voice, .vpn, .nr, .upd, .bg-run, .play-led, .rvp { background: rgb(0 0 0 / .2); border-color: var(--soft-line); }
-input[type=text], input[type=password], input[type=number], input[type=time], select, textarea { background: rgb(0 0 0 / .25); border-color: rgb(255 255 255 / .07); }
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea { background: rgb(0 0 0 / .25); border-color: rgb(255 255 255 / .07); }
 .seg { background: rgb(0 0 0 / .25); }
 .nav a:where(:not(.prof)):hover, .navbtn:hover, .prof:hover { background: rgb(255 255 255 / .04); }
 
@@ -1108,17 +1107,8 @@ h1 { font-size: 34px; line-height: 40px; }
 .cn-f .st { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cn-f .char-edit { flex: none; }
 .cn-grid { grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr)); }
-.scrim { display: none; border: 0; padding: 0; }
 .modal-card { max-height: calc(100dvh - 40px); overscroll-behavior: contain; }
 @media (max-width: 860px) {
-  /* меню — плотная шторка поверх страницы (раньше просвечивало: правило «прозрачное меню» шло ниже мобильного) */
-  .side { background: var(--bg0); backdrop-filter: none; border-right: 1px solid var(--line); width: min(300px, 86vw); height: 100dvh;
-    padding: calc(20px + env(safe-area-inset-top)) 14px calc(16px + env(safe-area-inset-bottom)); overscroll-behavior: contain; z-index: 90; }
-  .side.open { box-shadow: 24px 0 60px rgb(0 0 0 / .5); }
-  .scrim { display: block; position: fixed; inset: 0; z-index: 85; background: rgb(5 5 8 / .62); backdrop-filter: blur(4px);
-    opacity: 0; pointer-events: none; transition: opacity .25s ease; }
-  body.menu-open .scrim { opacity: 1; pointer-events: auto; }
-  body.menu-open { overflow: hidden; }
   .mbar { height: calc(56px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); z-index: 50; }
   /* окна — шторкой снизу: на всю ширину, листаются внутри, не уходят за край */
   .modal { padding: 0; place-items: end stretch; }
@@ -1380,7 +1370,7 @@ label.wz-ai { cursor: pointer; }
   .view {min-width:0;padding:calc(20px + env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(var(--dock-height) + 26px) max(14px,env(safe-area-inset-left))}
   .view .ph {margin-bottom:18px;gap:12px;flex-wrap:wrap}
   .ph h1 {overflow-wrap:anywhere}
-  .view .savebar {bottom:var(--dock-height);padding:10px 0;gap:8px;flex-wrap:wrap}
+  .view .savebar {padding:10px 0;gap:8px;flex-wrap:wrap}
   .savebar .dirty {font-size:12px;margin:0}
   .sec-b,.sec-h,.card-head > div,.grid > *,.f,.sec {min-width:0}
   .card-head {flex-wrap:wrap;gap:10px}

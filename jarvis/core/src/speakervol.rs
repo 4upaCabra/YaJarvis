@@ -384,6 +384,13 @@ fn current_volume() -> Option<f64> {
     }
     let (v, stamp) = alice_volume_log();
     let pct = master_percent();
+    // Без Алисы её журнал не обновляется: последняя строка так и осталась бы «громкостью»,
+    // и ночной режим каждую минуту убавлял бы уже убавленное.
+    if let Some(level) = own_direct_level(*DIRECT_LEVEL.lock().unwrap(), pct)
+        && !is_alice_available()
+    {
+        return Some(level);
+    }
     let mut st = VOL.lock().unwrap();
     if let Some(own) = st.own.clone() {
         if own_level_holds(&own, pct, &stamp) {
@@ -914,6 +921,21 @@ fn amixer_set(args: &[&str]) -> Result<(), String> {
 }
 
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
+/// Последний уровень, который мы сами поставили прямо в микшер (без Алисы), с округлением до целого.
+static DIRECT_LEVEL: Mutex<Option<i64>> = Mutex::new(None);
+
+/// Наш уровень, если Master всё ещё стоит там, куда мы его поставили.
+/// Кнопки ставят и половинки, а запоминается целое, поэтому проверяем и соседние.
+fn own_direct_level(saved: Option<i64>, pct: Option<i64>) -> Option<f64> {
+    let (saved, pct) = (saved? as f64, pct?);
+    [saved, saved - 0.5, saved + 0.5]
+        .into_iter()
+        .filter(|level| (0.0..=10.0).contains(level))
+        .map(|level| (level, (direct_master_pct_f(level) - pct).abs()))
+        .filter(|&(_, off)| off <= 1)
+        .min_by_key(|&(_, off)| off)
+        .map(|(level, _)| level)
+}
 
 /// Без Алисы громкость после перезагрузки никто не восстанавливает: Master стартует на 100%,
 /// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
@@ -944,6 +966,7 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
         }
         return;
     };
+    *DIRECT_LEVEL.lock().unwrap() = Some(level);
     if uptime > 600.0 {
         return;
     }
@@ -977,6 +1000,7 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
 }
 
 fn save_volume(lvl: i64) {
+    *DIRECT_LEVEL.lock().unwrap() = Some(lvl);
     let Some(path) = SAVED_VOLUME.get() else { return };
     let text = lvl.to_string();
     if std::fs::read_to_string(path).is_ok_and(|old| old.trim() == text) {
@@ -1820,6 +1844,20 @@ mod voice_step_tests {
         assert!(stamp_ms_before("2026-12-09 22:40:01.512", boot_ms, &tz));
         assert!(!stamp_ms_before("2026-12-10 12:13:22.272", boot_ms, &tz));
         assert!(!stamp_ms_before("", boot_ms, &tz));
+    }
+
+    #[test]
+    fn direct_level_is_read_from_the_mixer_not_from_alices_old_log() {
+        // Ночной режим поставил 3: следующая проверка должна увидеть 3, что бы ни осталось в журнале Алисы.
+        for level in 0..=10 {
+            assert_eq!(own_direct_level(Some(level), Some(direct_master_pct(level))), Some(level as f64));
+        }
+        // Кнопка поставила 5,5, запомнилось 6.
+        assert_eq!(own_direct_level(Some(6), Some(direct_master_pct_f(5.5))), Some(5.5));
+        // Master сдвинул кто-то другой, или мы ещё ничего не ставили: сами уровень не знаем.
+        assert_eq!(own_direct_level(Some(3), Some(100)), None);
+        assert_eq!(own_direct_level(None, Some(35)), None);
+        assert_eq!(own_direct_level(Some(3), None), None);
     }
 
     #[test]

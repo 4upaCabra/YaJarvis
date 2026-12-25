@@ -528,6 +528,12 @@
   {/if}
 {/snippet}
 
+{#snippet maintenanceFields()}
+  {@render toggle("Ночное обслуживание","maintenance",!!settings.maintenance,
+    (value)=>save("maintenance",()=>({maintenance:value}),value?"Колонка будет проверять себя раз за ночь":"Ночное обслуживание выключено"),
+    "Раз за ночь, без звука: копия настроек на самой колонке, проверка микрофона и места, запуск упавших плагинов. Итог в отчёте диагностики.")}
+{/snippet}
+
 {#snippet languageFields()}
   <div class="f">
     <label for="speaker-language">Язык общения</label>
@@ -679,11 +685,11 @@
   {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}
   {@render settingSection("Умный дом и музыка", "", homeFields)}
+  {@render settingSection("Обслуживание", "", maintenanceFields)}
 {/if}
 
 </div>
 
 <style>
   .f.off :global(.rng) {opacity:.4}
-  .device-body > :global(.schedule-section) {display:flex;flex-direction:column;gap:16px}
 </style>

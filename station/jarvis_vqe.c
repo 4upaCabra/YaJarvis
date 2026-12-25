@@ -1161,8 +1161,12 @@ static void *init_vqe(const char *preset, const char *models_dir,
     }
     if ((err || !vqe) && abi == VQE_ABI_5 && n_kv > 0) {
         log_vqe_err("Create(kv-dir)", err);
+        n_kv = 0;
         err = call_vqe_create(abi, cfg, mdir, 0, NULL, &vqe);
     }
+    if (!err && vqe)
+        fprintf(stderr, "jarvis-vqe: шумоподавление прошивки: %s (abi=%s)\n",
+                n_kv ? "модель загружена" : "без модели", vqe_abi_name(abi));
     vqe_cfg_free(cfg);
     if (err || !vqe) {
         log_vqe_err("YandexVqeC_Create", err);
