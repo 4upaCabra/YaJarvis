@@ -269,10 +269,10 @@ pub fn install(
         store.set(
             "get",
             lua.create_function(move |lua, key: String| {
+                let _lock = super::super::STORE_LOCK.lock().unwrap();
                 if stop.load(Ordering::Relaxed) {
                     return Err(fail("плагин остановлен"));
                 }
-                let _lock = STORE_LOCK.lock().unwrap();
                 let data = read_store(&p)?;
                 match data.get(&key) {
                     Some(value) => lua.to_value(value),
@@ -291,7 +291,10 @@ pub fn install(
                     return Err(fail("ключ хранилища: 1–256 байт"));
                 }
                 let value: Value = lua.from_value(value)?;
-                let _lock = STORE_LOCK.lock().unwrap();
+                let _lock = super::super::STORE_LOCK.lock().unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
                 let mut data = read_store(&path)?;
                 if value.is_null() {
                     data.remove(&key);
@@ -851,7 +854,6 @@ impl Udp {
     }
 }
 
-static STORE_LOCK: Mutex<()> = Mutex::new(());
 fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
