@@ -1107,6 +1107,27 @@ async fn run(f: Flags, store: settings::Store) {
                     app.engine.volume_step_feedback(next, delta);
                 }
             }
+            buttons::ButtonAction::RingScrub { offset, fresh, apply } => {
+                static SCRUB_BASE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+                let mut base = SCRUB_BASE.lock().unwrap();
+                if fresh || base.is_none() {
+                    *base = Some(speakervol::current_fine_level());
+                }
+                let level = (base.unwrap() + offset).clamp(0.0, 10.0);
+                drop(base);
+                // Квантуем в целые проценты: дрожание сенсора кольца не качает шкалу.
+                let level = ((level * 10.0).round() / 10.0).clamp(0.0, 10.0);
+                if apply {
+                    // Палец ведёт громкость: уровень следует за пальцем без задержки.
+                    if let Err(e) = speakervol::set_volume_level_fine(level) {
+                        log::info!("громкость: {e}");
+                    }
+                }
+                app.engine.leds.volume_scrub(level);
+            }
+            buttons::ButtonAction::RingScrubEnd => {
+                app.engine.leds.volume_scrub_end();
+            }
             buttons::ButtonAction::NextTrack | buttons::ButtonAction::PrevTrack => {
                 let forward = act == buttons::ButtonAction::NextTrack;
                 let app = app.clone();
@@ -1151,6 +1172,10 @@ async fn run(f: Flags, store: settings::Store) {
                 let engine = app.engine.clone();
                 let rt = engine.rt.clone();
                 rt.spawn(async move { engine.trigger("двойное касание", 1.0) });
+            }
+            buttons::ButtonAction::Backlight => {
+                let on = app.engine.leds.toggle_backlight();
+                log::info!("кнопка: задняя подсветка {}", if on { "включена" } else { "выключена" });
             }
             buttons::ButtonAction::BluetoothPair => {
                 let app = app.clone();
