@@ -70,6 +70,9 @@ struct St {
     busy: bool,
     holding: bool,   // разговора с моделью ещё нет — звук с момента слова копится в hold
     hold: Vec<i16>,  // уйдёт модели целиком, когда разговор откроется
+    /// То же, что в `hold`, и звук до слова, но уже без эха отклика и шума: это слышит модель.
+    hold_clean: Vec<i16>,
+    preroll_clean: Vec<i16>,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
@@ -316,6 +319,8 @@ fn handoff_initial_audio(
     let hold_samples = st.hold.len();
     if st.aborted {
         st.hold.clear();
+        st.hold_clean.clear();
+        st.preroll_clean.clear();
         st.holding = false;
         let stats = InitialAudioStats {
             preroll_samples: preroll.len(),
@@ -347,9 +352,17 @@ fn handoff_initial_audio(
         &preroll[before..]
     };
 
-    let mut first = Vec::with_capacity(preroll_slice.len() + st.hold.len());
-    first.extend_from_slice(preroll_slice);
-    first.extend_from_slice(&st.hold);
+    // Очищенный звук может отстать на один пакет микрофона: он уйдёт вместе со следующим.
+    let ready = |clean: &[i16], raw: &[i16]| !clean.is_empty() && clean.len() + RATE / 10 > raw.len();
+    let hold = if ready(&st.hold_clean, &st.hold) { &st.hold_clean } else { &st.hold };
+    let before: &[i16] = if ready(&st.preroll_clean, preroll) {
+        &st.preroll_clean[st.preroll_clean.len().saturating_sub(preroll_slice.len())..]
+    } else {
+        preroll_slice
+    };
+    let mut first = Vec::with_capacity(before.len() + hold.len());
+    first.extend_from_slice(before);
+    first.extend_from_slice(hold);
 
     if heard_input {
         session.dialog().heard_input(Instant::now());
@@ -380,6 +393,8 @@ fn handoff_initial_audio(
     };
 
     st.hold.clear();
+    st.hold_clean.clear();
+    st.preroll_clean.clear();
     st.holding = false;
     st.live = Some(session.clone());
     (play_reply, stats)
@@ -1618,6 +1633,7 @@ impl Engine {
                 let mut voice_proc: Option<VoiceProcessor> = None;
                 let mut render_chunk: Vec<i16> = Vec::with_capacity(1024);
                 let mut clean: Vec<i16> = Vec::with_capacity(320);
+                let mut late: Vec<i16> = Vec::new();
                 let mut last_render_gen: u64 = 0;
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
@@ -1644,8 +1660,12 @@ impl Engine {
                     } else {
                         crate::audio::multi().take(raw.len())
                     }.unzip();
-                    let (live, busy, muted_input) = {
+                    let (live, busy, muted_input, holding, before_wake) = {
                         let mut st = e.st.lock().unwrap();
+                        let holding = st.holding && st.live.is_none();
+                        // Первый кадр после активации: в кольце пока только звук до неё.
+                        let before_wake = (holding && st.hold.is_empty())
+                            .then(|| st.ring.iter().copied().collect::<Vec<i16>>());
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
                             st.ring.reserve(3 * RATE + RATE / 25);
                         }
@@ -1667,13 +1687,22 @@ impl Engine {
                         }
                         let now = Instant::now();
                         let playback = st.echo.muted(now);
-                        (st.live.clone(), st.busy, playback)
+                        (st.live.clone(), st.busy, playback, holding, before_wake)
                     };
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
                     let mut playing_voice = false;
                     let mut proc_stats = CaptureStats::default();
-                    if live.is_some() && !mic_muted {
+                    // Разговор ещё открывается, а сигнал отклика уже звучит: без очистки
+                    // нейросеть получала его вместо первых слов.
+                    if let Some(before) = before_wake.filter(|_| !mic_muted) {
+                        let mut vp = VoiceProcessor::new();
+                        vp.process_capture(&before, &mut clean, false);
+                        voice_proc = Some(vp);
+                        late.clear();
+                        e.st.lock().unwrap().preroll_clean = std::mem::take(&mut clean);
+                    }
+                    if (live.is_some() || holding) && !mic_muted {
                         let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
                         playing_voice = is_playing;
@@ -1685,10 +1714,23 @@ impl Engine {
                             vp.feed_render(&render_chunk);
                         }
                         proc_stats = vp.process_capture(&raw, &mut clean, playing_voice || muted_input);
+                        if holding {
+                            let mut st = e.st.lock().unwrap();
+                            if st.live.is_some() {
+                                // Сессия открылась, пока чистился этот кадр: он уйдёт ей вместе со следующим.
+                                late.extend_from_slice(&clean);
+                            } else if st.holding && st.hold_clean.len() < 20 * RATE {
+                                st.hold_clean.extend_from_slice(&clean);
+                            }
+                        } else if !late.is_empty() {
+                            late.append(&mut clean);
+                            std::mem::swap(&mut late, &mut clean);
+                        }
                     } else {
                         voice_proc = None;
                         render_chunk.clear();
                         clean.clear();
+                        late.clear();
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
                             log::info!(
@@ -1697,7 +1739,7 @@ impl Engine {
                             );
                         }
                     }
-                    let activity_pcm: &[i16] = if live.is_some() && !mic_muted {
+                    let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
                         &clean
                     } else {
                         &raw
@@ -2805,6 +2847,8 @@ impl Engine {
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
             st.hold.clear();
+            st.hold_clean.clear();
+            st.preroll_clean.clear();
             st.hold_echo = 0;
             st.holding = true;
             // Reserve the epoch with the turn so mute can cancel it before the worker starts.
@@ -2873,6 +2917,8 @@ impl Engine {
                                 st.live = None;
                                 st.aborted = false;
                                 st.hold.clear();
+                                st.hold_clean.clear();
+                                st.preroll_clean.clear();
                                 st.holding = false;
                                 st.echo = EchoWindow::default();
                                 st.playback_started_at = None;
@@ -2937,6 +2983,8 @@ impl Engine {
                     st.live = None;
                     st.aborted = false;
                     st.hold.clear();
+                    st.hold_clean.clear();
+                    st.preroll_clean.clear();
                     st.holding = false;
                     st.echo = EchoWindow::default();
                     st.playback_started_at = None;
@@ -6076,6 +6124,8 @@ impl Engine {
                 let mut st = self.st.lock().unwrap();
                 st.pending_wake = None;
                 st.hold.clear();
+                st.hold_clean.clear();
+                st.preroll_clean.clear();
                 st.holding = false;
                 st.ring.clear();
                 (st.busy && !st.aborted) || st.live.is_some() || self.saying.load(Ordering::Relaxed)
@@ -6767,6 +6817,27 @@ mod tests {
         long.extend(speech(rate * 5 / 2));
         assert_eq!(super::wake_word_tail(&long), rate * 3 / 2);
         assert_eq!(super::wake_word_tail(&speech(rate / 2)), rate / 2);
+    }
+
+    #[test]
+    fn model_gets_the_cleaned_opening_and_the_raw_one_only_without_it() {
+        let now = std::time::Instant::now();
+        let preroll = vec![500i16; super::RATE];
+        for cleaned in [true, false] {
+            let mut st = super::St { holding: true, hold: vec![900; 5120], ..Default::default() };
+            if cleaned {
+                st.preroll_clean = vec![5; super::RATE - 100];
+                st.hold_clean = vec![9; 5120 - 512]; // последний пакет Миди (32 мс) ещё чистится
+            }
+            let spy = SpySession::new(now);
+            let sess: std::sync::Arc<dyn super::Session> = spy.clone();
+            super::handoff_initial_audio(&mut st, "chatgpt", &preroll, now, 0, false, &sess);
+            let got = spy.fed.lock().unwrap().concat();
+            let (before, hold) = if cleaned { (vec![5; super::RATE / 4], vec![9; 5120 - 512]) }
+                else { (vec![500; super::RATE / 4], vec![900; 5120]) };
+            assert_eq!(got, [before, hold].concat());
+            assert!(st.hold_clean.is_empty() && st.preroll_clean.is_empty());
+        }
     }
 
     #[test]
