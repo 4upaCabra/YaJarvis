@@ -10,6 +10,23 @@
   position: relative;
 }
 
+.markForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.markForm label {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 220px;
+}
+
+.markForm input {
+  width: 100%;
+}
+
 .top {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
@@ -76,6 +93,12 @@
 
 .card[data-state="idle"] .kicker {
   display: none;
+}
+
+.replacement {
+  width: fit-content;
+  font-size: 12px;
+  text-decoration: underline;
 }
 
 .title,

@@ -1,6 +1,7 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
   import { untrack } from "svelte";
@@ -249,6 +250,9 @@
       <div class="sec-b">
         {#each topFields as field (field.key)}
           {@render inlineField(field)}
+          {#if installed?.id === "youtube" && installed.enabled && field.key === "uncensored_enabled" && draft[field.key]}
+            <YouTubeReplacements />
+          {/if}
         {/each}
         {#each sectionGroups as group (group.name)}
           <details class="plg-spoiler">

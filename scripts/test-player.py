@@ -14,11 +14,32 @@ class Player(panel.Fixture):
     def __init__(self):
         super().__init__()
         self.commands = []
+        self.replacements = {}
         self.music.update(track=None, playing=False, paused=False)
+        installed = self.routes["/api/plugins"]["installed"]
+        installed.append(dict(id="youtube", name="YouTube", enabled=True, official=True,
+                              running=True, version="1.1.18", kind="rust", values={},
+                              settings=[dict(key="uncensored_enabled", label="Искать версии без цензуры", type="bool")]))
 
     def intercept(self, route):
         request = route.request
         url = urlparse(request.url)
+        if (url.hostname, url.path) == ("panel.test", "/api/youtube/search"):
+            video = parse_qs(url.query)["q"][0]
+            titles = {"original123": "Первый вариант", "explicit123": "Второй вариант"}
+            return route.fulfill(json=dict(items=[dict(ID=video, Title=titles[video])]))
+        if (url.hostname, url.path) == ("panel.test", "/api/youtube/replacements"):
+            if request.method == "POST":
+                body = request.post_data_json
+                video = body["id"].removeprefix("https://youtu.be/")
+                if body["marked"]:
+                    self.replacements[video] = body["replacement"] or None
+                else:
+                    self.replacements.pop(video)
+            return route.fulfill(json=dict(
+                enabled=self.music.get("uncensored_enabled", False),
+                items=[dict(id=video, replacement=target) for video, target in self.replacements.items()],
+            ))
         if (url.hostname, url.path, request.method) == ("panel.test", "/api/music/library", "GET"):
             src = parse_qs(url.query).get("source", [""])[0]
             if src == "soundcloud":
@@ -51,6 +72,8 @@ class Player(panel.Fixture):
                 self.music.update(playing=op == "resume", paused=op == "pause")
             elif op == "repeat":
                 self.music.update(repeat_mode=body["mode"], repeat=body["mode"] == "one")
+            elif op == "mark_censored":
+                self.music.update(censored=body["marked"], uncensored_replacement=body["replacement"])
         return super().intercept(route)
 
 
@@ -90,6 +113,59 @@ def check(browser, width):
         expect(page.locator("#plh")).to_have_attribute("data-state", state)
         assert fixture.commands[-1] == dict(action=action)
     assert not page.locator('#plh [aria-expanded], #plh [href="/speaker#house"], #plh #pl-radio').count()
+    fixture.music.update(uncensored_enabled=True, censor_target="abcdefghijk")
+    page.reload()
+    page.get_by_role("button", name="Пометить как зацензурированный").click()
+    page.get_by_label("Ссылка на версию без цензуры").fill("https://youtu.be/explicit123")
+    page.get_by_role("button", name="Сохранить отметку").click()
+    edit_mark = page.get_by_role("button", name="Изменить отметку о цензуре")
+    expect(edit_mark).to_be_visible()
+    assert fixture.commands[-1] == dict(
+        action="mark_censored", id="abcdefghijk", marked=True, replacement="https://youtu.be/explicit123",
+    )
+    edit_mark.click()
+    page.get_by_role("button", name="Снять отметку").click()
+    expect(page.get_by_role("button", name="Пометить как зацензурированный")).to_be_visible()
+    assert fixture.commands[-1]["marked"] is False
+    fixture.music.update(
+        uncensored_enabled=False, censor_target="Y3SKjM_2M5k", source="youtube",
+        track=dict(ID="-tmSSWl-ZoA", Title="WAP (feat. Megan Thee Stallion)", Author="Cardi B"),
+    )
+    page.reload()
+    badge = page.get_by_role("link", name="Заменено на версию без цензуры")
+    expect(badge).to_be_visible()
+    expect(badge).to_have_attribute("href", "https://youtu.be/-tmSSWl-ZoA")
+    fixture.music["track"]["ID"] = "Y3SKjM_2M5k"
+    page.reload()
+    expect(badge).to_have_count(0)
+    page.goto(panel.ORIGIN + "/plugins/youtube")
+    summary = page.get_by_text("Замены YouTube", exact=True)
+    enabled = page.get_by_role("switch", name="Искать версии без цензуры")
+    expect(enabled).to_be_visible()
+    expect(summary).to_have_count(0)
+    enabled.press("Space")
+    expect(summary).to_be_visible()
+    expect(page.get_by_label("Исходное видео")).to_be_hidden()
+    summary.click()
+    page.get_by_label("Исходное видео").fill("https://youtu.be/original123")
+    page.get_by_role("button", name="Добавить отметку").click()
+    saved = page.get_by_role("list", name="Сохранённые замены")
+    expect(saved).to_contain_text("Автопоиск")
+    saved.get_by_role("button", name="Изменить").click()
+    page.get_by_label("Версия без цензуры", exact=True).fill("explicit123")
+    page.get_by_role("button", name="Сохранить изменения").click()
+    expect(saved).to_contain_text("Первый вариант")
+    expect(saved).to_contain_text("Второй вариант")
+    for video in ("original123", "explicit123"):
+        url = f"https://www.youtube.com/watch?v={video}"
+        expect(saved.get_by_role("link", name=url)).to_have_attribute("href", url)
+    saved.get_by_role("button", name="Снять отметку").click()
+    expect(page.get_by_text("Сохранённых замен пока нет.")).to_be_visible()
+    summary.click()
+    expect(page.get_by_label("Исходное видео")).to_be_hidden()
+    enabled.press("Space")
+    expect(summary).to_have_count(0)
+    page.goto(panel.ORIGIN + "/player")
     for selector in ("#pl-like", "#pl-related", "#pl-video", "#pl-repeat", "#plh a"):
         expect(page.locator(selector)).to_be_visible()
     assert page.locator("#plh").evaluate("el => el.scrollWidth <= el.clientWidth + 1")

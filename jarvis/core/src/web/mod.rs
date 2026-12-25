@@ -287,6 +287,7 @@ pub fn router(app: App) -> Router {
         .route("/api/music/playlist/{id}", get(music::playlist))
         .route("/api/youtube/playlist/{id}", get(music::youtube_playlist))
         .route("/api/youtube/like", post(music::youtube_like))
+        .route("/api/youtube/replacements", get(music::youtube_replacements).post(music::save_youtube_replacement))
         .route("/api/youtube/search", get(music::youtube_search))
         .route("/api/vless", put(vpn::put))
         .route("/api/vpn/subscriptions", post(vpn::add_subscription))
