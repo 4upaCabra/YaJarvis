@@ -16,9 +16,18 @@ export const PL_KIND = { lua: "Lua", rust: "Плагин", module: "Расшир
 // Своя иконка установленного плагина (icon: "icon.svg"): одноцветная, красится цветом текста.
 // Маска в атрибутах SVG, а не в style: CSP панели запрещает встроенные стили.
 let maskSeq = 0;
-export const plIcon = (n, id = "") => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n) && id
-  ? ((mask) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/></svg>`)("pl-mask-" + ++maskSeq)
+const ownIcon = (n) => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n);
+const maskedIcon = (id, mask) => `<mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/>`;
+export const plIcon = (n, id = "") => ownIcon(n) && id
+  ? `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${maskedIcon(id, "pl-mask-" + ++maskSeq)}</svg>`
   : icon(ICONS[n] ? n : "puzzle");
+// Меню и поиск рисуют значок по имени, поэтому своя иконка регистрируется как ещё одно имя.
+function navIcon(p) {
+  if (!ownIcon(p.icon)) return ICONS[p.icon] ? p.icon : "puzzle";
+  const name = "plugin:" + p.id;
+  Object.defineProperty(ICONS, name, { configurable: true, enumerable: true, get: () => maskedIcon(p.id, "pl-mask-" + ++maskSeq) });
+  return name;
+}
 export const plSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} КБ` : `${(b / 1048576).toFixed(1).replace(".", ",")} МБ`);
 
 export async function plLoad() {
@@ -44,7 +53,7 @@ function syncNav() {
       }),
   );
   pluginNav.set(installed.map((p) => [
-    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), ICONS[p.icon] ? p.icon : "puzzle", (p.description || "") + " " + p.id, plHasUpdate(p),
+    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), navIcon(p), (p.description || "") + " " + p.id, plHasUpdate(p),
   ]).sort((a, b) => a[1].localeCompare(b[1], "ru")));
 }
 
