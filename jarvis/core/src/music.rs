@@ -1517,6 +1517,26 @@ impl Music {
         .await
     }
 
+    pub async fn play_youtube_shorts(&self, host: &Host, query: &str, queue: bool) -> String {
+        if query.contains("/shorts/")
+            && parse_alarm_stream_url(query).is_ok_and(|target| target.provider_id == "youtube")
+        {
+            return self.play_with_source(host, query, Some("youtube"), queue).await;
+        }
+        let results = match self
+            .call_provider(host, "youtube", "search", json!({"query": query, "type": "shorts"}))
+            .await
+        {
+            Ok(results) => results,
+            Err(err) => return format!("Не получилось найти YouTube Shorts: {err}"),
+        };
+        let Some(id) = first_youtube_short(&results) else {
+            return "По этому запросу не нашёл YouTube Shorts.".into();
+        };
+        let url = format!("https://www.youtube.com/shorts/{id}");
+        self.play_with_source(host, &url, Some("youtube"), queue).await
+    }
+
     pub async fn play_with_options(
         &self,
         host: &Host,
@@ -2478,6 +2498,13 @@ pub struct AlarmStreamTarget {
     pub op: &'static str,
     pub args: Value,
     pub canonical_url: String,
+}
+
+fn first_youtube_short(results: &Value) -> Option<&str> {
+    results["items"].as_array()?.iter().find_map(|item| {
+        let id = item["ID"].as_str()?;
+        (item["is_short"] == true && valid_yt_id(id)).then_some(id)
+    })
 }
 
 fn valid_yt_id(id: &str) -> bool {
@@ -4114,6 +4141,18 @@ mod tests {
         });
         assert!(music.paused_at.lock().unwrap().is_none());
         assert!(!music.paused_recently());
+    }
+
+    #[test]
+    fn youtube_shorts_search_uses_the_first_valid_short() {
+        let items = json!({"items": [
+            {"ID": "not_a_short"},
+            {"ID": "invalid", "is_short": true},
+            {"ID": "valid_short", "is_short": true},
+            {"ID": "other_short", "is_short": true}
+        ]});
+        assert_eq!(first_youtube_short(&items), Some("valid_short"));
+        assert_eq!(first_youtube_short(&json!({"items": []})), None);
     }
 
     #[test]
