@@ -99,7 +99,7 @@
 {/snippet}
 
 {#snippet stageModel(stage, label, kind, items)}
-  {@const id = `p-${stage}-model-${kind === "elevenlabs" ? "el" : kind === "openai" ? "oa" : "custom"}`}
+  {@const id = `p-${stage}-model-${kind === "elevenlabs" ? "el" : kind === "openai" ? "oa" : kind === "gemini" ? "gm" : "custom"}`}
   <div class="f">
     <label for={id}>{label}</label>
     {#if kind === "custom"}

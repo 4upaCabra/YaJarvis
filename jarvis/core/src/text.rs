@@ -317,7 +317,7 @@ impl Engine {
         let has_eleven = !s.elevenlabs_key.trim().is_empty() && self.host.provider("elevenlabs").is_ok();
         let gemini_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);
         let has_gemini = !gemini_keys.is_empty() && self.host.provider("gemini").is_ok();
-        let custom_stt = (!matches!(classic_stt, "" | "openai" | "elevenlabs")
+        let custom_stt = (!matches!(classic_stt, "" | "openai" | "elevenlabs" | "gemini")
             && fmt == "wav"
             && self.host.supports_stt(classic_stt))
         .then(|| SttProvider::CustomPlugin(classic_stt.to_string()));
@@ -333,6 +333,7 @@ impl Engine {
             match classic_stt {
                 "openai" if has_openai => push_unique(SttProvider::OpenAi),
                 "elevenlabs" if has_eleven => push_unique(SttProvider::ElevenLabs),
+                "gemini" if has_gemini => push_unique(SttProvider::Gemini),
                 _ => {
                     if let Some(custom) = &custom_stt {
                         push_unique(custom.clone());
@@ -413,10 +414,17 @@ impl Engine {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
                     ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang).await)
                 }
-                SttProvider::Gemini => (
-                    "gemini",
-                    stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang).await,
-                ),
+                SttProvider::Gemini => {
+                    let configured = if is_primary && p.is_classic() {
+                        crate::settings::batch_stt_model("gemini", &p.stt_model)
+                    } else {
+                        ""
+                    };
+                    (
+                        "gemini",
+                        stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang, configured).await,
+                    )
+                }
                 SttProvider::CustomPlugin(id) => {
                     let r = self
                         .host
@@ -508,12 +516,24 @@ async fn stt_gemini(
     audio_b64: &str,
     mime: &str,
     language: Option<&str>,
+    configured_model: &str,
 ) -> Result<String, String> {
-    let models = [
-        "gemini-2.5-flash".to_string(),
-        crate::llm::GEMINI_TEXT_MODEL.to_string(),
-        "gemini-2.5-flash-lite".to_string(),
-    ];
+    let mut models = Vec::new();
+    let configured = configured_model.trim();
+    if configured.is_empty() {
+        models.extend([
+            "gemini-2.5-flash".to_string(),
+            crate::llm::GEMINI_TEXT_MODEL.to_string(),
+            "gemini-2.5-flash-lite".to_string(),
+        ]);
+    } else {
+        models.push(configured.to_string());
+        for fallback in [crate::settings::GEMINI_STT_DEFAULT_MODEL, "gemini-transcribe-1"] {
+            if !models.iter().any(|m| m == fallback) {
+                models.push(fallback.to_string());
+            }
+        }
+    }
     let prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."

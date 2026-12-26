@@ -185,7 +185,7 @@ impl Provider {
                 .post(self.base.join("v1/chat/completions").unwrap())
                 .json(&params["body"]),
             #[cfg(feature = "gemini")]
-            ("gemini", "text") => {
+            ("gemini", "text" | "tts" | "stt") => {
                 if !segment(model) {
                     return Err("Неверная модель Gemini".into());
                 }
@@ -277,6 +277,9 @@ impl Provider {
         {
             return Err("Нужен объект body".into());
         }
+        if self.id == "gemini" && op == "stt" && !params["body"].is_object() {
+            return Err("Нужен объект body".into());
+        }
         if op == "realtime.session" && params["body"].to_string().len() > 128 * 1024 {
             return Err("Слишком большие настройки сессии".into());
         }
@@ -350,7 +353,7 @@ impl Provider {
         let limit = if binary { 16 * 1024 * 1024 } else { 4 * 1024 * 1024 };
         let mut bytes = read_body(&mut response, limit).await?;
         if self.id == "gemini"
-            && (op == "text" || op.starts_with("interactions.") || op == "agents.list")
+            && (op == "text" || op == "tts" || op == "stt" || op.starts_with("interactions.") || op == "agents.list")
             && gemini_rejected_key(status, &bytes)
         {
             // Match the working Live API credential transport and keep the same network route.
@@ -376,6 +379,15 @@ impl Provider {
             return Ok(json!({"audio": STANDARD.encode(bytes), "rate": 24000}));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Провайдер вернул неверный JSON")?;
+        #[cfg(feature = "gemini")]
+        if self.id == "gemini" {
+            if op == "tts" {
+                return gemini_tts_result(&value);
+            }
+            if op == "stt" {
+                return gemini_stt_result(&value);
+            }
+        }
         if op == "settings.validate" {
             let valid = match self.id {
                 "gemini" => value["models"].is_array(),
@@ -388,6 +400,156 @@ impl Provider {
         }
         Ok(value)
     }
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_stt_result(value: &Value) -> Result<Value, String> {
+    let mut answer = String::new();
+    if let Some(parts) = value["candidates"][0]["content"]["parts"].as_array() {
+        for part in parts {
+            if let Some(text) = part["text"].as_str().filter(|_| part["thought"] != true) {
+                answer.push_str(text);
+            }
+        }
+    }
+    let text = answer.trim();
+    if text.is_empty() {
+        return Err("Gemini не распознал речь".into());
+    }
+    Ok(json!({"text": text}))
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_tts_result(value: &Value) -> Result<Value, String> {
+    let mut pcm = Vec::new();
+    let mut rate = 0usize;
+    for candidate in value["candidates"].as_array().into_iter().flatten() {
+        let before = pcm.len();
+        for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
+            let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) else {
+                continue;
+            };
+            let Some(encoded) = inline["data"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let mime = inline["mimeType"]
+                .as_str()
+                .or_else(|| inline["mime_type"].as_str())
+                .unwrap_or("");
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| "Gemini вернул некорректное аудио")?;
+            let (chunk, chunk_rate) = gemini_audio_pcm(&bytes, mime)?;
+            if rate == 0 {
+                rate = chunk_rate;
+            } else if rate != chunk_rate {
+                return Err("Gemini вернул части аудио с разной частотой".into());
+            }
+            pcm.extend_from_slice(&chunk);
+        }
+        if pcm.len() > before {
+            break;
+        }
+    }
+    if pcm.is_empty() || rate == 0 {
+        return Err("Gemini не вернул аудио".into());
+    }
+    if !matches!(rate, 16000 | 24000 | 48000) {
+        return Err(format!("Gemini TTS вернул неподдерживаемую частоту {rate} Гц"));
+    }
+    Ok(json!({"audio": STANDARD.encode(&pcm), "rate": rate}))
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_mime_number(mime: &str, key: &str) -> Option<usize> {
+    mime.split(';').skip(1).find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case(key) {
+            return None;
+        }
+        let digits: String = value.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    })
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_audio_pcm(bytes: &[u8], mime: &str) -> Result<(Vec<u8>, usize), String> {
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("audio/wav")
+        || lower.starts_with("audio/x-wav")
+        || bytes.starts_with(b"RIFF")
+    {
+        return wav_pcm(bytes);
+    }
+    let channels = gemini_mime_number(mime, "channels").unwrap_or(1).max(1);
+    let rate = gemini_mime_number(mime, "rate").unwrap_or(24000);
+    downmix_pcm(bytes, channels, rate)
+}
+
+#[cfg(feature = "gemini")]
+fn downmix_pcm(data: &[u8], channels: usize, rate: usize) -> Result<(Vec<u8>, usize), String> {
+    if channels == 0 || rate == 0 {
+        return Err("Gemini вернул аудио без частоты или каналов".into());
+    }
+    let frame = channels.saturating_mul(2);
+    if frame == 0 {
+        return Err("Gemini вернул аудио без частоты или каналов".into());
+    }
+    let usable = data.len() - data.len() % frame;
+    if usable == 0 {
+        return Err("Gemini вернул пустое аудио".into());
+    }
+    if channels == 1 {
+        return Ok((data[..usable].to_vec(), rate));
+    }
+    let mut out = Vec::with_capacity(usable / channels);
+    for frame_bytes in data[..usable].chunks_exact(frame) {
+        let mut sum = 0i32;
+        for channel in 0..channels {
+            let i = channel * 2;
+            sum += i16::from_le_bytes([frame_bytes[i], frame_bytes[i + 1]]) as i32;
+        }
+        let sample = (sum / channels as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok((out, rate))
+}
+
+#[cfg(feature = "gemini")]
+fn wav_pcm(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Gemini вернул некорректный WAV".into());
+    }
+    let mut pos = 12usize;
+    let mut format = 0u16;
+    let mut channels = 0usize;
+    let mut rate = 0usize;
+    let mut bits = 0usize;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let start = pos + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        let chunk = &bytes[start..end];
+        if id == b"fmt " && chunk.len() >= 16 {
+            format = u16::from_le_bytes([chunk[0], chunk[1]]);
+            channels = u16::from_le_bytes([chunk[2], chunk[3]]) as usize;
+            rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            bits = u16::from_le_bytes([chunk[14], chunk[15]]) as usize;
+            if format == 0xFFFE && chunk.len() >= 26 {
+                format = u16::from_le_bytes([chunk[24], chunk[25]]);
+            }
+        } else if id == b"data" {
+            data = Some(chunk);
+        }
+        pos = start.saturating_add(size).saturating_add(size & 1);
+    }
+    if format != 1 || bits != 16 || channels == 0 {
+        return Err("Gemini вернул WAV в неподдерживаемом формате".into());
+    }
+    let data = data.filter(|d| !d.is_empty()).ok_or("Gemini вернул пустое аудио")?;
+    downmix_pcm(data, channels, rate)
 }
 
 fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Client, String> {
@@ -830,6 +992,122 @@ mod gemini_tests {
             body.extend_from_slice(&rest);
         }
         (head, body)
+    }
+
+    #[tokio::test]
+    async fn gemini_tts_posts_generate_content_and_returns_raw_pcm() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = Provider::new("gemini").unwrap();
+        provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1beta/models/gemini-test-tts:generateContent "), "{head}");
+            assert!(head.to_ascii_lowercase().contains("x-goog-api-key: test-key"), "{head}");
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["contents"][0]["parts"][0]["text"], "привет");
+            assert_eq!(req["generationConfig"]["responseModalities"][0], "AUDIO");
+            assert_eq!(req["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore");
+            let reply = r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"AQACAA=="}}]}}]}"#;
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes())
+                .await
+                .unwrap();
+        });
+        let res = provider
+            .request(
+                json!({"op":"tts","key":"test-key","model":"gemini-test-tts","body":{
+                    "contents":[{"parts":[{"text":"привет"}]}],
+                    "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}}}
+                }}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, json!({"audio":"AQACAA==","rate":24000}));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_tts_strips_wav_header_before_returning_pcm() {
+        let pcm = [0x34u8, 0x12, 0x78, 0x56];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&24000u32.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = Provider::new("gemini").unwrap();
+        provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let reply = json!({"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/wav","data":STANDARD.encode(&wav)}}]}}]}).to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes())
+                .await
+                .unwrap();
+        });
+        let res = provider
+            .request(
+                json!({"op":"tts","key":"test-key","model":"gemini-test-tts","body":{"contents":[]}}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["rate"], 24000);
+        assert_eq!(STANDARD.decode(res["audio"].as_str().unwrap()).unwrap(), pcm);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn gemini_pcm_downmixes_and_parses_rate() {
+        let (pcm, rate) = gemini_audio_pcm(&[1, 0, 3, 0], "audio/l16; rate=16000; channels=2").unwrap();
+        assert_eq!(rate, 16000);
+        assert_eq!(pcm, 2i16.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn gemini_stt_posts_audio_and_extracts_text() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = Provider::new("gemini").unwrap();
+        provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let audio = STANDARD.encode(b"RIFF-test");
+        let expected = audio.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1beta/models/gemini-test-stt:generateContent "), "{head}");
+            assert!(head.to_ascii_lowercase().contains("x-goog-api-key: test-key"), "{head}");
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["contents"][0]["parts"][1]["inlineData"]["data"], expected);
+            assert_eq!(req["contents"][0]["parts"][1]["inlineData"]["mimeType"], "audio/wav");
+            let reply = r#"{"candidates":[{"content":{"parts":[{"text":"Hello "},{"thought":true,"text":"ignore"},{"text":"world"}]}}]}"#;
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes())
+                .await
+                .unwrap();
+        });
+        let res = provider
+            .request(
+                json!({"op":"stt","key":"test-key","model":"gemini-test-stt","body":{
+                    "contents":[{"role":"user","parts":[{"text":"Расшифруй"},{"inlineData":{"mimeType":"audio/wav","data":audio}}]}]
+                }}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, json!({"text":"Hello world"}));
+        server.await.unwrap();
     }
 
     #[tokio::test]

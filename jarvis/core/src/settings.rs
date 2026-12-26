@@ -321,6 +321,9 @@ pub struct Profile {
 
 pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna"];
 pub const ELEVEN_DEFAULT_MODEL: &str = "eleven_flash_v2_5";
+pub const GEMINI_STT_DEFAULT_MODEL: &str = "gemini-3.5-transcribe";
+pub const GEMINI_TTS_DEFAULT_MODEL: &str = "gemini-3.1-flash-tts-preview";
+pub const GEMINI_TTS_DEFAULT_VOICE: &str = "Kore";
 
 impl Profile {
     pub fn normalize_wake_words(&mut self) -> bool {
@@ -456,10 +459,14 @@ impl Profile {
                 }
             }
         }
+        if self.stt_model.is_empty() && self.effective_stt_engine() == "gemini" {
+            self.stt_model = GEMINI_STT_DEFAULT_MODEL.into();
+        }
         if self.tts_model.is_empty() {
             self.tts_model = match self.effective_tts_engine() {
                 "elevenlabs" => ELEVEN_DEFAULT_MODEL.into(),
                 "openai" => "gpt-4o-mini-tts".into(),
+                "gemini" => GEMINI_TTS_DEFAULT_MODEL.into(),
                 _ => String::new(),
             };
         }
@@ -630,8 +637,15 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
     if engine == "elevenlabs" && (m.is_empty() || m.contains("realtime") || m.ends_with("_live")) {
         return "scribe_v2";
     }
+    if engine == "gemini" && (m.is_empty() || m.contains("live")) {
+        return GEMINI_STT_DEFAULT_MODEL;
+    }
     if m.is_empty() {
-        return if engine == "openai" { "gpt-4o-mini-transcribe" } else { "" };
+        return match engine {
+            "openai" => "gpt-4o-mini-transcribe",
+            "gemini" => GEMINI_STT_DEFAULT_MODEL,
+            _ => "",
+        };
     }
     m
 }
@@ -1964,6 +1978,20 @@ mod tests {
         s.music_source.clear();
         assert!(s.alice_music_enabled());
     }
+
+    #[test]
+    fn classic_gemini_defaults_fill_stt_and_tts_models() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"profiles":[{"id":"g","mode":"classic","engine":"classic","stt_engine":"gemini","llm_engine":"gemini","tts_engine":"gemini"}]}"#,
+        )
+        .unwrap();
+        migrate(&mut s);
+        let p = &s.profiles[0];
+        assert_eq!(p.effective_stt_engine(), "gemini");
+        assert_eq!(p.effective_tts_engine(), "gemini");
+        assert_eq!(p.stt_model, GEMINI_STT_DEFAULT_MODEL);
+        assert_eq!(p.tts_model, GEMINI_TTS_DEFAULT_MODEL);
+    }
 }
 
 #[cfg(test)]
@@ -1977,5 +2005,8 @@ mod stt_model_tests {
         assert_eq!(m("elevenlabs", "scribe_v3"), "scribe_v3");
         assert_eq!(m("openai", ""), "gpt-4o-mini-transcribe");
         assert_eq!(m("openai", " whisper-1 "), "whisper-1");
+        assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
+        assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
+        assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
     }
 }
