@@ -114,9 +114,37 @@ fn is_recent_remote_volume(pct: i64) -> bool {
         .is_some_and(|(r_pct, at)| at.elapsed() < Duration::from_millis(2500) && (r_pct - pct).abs() <= 10)
 }
 
+fn should_sync_volume_for_output(
+    is_follower: bool,
+    detached: bool,
+    output: Output,
+    sync_volume: bool,
+    peers: usize,
+) -> bool {
+    if !sync_volume || peers == 0 {
+        return false;
+    }
+    if is_follower {
+        !detached
+    } else {
+        matches!(output, Output::Shared(_))
+    }
+}
+
+fn is_volume_sync_active(g: &Group) -> bool {
+    let output = *g.output.lock().unwrap();
+    should_sync_volume_for_output(
+        g.cfg.host.is_some(),
+        g.is_detached(),
+        output,
+        g.sync_volume.load(Acquire),
+        g.peers.load(Acquire),
+    )
+}
+
 pub(crate) fn on_local_volume_changed(percent: i64) {
     let Some(g) = current() else { return };
-    if !g.sync_volume.load(Acquire) || g.peers.load(Acquire) == 0 {
+    if !is_volume_sync_active(&g) {
         return;
     }
     if crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_ducked() {
@@ -148,7 +176,7 @@ pub(crate) fn on_local_volume_changed(percent: i64) {
                 }
                 continue;
             }
-            let Some(g) = current().filter(|g| g.sync_volume.load(Acquire)) else {
+            let Some(g) = current().filter(|g| is_volume_sync_active(g)) else {
                 continue;
             };
             let live = peers();
@@ -696,7 +724,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             Ok("Готово".into())
         }
         Request::SetVolume { key, percent } => {
-            let Some(g) = current().filter(|g| g.cfg.key == key && g.sync_volume.load(Acquire)) else {
+            let Some(g) = current().filter(|g| g.cfg.key == key && is_volume_sync_active(g)) else {
                 return link.answer(Err(LOST.into())).await;
             };
             if app.timers.is_ringing() || crate::speakervol::is_alarm_vol_active() {
@@ -3106,6 +3134,19 @@ mod tests {
         assert!(should_return_local(Output::Shared(Side::Both), false));
         assert!(!should_return_local(Output::Local, true));
         assert!(!should_return_local(Output::Local, false));
+    }
+
+    #[test]
+    fn volume_sync_only_runs_for_active_shared_output() {
+        assert!(!should_sync_volume_for_output(false, false, Output::Local, true, 1));
+        assert!(!should_sync_volume_for_output(false, false, Output::Remote, true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Right), true, 1));
+        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Both), true, 2));
+        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), false, 1));
+        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 0));
+        assert!(should_sync_volume_for_output(true, false, Output::Shared(Side::Both), true, 1));
+        assert!(!should_sync_volume_for_output(true, true, Output::Shared(Side::Both), true, 1));
     }
 
     #[test]
