@@ -287,6 +287,8 @@ pub fn step_volume_fine(dir: i64) -> f64 {
     crate::vqe_ctl::set_volume(rounded);
     *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
     log::info!("громкость колонки: {:.0}%", next * 10.0);
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed((next * 10.0).round() as i64);
     next
 }
 
@@ -305,6 +307,13 @@ pub fn speaker_percent() -> Option<i64> {
 /// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
 /// по её шкале 0..10. Возвращает выставленный процент.
 pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
+    let applied = set_volume_percent_from_sync(pct)?;
+    crate::multiroom::house::on_local_volume_changed(applied);
+    Ok(applied)
+}
+
+/// Установить громкость без обратного оповещения других колонок (используется синхронизацией).
+pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
     let pct = (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5;
     let level = pct as f64 / 10.0;
     let _write = VOLUME_WRITE.lock().unwrap();
@@ -376,12 +385,21 @@ pub fn step_volume(dir: i64) -> i64 {
         log::info!("громкость: {e}");
     }
     log::info!("громкость колонки: {next}");
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(next * 10);
     next
 }
 
 pub fn update_live_volume(level_0_10: f64) {
     if level_0_10.is_finite() {
-        *LIVE_VOL.lock().unwrap() = Some((level_0_10.clamp(0.0, 10.0), Instant::now()));
+        let clamped = level_0_10.clamp(0.0, 10.0);
+        *LIVE_VOL.lock().unwrap() = Some((clamped, Instant::now()));
+        static LAST_LIVE_PCT: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
+        let pct = ((clamped * 2.0).round() * 5.0) as i64;
+        let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
+        if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
+            crate::multiroom::house::on_local_volume_changed(pct);
+        }
     }
 }
 
@@ -1462,8 +1480,12 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
 /// в панели просто меняют цель. Шаги — «громче»/«тише»: их Алиса выполняет на колонке сама, без облака
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
+    let clamped = lvl.clamp(0, 10);
     let _write = VOLUME_WRITE.lock().unwrap();
-    apply_volume_level(lvl.clamp(0, 10))
+    apply_volume_level(clamped)?;
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(clamped * 10);
+    Ok(())
 }
 
 fn apply_volume_level(lvl: i64) -> Result<(), String> {

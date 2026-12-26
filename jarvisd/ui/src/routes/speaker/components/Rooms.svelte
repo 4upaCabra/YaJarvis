@@ -1,5 +1,6 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
+  import SettingSelect from "#components/SettingSelect.svelte";
   import {onMount} from "svelte";
   import {api,toast} from "#helpers/core.js";
   let {settings,save,pending}=$props();
@@ -16,7 +17,7 @@
     }catch{/* Сдвиг звука покажем, когда колонка ответит. */}
   }
   onMount(()=>{void load();const id=setInterval(()=>{if(!document.hidden)void load()},5000);return ()=>{controller.abort();clearInterval(id)}});
-  async function action(mode){
+  async function action(mode, delayArg){
     if(busy)return;
     const signal=controller.signal;
     queryId++;busy=mode;
@@ -24,6 +25,9 @@
       if(mode==="measure"){
         manual=false;
         proposal=(await api("POST","/api/speaker/room",{},{signal})).eq;
+      }else if(mode==="sync_volume"){
+        const data=await api("POST",url,{mode:"sync_volume",sync_volume:Boolean(delayArg)},{signal});
+        group=data;
       }else{
         const data=await api("POST",url,{mode,side:group?.side||"both",delay},{signal});
         group=data;delay=data.delay||0;
@@ -88,6 +92,14 @@
           format={(value) => value + " мс"} disabled={!!busy}
           onchange={(value) => { delay = value; return action("delay"); }} />
         <small>Если звук на колонках расходится, подвиньте ползунок до совпадения.</small>
+      </div>
+      <div class="f">
+        <label for="room-sync-volume">Синхронизация громкости</label>
+        <SettingSelect id="room-sync-volume" label="Синхронизация громкости"
+          value={Boolean(group.sync_volume)}
+          disabled={!!busy}
+          onchange={(next) => action("sync_volume", next)} />
+        <small>Менять громкость сразу на всех колонках группы — с кнопок, голосом и из панели.</small>
       </div>
     </div>
   </section>

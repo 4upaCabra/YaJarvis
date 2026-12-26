@@ -747,6 +747,12 @@ fn hardware_cut_needs_a_full_off_on_transition() {
     assert_eq!(latch.observe(0, true), Some(false));
 }
 
+static MEDIA_GRABBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn media_grabbed() -> bool {
+    MEDIA_GRABBED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Следить за аппаратными кнопками (сброс пароля, громкость, mute, play/pause, Bluetooth-пейринг >= 2 с).
 pub fn watch_actions(on_action: impl Fn(ButtonAction) + Send + 'static) {
     let devs: Vec<_> = std::fs::read_dir("/dev/input")
@@ -850,20 +856,27 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             let mut grabbed=Vec::new();
             let mut last_call_tap=None::<Instant>;
             while !pfds.is_empty() {
-                let active=crate::multiroom::house::in_call();
-                if exclusive!=active {
+                let in_call=crate::multiroom::house::in_call();
+                let want_grab=in_call || crate::multiroom::follower_active();
+                if exclusive!=want_grab {
                     const EVIOCGRAB: u32=0x40044590;
-                    if active {
+                    if want_grab {
                         for &fd in &media {
                             if pfds.iter().any(|p|p.fd==fd) && unsafe{libc::ioctl(fd,EVIOCGRAB as _,1)}==0 {
                                 grabbed.push(fd);
                             }
                         }
-                        log::info!("Звонок: выделенных панелей управления {}",grabbed.len());
+                        MEDIA_GRABBED.store(!grabbed.is_empty(), std::sync::atomic::Ordering::Release);
+                        if in_call {
+                            log::info!("Звонок: выделенных панелей управления {}",grabbed.len());
+                        } else {
+                            log::info!("Стереопара: перехват панели управления ведомой колонки ({})",grabbed.len());
+                        }
                     } else {
                         for fd in grabbed.drain(..){unsafe{libc::ioctl(fd,EVIOCGRAB as _,0);}}
+                        MEDIA_GRABBED.store(false, std::sync::atomic::Ordering::Release);
                     }
-                    exclusive=active;
+                    exclusive=want_grab;
                     resolver=ButtonResolver::default();
                 }
                 for p in &mut pfds {
@@ -932,9 +945,10 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                                 && matches!(val, 0 | 1 | 2)
                                 && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION | KEY_SCREENSAVER)
                             {
-                                if matches!(code,KEY_PLAYPAUSE|KEY_ACTION) && (exclusive || crate::multiroom::house::in_call()
-                                    || last_call_tap.is_some_and(|at|at.elapsed()<Duration::from_millis(650))) {
-                                    if val==1 && crate::multiroom::house::in_call() && last_call_tap.is_none_or(|at|at.elapsed()>Duration::from_millis(400)){
+                                let call_now = crate::multiroom::house::in_call();
+                                if matches!(code,KEY_PLAYPAUSE|KEY_ACTION)
+                                    && (call_now || last_call_tap.is_some_and(|at|at.elapsed()<Duration::from_millis(650))) {
+                                    if val==1 && call_now && last_call_tap.is_none_or(|at|at.elapsed()>Duration::from_millis(400)){
                                         last_call_tap=Some(Instant::now());
                                         on_action(ButtonAction::PlayPause);
                                     }
@@ -949,6 +963,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 }
                 for i in remove.into_iter().rev() {
                     grabbed.retain(|fd|*fd!=pfds[i].fd);
+                    MEDIA_GRABBED.store(!grabbed.is_empty(), std::sync::atomic::Ordering::Release);
                     media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
                     latches.remove(i);

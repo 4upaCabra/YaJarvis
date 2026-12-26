@@ -1063,7 +1063,7 @@ async fn run(f: Flags, store: settings::Store) {
         let app = app.clone();
         // Звонит будильник: касание «Алисы» ждёт, одно оно или двойное (выключить или отложить).
         let ringing = app.engine.clone();
-        buttons::set_defer_action_tap(move || ringing.timers.is_ringing());
+        buttons::set_defer_action_tap(move || ringing.timers.is_ringing() || multiroom::follower_active());
         buttons::watch_actions(move |act| match act {
             // Mute and stopping a signal must remain available with the child lock.
             _ if app.store.with(|s| s.modes.lock_buttons)
@@ -1108,11 +1108,21 @@ async fn run(f: Flags, store: settings::Store) {
                         log::info!("кнопка: Bluetooth — {}", result.unwrap_or_else(|_| "команда не принята"));
                         return;
                     }
+                    if multiroom::follower_active() {
+                        app.engine.music.suppress_alice_button();
+                        if multiroom::house::detach_follower_to_local().await {
+                            log::info!("кнопка: ведомая колонка переведена в локальный режим");
+                            return;
+                        }
+                    }
                     if !multiroom::house::in_call(){app.engine.music.pause_button(&app.plugins).await;}
                 });
             }
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
-                if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
+                if app.store.with(|s| s.standalone_no_alice)
+                    || !speakervol::is_alice_available()
+                    || buttons::media_grabbed()
+                {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
                     if app.engine.music.phone.playing() {
                         let e = app.engine.clone();
@@ -1156,6 +1166,9 @@ async fn run(f: Flags, store: settings::Store) {
                 let rt = app.engine.rt.clone();
                 rt.spawn(async move {
                     let (op, args) = if forward { ("next", serde_json::Value::Null) } else { ("prev", serde_json::Value::Null) };
+                    if multiroom::follower_active() && multiroom::house::forward_media(op).await {
+                        return;
+                    }
                     match app.engine.music.transport(&app.plugins, op, args).await {
                         Ok(()) => {
                             log::info!("кнопки: смах — {} трек", if forward { "следующий" } else { "предыдущий" })
