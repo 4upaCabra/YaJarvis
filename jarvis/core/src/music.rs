@@ -1537,7 +1537,7 @@ impl Music {
         let (op, args) = if queue {
             ("enqueue", json!({"id": first["ID"], "title": first["Title"], "author": first["Author"]}))
         } else {
-            ("play_id", json!({"shorts": shorts}))
+            ("play_id", json!({"shorts": shorts, "query": query, "continuation": results["continuation"]}))
         };
         match self.call_provider(host, "youtube", op, args).await {
             Ok(track) if queue => format!("В очереди: {}.", title(&track)),
@@ -2524,7 +2524,7 @@ fn youtube_short_selection(results: &Value) -> Vec<Value> {
             "Title": item["Title"].as_str().unwrap_or_default(),
             "Author": item["Author"].as_str().unwrap_or_default(),
         }))
-    }).take(6).collect()
+    }).take(100).collect()
 }
 
 fn valid_yt_id(id: &str) -> bool {
