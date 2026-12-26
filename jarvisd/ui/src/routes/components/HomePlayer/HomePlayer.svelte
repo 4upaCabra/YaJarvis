@@ -1,6 +1,7 @@
 <script>
   import HomeVolume from "../HomeVolume/HomeVolume.svelte";
   import CoverBackground from "#components/CoverBackground.svelte";
+  import OutputPicker from "#components/OutputPicker.svelte";
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -148,5 +149,6 @@
     <button class="cbtn big" type="submit" aria-label={query.trim() ? "Включить по запросу" : "Включить музыку"}
       aria-busy={playback === "loading"} disabled={playback === "loading"}>{@html icon("play", "solid")}</button>
   </form>
+  <OutputPicker compact />
   <HomeVolume embedded />
 </section>

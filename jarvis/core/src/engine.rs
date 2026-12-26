@@ -6207,6 +6207,8 @@ impl Engine {
                         // Alice logs the same transport frame for voice and button.
                         // Only the input-device handler can prove a physical press.
                         if !e.alarm_blocks_voice() { let _ = e.dismiss_timer_button("кнопка"); }
+                    } else if crate::multiroom::follower_active() {
+                        e.music.suppress_alice_button();
                     } else {
                         e.rt.block_on(e.music.pause_button(&e.host));
                     }
