@@ -360,6 +360,9 @@ fn save_profile_in_store(
             )));
         }
     }
+    if p.fallback == p.id || !s.profiles.iter().any(|x| x.id == p.fallback) {
+        p.fallback.clear();
+    }
     if let Some(old) = s
         .profiles
         .iter_mut()
@@ -507,6 +510,7 @@ pub async fn delete_profile(
             return Err(invalid("Сначала включите другого ассистента"));
         }
         s.profiles.retain(|p| &p.id != id);
+        crate::fallback::forget(s, id);
         Ok(())
     }) {
         Ok(()) => {
@@ -632,6 +636,23 @@ mod tests {
                 "/api/state не отдаёт настройку {key}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_points_only_to_another_existing_assistant() {
+        let dir = std::env::temp_dir();
+        let mut s = Settings::default();
+        s.profiles = ["one", "two"].map(|id| Profile { id: id.into(), name: id.into(), ..Default::default() }).into();
+        for (target, saved) in [("two", "two"), ("one", ""), ("gone", ""), ("", "")] {
+            let mut p = Profile { id: "one".into(), name: "one".into(), fallback: target.into(), ..Default::default() };
+            save_profile_in_store(&mut s, &dir, &mut p).unwrap();
+            assert_eq!(s.profiles[0].fallback, saved, "{target}");
+        }
+        s.profiles[0].fallback = "two".into();
+        s.profiles.retain(|p| p.id != "two");
+        crate::fallback::forget(&mut s, "two");
+        assert_eq!(s.profiles[0].fallback, "");
+        assert!(!serde_json::to_string(&s.profiles[0]).unwrap().contains("\"fallback\""), "старые настройки не меняются");
     }
 
     #[test]

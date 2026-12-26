@@ -299,6 +299,9 @@ pub struct Profile {
     /// Голос на старых моделях Gemini (3.x, 2.5), когда у Gemini 4 кончился лимит. Пусто — тот же.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub voice_fallback: String,
+    /// Ассистент, который отвечает, пока у этого лимит или его сервис недоступен. Пусто: никто.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fallback: String,
     pub backend_model: String,
     pub effort: String,
     pub priority: bool,

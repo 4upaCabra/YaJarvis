@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RATE: usize = 16000;
+pub(crate) const RATE: usize = 16000;
 /// Фразы, которые Vosk ловит после «Джарвис» и без сценария: их выполняет быстрый путь умного дома.
 const BUILTIN_PHRASES: &[&str] = &["включи свет", "выключи свет", "включи весь свет", "выключи весь свет"];
 pub(crate) const INTERRUPTED: &str = "озвучку прервали";
@@ -83,6 +83,11 @@ struct St {
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
     dialog_profile_id: Option<String>,
+    /// Кого звали, если отвечает его запасной.
+    asked_profile_id: Option<String>,
+    /// Есть кому отдать вопрос: копить звук, пока ассистент не ответил.
+    keep_replay: bool,
+    replay: Option<crate::fallback::Replay>,
     echo: EchoWindow,
     input_at: Option<Instant>,
     playback_started_at: Option<Instant>,
@@ -92,6 +97,34 @@ struct St {
 }
 
 impl St {
+    /// Вернуть звук туда, откуда его возьмёт следующий ассистент. `false`: разговор ещё не слышал ничего,
+    /// всё лежит в `hold` как было. `None`: повторять нельзя, ассистент уже ответил или действовал.
+    fn rewind(&mut self) -> Option<bool> {
+        self.keep_replay = false;
+        let heard = match self.replay.take() {
+            Some(replay) => {
+                self.hold_echo = replay.echo;
+                self.hold = replay.into_pcm();
+                self.hold_clean.clear();
+                self.preroll_clean.clear();
+                true
+            }
+            None if self.holding && self.live.is_none() => false,
+            None => return None,
+        };
+        self.live = None;
+        self.holding = true;
+        Some(heard)
+    }
+
+    /// Слово того, вместо кого сейчас отвечает запасной, ассистента не меняет.
+    fn same_dialog(&self, target: String) -> String {
+        match &self.dialog_profile_id {
+            Some(current) if self.asked_profile_id.as_ref() == Some(&target) => current.clone(),
+            _ => target,
+        }
+    }
+
     // Завершение по таймауту может совпасть с кнопкой или командой «стоп».
     fn claim_cancel(&mut self) -> bool {
         if self.cancel_signaled || self.aborted || (!self.busy && self.live.is_none()) {
@@ -379,12 +412,16 @@ fn handoff_initial_audio(
     if !first.is_empty() {
         session.feed(&boost(&first, mic_boost_db));
     }
+    let fed_samples = first.len();
+    if st.keep_replay {
+        st.replay = Some(crate::fallback::Replay::new(first, echo));
+    }
 
     let stats = InitialAudioStats {
         preroll_samples: preroll.len(),
         preroll_fed_samples: preroll_slice.len(),
         hold_samples,
-        fed_samples: first.len(),
+        fed_samples,
         dropped_preroll_samples: preroll.len().saturating_sub(preroll_slice.len()),
         dropped_hold_samples: 0,
         has_wake_reply: play_reply,
@@ -614,6 +651,7 @@ pub struct Engine {
     human_until: Mutex<Option<Instant>>,
     /// Ассистент последнего разговора — чат на главной показывает его.
     last_profile: Mutex<Option<String>>,
+    pub pauses: crate::fallback::Pauses,
     /// Быстрые фразы-активаторы: сеанс Vosk после слова и кеш фраз из сценариев HA.
     phrase_spot: Mutex<Option<crate::phrasespot::Spot>>,
     phrases: crate::phrasespot::Phrases,
@@ -1236,7 +1274,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -1963,6 +2001,9 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
+                        if !mic_muted && let Some(replay) = e.st.lock().unwrap().replay.as_mut() {
+                            replay.push(&clean);
+                        }
                         if mic_muted {
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
@@ -2016,6 +2057,7 @@ impl Engine {
                                 )
                             };
                             let target_id = h.profile_id.clone().unwrap_or_else(|| e.store.with(|s| s.active.clone()));
+                            let target_id = e.st.lock().unwrap().same_dialog(target_id);
                             let wake_prob = h.prob;
                             if switch_wake(current_id.as_deref(), &target_id, live.dialog().followups_blocked(),
                                 recent, playback_started_at.is_some(), wake_prob)
@@ -2164,7 +2206,7 @@ impl Engine {
         };
         let wake_prob = 0.99;
         if let Some(live) = live {
-            let resolved_target = target_profile_id.clone().unwrap_or(active_id);
+            let resolved_target = self.st.lock().unwrap().same_dialog(target_profile_id.clone().unwrap_or(active_id));
             if switch_wake(current_id.as_deref(), &resolved_target, live.dialog().followups_blocked(),
                 recent, playback_started_at.is_some(), wake_prob) {
                 self.switch_live_dialog(
@@ -2845,6 +2887,13 @@ impl Engine {
                 .unwrap_or_else(|| s.active_profile());
             (p.id, p.name)
         });
+        let asked_profile_id = resolved_profile_id;
+        let has_spare = self.store.with(|s| crate::fallback::assigned(s, &asked_profile_id).is_some());
+        let spare = if has_spare {
+            let settings = self.store.get();
+            self.pauses.instead_of(&settings, &asked_profile_id, Instant::now(), &|p| profile_missing(&self.host, &settings, p).is_empty())
+        } else { None };
+        let resolved_profile_id = spare.clone().unwrap_or_else(|| asked_profile_id.clone());
         let (clip, wake_at, epoch) = {
             let mut st = self.st.lock().unwrap();
             if self.mic.is_muted() || st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
@@ -2854,6 +2903,9 @@ impl Engine {
             st.busy = true;
             st.cancel_signaled = false;
             st.dialog_profile_id = Some(resolved_profile_id.clone());
+            st.asked_profile_id = spare.is_some().then(|| asked_profile_id.clone());
+            st.keep_replay = has_spare && spare.is_none();
+            st.replay = None;
             *self.last_profile.lock().unwrap() = Some(resolved_profile_id.clone());
             st.echo = EchoWindow::default();
             st.playback_started_at = None;
@@ -2930,6 +2982,9 @@ impl Engine {
                                 let mut st = self.engine.st.lock().unwrap_or_else(|p| p.into_inner());
                                 st.pending_wake = None;
                                 st.dialog_profile_id = None;
+                                st.asked_profile_id = None;
+                                st.keep_replay = false;
+                                st.replay = None;
                                 st.busy = false;
                                 st.live = None;
                                 st.aborted = false;
@@ -2966,20 +3021,38 @@ impl Engine {
                 } else {
                     // Распознаватель команд слушает параллельно: разговор и отклик не ждут его.
                     if by_word { e.spawn_local_turn(wake_phrase.clone(), epoch, wake_at, preroll.clone()); }
-                    e.converse(
-                        source_label,
+                    let ask = |profile: &str, cue_played: bool, preroll: Vec<i16>, wake_id: Option<String>| e.converse(
+                        source_label.clone(),
                         by_word,
                         sure,
-                        false,
+                        cue_played,
                         preroll,
-                        clip,
-                        raw_clip,
+                        clip.clone(),
+                        raw_clip.clone(),
                         wake_at,
                         prob,
                         wake_id,
-                        wake_phrase,
-                        Some(resolved_profile_id),
-                    )
+                        wake_phrase.clone(),
+                        Some(profile.to_owned()),
+                    );
+                    match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
+                        None => None,
+                        Some(failure) if resolved_profile_id != asked_profile_id => {
+                            // Не смог и запасной: называем причину того, кого звали.
+                            e.assistant_failed(&resolved_profile_id, &failure);
+                            Some(e.pauses.reason(&asked_profile_id).unwrap_or(failure))
+                        }
+                        Some(failure) => match e.hand_over(&asked_profile_id, &failure) {
+                            None => Some(failure),
+                            Some((spare, heard)) => {
+                                let preroll = if heard { vec![] } else { preroll };
+                                ask(&spare, heard, preroll, None).map(|second| {
+                                    e.assistant_failed(&spare, &second);
+                                    failure
+                                })
+                            }
+                        },
+                    }
                 };
                 if let Some(token) = pause
                     && e.player.wait_released(Duration::from_millis(1500))
@@ -2993,6 +3066,9 @@ impl Engine {
                     let mut st = e.st.lock().unwrap();
                     let q = st.pending_wake.take();
                     st.dialog_profile_id = None;
+                    st.asked_profile_id = None;
+                    st.keep_replay = false;
+                    st.replay = None;
                     if q.is_some() {
                         st.last_wake = None;
                     }
@@ -3802,6 +3878,33 @@ impl Engine {
         self.play_sound(if ok { crate::sounds::Sound::TurnOn } else { crate::sounds::Sound::Error });
     }
 
+    /// Запомнить отказ. Возвращает запасного, если вопрос можно отдать ему.
+    fn assistant_failed(&self, id: &str, failure: &crate::voice_error::VoiceFailure) -> Option<String> {
+        let s = self.store.get();
+        self.pauses.failed(&s, id, failure, Instant::now(), &|p| profile_missing(&self.host, &s, p).is_empty())
+    }
+
+    /// Отдать тот же вопрос запасному ассистенту. Второе значение: слышал ли вопрос основной.
+    fn hand_over(&self, asked: &str, failure: &crate::voice_error::VoiceFailure) -> Option<(String, bool)> {
+        let spare = self.assistant_failed(asked, failure)?;
+        let heard = {
+            let mut st = self.st.lock().unwrap();
+            if self.mic.is_muted() || st.aborted || st.pending_wake.is_some() {
+                return None;
+            }
+            let heard = st.rewind()?;
+            st.dialog_profile_id = Some(spare.clone());
+            st.asked_profile_id = Some(asked.to_owned());
+            heard
+        };
+        log::warn!("{}", failure.log_line());
+        log::info!("Джарвис: основной ассистент недоступен ({}), отвечает запасной", failure.code());
+        *self.last_profile.lock().unwrap() = Some(spare.clone());
+        self.store.set_dialog_profile(Some(spare.clone()));
+        self.leds.configure(&self.store.led_for());
+        Some((spare, heard))
+    }
+
     fn should_announce_failure(&self, failure: &crate::voice_error::VoiceFailure, now: Instant) -> bool {
         if failure.expected {
             return false;
@@ -4257,6 +4360,7 @@ impl Engine {
                         close(&sess);
                         return None;
                     }
+                    if x.dialog().acted() { self.st.lock().unwrap().replay = None; }
                     if let Some(failure) = x.last_failure() {
                         events.ended("error");
                         x.dialog().finish_turn(&failure.detail);
@@ -4315,6 +4419,12 @@ impl Engine {
                             }
                         }
                         if is_loud {
+                            if !answered {
+                                self.pauses.answered(&p.id);
+                                let mut st = self.st.lock().unwrap();
+                                st.keep_replay = false;
+                                st.replay = None;
+                            }
                             answered = true;
                             if p.single_reply {
                                 x.dialog().block_followups();
@@ -6810,6 +6920,99 @@ mod tests {
         assert!(st.live.is_some());
         // Ложное wake / тихий буфер без срабатывания детектора не подменяет heard_input_since.
         assert!(!spy.dialog.heard_input_since(opening_at));
+    }
+
+    #[test]
+    fn spare_assistant_hears_the_same_question_once() {
+        let opening_at = std::time::Instant::now();
+        let hand = |st: &mut super::St, preroll: &[i16], cue: bool| {
+            let spy = SpySession::new(opening_at);
+            let sess: std::sync::Arc<dyn crate::session::Session> = spy.clone();
+            super::handoff_initial_audio(st, "chatgpt", preroll, opening_at, 6, cue, &sess);
+            spy
+        };
+        let question: Vec<i16> = (0..3200).map(|i| (i % 90) as i16 + 700).collect();
+        let tail: Vec<i16> = (0..640).map(|i| (i % 70) as i16 + 900).collect();
+        let mut st = super::St {
+            holding: true, hold: question.clone(), hold_echo: 500, keep_replay: true, ..Default::default()
+        };
+        let preroll = vec![900i16; 8000];
+        let first = hand(&mut st, &preroll, true);
+        // Соединение ещё открывается, человек договаривает.
+        st.replay.as_mut().unwrap().push(&tail);
+        assert_eq!(st.rewind(), Some(true));
+        assert!(st.holding && st.live.is_none());
+        let second = hand(&mut st, &[], true);
+        let mut whole = question.clone();
+        whole.extend(&tail);
+        assert_eq!(first.all_samples(), super::boost(&question, 6));
+        assert_eq!(second.all_samples(), super::boost(&whole, 6), "усиление один раз, начало и конец на месте");
+        let echo = |s: &SpySession| s.echo.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((echo(&first), echo(&second)), (500, 500));
+        assert!(st.replay.is_none(), "третьего круга нет");
+        assert_eq!(st.rewind(), None);
+    }
+
+    #[test]
+    fn question_is_kept_only_when_someone_can_take_it() {
+        let sess: std::sync::Arc<dyn crate::session::Session> = SpySession::new(std::time::Instant::now());
+        // Запасного нет: звук не копится, после отказа повторять нечего.
+        let mut st = super::St { holding: true, hold: vec![800; 1600], ..Default::default() };
+        super::handoff_initial_audio(&mut st, "chatgpt", &[], std::time::Instant::now(), 0, false, &sess);
+        assert!(st.replay.is_none());
+        assert_eq!(st.rewind(), None);
+        // Основной отказал, не открывая разговора: вопрос цел.
+        let mut st = super::St { holding: true, hold: vec![800; 1600], keep_replay: true, ..Default::default() };
+        assert_eq!(st.rewind(), Some(false));
+        assert_eq!(st.hold.len(), 1600);
+    }
+
+    #[test]
+    fn name_of_the_asked_assistant_keeps_the_spare_talking() {
+        let mut st = super::St { dialog_profile_id: Some("spare".into()), asked_profile_id: Some("main".into()), ..Default::default() };
+        assert_eq!(st.same_dialog("main".into()), "spare");
+        assert_eq!(st.same_dialog("third".into()), "third");
+        st.asked_profile_id = None;
+        assert_eq!(st.same_dialog("main".into()), "main");
+    }
+
+    #[tokio::test]
+    async fn hand_over_respects_stop_mute_and_missing_setup() {
+        let dir = std::env::temp_dir().join(format!("jarvis-spare-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins").join("all");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), serde_json::json!({"id":"all","name":"all","version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":["stt","llm","tts"]}).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), "return {transcribe=function() return {text=''} end,chat=function() return 'ok' end,speak=function() return {audio='',rate=24000} end}").unwrap();
+        let engine = new_test_engine(&dir);
+        engine.host.load().await;
+        engine.store.update(|s| {
+            s.profiles = [("main", "gemini", "spare"), ("spare", "classic", ""), ("bare", "grok", ""), ("lone", "gemini", "bare")]
+                .map(|(id, engine, fallback)| super::Profile {
+                    id: id.into(), engine: engine.into(), fallback: fallback.into(),
+                    mode: if engine == "classic" { "classic" } else { "live" }.into(),
+                    stt_engine: "all".into(), llm_engine: "all".into(), tts_engine: "all".into(), ..Default::default()
+                }).into();
+            Ok::<_, std::io::Error>(())
+        }).unwrap();
+        let failure = crate::voice_error::classify("gemini", crate::voice_error::Stage::Connect, "HTTP 429", None, false);
+        let ready = || { let mut st = engine.st.lock().unwrap(); st.holding = true; st.live = None; st.aborted = false; st.pending_wake = None; };
+        ready();
+        let missing = |id: &str| engine.store.with(|s| super::profile_missing(&engine.host, s, s.profiles.iter().find(|p| p.id == id).unwrap()));
+        assert_eq!(missing("spare"), "", "запасной настроен");
+        assert!(!missing("bare").is_empty());
+        assert_eq!(engine.hand_over("main", &failure), Some(("spare".into(), false)));
+        assert_eq!(engine.store.dialog_profile_id().as_deref(), Some("spare"));
+        assert_eq!(engine.last_profile().as_deref(), Some("spare"));
+        assert_eq!(engine.st.lock().unwrap().same_dialog("main".into()), "spare");
+        assert_eq!(engine.hand_over("lone", &failure), None, "запасной не настроен");
+        ready();
+        engine.st.lock().unwrap().aborted = true;
+        assert_eq!(engine.hand_over("main", &failure), None, "человек остановил разговор");
+        ready();
+        engine.st.lock().unwrap().pending_wake = Some(super::PendingWake { source: "слово".into(), phrase: String::new(), prob: 1.0, profile_id: None });
+        assert_eq!(engine.hand_over("main", &failure), None, "уже позвали другого");
+        engine.host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

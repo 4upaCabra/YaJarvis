@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 const MAX_NOTES_CHARS: usize = 32_000;
 
 /// Обрезает текст релиза по границе строки, не разрывая Markdown-разметку посередине.
-fn trim_release_notes(raw: &str, max_chars: usize) -> String {
+pub(crate) fn trim_release_notes(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
         return raw.to_owned();
     }

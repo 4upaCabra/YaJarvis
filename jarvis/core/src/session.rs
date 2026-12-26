@@ -77,6 +77,8 @@ struct DState {
     user_finalized: bool,
     finalized_len: usize,
     tool_called_turn: i64,
+    /// В разговоре уже что-то выполняли: повторять вопрос другому ассистенту нельзя.
+    acted: bool,
     awaiting_tool_reply: bool,
     tool_finished_at: Option<Instant>,
     model: String,
@@ -277,6 +279,7 @@ impl Dialog {
         if st.local_schedule || st.reading_saved_answer || st.schedule_calls.contains(&key) {return false;}
         if st.turn==0 {self.next_turn(&mut st);}
         st.tool_called_turn=st.turn;
+        st.acted=true;
         st.schedule_calls.push(key);
         true
     }
@@ -288,6 +291,11 @@ impl Dialog {
             self.next_turn(&mut st);
         }
         st.tool_called_turn = st.turn;
+        st.acted = true;
+    }
+
+    pub fn acted(&self) -> bool {
+        self.st.lock().unwrap().acted
     }
 
     /// Успела ли живая модель вызвать инструмент в указанном ходе `turn_id`.
@@ -987,8 +995,10 @@ mod tests {
         d.on_user("переключи на аниме тян");
         let turn1 = d.utterance().0;
         assert!(!d.tool_called_on_turn(turn1));
+        assert!(!d.acted());
         d.note_tool_call();
         assert!(d.tool_called_on_turn(turn1));
+        assert!(d.acted());
 
         // New turn after provider_turn_complete clears flag for the next turn
         d.on_bot("Переключаю.");
@@ -996,6 +1006,7 @@ mod tests {
         d.on_user("включи следующий");
         let turn2 = d.utterance().0;
         assert_ne!(turn1, turn2);
+        assert!(d.acted(), "действие помнится до конца разговора");
         assert!(!d.tool_called_on_turn(turn2));
 
         // Tool call BEFORE user transcript (immediately after previous turn completed)

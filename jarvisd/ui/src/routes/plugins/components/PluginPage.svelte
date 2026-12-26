@@ -8,12 +8,14 @@
   import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
   import PluginName from "./PluginName.svelte";
+  import PluginNotes from "#components/PluginNotes.svelte";
 
   let { plugin, services, panel } = $props();
   let item = $derived(plugin.item);
   let source = $derived(plSourceUrl(item.x));
   let installed = $derived(item.x.inst);
-  let update = $derived(plCatItem(installed));
+  // От item, а не installed: каталог приходит позже, сам плагин при этом не меняется.
+  let update = $derived(plCatItem(item.x.inst));
   let toggling = $state(false);
   let meta = $derived([
     installed.version && "версия " + installed.version,
@@ -68,6 +70,9 @@
       {/if}
       <small>{meta}</small>
     </div>
+    {#if plHasUpdate(installed, update)}
+      {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}
+    {/if}
   </div>
 </section>
 

@@ -259,6 +259,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
         .route("/api/plugins/{id}/icon", get(plugins::icon))
+        .route("/api/plugins/{id}/release-notes", get(plugins::release_notes))
         .route("/api/plugins/{id}", delete(plugins::remove))
         .route("/api/onboarded", post(plugins::onboarded))
         .route("/api/talk", post(talk::talk))

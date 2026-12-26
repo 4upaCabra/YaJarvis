@@ -3,7 +3,7 @@
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
-  import { usesOpenAiModel } from "../profileDraft.js";
+  import { spareAssistants, usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
@@ -22,6 +22,7 @@
   let geminiAgents = $state.raw(defaultAgentPresets);
   let geminiAgentsLoaded = false;
   let classic = $derived(profile.engine === "classic");
+  const spares = spareAssistants(S.profiles, original.id);
   let subscription = $derived(profile.engine === "chatgpt" || (classic && profile.llm_engine === "chatgpt"));
   let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
   let usesGemini = $derived(profile.engine === "gemini" || (classic && profile.llm_engine === "gemini"));
@@ -128,6 +129,14 @@
       </div>
     {:else}
       <p class="note" id="p-no-engine">Установите и включите голосовой плагин в <a href="/connections/plugins">«Подключениях»</a>.</p>
+    {/if}
+    {#if spares.length}
+      <div class="f">
+        <label for="p-fallback">Запасной ассистент</label>
+        <SettingSelect id="p-fallback" label="Запасной ассистент" value={spares.some(([id]) => id === profile.fallback) ? profile.fallback : ""}
+          options={[["", "Нет"], ...spares]} onchange={(fallback) => onedit({ fallback })} />
+        <small class="meta">Ответит вместо этого, если у него лимит или сервис недоступен. Повторять вопрос не нужно. Когда лимит пройдёт, вернётся основной.</small>
+      </div>
     {/if}
 
     {#if engineReady && profile.engine === "chatgpt"}

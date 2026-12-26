@@ -25,6 +25,7 @@ mod music;
 mod multiroom;
 mod acoustics;
 mod engine;
+mod fallback;
 mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]

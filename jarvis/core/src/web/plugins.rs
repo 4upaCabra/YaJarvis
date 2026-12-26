@@ -259,6 +259,14 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Byte
     }
 }
 
+/// «Что изменилось»: спрашиваем GitHub, только когда человек раскрыл описание.
+pub async fn release_notes(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.plugins.release_notes(&id).await {
+        Ok(notes) => reply(StatusCode::OK, notes),
+        Err(e) => bad(e),
+    }
+}
+
 /// Своя иконка плагина. Отдаётся как картинка в песочнице: даже открытая напрямую, она ничего не исполнит.
 pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
     use axum::{http::header, response::IntoResponse};

@@ -3,6 +3,10 @@ import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelSt
 export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
 export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(engine);
 
+/** Кого можно назначить запасным: любого другого ассистента. */
+export const spareAssistants = (profiles, id) =>
+  (profiles || []).filter((p) => p.id !== id).map((p) => [p.id, p.name]);
+
 export function createProfile(base, state) {
   const profile = structuredClone(base || {
     id: "", name: "", color: state.profiles.length % 6 + 1, mode: "live", engine: "", voice: "",
@@ -50,6 +54,7 @@ export function profilePayload(profile, models) {
     effort: models.effort,
   };
   delete payload.wake_word;
+  payload.fallback = profile.fallback || "";
   if (profile.engine !== "chatgpt") delete payload.chatgpt_dot_id;
   else if (!profile.chatgpt_dot) delete payload.chatgpt_dot_id;
   else payload.chatgpt_dot_id = (profile.chatgpt_dot_id || "").trim();

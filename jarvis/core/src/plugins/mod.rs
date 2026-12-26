@@ -2,6 +2,7 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod catalog;
+mod notes;
 pub mod card;
 pub mod wake_access;
 pub mod coresvc;

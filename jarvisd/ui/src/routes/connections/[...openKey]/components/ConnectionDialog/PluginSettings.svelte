@@ -4,13 +4,14 @@
   import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
+  import PluginNotes from "#components/PluginNotes.svelte";
   import { untrack } from "svelte";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
   import { icon } from "#helpers/core.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plSize } from "#state/plugins.js";
+  import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
 
   let { plugin, services, training, inline = false } = $props();
   let installed = $derived(plugin.inst);
@@ -33,7 +34,7 @@
     }
     return groups;
   });
-  let update = $derived(installed && plCatItem(installed));
+  let update = $derived(plugin.inst && plCatItem(plugin.inst));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
@@ -357,6 +358,9 @@
     {@render details()}
     {#if installed.error}<p class="note bad">{installed.error}</p>
     {:else if installed.status && installed.enabled}<p class="note">{installed.status}</p>{/if}
+    {#if !inline && plHasUpdate(installed, update)}
+      {#key installed.id + installed.version}<PluginNotes id={installed.id} source={plSourceUrl(plugin)} />{/key}
+    {/if}
     <div class="row">
       {#if plHasUpdate(installed, update)}
         <button class="btn sm" type="button" data-pl-update={installed.id} onclick={(event) => updateConnectionPlugin(installed.id, event.currentTarget)}>Обновить до {update.version || update.release_tag}</button>
