@@ -269,6 +269,7 @@ struct Midi {
     // До выхода из Mode::Alarm не показываем волны будильника после остановки таймера.
     timer_signal: bool,
     title: Option<crate::led_midi::TrackTitle>,
+    playback: PlaybackDisplayState,
     /// Последний кадр кольца и кнопки музыки — чтобы при остановке они гасли плавно.
     music_last: Option<([crate::led_midi::Rgb; crate::led_midi::RING], [crate::led_midi::Rgb; crate::led_midi::LOGO])>,
     /// Штатный звонок будильника и таймера на кольце (загружается при первом звонке).
@@ -276,6 +277,58 @@ struct Midi {
     ringing: Option<Option<Arc<crate::led_pattern::LedPattern>>>,
     /// Что сейчас на кольце: при смене — плавный переход, а не рывок.
     ring_kind: Option<u8>,
+}
+
+struct PlaybackDisplay {
+    progress: crate::music::PlaybackProgress,
+    updated_at: Instant,
+    cycle_start: Instant,
+    scroll: Option<crate::led_midi::TrackTitle>,
+}
+
+struct PlaybackDisplayState {
+    style: crate::settings::MusicDisplayStyle,
+    show_chapter: bool,
+    active: Option<PlaybackDisplay>,
+    last_drawn: Option<crate::led_midi::ClockView>,
+}
+
+impl Default for PlaybackDisplayState {
+    fn default() -> Self {
+        Self {
+            style: crate::settings::MusicDisplayStyle::default(),
+            show_chapter: true,
+            active: None,
+            last_drawn: None,
+        }
+    }
+}
+
+impl PlaybackDisplayState {
+    fn view(&self, style: crate::settings::MusicDisplayStyle, now: Instant) -> Option<crate::led_midi::ClockView> {
+        let pd = self.active.as_ref()?;
+        let dt = now.saturating_duration_since(pd.updated_at).as_secs_f64().min(2.0);
+        let mut p = pd.progress;
+        p.pos = if p.dur > 0.0 { (p.pos + dt).min(p.dur) } else { p.pos + dt };
+        if let Some(tp) = p.total_pos {
+            p.total_pos = Some(p.total_dur.map_or(tp + dt, |td| (tp + dt).min(td)));
+        }
+        let since = now.saturating_duration_since(pd.cycle_start);
+        crate::led_midi::progress_view(style, &p, self.show_chapter, since)
+    }
+
+    fn frame(
+        &mut self,
+        style: crate::settings::MusicDisplayStyle,
+        level: u8,
+        dot: Option<usize>,
+        now: Instant,
+    ) -> Option<crate::led_midi::Frame> {
+        let view = self.view(style, now)?;
+        self.last_drawn = Some(view);
+        let scroll = self.active.as_ref().and_then(|pd| pd.scroll.as_ref()).map(|t| (t, now));
+        Some(crate::led_midi::progress_frame(view, level, dot, true, scroll))
+    }
 }
 
 /// Что сейчас на дисплее — смена источника идёт через плавный переход.
@@ -287,6 +340,7 @@ enum Shown {
     Face,
     Equalizer,
     TrackTitle,
+    Progress,
     Clock,
 }
 
@@ -1340,7 +1394,21 @@ impl St {
         } else {
             self.midi.expression = None;
         }
-        // Эквалайзер: пока играет музыка, и ещё немного после — столбики и шапки падают до нуля.
+        // Эквалайзер, бегущая строка или прогресс воспроизведения (трек / книга).
+        if let Some(look) = self.midi.music.filter(|l| l.display.is_progress()) {
+            let level = reading
+                .as_ref()
+                .filter(|r| r.brightness > 0)
+                .map_or(look.brightness.min(100) as u8, |r| {
+                    gamma_brightness(f64::from(r.brightness) / 100.0, 100) as u8
+                });
+            let dot = reading.as_ref().and_then(|r| r.dot);
+            if let Some(frame) = self.midi.playback.frame(look.display, level, dot, now)
+                && display.live(xfade.blend(Shown::Progress, frame, clock, now), now)
+            {
+                return true;
+            }
+        }
         if let Some(look) = self.midi.music.filter(|_| title_mode)
             && let Some(title) = &self.midi.title
         {
@@ -1715,8 +1783,22 @@ impl St {
     /// Часы на дисплее, пока его не занимают глазки, клип или эквалайзер.
     fn draw_clock_time(&mut self) {
         let Some(time) = self.read_clock() else { return };
+        let now = Instant::now();
+        let show_progress = !time.timer && !time.preview && time.timer_elapsed.is_none()
+            && self.midi.playback.style.is_progress();
+        let progress_view = show_progress
+            .then(|| self.midi.playback.view(self.midi.playback.style, now))
+            .flatten();
+        self.midi.playback.last_drawn = progress_view;
         if self.mini2_display() {
-            self.draw_mini2_frame(&Self::clock_frame(&time));
+            let frame = match progress_view {
+                Some(view) => {
+                    let peak = gamma_brightness(f64::from(time.brightness) / 100.0, 100) as u8;
+                    crate::led_midi::progress_frame(view, peak, time.dot, false, None)
+                }
+                None => Self::clock_frame(&time),
+            };
+            self.draw_mini2_frame(&frame);
             return;
         }
         if let Some(display) = &self.midi.display {
@@ -1725,13 +1807,22 @@ impl St {
             for c in &mut self.clock { c.last = -1; }
         }
         let ClockReading {hh,mm,brightness,dot,..} = time;
-        let mask = clock_digits_mask(hh, mm);
+        let has_center_dash = self.clock.iter().any(|c| c.color == "m1" || c.color == "m2");
+        let (mask, show_colon, show_dash) = match progress_view {
+            Some(crate::led_midi::ClockView::Time(a, b)) => (clock_digits_mask(a, b), true, false),
+            Some(crate::led_midi::ClockView::Chapter { current, total }) => {
+                let (m, has_sep) = crate::led_midi::chapter_digits_mask(current, total, has_center_dash);
+                (m, false, has_sep)
+            }
+            None => (clock_digits_mask(hh, mm), true, false),
+        };
         self.frames += 1;
         let rewrite = self.frames % 60 == 0;
         for c in &mut self.clock {
             // двоеточие между часами и минутами — средние точки p3 и q3
-            let colon = c.color == "p3" || c.color == "q3";
-            let lit = dot.is_some_and(|i| crate::led_midi::SEGMENTS[i] == c.color) || colon || clock_seg_lit(&c.color, self.clock_one_based, &mask).unwrap_or(false);
+            let colon = show_colon && (c.color == "p3" || c.color == "q3");
+            let dash = show_dash && (c.color == "m1" || c.color == "m2");
+            let lit = dot.is_some_and(|i| crate::led_midi::SEGMENTS[i] == c.color) || colon || dash || clock_seg_lit(&c.color, self.clock_one_based, &mask).unwrap_or(false);
             // в тёмной комнате часы тише
             let base = f64::from(brightness) / 100.0;
             let v = if lit { clock_brightness(base, c.max, self.dim) } else { 0 };
@@ -1742,11 +1833,28 @@ impl St {
     fn draw_station3_clock(&mut self) {
         if self.station3.is_none() { return; }
         let time = self.read_clock();
+        let now = Instant::now();
+        let progress_view = time.as_ref().and_then(|t| {
+            (!t.timer && !t.preview && t.timer_elapsed.is_none() && self.midi.playback.style.is_progress())
+                .then(|| self.midi.playback.view(self.midi.playback.style, now))
+                .flatten()
+        });
+        self.midi.playback.last_drawn = progress_view;
         let (dim, screen) = (self.dim, self.station3.as_mut().unwrap());
         match time {
             Some(time) => {
                 let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
-                screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
+                match progress_view {
+                    Some(crate::led_midi::ClockView::Time(a, b)) => {
+                        screen.clock(&clock_digits_mask(a, b), time.dot.is_some(), level);
+                    }
+                    Some(crate::led_midi::ClockView::Chapter { current, total }) => {
+                        screen.chapter(current, total, time.dot.is_some(), level);
+                    }
+                    None => {
+                        screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
+                    }
+                }
             }
             None => screen.forget(),
         }
@@ -2225,6 +2333,12 @@ impl Leds {
                     },
                     // Display validates its own layout. Pickle digits start at 0, Midi at 1.
                     display: crate::led_midi::Display::discover_at(sys),
+                    playback: PlaybackDisplayState {
+                        style: initial.music_display,
+                        show_chapter: initial.music_display_chapter,
+                        active: None,
+                        last_drawn: None,
+                    },
                     ..Midi::default()
                 },
             }),
@@ -2371,9 +2485,60 @@ impl Leds {
         self.inner.st.lock().unwrap().mini2_display()
     }
 
+    /// Есть ли на колонке экран часов (Миди, Мини 3, Мини 2 с часами, Станция 3).
+    pub fn clock_display_available(&self) -> bool {
+        let st = self.inner.st.lock().unwrap();
+        st.midi.display.is_some() || !st.clock.is_empty() || st.station3.is_some()
+    }
+
     pub fn set_track_title(&self, title: &str) {
         self.inner.st.lock().unwrap().midi.title = crate::led_midi::TrackTitle::new(title, Instant::now());
         self.inner.wake.notify_one();
+    }
+
+    pub fn set_music_progress(&self, progress: Option<crate::music::PlaybackProgress>) {
+        let mut st = self.inner.st.lock().unwrap();
+        let now = Instant::now();
+        match progress {
+            None => {
+                st.midi.playback.last_drawn = None;
+                if st.midi.playback.active.take().is_some() {
+                    self.inner.wake.notify_one();
+                }
+            }
+            Some(p) => {
+                let same_chapter = st.midi.playback.active.as_ref().is_some_and(|old| {
+                    old.progress.chapter == p.chapter
+                        && old.progress.chapters == p.chapters
+                        && (old.progress.dur - p.dur).abs() < 1.0
+                });
+                let cycle_start = if same_chapter {
+                    st.midi.playback.active.as_ref().map_or(now, |old| old.cycle_start)
+                } else {
+                    now
+                };
+                let scroll = if same_chapter {
+                    st.midi.playback.active.take().and_then(|old| old.scroll)
+                } else {
+                    match (p.chapter, p.chapters) {
+                        (Some(c), Some(t)) if c > 99 || t > 99 => {
+                            crate::led_midi::TrackTitle::new(&format!("{c}-{t}"), now)
+                        }
+                        _ => None,
+                    }
+                };
+                st.midi.playback.active = Some(PlaybackDisplay {
+                    progress: p,
+                    updated_at: now,
+                    cycle_start,
+                    scroll,
+                });
+                let next_view = st.midi.playback.view(st.midi.playback.style, now);
+                if next_view != st.midi.playback.last_drawn {
+                    self.inner.wake.notify_one();
+                }
+            }
+        }
     }
 
     pub fn set_music(&self, effect: Option<crate::led_midi::MusicLook>) {
@@ -2562,6 +2727,16 @@ impl Leds {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            if st.midi.playback.style != s.music_display
+                || st.midi.playback.show_chapter != s.music_display_chapter
+            {
+                st.midi.playback.last_drawn = None;
+            }
+            st.midi.playback.style = s.music_display;
+            st.midi.playback.show_chapter = s.music_display_chapter;
+            if !s.music_display.is_progress() {
+                st.midi.playback.active = None;
+            }
             if st.midi.music.is_some_and(|look| look.mode != s.music_mode) {
                 st.midi.music_last = None;
             }
@@ -4172,5 +4347,61 @@ mod tests {
         assert!(!leds.inner.st.lock().unwrap().firmware_music);
         leds.flash_volume_step(5.0, 1);
         assert!(leds.inner.st.lock().unwrap().vol_flash.is_some());
+    }
+
+    #[test]
+    fn clock_displays_show_playback_progress_unless_timer_is_active() {
+        let dir = std::env::temp_dir().join(format!("mini2-progress-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_chan = |seg: &str| {
+            let folder = dir.join(format!("mini2:white:clock-{seg}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: seg.into(), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() }
+        };
+        let mut st = state_with_clock(vec![
+            make_chan("a1"), make_chan("b1"), make_chan("c1"), make_chan("d1"),
+            make_chan("e1"), make_chan("f1"), make_chan("g1"),
+            make_chan("plus1"), make_chan("plus2"),
+        ]);
+        let timer_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tf = timer_flag.clone();
+        st.clock_fn = Some(Box::new(move || Some(ClockReading {
+            hh: 23, mm: 45, brightness: 100, dot: None,
+            timer: tf.load(std::sync::atomic::Ordering::Relaxed),
+            preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        let inner = Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) });
+        let leds = Leds { inner };
+        assert!(leds.clock_display_available());
+
+        leds.configure(&LedSettings {
+            music_display: crate::settings::MusicDisplayStyle::Remaining,
+            music_display_chapter: true,
+            ..crate::settings::default_led()
+        });
+        leds.set_music_progress(Some(crate::music::PlaybackProgress {
+            pos: 10.0,
+            dur: 70.0, // remaining = 01:00 -> digit 0 is '0' (a1 lit, g1 off)
+            total_pos: Some(1200.0),
+            total_dur: Some(7200.0),
+            chapter: Some(2),
+            chapters: Some(16),
+        }));
+        leds.inner.st.lock().unwrap().draw_clock_time();
+        // При остатке 01:00 первая цифра '0': горит a1 и f1, не горит g1 (в отличие от часов 23:45 где '2' зажигает g1).
+        assert!(read_int(&dir.join("mini2:white:clock-a1/brightness")) > 0);
+        assert!(read_int(&dir.join("mini2:white:clock-f1/brightness")) > 0);
+        assert_eq!(read_int(&dir.join("mini2:white:clock-g1/brightness")), 0);
+        assert!(read_int(&dir.join("mini2:white:clock-plus1/brightness")) > 0);
+
+        // Активный таймер главнее прогресса книги: снова видим 23:45 ('2' зажигает g1 и гасит f1).
+        timer_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        leds.inner.st.lock().unwrap().draw_clock_time();
+        assert!(read_int(&dir.join("mini2:white:clock-g1/brightness")) > 0);
+        assert_eq!(read_int(&dir.join("mini2:white:clock-f1/brightness")), 0);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -554,8 +554,10 @@ async fn run(f: Flags, store: settings::Store) {
 
         l
     };
-    if leds.music_available() {
+    if leds.music_available() || leds.clock_display_available() {
         tokio::spawn(music_art::follow(music.clone(), store.clone(), host.clone(), proxy.clone(), leds.clone()));
+    }
+    if leds.music_available() {
         // анимации погоды для кольца — заранее, как у штатной прошивки
         tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(40)).await;

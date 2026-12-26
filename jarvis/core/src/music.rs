@@ -30,7 +30,27 @@ pub struct Remote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
     pub pos: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dur: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pos: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_dur: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<u32>,
     pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackProgress {
+    pub pos: f64,
+    pub dur: f64,
+    pub total_pos: Option<f64>,
+    pub total_dur: Option<f64>,
+    pub chapter: Option<u32>,
+    pub chapters: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,6 +109,7 @@ struct RecentLedger {
 
 pub struct Music {
     state: Mutex<Remote>,
+    remote_at: Mutex<Option<Instant>>,
     pub(crate) phone: crate::bluetooth::media::Phone,
     start_lock: tokio::sync::Mutex<()>,
     paused_at: Mutex<Option<Instant>>,
@@ -115,6 +136,7 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            remote_at: Mutex::default(),
             phone: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
             paused_at: Mutex::default(),
@@ -438,6 +460,7 @@ impl Music {
             let mut st = self.state.lock().unwrap();
             let was_paused = st.paused && !st.playing;
             *st = next;
+            *self.remote_at.lock().unwrap() = playing.then(Instant::now);
             let mut at = self.paused_at.lock().unwrap();
             if paused {
                 if !was_paused || at.is_none() {
@@ -511,6 +534,71 @@ impl Music {
         } else {
             String::new()
         }
+    }
+
+    pub(crate) fn playing_progress(&self) -> Option<PlaybackProgress> {
+        let state = self.state.lock().unwrap();
+        if state.playing {
+            let dt = self
+                .remote_at
+                .lock()
+                .unwrap()
+                .map_or(0.0, |at| at.elapsed().as_secs_f64().min(5.0));
+            let cur_dur = state
+                .cur
+                .as_object()
+                .and_then(|o| {
+                    o.get("Duration")
+                        .or_else(|| o.get("duration"))
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            o.get("durationMs")
+                                .or_else(|| o.get("duration_ms"))
+                                .and_then(Value::as_f64)
+                                .map(|ms| ms / 1000.0)
+                        })
+                })
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0);
+            let dur = state
+                .dur
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(cur_dur);
+            let pos = {
+                let raw = state.pos.max(0.0) + dt;
+                if dur > 0.0 { raw.min(dur) } else { raw }
+            };
+            let total_dur = state.total_dur.filter(|d| d.is_finite() && *d > 0.0);
+            let total_pos = state
+                .total_pos
+                .filter(|p| p.is_finite() && *p >= 0.0)
+                .map(|p| {
+                    let raw = p + dt;
+                    total_dur.map_or(raw, |td| raw.min(td))
+                });
+            return Some(PlaybackProgress {
+                pos,
+                dur,
+                total_pos,
+                total_dur,
+                chapter: state.chapter.filter(|&c| c > 0),
+                chapters: state.chapters.filter(|&c| c > 0),
+            });
+        }
+        drop(state);
+        let alice = self.alice.lock().unwrap();
+        if alice.playing() {
+            let (pos, dur) = alice.progress();
+            return Some(PlaybackProgress {
+                pos,
+                dur,
+                total_pos: None,
+                total_dur: None,
+                chapter: None,
+                chapters: None,
+            });
+        }
+        None
     }
 
     pub fn cancel_voice_resume(&self) {
@@ -4365,5 +4453,43 @@ mod tests {
             "cur": {"ID": "trk-2", "Title": "Two"}
         }));
         assert!(m.voice_pause.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn playing_progress_reads_remote_book_fields_and_falls_back_to_track_duration() {
+        let m = Music::default();
+        assert!(m.playing_progress().is_none());
+
+        // Обычный плагин без dur/total_*/chapter: длительность берётся из cur.Duration.
+        m.set_remote(Remote {
+            playing: true,
+            active: true,
+            cur: json!({"ID": "t1", "Title": "Track", "Duration": 210}),
+            pos: 45.0,
+            ..Default::default()
+        });
+        let p = m.playing_progress().unwrap();
+        assert!((p.pos - 45.0).abs() < 1.0);
+        assert_eq!(p.dur, 210.0);
+        assert!(p.total_pos.is_none() && p.total_dur.is_none() && p.chapter.is_none() && p.chapters.is_none());
+
+        // Плагин аудиокниг передаёт общий прогресс и номер главы.
+        m.event_from("knigavuhe", "music.state", json!({
+            "playing": true,
+            "active": true,
+            "cur": {"ID": "book:5230:2", "Title": "Глава 2"},
+            "pos": 75.0,
+            "dur": 300.0,
+            "total_pos": 3660.0,
+            "total_dur": 36000.0,
+            "chapter": 2,
+            "chapters": 16
+        }));
+        let b = m.playing_progress().unwrap();
+        assert_eq!(b.dur, 300.0);
+        assert!(b.total_pos.unwrap() >= 3660.0);
+        assert_eq!(b.total_dur, Some(36000.0));
+        assert_eq!(b.chapter, Some(2));
+        assert_eq!(b.chapters, Some(16));
     }
 }

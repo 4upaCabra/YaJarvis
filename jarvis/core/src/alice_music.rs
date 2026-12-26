@@ -182,6 +182,10 @@ impl AliceMusic {
         &self.track.title
     }
 
+    pub(crate) fn progress(&self) -> (f64, f64) {
+        (self.position(), self.track.duration_ms as f64 / 1000.0)
+    }
+
     pub(crate) fn cover(&self) -> String {
         let cover = self.track.cover_uri.trim_start_matches("https://");
         if cover.is_empty() {
