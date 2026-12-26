@@ -75,6 +75,8 @@ pub struct Item {
     pub label: String,
     /// Дни недели 0=Пн..6=Вс (пусто = одноразовый).
     pub repeat_days: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder_interval: Option<ReminderInterval>,
     pub enabled: bool,
     pub dismiss_mode: DismissMode,
     pub fade_in_s: u16,
@@ -85,6 +87,31 @@ pub struct Item {
     pub paused_s: Option<i64>,
     #[serde(default)]
     pub snooze_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReminderInterval {
+    pub seconds: i64,
+    pub until_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReminderSchedule {
+    pub fire_at: i64,
+    pub repeat_days: Vec<u8>,
+    pub interval: Option<ReminderInterval>,
+}
+
+impl ReminderSchedule {
+    fn once(fire_at: i64) -> Self {
+        Self { fire_at, ..Self::default() }
+    }
+
+    pub(crate) fn apply(self, item: &mut Item) {
+        item.fire_at = self.fire_at;
+        item.repeat_days = self.repeat_days;
+        item.reminder_interval = self.interval;
+    }
 }
 
 impl Item {
@@ -113,6 +140,7 @@ impl Default for Item {
             duration_s: 0,
             label: String::new(),
             repeat_days: vec![],
+            reminder_interval: None,
             enabled: true,
             dismiss_mode: DismissMode::Both,
             fade_in_s: 0,
@@ -128,7 +156,7 @@ pub enum TimerCmd {
     Clarify(&'static str),
     SetTimer { secs: i64, label: String },
     SetAlarm { hour: u8, minute: u8, relative_s: Option<i64>, repeat_days: Vec<u8>, label: String },
-    SetReminder { fire_at: i64, label: String },
+    SetReminder { schedule: ReminderSchedule, label: String },
     List { kind: Option<Kind> },
     Cancel { kind: Option<Kind>, all: bool },
     Dismiss,
@@ -364,6 +392,7 @@ impl Timers {
             duration_s,
             label,
             repeat_days,
+            reminder_interval: None,
             enabled: true,
             dismiss_mode: DismissMode::Both,
             fade_in_s,
@@ -437,6 +466,7 @@ impl Timers {
             duration_s: 0,
             label,
             repeat_days,
+            reminder_interval: None,
             enabled,
             dismiss_mode,
             fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
@@ -444,6 +474,12 @@ impl Timers {
             volume: volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME),
             paused_s: None, snooze_at: None,
         })
+    }
+
+    pub(crate) fn try_add_reminder(&self, schedule: ReminderSchedule, label: String) -> Result<Item, String> {
+        let mut item = Item { id: rand_hex(4), kind: Kind::Reminder, label, ..Item::default() };
+        schedule.apply(&mut item);
+        self.insert_item(item)
     }
 
     fn insert_item(&self, item: Item) -> Result<Item, String> {
@@ -522,14 +558,22 @@ impl Timers {
             let item = &mut st.items[idx];
             let fired = item.clone();
             let late = repeats && item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
+            let expired_interval = item.reminder_interval.as_ref().and_then(|r| r.until_at)
+                .is_some_and(|end| now_unix / 60 > end / 60);
             // Очередной срок, а не повтор и не «отложить»: счётчик повторов начинается заново.
             let fresh = item.snooze_at.is_none();
             item.snooze_at = None;
             if item.kind == Kind::Timer {
                 st.items.remove(idx);
             } else if item.enabled && item.fire_at <= now_unix {
-                if !item.repeat_days.is_empty()
-                    && let Some(next) = next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days) {
+                let next = if item.kind == Kind::Reminder {
+                    next_reminder_repeat(item, now_zoned)
+                } else if !item.repeat_days.is_empty() {
+                    next_repeat_fire(now_zoned, item.fire_at, &item.repeat_days)
+                } else {
+                    None
+                };
+                if let Some(next) = next {
                     item.fire_at = next;
                 } else {
                     item.enabled = false;
@@ -543,6 +587,7 @@ impl Timers {
                 missed.push(fired.deadline());
                 continue;
             }
+            if expired_interval { continue; }
             st.ringing = Some((fired.clone(), Instant::now()));
             return Some(fired);
         }
@@ -805,15 +850,12 @@ impl Timers {
                     DEFAULT_ALARM_FADE_IN_S, true, String::new(), DEFAULT_ALARM_VOLUME)?;
                 Ok(format!("Поставил будильник на {hour:02}:{minute:02}{rep}."))
             }
-            TimerCmd::SetReminder { fire_at, label } => {
+            TimerCmd::SetReminder { schedule, label } => {
                 if label.trim().is_empty() {
                     return Err("О чём напомнить?".into());
                 }
-                let target = jiff::Timestamp::from_second(fire_at)
-                    .map_err(|_| "Проверьте время напоминания.")?.to_zoned(now.time_zone().clone());
-                let item = self.try_add(Kind::Reminder, fire_at, 0, label, vec![])?;
-                Ok(format!("Напомню {} в {:02}:{:02} — {}.",
-                    reminder_day(now, &target), target.hour(), target.minute(), item.label))
+                let item = self.try_add_reminder(schedule, label)?;
+                Ok(format!("Напомню {}.", reminder_summary(&item, now)))
             }
             _ => Err("Можно только поставить таймер, будильник или напоминание.".into()),
         }
@@ -879,7 +921,7 @@ impl Timers {
                                 .map(|t| t.to_zoned(now.time_zone().clone()))
                                 .unwrap_or_else(|_| now.clone());
                             if i.kind == Kind::Reminder {
-                                return format!("{} в {:02}:{:02} — {}", reminder_day(now, &z), z.hour(), z.minute(), i.label);
+                                return reminder_summary(&i, now);
                             }
                             let prefix = "будильник";
                             if i.label.is_empty() {
@@ -1104,16 +1146,12 @@ impl Timers {
                 ) { return e; }
                 format!("Будильник поставлен на {hour:02}:{minute:02}.")
             }
-            "set_reminder" => {
-                if label.is_empty() { return "О чём напомнить?".into(); }
-                let fire_at = match reminder_fire(now, args) {
-                    Ok(t) => t,
-                    Err(message) => return message.into(),
-                };
-                let z = jiff::Timestamp::from_second(fire_at).unwrap().to_zoned(now.time_zone().clone());
-                if let Err(e) = self.try_add(Kind::Reminder, fire_at, 0, label, vec![]) { return e; }
-                format!("Напомню {} в {:02}:{:02}.", reminder_day(now, &z), z.hour(), z.minute())
-            }
+            "set_reminder" => match reminder_schedule(now, args) {
+                Ok(schedule) => self.create_command(TimerCmd::SetReminder { schedule, label }, now, default_alarm_dismiss)
+                    .unwrap_or_else(|e| e),
+                Err(_) if label.is_empty() => "О чём напомнить?".into(),
+                Err(message) => message.into(),
+            },
             _ => "Неизвестное действие schedule.".into(),
         }
     }
@@ -1166,6 +1204,102 @@ fn reminder_day(now: &jiff::Zoned, target: &jiff::Zoned) -> String {
     else { target.strftime("%d.%m.%Y").to_string() }
 }
 
+fn reminder_summary(item: &Item, now: &jiff::Zoned) -> String {
+    let target = jiff::Timestamp::from_second(item.fire_at)
+        .map(|t| t.to_zoned(now.time_zone().clone())).unwrap_or_else(|_| now.clone());
+    let repeat = if let Some(interval) = &item.reminder_interval {
+        let until = interval.until_at.and_then(|at| item_clock_hm(at, now.time_zone()))
+            .map(|(h, m)| format!(" до {h:02}:{m:02}")).unwrap_or_default();
+        format!(", раз в {}{until}", format_duration_spoken_ru(interval.seconds))
+    } else {
+        match item.repeat_days.as_slice() {
+            [] => String::new(),
+            [0, 1, 2, 3, 4, 5, 6] => ", каждый день".into(),
+            [0, 1, 2, 3, 4] => ", по будням".into(),
+            [5, 6] => ", по выходным".into(),
+            days => format!(", повтор: {}", days.iter()
+                .filter_map(|&day| WEEKDAYS.get(day as usize).map(|p| p.0))
+                .collect::<Vec<_>>().join(", ")),
+        }
+    };
+    format!("{} в {:02}:{:02}{repeat} — {}", reminder_day(now, &target), target.hour(), target.minute(), item.label)
+}
+
+pub(crate) fn parse_repeat_days(v: &Value) -> Result<Vec<u8>, &'static str> {
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let arr = v.as_array().ok_or("Дни повтора должны быть массивом чисел 0..6")?;
+    let mut days = Vec::new();
+    for entry in arr {
+        let day = entry.as_u64().filter(|&day| day < 7)
+            .ok_or("Некорректный день недели (ожидается 0..6)")? as u8;
+        days.push(day);
+    }
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+pub(crate) fn reminder_schedule(now: &jiff::Zoned, args: &Value) -> Result<ReminderSchedule, &'static str> {
+    let repeat_days = parse_repeat_days(&args["repeat_days"])?;
+    if !args["repeat_seconds"].is_null() {
+        let seconds = args["repeat_seconds"].as_i64().filter(|s| (60..=31_536_000).contains(s))
+            .ok_or("Укажите интервал повтора от минуты до года")?;
+        if !repeat_days.is_empty() {
+            return Err("Выберите либо дни недели, либо интервал повтора");
+        }
+        let current = now.timestamp().as_second();
+        let fire_at = if ["time", "date", "hours", "minutes", "in_minutes", "seconds"]
+            .iter().all(|key| args[*key].is_null()) {
+            current + seconds
+        } else {
+            reminder_fire(now, args)?
+        };
+        jiff::Timestamp::from_second(fire_at).map_err(|_| "Проверьте время напоминания")?;
+        let until_at = if args["repeat_until"].is_null() {
+            None
+        } else {
+            let time = args["repeat_until"].as_str().and_then(parse_hhmm)
+                .ok_or("Укажите время окончания повтора в формате ЧЧ:ММ")?;
+            let end = reminder_fire(now, &json!({
+                "date": now.date().to_string(), "time": format!("{:02}:{:02}", time.0, time.1),
+            }))?;
+            if fire_at > end {
+                return Err("До указанного окончания не успеет прозвучать ни одно напоминание");
+            }
+            Some(end)
+        };
+        return Ok(ReminderSchedule { fire_at, repeat_days, interval: Some(ReminderInterval { seconds, until_at }) });
+    }
+    if !args["repeat_until"].is_null() {
+        return Err("Укажите интервал повтора");
+    }
+    if repeat_days.is_empty() {
+        return reminder_fire(now, args).map(ReminderSchedule::once);
+    }
+    if ["date", "hours", "minutes", "in_minutes", "seconds"].iter().any(|key| !args[*key].is_null()) {
+        return Err("Для повтора по дням укажите время ЧЧ:ММ");
+    }
+    let (h, m) = args["time"].as_str().and_then(parse_hhmm).ok_or("Укажите время напоминания")?;
+    let fire_at = clock_fire(now, h, m, &repeat_days, true)
+        .ok_or("Не удалось вычислить время напоминания")?;
+    Ok(ReminderSchedule { fire_at, repeat_days, interval: None })
+}
+
+pub(crate) fn next_reminder_repeat(item: &Item, now: &jiff::Zoned) -> Option<i64> {
+    if let Some(interval) = &item.reminder_interval {
+        if interval.seconds < 60 { return None; }
+        let elapsed = (now.timestamp().as_second() - item.fire_at).max(0);
+        let next = item.fire_at.checked_add((elapsed / interval.seconds + 1).checked_mul(interval.seconds)?)?;
+        jiff::Timestamp::from_second(next).ok()?;
+        return interval.until_at.is_none_or(|end| next <= end).then_some(next);
+    }
+    if item.repeat_days.is_empty() { return None; }
+    let (h, m) = item_clock_hm(item.fire_at, now.time_zone())?;
+    clock_fire(now, h, m, &item.repeat_days, true)
+}
+
 pub(crate) fn reminder_fire(now: &jiff::Zoned, args: &Value) -> Result<i64, &'static str> {
     let current = now.timestamp().as_second();
     if args["time"].is_null() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
@@ -1189,8 +1323,12 @@ pub(crate) fn reminder_fire(now: &jiff::Zoned, args: &Value) -> Result<i64, &'st
 }
 
 pub(crate) fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
+    clock_fire(now, hour, minute, repeat_days, false)
+}
+
+fn clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8], exact: bool) -> Option<i64> {
     let base_date = now.date();
-    for day_off in 0..=7 {
+    for day_off in 0..=if exact { 14 } else { 7 } {
         let d = base_date.checked_add(jiff::Span::new().days(day_off)).ok()?;
         let wd = (d.weekday().to_monday_zero_offset()) as u8;
         if !repeat_days.is_empty() && !repeat_days.contains(&wd) {
@@ -1199,7 +1337,8 @@ pub(crate) fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_da
         let dt = d.at(hour as i8, minute as i8, 0, 0);
         let z = dt.to_zoned(now.time_zone().clone()).ok()?;
         let ts = z.timestamp().as_second();
-        if ts > now.timestamp().as_second() {
+        if ts > now.timestamp().as_second()
+            && (!exact || (z.date() == d && z.hour() == hour as i8 && z.minute() == minute as i8)) {
             return Some(ts);
         }
     }
@@ -1509,6 +1648,81 @@ pub fn wants_alarm_not_timer(text: &str) -> bool {
     asks_wake && !asks_timer
 }
 
+const WEEKDAYS: [(&str, &str, &str); 7] = [
+    ("понедельник", "понедельник", "понедельникам"),
+    ("вторник", "вторник", "вторникам"),
+    ("среда", "среду", "средам"),
+    ("четверг", "четверг", "четвергам"),
+    ("пятница", "пятницу", "пятницам"),
+    ("суббота", "субботу", "субботам"),
+    ("воскресенье", "воскресенье", "воскресеньям"),
+];
+
+fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> {
+    let weekday = |w: &str| WEEKDAYS.iter().position(|&(name, acc, plural)| [name, acc, plural].contains(&w));
+    for (i, _) in words.iter().enumerate() {
+        let mut args = json!({});
+        let used = match &words[i..] {
+            ["каждый", "день", ..] => { args["repeat_days"] = json!([0, 1, 2, 3, 4, 5, 6]); 2 }
+            ["раз", "в", "день", ..] => { args["repeat_days"] = json!([0, 1, 2, 3, 4, 5, 6]); 3 }
+            ["ежедневно", ..] => { args["repeat_days"] = json!([0, 1, 2, 3, 4, 5, 6]); 1 }
+            ["по", "будням", ..] | ["в", "будни", ..] => { args["repeat_days"] = json!([0, 1, 2, 3, 4]); 2 }
+            ["по", "выходным", ..] | ["в", "выходные", ..] => { args["repeat_days"] = json!([5, 6]); 2 }
+            ["каждую", "неделю", "в" | "по", day, ..] | ["раз", "в", "неделю", "в" | "по", day, ..]
+                if weekday(day).is_some() => {
+                args["repeat_days"] = json!([weekday(day).unwrap()]);
+                if words[i] == "раз" { 5 } else { 4 }
+            }
+            ["еженедельно", "в" | "по", day, ..] if weekday(day).is_some() => {
+                args["repeat_days"] = json!([weekday(day).unwrap()]); 3
+            }
+            ["по" | "каждый" | "каждую" | "каждое", day, ..] if weekday(day).is_some() => {
+                args["repeat_days"] = json!([weekday(day).unwrap()]); 2
+            }
+            ["каждую", "неделю", ..] | ["еженедельно", ..] => {
+                return Some(TimerCmd::Clarify("В какой день недели напоминать?"));
+            }
+            ["каждый", "час", ..] => { args["repeat_seconds"] = json!(3600); 2 }
+            ["ежечасно", ..] => { args["repeat_seconds"] = json!(3600); 1 }
+            ["раз", "в", duration @ ..] | ["каждые", duration @ ..] | ["каждую", duration @ ..] => {
+                let Some((secs, n)) = parse_duration_slice(duration) else { continue; };
+                args["repeat_seconds"] = json!(secs);
+                words[i..].len() - duration.len() + n
+            }
+            _ => continue,
+        };
+        let mut label = [&words[..i], &words[i+used..]].concat();
+        if args["repeat_seconds"].is_null() {
+            let time = label.iter().enumerate().find_map(|(pos, &word)| {
+                if !matches!(word, "в" | "на" | "к") { return None; }
+                timer_clock(&label[pos+1..]).map(|(h, m, n)| (pos, h, m, n))
+            });
+            let Some((pos, h, m, n)) = time else {
+                return Some(TimerCmd::Clarify("Во сколько напоминать?"));
+            };
+            args["time"] = json!(format!("{h:02}:{m:02}"));
+            label.drain(pos..=pos+n);
+        } else {
+            let cutoff = (i..label.len()).chain(0..i).find_map(|pos| {
+                if label[pos] != "до" { return None; }
+                timer_clock(&label[pos+1..]).map(|(h, m, n)| (pos, h, m, n))
+            });
+            if let Some((pos, h, m, n)) = cutoff {
+                args["repeat_until"] = json!(format!("{h:02}:{m:02}"));
+                label.drain(pos..=pos+n);
+            } else if label.get(i) == Some(&"до") {
+                return Some(TimerCmd::Clarify("До какого времени напоминать?"));
+            }
+        }
+        let label = label.join(" ");
+        return Some(match reminder_schedule(now, &args) {
+            Ok(schedule) => TimerCmd::SetReminder { schedule, label },
+            Err(msg) => TimerCmd::Clarify(msg),
+        });
+    }
+    None
+}
+
 pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     let raw = norm(text);
     let mut words: Vec<&str> = raw.split_whitespace().collect();
@@ -1537,6 +1751,9 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
 
     if let ["напомни" | "напоминание", rest @ ..] = object {
         let rest = rest.strip_prefix(&["мне"]).unwrap_or(rest);
+        if let Some(cmd) = voice_reminder_repeat(rest, now) {
+            return Some(cmd);
+        }
         let day = rest.iter().position(|w| matches!(*w, "сегодня" | "завтра" | "послезавтра"));
         for (i, &prep) in rest.iter().enumerate() {
             let tail = &rest[i+1..];
@@ -1566,7 +1783,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
                 (!(i..=i+consumed).contains(&idx) && Some(idx) != day &&
                     !(*w == "на" && day == Some(idx+1))).then_some(*w)
             }).collect::<Vec<_>>().join(" ");
-            return Some(TimerCmd::SetReminder { fire_at, label });
+            return Some(TimerCmd::SetReminder { schedule: ReminderSchedule::once(fire_at), label });
         }
         // «Напомни, как работает…» остаётся обычным вопросом.
         if object.first() == Some(&"напоминание") || rest.is_empty() || day.is_some() ||
@@ -1877,6 +2094,83 @@ mod tests {
     }
 
     #[test]
+    fn recurring_reminders_from_voice_keep_their_calendar_schedule() {
+        let now: jiff::Zoned = "2026-12-26T17:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        for (phrase, days, first, next) in [
+            ("напомни каждый день в 9 проверить почту", vec![0, 1, 2, 3, 4, 5, 6], "2026-12-27", "2026-12-28"),
+            ("напомни проверить почту каждую неделю в понедельник в 9", vec![0], "2026-12-28", "2027-01-04"),
+            ("напомни в 9 по будням проверить почту", vec![0, 1, 2, 3, 4], "2026-12-28", "2026-12-29"),
+        ] {
+            let Some(TimerCmd::SetReminder { schedule, label }) = parse_voice_command(phrase, &now) else {
+                panic!("Не удалось распознать: {phrase}");
+            };
+            assert_eq!(label, "проверить почту");
+            assert_eq!(schedule.repeat_days, days);
+            let mut item = Item::default();
+            schedule.apply(&mut item);
+            let at = jiff::Timestamp::from_second(item.fire_at).unwrap().to_zoned(now.time_zone().clone());
+            assert_eq!(at.strftime("%Y-%m-%d %H:%M").to_string(), format!("{first} 09:00"));
+            let at = jiff::Timestamp::from_second(next_reminder_repeat(&item, &at).unwrap())
+                .unwrap().to_zoned(now.time_zone().clone());
+            assert_eq!(at.strftime("%Y-%m-%d %H:%M").to_string(), format!("{next} 09:00"));
+        }
+        assert_eq!(parse_voice_command("напомни каждый день проверить почту", &now),
+            Some(TimerCmd::Clarify("Во сколько напоминать?")));
+    }
+
+    #[test]
+    fn recurring_reminder_interval_persists_and_stops_at_cutoff() {
+        let now: jiff::Zoned = "2026-12-26T17:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        let p = std::env::temp_dir().join(format!("jarvis-repeat-{}.json", rand_hex(6)));
+        let timers = Timers::open(&p);
+        let reply = timers.create_voice("напомни проверить чай раз в час, до 20 часов", &now, DismissMode::Both).unwrap();
+        assert!(reply.contains("18:00") && reply.contains("до 20:00"), "{reply}");
+        let tool = json!({"repeat_seconds": 3600, "repeat_until": "20:00"});
+        let schedule = reminder_schedule(&now, &tool).unwrap();
+        let first = timers.list().pop().unwrap();
+        assert_eq!(first.label, "проверить чай");
+        assert_eq!(first.fire_at, schedule.fire_at);
+        assert_eq!(first.reminder_interval, schedule.interval);
+        drop(timers);
+
+        let now_at = |hours| &now + jiff::Span::new().hours(hours);
+        let timers = Timers::open(&p);
+        // After downtime, deliver once and advance to the next future slot.
+        let at = now_at(2);
+        assert_eq!(timers.check_due(at.timestamp().as_second(), &at).unwrap().id, first.id);
+        timers.dismiss();
+        assert!(timers.check_due(at.timestamp().as_second(), &at).is_none());
+        let at = now_at(3);
+        assert_eq!(timers.check_due(at.timestamp().as_second(), &at).unwrap().id, first.id);
+        assert!(!timers.is_pending(&first.id));
+        assert!(reminder_schedule(&at, &tool).is_err());
+
+        let reply = timers.create_voice("напомни дойти до магазина раз в час до 20:00", &now, DismissMode::Both).unwrap();
+        assert!(reply.contains("до 20:00") && reply.ends_with("дойти до магазина."), "{reply}");
+        timers.dismiss();
+        let at = now_at(4);
+        assert!(timers.check_due(at.timestamp().as_second(), &at).is_none());
+        assert!(timers.list().iter().all(|i| !i.active()));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn recurring_reminders_validate_rules_and_skip_nonexistent_local_times() {
+        let now: jiff::Zoned = "2026-03-28T15:00:00+01:00[Europe/Berlin]".parse().unwrap();
+        for args in [
+            json!({"repeat_seconds": 0}),
+            json!({"repeat_seconds": 3600, "repeat_days": [0]}),
+            json!({"time": "09:00", "repeat_days": [256]}),
+            json!({"time": "09:00", "repeat_until": "20:00"}),
+        ] {
+            assert!(reminder_schedule(&now, &args).is_err(), "{args}");
+        }
+        let schedule = reminder_schedule(&now, &json!({"time": "02:30", "repeat_days": [6]})).unwrap();
+        let at = jiff::Timestamp::from_second(schedule.fire_at).unwrap().to_zoned(now.time_zone().clone());
+        assert_eq!(at.strftime("%Y-%m-%d %H:%M").to_string(), "2026-04-05 02:30");
+    }
+
+    #[test]
     fn spoken_durations_dates_and_partial_commands() {
         let z = test_now();
         let now = z.timestamp().as_second();
@@ -1888,9 +2182,9 @@ mod tests {
         assert_eq!(parse_voice_command("таймер чай на 1 минуту и 12 секунд", &z),
             Some(TimerCmd::SetTimer { secs: 72, label: "чай".into() }));
         assert_eq!(parse_voice_command("поставь напоминание на 5 минут достать пирог", &z),
-            Some(TimerCmd::SetReminder { fire_at: now + 300, label: "достать пирог".into() }));
+            Some(TimerCmd::SetReminder { schedule: ReminderSchedule::once(now + 300), label: "достать пирог".into() }));
         assert_eq!(parse_voice_command("поставь мне напоминание на завтра в 12:30 забрать заказ", &z),
-            Some(TimerCmd::SetReminder { fire_at: now + 26 * 3600 + 1800, label: "забрать заказ".into() }));
+            Some(TimerCmd::SetReminder { schedule: ReminderSchedule::once(now + 26 * 3600 + 1800), label: "забрать заказ".into() }));
         assert_eq!(parse_voice_command("разбуди завтра в 12", &z),
             Some(TimerCmd::SetAlarm { hour: 12, minute: 0, relative_s: Some(26 * 3600),
                 repeat_days: vec![], label: String::new() }));
@@ -2097,7 +2391,7 @@ mod tests {
         let z = test_now();
         let fire_at = z.timestamp().as_second() + 26 * 3600;
         for phrase in ["напомни мне завтра в 12:00 забрать заказ", "напомни забрать заказ завтра в двенадцать"] {
-            assert_eq!(parse_voice_command(phrase, &z), Some(TimerCmd::SetReminder {fire_at, label:"забрать заказ".into()}));
+            assert_eq!(parse_voice_command(phrase, &z), Some(TimerCmd::SetReminder {schedule: ReminderSchedule::once(fire_at), label:"забрать заказ".into()}));
         }
         assert_eq!(reminder_fire(&z, &json!({"date":"2026-11-29","time":"12:00"})), Ok(fire_at));
         assert!(reminder_fire(&z, &json!({"date":"2026-11-28","time":"08:00"})).is_err());
@@ -2127,7 +2421,7 @@ mod tests {
         assert_eq!(
             parse_voice_command("напомни через 15 минут проверить духовку", &now),
             Some(TimerCmd::SetReminder {
-                fire_at: now.timestamp().as_second() + 900,
+                schedule: ReminderSchedule::once(now.timestamp().as_second() + 900),
                 label: "проверить духовку".into()
             })
         );
