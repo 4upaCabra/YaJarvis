@@ -57,7 +57,7 @@
 
   let outputs = $derived(Array.isArray(data?.outputs) ? data.outputs : []);
   let physicalOutputs = $derived(outputs.filter((o) => o.group !== "virtual"));
-  let virtualOutputs = $derived(outputs.filter((o) => o.group === "virtual"));
+  let virtualOutputs = $derived(outputs.filter((o) => o.group === "virtual" && o.online));
   let physicalPeers = $derived(physicalOutputs.filter((o) => o.kind === "house"));
   let onlinePeers = $derived(physicalPeers.filter((o) => o.online));
   let activePhysicalStation = $derived(physicalOutputs.some((o) => o.kind === "station" && o.active));
@@ -208,7 +208,7 @@
 {#snippet deviceRow(item)}
   <button
     class="op-row"
-    class:offline={!item.online}
+    class:op-offline={!item.online}
     class:active={item.active}
     type="button"
     role="checkbox"
@@ -927,7 +927,7 @@
   .op-row:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.06);
   }
-  .op-row.offline {
+  .op-row.op-offline {
     color: rgba(255, 255, 255, 0.42);
     cursor: not-allowed;
   }
@@ -939,7 +939,7 @@
     flex-shrink: 0;
     opacity: 0.9;
   }
-  .op-row.offline .op-row-ic {
+  .op-row.op-offline .op-row-ic {
     opacity: 0.5;
   }
   .op-row-ic svg {
