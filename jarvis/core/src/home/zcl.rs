@@ -330,10 +330,10 @@ pub fn attr_state(cluster: u16, attr: u16, v: &Attr, zone_type: Option<u16>, out
     }
 }
 
-/// Тип зоны IAS: 0x000D движение, 0x0015 дверь/окно, 0x002A протечка, 0x0028 дым, 0x002B газ, 0x0016 вибрация.
-pub fn zone_state(status: u16, zone_type: Option<u16>, out: &mut Map<String, Value>) {
-    let alarm = status & 0x0003 != 0;
-    let key = match zone_type {
+/// Свойство состояния для типа зоны IAS: 0x000D движение, 0x0015 дверь/окно,
+/// 0x002A протечка, 0x0028 дым, 0x002B газ, 0x0016 вибрация; неизвестный тип — `alarm`.
+pub fn zone_key(zone_type: Option<u16>) -> &'static str {
+    match zone_type {
         Some(0x000D) => "motion",
         Some(0x0015) => "contact_open",
         Some(0x002A) => "leak",
@@ -341,7 +341,12 @@ pub fn zone_state(status: u16, zone_type: Option<u16>, out: &mut Map<String, Val
         Some(0x002B) => "gas",
         Some(0x0016) => "vibration",
         _ => "alarm",
-    };
+    }
+}
+
+pub fn zone_state(status: u16, zone_type: Option<u16>, out: &mut Map<String, Value>) {
+    let alarm = status & 0x0003 != 0;
+    let key = zone_key(zone_type);
     out.insert(key.into(), json!(alarm));
     out.insert("battery_low".into(), json!(status & 0x0008 != 0));
     if status & 0x0004 != 0 {
@@ -545,6 +550,9 @@ mod tests {
         let mut st = Map::new();
         zone_state(0x0001, Some(0x0015), &mut st);
         assert_eq!(st["contact_open"], json!(true));
+        assert_eq!(zone_key(Some(0x0015)), "contact_open");
+        assert_eq!(zone_key(Some(0x000D)), "motion");
+        assert_eq!(zone_key(None), "alarm");
         assert_eq!(command_action(cluster::ON_OFF, 0x02, &[]).as_deref(), Some("single"));
         assert_eq!(command_action(cluster::ON_OFF, 0xFD, &[1]).as_deref(), Some("double"));
     }

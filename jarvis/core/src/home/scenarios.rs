@@ -26,6 +26,9 @@ pub enum Trigger {
         op: String,
         #[serde(default)]
         value: Value,
+        /// Сколько секунд состояние должно держаться, прежде чем сценарий сработает (0 — сразу).
+        #[serde(default, rename = "for", skip_serializing_if = "is_zero")]
+        hold: f64,
     },
     Button {
         device: String,
@@ -36,6 +39,10 @@ pub enum Trigger {
 
 fn eq() -> String {
     "eq".into()
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v <= 0.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -127,7 +134,12 @@ impl Scenario {
                     days.sort();
                     days.dedup();
                 }
-                Trigger::Device { device, property, .. } if device.is_empty() || property.is_empty() => return Err("Выберите устройство и что отслеживать.".into()),
+                Trigger::Device { device, property, op, hold, .. } => {
+                    if device.is_empty() || property.is_empty() {
+                        return Err("Выберите устройство и что отслеживать.".into());
+                    }
+                    *hold = if op == "changed" { 0.0 } else { hold.clamp(0.0, 86_400.0) };
+                }
                 Trigger::Button { device, .. } if device.is_empty() => return Err("Выберите кнопку.".into()),
                 _ => {}
             }
@@ -224,8 +236,15 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
         let mut last_minute: Option<(i16, i8, i8, i8, i8)> = None;
         // защита от дребезга: один и тот же сценарий не чаще раза в 2 с от событий устройств
         let mut recent: HashMap<String, std::time::Instant> = HashMap::new();
+        // Триггеры «держаться N секунд»: (сценарий, номер триггера) → когда сработать.
+        let mut pending: Vec<(String, usize, std::time::Instant)> = vec![];
         loop {
-            let sig = rx.recv_timeout(Duration::from_secs(5));
+            let wait = pending
+                .iter()
+                .map(|(_, _, at)| at.saturating_duration_since(std::time::Instant::now()))
+                .min()
+                .map_or(Duration::from_secs(5), |d| d.min(Duration::from_secs(5)).max(Duration::from_millis(50)));
+            let sig = rx.recv_timeout(wait);
             let Some(h) = home.upgrade() else { return };
             let Some(hooks) = h.hooks.get() else { continue };
             let now = (hooks.now)();
@@ -250,12 +269,28 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
             match sig {
                 Ok(Signal::Changed { device, property, value }) => {
                     for s in list.iter().filter(|s| s.enabled) {
-                        let hit = s.triggers.iter().any(|t| match t {
-                            Trigger::Device { device: d, property: p, op, value: want } => {
-                                *d == device && *p == property && compare(Some(&value), op, want)
+                        let mut hit = false;
+                        for (i, t) in s.triggers.iter().enumerate() {
+                            let Trigger::Device { device: d, property: p, op, value: want, hold } = t else { continue };
+                            if *d != device || *p != property {
+                                continue;
                             }
-                            _ => false,
-                        });
+                            let matched = compare(Some(&value), op, want);
+                            if *hold > 0.0 && op != "changed" {
+                                // Сработает, только если состояние продержится hold секунд.
+                                let (id, idx) = (s.id.clone(), i);
+                                let waiting = pending.iter().any(|(x, y, _)| *x == id && *y == idx);
+                                if matched {
+                                    if !waiting {
+                                        pending.push((id, idx, std::time::Instant::now() + Duration::from_secs_f64(*hold)));
+                                    }
+                                } else {
+                                    pending.retain(|(x, y, _)| !(*x == id && *y == idx));
+                                }
+                            } else if matched {
+                                hit = true;
+                            }
+                        }
                         if hit {
                             fire.push((s.clone(), "по датчику".into()));
                         }
@@ -281,6 +316,19 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+            // Отложенные срабатывания: состояние всё ещё должно совпадать.
+            let now_instant = std::time::Instant::now();
+            let due: Vec<(String, usize)> = pending.iter().filter(|(_, _, at)| *at <= now_instant).map(|(id, i, _)| (id.clone(), *i)).collect();
+            for (id, i) in due {
+                pending.retain(|(x, y, _)| !(*x == id && *y == i));
+                let Some(s) = list.iter().find(|s| s.id == id && s.enabled) else { continue };
+                let Some(Trigger::Device { device, property, op, value: want, .. }) = s.triggers.get(i) else { continue };
+                if h.device(device).is_some_and(|d| compare(d.state.get(property), op, want)) {
+                    fire.push((s.clone(), "по датчику".into()));
+                }
+            }
+            // Забыть ожидания по удалённым, выключенным или изменённым сценариям.
+            pending.retain(|(id, i, _)| list.iter().any(|s| s.enabled && s.id == *id && s.triggers.get(*i).is_some()));
             for (s, reason) in fire {
                 if recent.get(&s.id).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                     continue;
@@ -489,6 +537,43 @@ mod tests {
         assert!(!compare(Some(&json!(true)), "eq", &json!(false)));
         assert!(compare(Some(&json!(1)), "eq", &json!(1.0)));
         assert!(!compare(None, "changed", &json!(null)));
+    }
+
+    #[test]
+    fn device_trigger_holds_for_seconds() {
+        let mut s: Scenario = serde_json::from_value(json!({
+            "name": "Свет в ванной", "triggers": [{"type": "device", "device": "zb:1", "property": "motion", "op": "eq", "value": false, "for": 180}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        s.normalize().unwrap();
+        assert_eq!(s.triggers[0], Trigger::Device { device: "zb:1".into(), property: "motion".into(), op: "eq".into(), value: json!(false), hold: 180.0 });
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["triggers"][0]["for"], json!(180.0));
+        // Без «for» — сразу, и в JSON поле не пишется.
+        let mut plain: Scenario = serde_json::from_value(json!({
+            "name": "x", "triggers": [{"type": "device", "device": "zb:1", "property": "motion", "op": "eq", "value": true}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        plain.normalize().unwrap();
+        let back = serde_json::to_value(&plain).unwrap();
+        assert!(back["triggers"][0].get("for").is_none());
+        // «изменилось» нечего держать, а отрицательное/огромное — зажимаем.
+        let mut changed: Scenario = serde_json::from_value(json!({
+            "name": "x", "triggers": [{"type": "device", "device": "zb:1", "property": "motion", "op": "changed", "value": true, "for": 30}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        changed.normalize().unwrap();
+        assert!(matches!(changed.triggers[0], Trigger::Device { hold, .. } if hold == 0.0));
+        let mut wild: Scenario = serde_json::from_value(json!({
+            "name": "x", "triggers": [{"type": "device", "device": "zb:1", "property": "motion", "op": "eq", "value": false, "for": 999999}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        wild.normalize().unwrap();
+        assert!(matches!(wild.triggers[0], Trigger::Device { hold, .. } if hold == 86_400.0));
     }
 
     #[test]

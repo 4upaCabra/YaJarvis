@@ -238,6 +238,18 @@ impl Home {
                         for (ieee, nwk) in todo {
                             c.spawn_interview(ieee, nwk);
                         }
+                        // Устройства IAS Zone без типа зоны (сонные датчики): дочитать, когда проснутся.
+                        let zones: Vec<(String, u16, Vec<Endpoint>)> = h
+                            .devices
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .filter(|d| d.zone_type.is_none() && d.nwk != 0 && d.endpoints.iter().any(|e| e.inputs.contains(&zcl::cluster::IAS_ZONE)))
+                            .map(|d| (d.ieee.clone(), d.nwk, d.endpoints.clone()))
+                            .collect();
+                        for (ieee, nwk, eps) in zones {
+                            c.spawn_zone_learn(ieee, nwk, eps);
+                        }
                         h.push_log("Zigbee запущен");
                         return;
                     }
@@ -529,6 +541,7 @@ impl zigbee::Sink for Home {
             Event::Info { ieee, manufacturer, model, endpoints, zone_type, interviewed } => {
                 let id = format!("zb:{ieee}");
                 let mut done_name = None;
+                let mut moved_state: Option<(String, Value)> = None;
                 {
                     let mut ds = self.devices.lock().unwrap();
                     let Some(d) = ds.get_mut(&id) else { return };
@@ -541,8 +554,17 @@ impl zigbee::Sink for Home {
                     if let Some(e) = endpoints {
                         d.endpoints = e;
                     }
-                    if zone_type.is_some() {
-                        d.zone_type = zone_type;
+                    if let Some(z) = zone_type {
+                        d.zone_type = Some(z);
+                        // Тип зоны узнали позже (сонный датчик): старое состояние `alarm`
+                        // переносим в его свойство — `contact_open`, `motion`, `leak` …
+                        let key = zcl::zone_key(Some(z));
+                        if key != "alarm"
+                            && let Some(v) = d.state.remove("alarm")
+                        {
+                            d.state.entry(key.to_string()).or_insert(v.clone());
+                            moved_state = Some((key.to_string(), v));
+                        }
                     }
                     let profile = self.library.match_device(&d.model, &d.manufacturer);
                     d.kind = profile
@@ -561,6 +583,10 @@ impl zigbee::Sink for Home {
                         d.interviewed = true;
                         done_name = Some(d.name.clone());
                     }
+                }
+                // Перенесённое из alarm состояние — тоже изменение для сценариев.
+                if let Some((property, value)) = moved_state {
+                    self.signal(Signal::Changed { device: id.clone(), property, value });
                 }
                 self.dedupe_name(&id);
                 if done_name.is_some() {
@@ -704,6 +730,45 @@ mod tests {
         let radar = h.device("zb:0000000000000003").unwrap();
         assert_eq!(radar.kind, "sensor");
         assert!(radar.exposes.contains(&"distance".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn door_sensor_zone_type_learned_later_moves_alarm_to_contact_open() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        use zigbee::Sink;
+        let ieee = "2cafc40000109527";
+        h.zigbee(Event::Joined { ieee: ieee.into(), nwk: 0x42BF });
+        h.zigbee(Event::Info {
+            ieee: ieee.into(),
+            manufacturer: None,
+            model: None,
+            endpoints: Some(vec![ep(&[0, 1, 3, 0x0020, 0x0B05, zcl::cluster::IAS_ZONE], &[3, 6, 25], 0x0402)]),
+            zone_type: None,
+            interviewed: true,
+        });
+        // Пока тип зоны неизвестен, состояние приходит как alarm.
+        let mut st = Map::new();
+        st.insert("alarm".into(), json!(true));
+        h.zigbee(Event::State { ieee: ieee.into(), state: st, lqi: Some(112) });
+        let d = h.device(&format!("zb:{ieee}")).unwrap();
+        assert_eq!(d.state.get("alarm"), Some(&json!(true)));
+        assert!(d.exposes.contains(&"ias_zone".to_string()));
+        // Дочитали тип зоны «дверь/окно» — состояние становится contact_open.
+        h.zigbee(Event::Info {
+            ieee: ieee.into(),
+            manufacturer: None,
+            model: None,
+            endpoints: None,
+            zone_type: Some(0x0015),
+            interviewed: false,
+        });
+        let d = h.device(&format!("zb:{ieee}")).unwrap();
+        assert_eq!(d.state.get("contact_open"), Some(&json!(true)));
+        assert!(!d.state.contains_key("alarm"));
+        assert!(d.exposes.contains(&"contact".to_string()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

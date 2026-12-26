@@ -192,6 +192,8 @@ pub struct Coordinator {
     pending: Mutex<HashMap<(u16, u8), mpsc::Sender<Vec<u8>>>>,
     permit_until: Mutex<Option<Instant>>,
     interviewing: Mutex<HashSet<u16>>,
+    /// Устройства, у которых дочитываем тип зоны IAS (сонные датчики отвечают не сразу).
+    learning: Mutex<HashSet<String>>,
     pub unknown: Mutex<VecDeque<String>>,
     stop: AtomicBool,
 }
@@ -239,6 +241,7 @@ impl Coordinator {
             pending: Mutex::new(HashMap::new()),
             permit_until: Mutex::new(None),
             interviewing: Mutex::new(HashSet::new()),
+            learning: Mutex::new(HashSet::new()),
             unknown: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
         });
@@ -408,6 +411,65 @@ impl Coordinator {
         });
     }
 
+    /// Дочитать тип зоны IAS (0x0001) и имя/модель у сонного датчика, когда он проснулся.
+    /// Сопряжение такие устройства часто проходят молча, поэтому тип зоны остаётся неизвестным,
+    /// и состояние приходит как `alarm` вместо `contact_open`/`motion`/`leak`.
+    pub fn spawn_zone_learn(self: &Arc<Self>, ieee: String, nwk: u16, endpoints: Vec<Endpoint>) {
+        if !self.learning.lock().unwrap().insert(ieee.clone()) {
+            return;
+        }
+        let c = self.clone();
+        let _ = std::thread::Builder::new().name("zigbee-zone".into()).stack_size(256 * 1024).spawn(move || {
+            let mut learned = false;
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(700 * attempt as u64));
+                }
+                for e in endpoints.iter().filter(|e| e.inputs.contains(&cluster::IAS_ZONE)) {
+                    if let Ok(Some(r)) = c.zcl(nwk, e.id, cluster::IAS_ZONE, false, None, 0x00, &zcl::read_attrs(&[0x0001]), true) {
+                        let p = zcl::parse(&r).map(|x| x.1).unwrap_or(&[]);
+                        for (a, _, v) in zcl::parse_read_rsp(p) {
+                            if a == 0x0001
+                                && let Some(z) = v.num()
+                            {
+                                log::info!("Zigbee: {ieee} тип зоны {:#06x}", z as u16);
+                                c.emit(Event::Info {
+                                    ieee: ieee.clone(),
+                                    manufacturer: None,
+                                    model: None,
+                                    endpoints: None,
+                                    zone_type: Some(z as u16),
+                                    interviewed: false,
+                                });
+                                learned = true;
+                            }
+                        }
+                    }
+                    if let Ok(Some(r)) = c.zcl(nwk, e.id, cluster::BASIC, false, None, 0x00, &zcl::read_attrs(&[0x0004, 0x0005]), true) {
+                        let p = zcl::parse(&r).map(|x| x.1).unwrap_or(&[]);
+                        let (mut mf, mut md) = (None, None);
+                        for (a, _, v) in zcl::parse_read_rsp(p) {
+                            if let Attr::Text(t) = v {
+                                if a == 0x0004 {
+                                    mf = Some(t);
+                                } else if a == 0x0005 {
+                                    md = Some(t);
+                                }
+                            }
+                        }
+                        if mf.is_some() || md.is_some() {
+                            c.emit(Event::Info { ieee: ieee.clone(), manufacturer: mf, model: md, endpoints: None, zone_type: None, interviewed: false });
+                        }
+                    }
+                }
+                if learned {
+                    break;
+                }
+            }
+            c.learning.lock().unwrap().remove(&ieee);
+        });
+    }
+
     fn retry<T>(&self, n: usize, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
         let mut last = String::new();
         for i in 0..n {
@@ -524,11 +586,18 @@ impl Coordinator {
                     let mut w = vec![0x10, 0x00, 0xF0];
                     w.extend_from_slice(&coord_le);
                     let _ = self.zcl(nwk, e.id, cluster::IAS_ZONE, false, None, 0x02, &w, true);
-                    if let Ok(Some(r)) = self.zcl(nwk, e.id, cluster::IAS_ZONE, false, None, 0x00, &zcl::read_attrs(&[0x0001]), true) {
+                    for attempt in 0..3 {
+                        if attempt > 0 {
+                            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
+                        }
+                        let Ok(Some(r)) = self.zcl(nwk, e.id, cluster::IAS_ZONE, false, None, 0x00, &zcl::read_attrs(&[0x0001]), true) else { continue };
                         for (a, _, v) in zcl::parse_read_rsp(zcl::parse(&r).map(|x| x.1).unwrap_or(&[])) {
                             if a == 0x0001 {
                                 zone_type = v.num().map(|z| z as u16);
                             }
+                        }
+                        if zone_type.is_some() {
+                            break;
                         }
                     }
                     let _ = self.zcl(nwk, e.id, cluster::IAS_ZONE, true, None, 0x00, &[0x00, 0x01], false);
@@ -572,10 +641,14 @@ impl Coordinator {
             }
             return;
         }
-        let Some((ieee, _eps, zone_type, model, manufacturer)) = known else {
+        let Some((ieee, eps, zone_type, model, manufacturer)) = known else {
             log::info!("zigbee: сообщение от незнакомого {:04x}", m.src);
             return;
         };
+        if zone_type.is_none() && eps.iter().any(|e| e.inputs.contains(&cluster::IAS_ZONE)) {
+            // Датчик проснулся и сам вышел на связь: самое время дочитать тип зоны IAS.
+            self.spawn_zone_learn(ieee.clone(), m.src, eps);
+        }
         let Some((h, p)) = zcl::parse(&m.data) else { return };
         if let Some(tx) = self.pending.lock().unwrap().remove(&(m.src, h.seq)) {
             let _ = tx.send(m.data.clone());
