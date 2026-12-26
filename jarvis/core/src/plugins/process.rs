@@ -31,7 +31,36 @@ enum Exit {
     Failed(String),
 }
 
+/// Плагин запускается в своей группе процессов: вместе с ним заканчивается всё, что он запустил
+/// (плееры, помощники). Иначе после отключения или удаления они остаются занимать память колонки.
+pub(super) struct Group(Option<u32>);
+
+impl Group {
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn()?;
+        let group = Self(child.id());
+        Ok((child, group))
+    }
+
+    pub(super) fn kill(&mut self) {
+        let _pid = self.0.take();
+        #[cfg(unix)]
+        if let Some(pid) = _pid.filter(|pid| *pid > 1) {
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 struct ChildProcess {
+    group: Group,
     child: Child,
     input: ChildStdin,
     output: ChildStdout,
@@ -44,15 +73,16 @@ impl ChildProcess {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<(Self, Value), String> {
-        let mut child = Command::new(exe)
-            .current_dir(data)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
+        let (mut child, group) = Group::spawn(
+            Command::new(exe)
+                .current_dir(data)
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true),
+        )
+        .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
         let mut input = child.stdin.take().ok_or("Нет stdin плагина")?;
         let mut output = child.stdout.take().ok_or("Нет stdout плагина")?;
         let init = tokio::time::timeout(
@@ -71,6 +101,7 @@ impl ChildProcess {
         }
         Ok((
             Self {
+                group,
                 child,
                 input,
                 output,
@@ -178,16 +209,17 @@ async fn launch_rpc(
     host: std::sync::Weak<super::Host>,
     info: Value,
     settings: Map<String, Value>,
-) -> Result<(Child, Peer, Value), String> {
-    let mut child = Command::new(exe)
-        .current_dir(data)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
+) -> Result<(Child, Group, Peer, Value), String> {
+    let (mut child, group) = Group::spawn(
+        Command::new(exe)
+            .current_dir(data)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true),
+    )
+    .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
     let input = child.stdin.take().ok_or("Нет stdin плагина")?;
     let output = child.stdout.take().ok_or("Нет stdout плагина")?;
     let m = manifest.clone();
@@ -211,7 +243,7 @@ async fn launch_rpc(
         )
         .await;
     match init {
-        Ok(init) if init["api"] == RPC_API => Ok((child, peer, init)),
+        Ok(init) if init["api"] == RPC_API => Ok((child, group, peer, init)),
         other => {
             peer.close();
             let _ = child.kill().await;
@@ -290,6 +322,7 @@ impl Process {
                 let started = Instant::now();
                 let exit = child.serve(&mut calls, &mut stopped).await;
                 let _ = child.child.kill().await;
+                child.group.kill();
                 if matches!(exit, Exit::Stop) {
                     break;
                 }
@@ -369,7 +402,7 @@ impl Process {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
-        let (mut child, peer, init) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
+        let (mut child, mut group, peer, init) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
         let tools = valid_tools(&init);
         let link: Link = Arc::new(std::sync::Mutex::new(Some(peer.clone())));
         let (tx, _) = mpsc::channel::<Call>(1);
@@ -397,10 +430,12 @@ impl Process {
                     peer.close();
                     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
                     let _ = child.kill().await;
+                    group.kill();
                     break;
                 }
                 peer.close();
                 let _ = child.kill().await;
+                group.kill();
                 if let Some(host) = host.upgrade()
                     && (m.provides("music") || m.provides("youtube"))
                 {
@@ -428,8 +463,9 @@ impl Process {
                     let info = (owner.hooks.info)();
                     drop(owner);
                     match launch_rpc(&exe, &data, &m, host.clone(), info, settings).await {
-                        Ok((next_child, next_peer, _)) => {
+                        Ok((next_child, next_group, next_peer, _)) => {
                             child = next_child;
+                            group = next_group;
                             peer = next_peer;
                             *supervised.lock().unwrap() = Some(peer.clone());
                             alive.send_replace(ProcessState::Running);

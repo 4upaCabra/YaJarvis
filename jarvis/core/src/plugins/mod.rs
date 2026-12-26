@@ -15,6 +15,8 @@ pub(crate) mod modules;
 mod native_addon;
 #[cfg(feature = "lua")]
 mod lua;
+#[cfg(all(test, feature = "lua", unix))]
+mod cleanup_tests;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,6 +32,9 @@ use std::{
     },
     time::Duration,
 };
+
+/// Один замок на хранилища Lua-плагинов (`plugins-data/<id>.json`): их пишет плагин и стирает удаление.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Новейший протокол Rust-плагинов: 1 — запрос-ответ, 2 — двусторонний RPC (0.11.2+).
 pub const PLUGIN_API: i64 = 2;
@@ -1155,7 +1160,7 @@ impl Host {
 
     /// Прочитать установленные плагины и запустить включённые.
     pub async fn load(self: &Arc<Self>) {
-        for id in self.scan() {
+        for id in self.scan_clean().await {
             self.start(&id).await;
         }
     }
@@ -1164,7 +1169,7 @@ impl Host {
     /// интернет, падали с ошибкой или просили войти заново (#211). Такие запускаем, когда появится сеть.
     pub async fn load_at_boot(self: &Arc<Self>) {
         let mut waiting = vec![];
-        for id in self.scan() {
+        for id in self.scan_clean().await {
             if !crate::net::ready() && self.needs_network(&id) {
                 if let Some(p) = self.inner.lock().unwrap().plugins.get_mut(&id) {
                     p.err = "запустится, когда появится сеть".into();
@@ -1194,8 +1199,82 @@ impl Host {
         });
     }
 
+    async fn scan_clean(self: &Arc<Self>) -> Vec<String> {
+        let _operation = self.install_lock.lock().await; // установка пользуется теми же временными папками
+        self.sweep_packages();
+        self.scan()
+    }
+
     fn needs_network(&self, id: &str) -> bool {
         self.inner.lock().unwrap().plugins.get(id).is_some_and(|p| p.manifest.permissions.iter().any(|x| x == "network"))
+    }
+
+    /// Стереть всё, что плагин хранит вне своей папки.
+    fn forget_data(&self, id: &str) -> std::io::Result<()> {
+        let _lock = STORE_LOCK.lock().unwrap();
+        let data = self.data_dir.join("plugins-data");
+        for name in [format!("{id}.json"), format!("{id}.json.tmp")] {
+            match std::fs::remove_file(data.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Убрать следы оборванной установки: недокачанные архивы и временные папки. Обновление, прерванное
+    /// между переименованиями, сначала довести обратно: пакет остался в `.old`, его данные могли уехать в `.tmp`.
+    fn sweep_packages(&self) {
+        let dir = self.dir();
+        let entries: Vec<_> = std::fs::read_dir(&dir).map(|r| r.flatten().collect()).unwrap_or_default();
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".old").filter(|id| valid_id(id)) else { continue };
+            let (old, dst) = (entry.path(), dir.join(id));
+            if dst.exists() || read_manifest(&old).is_err() {
+                continue;
+            }
+            for data in ["data.json", "data"] {
+                let staged = dir.join(format!("{id}.tmp")).join(data);
+                if staged.exists() && !old.join(data).exists() {
+                    let _ = std::fs::rename(staged, old.join(data));
+                }
+            }
+            match std::fs::rename(&old, &dst) {
+                Ok(()) => log::info!("плагины: {id}: обновление было прервано, вернул прежнюю версию"),
+                Err(e) => log::warn!("плагины: {id}: не вернул прежнюю версию: {e}"),
+            }
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if name.ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(path);
+            } else if let Some(id) = name.strip_suffix(".tmp") {
+                // не вернувшейся прежней версии её данные ещё нужны
+                if dir.join(id).exists() || !dir.join(format!("{id}.old")).exists() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            } else if let Some(id) = name.strip_suffix(".old") {
+                // без рабочей папки это единственная копия: не трогаем
+                if dir.join(id).exists() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+    }
+
+    /// Хранилища плагинов, которых больше нет: прежние версии не стирали их при удалении.
+    fn sweep_data(&self, keep: impl Fn(&str) -> bool) {
+        let _lock = STORE_LOCK.lock().unwrap();
+        for entry in std::fs::read_dir(self.data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".json.tmp")) else { continue };
+            if valid_id(id) && !keep(id) {
+                log::info!("плагины: {id}: удаляю данные удалённого плагина");
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Прочитать установленные плагины; вернуть те, что пора запустить.
@@ -1222,7 +1301,10 @@ impl Host {
                     g.state.insert(id, st);
                 }
             }
-            let mut dirs: Vec<_> = std::fs::read_dir(self.dir()).map(|r| r.flatten().collect()).unwrap_or_default();
+            let listed = std::fs::read_dir(self.dir());
+            // без списка папок нельзя судить, какие плагины удалены
+            let readable = listed.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true);
+            let mut dirs: Vec<_> = listed.map(|r| r.flatten().collect()).unwrap_or_default();
             dirs.sort_by_key(|e| e.file_name());
             for e in dirs {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -1295,6 +1377,11 @@ impl Host {
                 {
                     g.state.remove(&id);
                 }
+            }
+            if readable {
+                self.sweep_data(|id| {
+                    g.plugins.contains_key(id) || pending_restore.contains(id) || self.dir().join(format!("{id}.old")).exists()
+                });
             }
             self.save(&g);
             self.sync_wake_training(&g);
@@ -1922,6 +2009,7 @@ impl Host {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
             }).map_err(|error| error.to_string())?;
         }
+        self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
         for state in g.state.values_mut() {
