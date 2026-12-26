@@ -601,11 +601,12 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
         }
         let label = n["label"].as_str().unwrap_or("Виртуальная колонка").to_string();
         let online = n["online"].as_bool().unwrap_or(false);
-        let node_raw_id = n["node_id"].as_str().unwrap_or("");
-        let active = online && virt_active_nodes.iter().any(|x| x == node_raw_id);
-        if online {
-            all_online_ids.push(nid.to_string());
+        if !online {
+            continue;
         }
+        let node_raw_id = n["node_id"].as_str().unwrap_or("");
+        let active = virt_active_nodes.iter().any(|x| x == node_raw_id);
+        all_online_ids.push(nid.to_string());
         if active {
             active_ids.push(nid.to_string());
             active_names.push(label.clone());
@@ -635,7 +636,7 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
     }
     json!({
         "available": true,
-        "has_virtual": !virt_nodes.is_empty(),
+        "has_virtual": outputs.iter().any(|o| o["group"] == "virtual"),
         "has_extra": online_count >= 2,
         "local_name": local_name,
         "active_ids": active_ids,
@@ -966,5 +967,38 @@ mod tests {
         assert_eq!(merged_f["is_follower"], true);
         assert_eq!(merged_f["lead_name"], "Зал");
         assert_eq!(merged_f["can_stereo"], false);
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_hides_offline_virtual_nodes() {
+        let house = json!({
+            "local_name": "Зал",
+            "local_active": true,
+            "peers": []
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": ["off1"],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false },
+                { "id": "node:on1", "node_id": "on1", "kind": "node", "group": "virtual", "label": "ESP32", "online": true }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        assert_eq!(merged["has_virtual"], true);
+        let outputs = merged["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1]["id"], "node:on1");
+
+        let all_offline = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false }
+            ]
+        });
+        let merged_none = merge_outputs_snapshot(&house, Some(&all_offline));
+        assert_eq!(merged_none["has_virtual"], false);
+        assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
     }
 }
