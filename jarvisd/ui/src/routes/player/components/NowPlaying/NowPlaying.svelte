@@ -1,7 +1,7 @@
 <script>
   import CoverBackground from "#components/CoverBackground.svelte";
   import { onMount } from "svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import {
     artOf,
@@ -32,6 +32,8 @@
   let pending = $state(false);
   let likedSet = $state.raw(new Set());
   let videoOpen = $state(readVideoOpen());
+  let markTrackId = $state("");
+  let replacement = $state("");
 
   let track = $derived(state?.track || {});
   let active = $derived(!!(state?.playing || state?.paused));
@@ -55,6 +57,10 @@
   let canLike = $derived(isYoutube ? youtubeSigned : Boolean(!yandex && state?.can_like));
   // Видео есть только у роликов YouTube: у них ID — 11 символов.
   let canVideo = $derived(active && isYoutube && /^[\w-]{11}$/.test(track?.ID || ""));
+  let canMark = $derived(canVideo && state?.uncensored_enabled === true && !state?.loading);
+  let replacementActive = $derived(canVideo && state?.censor_target && state.censor_target !== track.ID);
+  let markTarget = $derived(state?.censor_target || track.ID);
+  let markLabel = $derived(state?.censored ? "Изменить отметку о цензуре" : "Пометить как зацензурированный");
   let isLiked = $derived(
     Boolean(!yandex && active && track?.ID && ((isYoutube && likedSet.has(track.ID)) || state?.liked)),
   );
@@ -81,6 +87,24 @@
   function toggleVideo() {
     videoOpen = !videoOpen;
     try { localStorage.setItem(VIDEO_KEY, videoOpen ? "1" : "0"); } catch { /* только до перезагрузки */ }
+  }
+
+  function openMark() {
+    markTrackId = markTrackId === markTarget ? "" : markTarget;
+    replacement = state?.uncensored_replacement || "";
+  }
+
+  async function saveMark(marked) {
+    if (pending || !canMark || markTrackId !== markTarget) return;
+    pending = true;
+    try {
+      if (await music({ action: "mark_censored", id: markTrackId, marked, replacement })) {
+        markTrackId = "";
+        toast(marked ? "Отметка сохранена. Замена проверится при следующем запуске." : "Отметка снята");
+      }
+    } finally {
+      pending = false;
+    }
   }
 
   async function control(event, action) {
@@ -134,6 +158,10 @@
       {#key artist}
         <div class={styles.artist} title={artist}>{artist}</div>
       {/key}
+      {#if replacementActive}
+        <a class={styles.replacement} href={`https://youtu.be/${encodeURIComponent(track.ID)}`}
+          target="_blank" rel="noopener noreferrer">Заменено на версию без цензуры</a>
+      {/if}
     </div>
   </div>
 
@@ -143,6 +171,19 @@
         <VideoView id={track.ID} {link} />
       {/key}
     </div>
+  {/if}
+
+  {#if canMark && markTrackId === markTarget}
+    <form class={styles.markForm} onsubmit={(event) => { event.preventDefault(); void saveMark(true); }}>
+      <label>
+        Ссылка на версию без цензуры
+        <input bind:value={replacement} placeholder="Пусто для автопоиска" disabled={pending}>
+      </label>
+      <button class="btn sm" type="submit" disabled={pending}>Сохранить отметку</button>
+      {#if state?.censored}
+        <button class="btn sm" type="button" disabled={pending} onclick={() => saveMark(false)}>Снять отметку</button>
+      {/if}
+    </form>
   {/if}
 
   <div class={styles.bottom}>
@@ -167,6 +208,11 @@
           <button class="cbtn" class:on={videoOpen} id="pl-video" type="button"
             data-tip={videoOpen ? "Скрыть видео" : "Показать клип: звук на колонке, видео здесь"}
             aria-label="Видео" aria-pressed={videoOpen} onclick={toggleVideo}>{@html icon("video")}<span>Клип</span></button>
+        {/if}
+        {#if canMark}
+          <button class="cbtn" class:on={state?.censored} type="button" disabled={pending}
+            aria-label={markLabel} aria-expanded={markTrackId === markTarget}
+            data-tip={markLabel} onclick={openMark}>{@html icon("edit")}<span>Цензура</span></button>
         {/if}
         {#if link}
           <a class="cbtn" href={link} target="_blank" rel="noopener" aria-label="Открыть в браузере"

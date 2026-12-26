@@ -82,6 +82,14 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 "author": v["author"]
             }),
         ),
+        "mark_censored" => {
+            let music = &app.engine.music;
+            let args = json!({"id": v["id"], "marked": v["marked"], "replacement": v["replacement"]});
+            return match music.call_provider(&app.plugins, "youtube", action, args).await {
+                Ok(_) => reply(StatusCode::OK, music.snapshot(&app.plugins).await),
+                Err(error) => bad(error),
+            };
+        }
         "liked" => (
             "play_liked",
             json!({
@@ -479,6 +487,21 @@ pub async fn youtube_playlist(
         )
         .await
     {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(error) => bad(error),
+    }
+}
+
+pub async fn youtube_replacements(State(app): State<App>) -> Response {
+    youtube_replacements_op(app, "censored_list", Value::Null).await
+}
+
+pub async fn save_youtube_replacement(State(app): State<App>, Json(value): Json<Value>) -> Response {
+    youtube_replacements_op(app, "save_censored", value).await
+}
+
+async fn youtube_replacements_op(app: App, op: &str, args: Value) -> Response {
+    match app.engine.music.call_provider(&app.plugins, "youtube", op, args).await {
         Ok(value) => reply(StatusCode::OK, value),
         Err(error) => bad(error),
     }
