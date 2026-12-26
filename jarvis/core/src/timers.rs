@@ -1724,14 +1724,21 @@ fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> 
             args["time"] = json!(format!("{h:02}:{m:02}"));
             label.drain(pos..=pos+n);
         } else {
-            let cutoff = (i..label.len()).chain(0..i).find_map(|pos| {
-                if label[pos] != "до" { return None; }
-                timer_clock(&label[pos+1..]).map(|(h, m, n)| (pos, h, m, n))
+            let limit = label.windows(3).position(|words| {
+                matches!(words, ["сделай" | "поставь" | "установи", "ограничение", "до"])
             });
-            if let Some((pos, h, m, n)) = cutoff {
+            let cutoff = if let Some(start) = limit {
+                timer_clock(&label[start+3..]).map(|(h, m, n)| (start, start+3+n, h, m))
+            } else {
+                (i..label.len()).chain(0..i).find_map(|pos| {
+                    if label[pos] != "до" { return None; }
+                    timer_clock(&label[pos+1..]).map(|(h, m, n)| (pos, pos+1+n, h, m))
+                })
+            };
+            if let Some((start, end, h, m)) = cutoff {
                 args["repeat_until"] = json!(format!("{h:02}:{m:02}"));
-                label.drain(pos..=pos+n);
-            } else if label.get(i) == Some(&"до") {
+                label.drain(start..end);
+            } else if limit.is_some() || label.get(i) == Some(&"до") {
                 return Some(TimerCmd::Clarify("До какого времени напоминать?"));
             }
         }
@@ -2172,6 +2179,33 @@ mod tests {
         }
         assert_eq!(parse_voice_command("напомни каждый день проверить почту", &now),
             Some(TimerCmd::Clarify("Во сколько напоминать?")));
+    }
+
+    #[test]
+    fn spoken_cutoff_clause_stays_out_of_the_reminder_text() {
+        let now: jiff::Zoned = "2026-12-26T21:23:12+03:00[Europe/Moscow]".parse().unwrap();
+        let end: jiff::Zoned = "2026-12-26T22:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        for (phrase, expected) in [
+            ("поставь напоминание, что мне каждую минуту нужно проверить звук. Сделай ограничение до 22:00",
+                "что мне нужно проверить звук"),
+            ("напомни проверить звук каждую минуту, поставь ограничение до десяти вечера",
+                "проверить звук"),
+            ("напомни проверить ограничение громкости каждую минуту до 22:00",
+                "проверить ограничение громкости"),
+        ] {
+            let Some(TimerCmd::SetReminder { schedule, label }) = parse_voice_command(phrase, &now) else {
+                panic!("Не удалось распознать: {phrase}");
+            };
+            assert_eq!(label, expected);
+            assert_eq!(schedule.fire_at, now.timestamp().as_second() + 60);
+            assert_eq!(schedule.interval, Some(ReminderInterval {
+                seconds: 60, until_at: Some(end.timestamp().as_second()),
+            }));
+        }
+        assert_eq!(
+            parse_voice_command("напомни проверить звук каждую минуту, сделай ограничение до", &now),
+            Some(TimerCmd::Clarify("До какого времени напоминать?")),
+        );
     }
 
     #[test]
