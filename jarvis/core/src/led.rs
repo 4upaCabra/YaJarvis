@@ -220,6 +220,8 @@ struct St {
     auto_dim: bool,
     /// Ночник, лава-лампа или свеча: кольцо и кнопка, пока не выключат.
     lamp: Option<crate::led_scene::LampShow>,
+    /// Кнопка «подсветка» Orion: тёплое свечение задних зон, пока станция молчит.
+    backlight: bool,
     /// Разовая анимация кольца: смах трека, погода, отсчёт таймера.
     ring_clip: Option<crate::led_scene::RingClip>,
     /// Температура на дисплее, пока идёт анимация погоды.
@@ -543,6 +545,11 @@ fn load_color_matrix() -> ColorMatrix {
         quasar_cfg.as_deref(),
         Path::new("/system/vendor/quasar/ledconfigs"),
     )
+}
+
+/// Канал задней эмбиентной подсветки Orion (`orion:*:ambilight*`).
+fn is_ambilight(path: &std::path::Path) -> bool {
+    path.as_os_str().as_encoded_bytes().windows(9).any(|w| w == b"ambilight")
 }
 
 pub fn gamma_brightness(v: f64, max: i64) -> i64 {
@@ -916,7 +923,7 @@ fn clear_led_framebuffers(sys: &Path, dev: &Path) -> usize {
         let fb = e.file_name();
         let base = e.path();
         let name = std::fs::read_to_string(base.join("name")).unwrap_or_default();
-        if !name.to_lowercase().contains("led") {
+        if !name.to_lowercase().contains("led") || name.trim() == "YNDX LED screen" {
             continue;
         }
         let rows = std::fs::read_to_string(base.join("virtual_size"))
@@ -972,10 +979,48 @@ impl St {
     }
 
     fn restore_triggers(&mut self) {
+        let keep_amb = self.backlight;
         for c in &mut self.chans {
+            if keep_amb && is_ambilight(&c.path) {
+                continue;
+            }
             if !c.trig.is_empty() {
                 let _ = std::fs::write(c.path.with_file_name("trigger"), &c.trig);
                 c.trig.clear();
+            }
+        }
+    }
+
+    /// Тёплое свечение задней подсветки Orion (кнопка «подсветка»), пока режим Off.
+    fn paint_backlight(&mut self) {
+        if !self.backlight || self.mode != Mode::Off {
+            return;
+        }
+        let k = (0.55 * self.dim).clamp(0.2, 1.0);
+        for c in self.chans.iter_mut() {
+            if !is_ambilight(&c.path) {
+                continue;
+            }
+            let color = match c.color_idx {
+                0 => 1.0,
+                1 => 0.62,
+                2 => 0.28,
+                _ => 0.0,
+            };
+            let v = gamma_brightness(color * k, c.max);
+            if v != c.last {
+                write(&c.path, v);
+                c.last = v;
+            }
+        }
+    }
+
+    /// Погасить заднюю подсветку и не отдавать её триггеры ядру, пока кнопка включена.
+    fn clear_backlight(&mut self) {
+        for c in self.chans.iter_mut() {
+            if is_ambilight(&c.path) {
+                write(&c.path, 0);
+                c.last = 0;
             }
         }
     }
@@ -1092,6 +1137,7 @@ impl St {
                 c.last = -1;
             }
             self.restore_triggers();
+            self.paint_backlight();
         }
     }
 
@@ -1740,16 +1786,19 @@ impl St {
     }
 
     fn draw_station3_clock(&mut self) {
-        if self.station3.is_none() { return; }
-        let time = self.read_clock();
-        let (dim, screen) = (self.dim, self.station3.as_mut().unwrap());
-        match time {
-            Some(time) => {
-                let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
-                screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
-            }
-            None => screen.forget(),
+        let Some(time) = self.read_clock() else {
+            if let Some(screen) = &mut self.station3 { screen.forget(); }
+            return;
+        };
+        let dim = self.dim;
+        let Some(screen) = self.station3.as_mut() else { return };
+        let now = Instant::now();
+        if let Some(frame) = screen.overlay(now) {
+            screen.show_pixels(frame);
+            return;
         }
+        let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
+        screen.clock(&clock_digits_mask(time.hh, time.mm), time.dot.is_some(), level);
     }
 
     fn mini2_display(&self) -> bool {
@@ -2066,6 +2115,7 @@ impl St {
                     }
                 }
             }
+            self.paint_backlight();
             return;
         }
         if let Some(mini1) = &mut self.mini1 {
@@ -2080,6 +2130,7 @@ impl St {
                 c.last = v;
             }
         }
+        self.paint_backlight();
     }
 }
 
@@ -2209,6 +2260,7 @@ impl Leds {
                 ambient: crate::led_scene::Ambient::discover(),
                 auto_dim: initial.auto_brightness,
                 lamp: None,
+                backlight: false,
                 ring_clip: None,
                 weather: None,
                 countdown_fn: None,
@@ -2250,12 +2302,17 @@ impl Leds {
                         if st.mode == Mode::Off {
                             if st.vol_flash.is_some() {
                                 st.frame();
-                                let wait = st.next_frame_wait(VOLUME_FRAME_INTERVAL);
+                                let wait = if st.station3.as_ref().is_some_and(|s| s.animating()) {
+                                    st.next_frame_wait(Duration::from_millis(10))
+                                } else {
+                                    st.next_frame_wait(VOLUME_FRAME_INTERVAL)
+                                };
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                 st = guard;
                                 continue;
                             }
-                            let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending());
+                            let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending())
+                                || st.station3.as_ref().is_some_and(|s| s.animating());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
                             let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
@@ -2287,7 +2344,10 @@ impl Leds {
                             st = inner.st.lock().unwrap();
                             continue;
                         }
-                        let interval = if st.vol_flash.is_some() {
+                        let interval = if st.station3.as_ref().is_some_and(|s| s.animating()) {
+                            // Шкала громкости Orion: 100 кадров/с, чтобы прокрутка шла мельче.
+                            Duration::from_millis(10)
+                        } else if st.vol_flash.is_some() {
                             VOLUME_FRAME_INTERVAL
                         } else if st.midi.ring.is_some() || st.station2.is_some() {
                             // Миди и Станция 2 выводят кадр одной записью во фреймбуфер.
@@ -2474,6 +2534,12 @@ impl Leds {
 
     pub fn set_muted(&self, muted: bool) {
         let mut st = self.inner.st.lock().unwrap();
+        let changed = st.muted != muted;
+        if changed && !st.off {
+            if let Some(screen) = st.station3.as_mut() {
+                screen.play(if muted { "mute" } else { "unmute" });
+            }
+        }
         if st.muted != muted && st.midi.ring.is_some() && !st.off
             && !st.firmware
             && st.ring_clip.as_ref().is_none_or(|c| c.kind == crate::led_scene::ClipKind::Mute)
@@ -2499,6 +2565,32 @@ impl Leds {
         if st.firmware || st.station2.is_some() { return; }
         st.vol_flash = Some(VolumeFlash::new(level, st.vol_flash, Instant::now()));
         st.vol_dir = dir;
+        if let Some(screen) = st.station3.as_mut() {
+            screen.show_volume(level, false);
+        }
+        st.frame();
+        self.inner.wake.notify_one();
+    }
+
+    /// Шкала громкости по непрерывному положению пальца на кольце Orion: палец ведёт —
+    /// шкала идёт за ним, пока палец на кольце, она не гаснет.
+    pub fn volume_scrub(&self, level: f64) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.firmware || st.station2.is_some() { return; }
+        st.vol_flash = Some(VolumeFlash::new(level, st.vol_flash, Instant::now()));
+        if let Some(screen) = st.station3.as_mut() {
+            screen.show_volume(level, true);
+        }
+        st.frame();
+        self.inner.wake.notify_one();
+    }
+
+    /// Палец отпустил кольцо: шкала гаснет через секунду.
+    pub fn volume_scrub_end(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        if let Some(screen) = st.station3.as_mut() {
+            screen.release_volume();
+        }
         st.frame();
         self.inner.wake.notify_one();
     }
@@ -2532,6 +2624,25 @@ impl Leds {
     /// Включить ночник, лава-лампу или свечу (None — выключить). false — на этой колонке нет кольца.
     pub fn set_lamp(&self, lamp: Option<crate::led_scene::Lamp>) -> bool {
         self.inner.set_lamp(lamp)
+    }
+
+    /// Кнопка подсветки Orion: включить/выключить тёплое свечение задних зон. Возвращает новое состояние.
+    pub fn toggle_backlight(&self) -> bool {
+        let inner = match self.inner.st.lock() {
+            Ok(st) => st,
+            Err(p) => p.into_inner(),
+        };
+        // Блокировка держится, пока меняем кадр: поток подсветки не должен вклиниться между
+        // снятием триггеров и записью яркости.
+        let mut st = inner;
+        st.backlight = !st.backlight;
+        if st.backlight {
+            st.take_triggers();
+            st.paint_backlight();
+        } else {
+            st.clear_backlight();
+        }
+        st.backlight
     }
 
     pub fn lamp(&self) -> Option<crate::led_scene::Lamp> {
@@ -2763,6 +2874,16 @@ pub fn station_event(name:&str) {
 }
 
 pub fn transport_event(op:&str) {
+    let clip = match op {
+        "pause" | "stop" => Some("pause"),
+        "resume" | "resume_saved" => Some("resume"),
+        "next" | "related" | "queue_play" => Some("next"),
+        "prev" => Some("prev"),
+        _ => None,
+    };
+    if let Some(clip) = clip {
+        station3_clip(clip);
+    }
     match op {
         "pause" | "stop" => station_event("player_pause"),
         "resume" | "resume_saved" => station_event("player_continue"),
@@ -2770,6 +2891,25 @@ pub fn transport_event(op:&str) {
         "prev" => ring_swipe(false),
         _=>{}
     }
+}
+
+/// Штатная анимация экрана Станции 3 (пауза/плей, треки, mute).
+fn station3_clip(name: &str) -> bool {
+    let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return false };
+    let mut st = inner.st.lock().unwrap();
+    if st.off {
+        return false;
+    }
+    let played = if let Some(screen) = st.station3.as_mut() {
+        screen.hide_volume();
+        screen.play(name)
+    } else {
+        false
+    };
+    if played {
+        inner.wake.notify_one();
+    }
+    played
 }
 
 /// Смахнули трек рукой по кнопкам: штатная анимация смены трека на кольце (только при жесте).
@@ -3003,6 +3143,7 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
+            st.paint_backlight();
             // При отключении подсветки в настройках гасим панель сразу.
             let (exit_color, exit_dim) = (st.palette.get(previous), st.dim);
             if let Some(panel) = &mut st.station2 {
@@ -3391,6 +3532,7 @@ mod tests {
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
                 lamp: None,
+                backlight: false,
                 ring_clip: None,
                 weather: None,
                 countdown_fn: None,
@@ -3486,6 +3628,7 @@ mod tests {
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
                 lamp: None,
+                backlight: false,
                 ring_clip: None,
                 weather: None,
                 countdown_fn: None,
@@ -3600,6 +3743,7 @@ mod tests {
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
                 lamp: None,
+                backlight: false,
                 ring_clip: None,
                 weather: None,
                 countdown_fn: None,
@@ -3705,6 +3849,7 @@ mod tests {
                     ambient: crate::led_scene::Ambient::none(),
                     auto_dim: false,
                     lamp: None,
+                    backlight: false,
                     ring_clip: None,
                     weather: None,
                     countdown_fn: None,
@@ -3805,6 +3950,7 @@ mod tests {
                     ambient: crate::led_scene::Ambient::none(),
                     auto_dim: false,
                     lamp: None,
+                    backlight: false,
                     ring_clip: None,
                     weather: None,
                     countdown_fn: None,
@@ -3998,6 +4144,7 @@ mod tests {
             ambient: crate::led_scene::Ambient::none(),
             auto_dim: false,
             lamp: None,
+            backlight: false,
             ring_clip: None,
             weather: None,
             countdown_fn: None,

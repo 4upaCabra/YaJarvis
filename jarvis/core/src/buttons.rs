@@ -20,6 +20,8 @@ const KEY_VOLUME_UP: u16 = 115;
 const KEY_PLAYPAUSE: u16 = 164;
 const KEY_MICMUTE: u16 = 248;
 const KEY_ACTION: u16 = 582;
+/// Кнопка «подсветка» Станции 3 (Orion): канал 9 сенсорной панели.
+const KEY_SCREENSAVER: u16 = 581;
 const RESET_PRESSES: usize = 8;
 const WIFI_SETUP_PRESSES: usize = 5;
 const WIFI_SETUP_WINDOW: Duration = Duration::from_secs(3);
@@ -33,7 +35,7 @@ const SWIPE_MAX: Duration = Duration::from_millis(1200);
 /// Кнопку громкости держат дольше — это не смах, а обычное нажатие.
 const HOLD_FIRE: Duration = Duration::from_millis(225);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ButtonAction {
     VolumeUp,
     VolumeDown,
@@ -48,6 +50,12 @@ pub enum ButtonAction {
     PrevTrack,
     /// Двойное касание «Алисы» — Джарвис слушает без слова активации.
     Listen,
+    /// Шкала громкости Orion: палец ведёт — шкала идёт за ним (без догоняющего сглаживания).
+    RingScrub { offset: f64, fresh: bool, apply: bool },
+    /// Палец отпустил кольцо: шкала громкости гаснет через секунду.
+    RingScrubEnd,
+    /// Кнопка подсветки Станции 3 (Orion): задняя подсветка вкл/выкл.
+    Backlight,
 }
 
 /// Палец идёт по кнопкам: что задел и что ещё держит.
@@ -328,6 +336,7 @@ impl ButtonResolver {
                         self.mute_taps.clear();
                         out.push(ButtonAction::PlayPause);
                     }
+                    KEY_SCREENSAVER => out.push(ButtonAction::Backlight),
                     KEY_MUTE | KEY_MICMUTE => {
                         self.hold_down = Some((code, now));
                         self.pair_fired = false;
@@ -379,6 +388,158 @@ impl ButtonResolver {
             _ => {}
         }
         out
+    }
+}
+
+/// Сенсорное кольцо громкости Станции 3 (Orion, aw933xx) шлёт не клавиши, а
+/// multitouch-события: ABS_MT_SLOT (47) — номер площадки 0..9, «ABS_MT_POSITION_X»
+/// (53) — касание площадки 0/1, ABS_X (0) — положение пальца 0..999 по кольцу
+/// (по часовой стрелке растёт, на 999→0 переходит через ноль).
+/// Медленное скольжение — громкость: одна площадка кольца = 5 %, уровень ведётся
+/// за пальцем; быстрый смах по трём и более площадкам подряд — следующий или
+/// предыдущий трек, как у Алисы (свайп слева направо — следующий, справа налево — предыдущий).
+#[derive(Default)]
+pub struct RingTouch {
+    slot: u16,
+    pads: u16,
+    start: Option<Instant>,
+    done_at: Option<Instant>,
+    pos: Option<i32>,
+    total: i32,
+    moved: i32,
+    scrub: bool,
+    /// Жест уже признан громкостью (не быстрым смахом): уровень можно вести за пальцем.
+    confirmed: bool,
+}
+
+const RING_PADS: u16 = 10;
+const RING_RANGE: i32 = 1000;
+/// Быстрый смах на смену трека: не меньше трёх площадок и не дольше 0,7 с.
+const RING_SWIPE_MIN: i32 = 300;
+const RING_SWIPE_MAX: Duration = Duration::from_millis(700);
+/// Драйвер присылает площадки быстрого смаха по одной с паузой ~0,15 с: не считаем
+/// жест законченным сразу после отпускания первой площадки.
+const RING_GAP: Duration = Duration::from_millis(250);
+/// До этого времени шаги громкости копим: вдруг это быстрый смах на смену трека.
+const RING_DECIDE: Duration = Duration::from_millis(500);
+
+impl RingTouch {
+    pub fn handle(&mut self, code: u16, val: i32, now: Instant) -> Vec<ButtonAction> {
+        let mut out = vec![];
+        match code {
+            47 => {
+                if (0..RING_PADS as i32).contains(&val) {
+                    self.slot = val as u16;
+                }
+            }
+            53 => {
+                if self.slot >= RING_PADS {
+                    return out;
+                }
+                let bit = 1u16 << self.slot;
+                if val == 1 {
+                    if self.pads == 0 {
+                        let cont = self.start.is_some()
+                            && self.done_at.is_some_and(|at| now.saturating_duration_since(at) <= RING_GAP);
+                        if cont {
+                            self.done_at = None;
+                        } else {
+                            let slot = self.slot;
+                            *self = RingTouch { slot, start: Some(now), ..Default::default() };
+                        }
+                        // Палец на кольце: показать текущую отметку громкости.
+                        out.push(ButtonAction::RingScrub { offset: 0.0, fresh: true, apply: false });
+                    }
+                    self.pads |= bit;
+                } else if val == 0 {
+                    if self.pads & bit == 0 {
+                        return out;
+                    }
+                    self.pads &= !bit;
+                    if self.pads == 0 {
+                        self.done_at = Some(now);
+                    }
+                }
+            }
+            0 => {
+                if self.start.is_none() && self.pads == 0 {
+                    return out;
+                }
+                if self.start.is_none() {
+                    self.start = Some(now);
+                }
+                let p = val.rem_euclid(RING_RANGE);
+                let mut moved_now = false;
+                if let Some(prev) = self.pos {
+                    let d = ((p - prev + RING_RANGE / 2).rem_euclid(RING_RANGE)) - RING_RANGE / 2;
+                    self.total += d;
+                    self.moved += d.abs();
+                    moved_now = d != 0;
+                    let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
+                    if !self.confirmed {
+                        let ms = elapsed.as_millis() as i64;
+                        // Медленное движение, смена направления или долгое касание —
+                        // это громкость, а не быстрый смах на смену трека.
+                        let slow = ms >= 80 && i64::from(self.moved) * 1000 < ms * 350;
+                        let reversed = self.moved > self.total.abs() + 60;
+                        if elapsed >= RING_DECIDE || slow || reversed {
+                            self.confirmed = true;
+                        }
+                    }
+                }
+                if moved_now {
+                    let fresh = !self.scrub;
+                    self.scrub = true;
+                    out.push(ButtonAction::RingScrub {
+                        offset: self.total as f64 / 200.0,
+                        fresh,
+                        apply: self.confirmed,
+                    });
+                }
+                self.pos = Some(p);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Ждём паузу между площадками: если она затянулась, жест завершён.
+    pub fn tick(&mut self, now: Instant) -> Vec<ButtonAction> {
+        let mut out = vec![];
+        if self.start.is_none() || self.pads != 0 {
+            return out;
+        }
+        let Some(done) = self.done_at else { return out };
+        if now.saturating_duration_since(done) < RING_GAP {
+            return out;
+        }
+        self.finish(done, &mut out);
+        out
+    }
+
+    fn finish(&mut self, end: Instant, out: &mut Vec<ButtonAction>) {
+        let start = self.start.unwrap_or(end);
+        let dur = end.saturating_duration_since(start);
+        let net = self.total;
+        let swipe = dur <= RING_SWIPE_MAX && net.abs() >= RING_SWIPE_MIN && net.abs() * 10 >= self.moved * 8 && !self.confirmed;
+        if swipe {
+            log::info!("кнопки: смах net={net} moved={} dur={} мс", self.moved, dur.as_millis());
+            if self.scrub {
+                // Вернуть уровень, который был до смаха: громкость велась за пальцем.
+                out.push(ButtonAction::RingScrub { offset: 0.0, fresh: false, apply: true });
+            }
+            out.push(if net > 0 { ButtonAction::PrevTrack } else { ButtonAction::NextTrack });
+        } else if self.scrub {
+            // Любое движение по кольцу — громкость: одна площадка = 5 % (оборот = 50 %).
+            out.push(ButtonAction::RingScrub {
+                offset: net as f64 / 200.0,
+                fresh: false,
+                apply: true,
+            });
+        }
+        out.push(ButtonAction::RingScrubEnd);
+        let slot = self.slot;
+        *self = RingTouch { slot, ..Default::default() };
     }
 }
 
@@ -648,6 +809,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             || has_bit(&bits, KEY_MICMUTE)
             || has_bit(&bits, KEY_PLAYPAUSE)
             || has_bit(&bits, KEY_ACTION)
+            || has_bit(&bits, KEY_SCREENSAVER)
         {
             // Only a dedicated media pad. Never take exclusive access to a mic switch.
             if rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
@@ -676,6 +838,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 })
                 .collect();
             let mut resolver = ButtonResolver::default();
+            let mut ring = RingTouch::default();
             let mut exclusive=false;
             let mut grabbed=Vec::new();
             let mut last_call_tap=None::<Instant>;
@@ -706,6 +869,9 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 let timeout=if timeout<0 {120}else{timeout.min(120)};
                 let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
                 for act in resolver.tick(Instant::now()) {
+                    on_action(act);
+                }
+                for act in ring.tick(Instant::now()) {
                     on_action(act);
                 }
                 if rc < 0 {
@@ -751,9 +917,13 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                                 if let Some(muted) = latches[i].and_then(|latch| latch.read(p.fd)) {
                                     on_action(ButtonAction::MicSwitch(muted));
                                 }
+                            } else if typ == 3 && matches!(code, 0 | 47 | 53) {
+                                for act in ring.handle(code, val, Instant::now()) {
+                                    on_action(act);
+                                }
                             } else if typ == 1
                                 && matches!(val, 0 | 1 | 2)
-                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
+                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION | KEY_SCREENSAVER)
                             {
                                 if matches!(code,KEY_PLAYPAUSE|KEY_ACTION) && (exclusive || crate::multiroom::house::in_call()
                                     || last_call_tap.is_some_and(|at|at.elapsed()<Duration::from_millis(650))) {
@@ -1140,4 +1310,109 @@ fn persist_mic_muted_writes_only_without_hardware_switch() {
     persist_mic_muted(&dir, None, false);
     assert_eq!(std::fs::read(&flag).unwrap(), b"0");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn button_key_581_toggles_backlight() {
+    let mut r = ButtonResolver::default();
+    assert_eq!(r.handle(KEY_SCREENSAVER, 1, Instant::now()), vec![ButtonAction::Backlight]);
+    assert!(r.handle(KEY_SCREENSAVER, 0, Instant::now()).is_empty());
+}
+
+#[test]
+fn orion_ring_slide_follows_finger_and_marks_volume() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut ring = RingTouch::default();
+    let pos: Vec<(u64, i32)> = (0..5).map(|i| (i * 300, i as i32 * 100)).collect();
+    let mut out = vec![];
+    out.extend(ring.handle(47, 0, at(0)));
+    out.extend(ring.handle(53, 1, at(0)));
+    for (ms, p) in pos {
+        out.extend(ring.handle(0, p, at(ms)));
+    }
+    out.extend(ring.handle(53, 0, at(1400)));
+    out.extend(ring.tick(at(1700)));
+    let scrubs: Vec<(f64, bool)> = out
+        .iter()
+        .filter_map(|a| match a {
+            ButtonAction::RingScrub { offset, apply, .. } => Some((*offset, *apply)),
+            _ => None,
+        })
+        .collect();
+    // Медленное движение — это громкость: уровень ведётся за пальцем (apply), шагов нет.
+    assert!(scrubs.iter().any(|(offset, apply)| *apply && *offset > 0.0));
+    assert_eq!(out.iter().filter(|a| **a == ButtonAction::VolumeUp).count(), 0);
+    assert!(!out.contains(&ButtonAction::NextTrack));
+    assert!(!out.contains(&ButtonAction::VolumeDown));
+    assert!(out.contains(&ButtonAction::RingScrubEnd));
+
+    let mut ring = RingTouch::default();
+    let mut back = vec![];
+    back.extend(ring.handle(47, 9, at(0)));
+    back.extend(ring.handle(53, 1, at(0)));
+    for i in 0..4 {
+        back.extend(ring.handle(0, 900 - i * 100, at(i as u64 * 300)));
+    }
+    back.extend(ring.handle(53, 0, at(1200)));
+    back.extend(ring.tick(at(1500)));
+    assert!(back.iter().any(|a| matches!(a, ButtonAction::RingScrub { offset, apply: true, .. } if *offset < 0.0)));
+    assert!(!back.contains(&ButtonAction::VolumeUp));
+    assert!(back.contains(&ButtonAction::RingScrubEnd));
+}
+
+#[test]
+fn orion_ring_short_flick_also_changes_volume() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut ring = RingTouch::default();
+    let mut out = vec![];
+    out.extend(ring.handle(47, 0, at(0)));
+    out.extend(ring.handle(53, 1, at(0)));
+    out.extend(ring.handle(0, 0, at(0)));
+    out.extend(ring.handle(0, 100, at(100)));
+    out.extend(ring.handle(53, 0, at(120)));
+    out.extend(ring.tick(at(400)));
+    // Быстрый короткий щелчок по кольцу — одна площадка = +5 %, а не шаг кнопки.
+    assert!(out.iter().any(|a| matches!(a, ButtonAction::RingScrub { offset, apply: true, .. } if (*offset - 0.5).abs() < 1e-6)));
+    assert!(!out.iter().any(|a| matches!(a, ButtonAction::VolumeUp | ButtonAction::VolumeDown | ButtonAction::NextTrack)));
+    assert!(out.contains(&ButtonAction::RingScrubEnd));
+}
+
+#[test]
+fn orion_ring_swipe_with_pad_gap_changes_track() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut ring = RingTouch::default();
+    let mut out = vec![];
+    // Так драйвер присылает быстрый смах: площадки по одной с паузой ~0,15 с.
+    out.extend(ring.handle(47, 8, at(0)));
+    out.extend(ring.handle(53, 1, at(0)));
+    out.extend(ring.handle(0, 800, at(180)));
+    out.extend(ring.handle(53, 0, at(180)));
+    out.extend(ring.tick(at(200)));
+    out.extend(ring.handle(47, 3, at(330)));
+    out.extend(ring.handle(53, 1, at(330)));
+    out.extend(ring.handle(0, 300, at(380)));
+    out.extend(ring.handle(53, 0, at(390)));
+    out.extend(ring.tick(at(700)));
+    assert!(out.contains(&ButtonAction::NextTrack));
+    assert!(!out.iter().any(|a| matches!(a, ButtonAction::VolumeUp | ButtonAction::VolumeDown)));
+}
+
+#[test]
+fn orion_ring_fast_slide_over_three_pads_is_swipe() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut ring = RingTouch::default();
+    let mut out = vec![];
+    out.extend(ring.handle(47, 1, at(0)));
+    out.extend(ring.handle(53, 1, at(0)));
+    for (ms, p) in [(100, 100), (200, 200), (300, 300), (400, 400)] {
+        out.extend(ring.handle(0, p, at(ms)));
+    }
+    out.extend(ring.handle(53, 0, at(450)));
+    out.extend(ring.tick(at(760)));
+    assert!(out.contains(&ButtonAction::PrevTrack));
+    assert!(!out.iter().any(|a| matches!(a, ButtonAction::VolumeUp | ButtonAction::VolumeDown)));
 }

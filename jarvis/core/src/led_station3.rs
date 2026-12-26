@@ -1,10 +1,14 @@
 //! Экран часов Станции 3 (Orion): матрица 21×12, по три байта на точку (#199).
 //! Рисуем, только когда часы принадлежат Джарвису, то есть в режиме без Алисы.
+//! Поверх часов — шкала громкости с кольца и штатные анимации (пауза/плей, mute).
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{Seek, Write},
-    path::Path,
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 const W: usize = 21;
@@ -16,6 +20,15 @@ const DIGITS: [usize; 4] = [0, 5, 12, 17];
 const COLON: usize = 10;
 type Mask = [[bool; W]; H];
 type Pixels = [u8; W * H * 3];
+
+/// Штатные анимации экрана (`ledpatterns/screen/*.led`).
+const SCREEN_DIR: &str = "/system/vendor/quasar/ledpatterns/screen";
+/// Сколько держать шкалу громкости после последнего изменения или отпускания кольца.
+const VOLUME_LINGER: Duration = Duration::from_millis(1000);
+/// Последний кадр `volume.led` (500 кадров: 0→100%).
+const VOLUME_MAX_FRAME: f32 = 499.0;
+/// Скорость прокрутки `volume.led`: 500 кадров на 0→100%, родные 20 мс на кадр.
+const VOLUME_SPEED: f32 = 50.0;
 
 /// Точки экрана для времени. `alarm` — точка справа вверху, если включён будильник.
 fn picture(digits: &[[bool; 7]; 4], alarm: bool) -> Mask {
@@ -45,11 +58,102 @@ fn picture(digits: &[[bool; 7]; 4], alarm: bool) -> Mask {
     out
 }
 
+/// Имя штатной анимации → файл в `ledpatterns/screen`.
+fn clip_path(name: &str) -> Option<String> {
+    if let Some(n) = name.strip_prefix("volume_up_") {
+        return n.parse::<u8>().ok().filter(|n| *n <= 10).map(|n| format!("rcu_volume/volume_pulse/up/{n}.led"));
+    }
+    if let Some(n) = name.strip_prefix("volume_down_") {
+        return n.parse::<u8>().ok().filter(|n| *n <= 10).map(|n| format!("rcu_volume/volume_pulse/down/{n}.led"));
+    }
+    let rel = match name {
+        "pause" | "stop" => "media/Pause.led",
+        "resume" => "media/Resume.led",
+        "next" => "media/Next.led",
+        "prev" | "previous" => "media/Previous.led",
+        "like" => "media/Like.led",
+        "dislike" => "media/Dislike.led",
+        "mute" => "mute.led",
+        "unmute" => "unmute.led",
+        _ => return None,
+    };
+    Some(rel.to_string())
+}
+
+/// Кадр `.led`: 252 hex-RGB по строкам 21×12, затем длительность кадра в миллисекундах.
+fn load_frames(path: &Path) -> Option<Vec<(Pixels, Duration)>> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut frames = Vec::new();
+    let mut px = [0u8; W * H];
+    let mut idx = 0usize;
+    for tok in text.split_whitespace() {
+        if matches!(tok, "loop" | "no_size_optimization") {
+            continue;
+        }
+        if idx < px.len() {
+            if tok.len() != 6 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            px[idx] = u8::from_str_radix(&tok[0..2], 16).ok()?;
+            idx += 1;
+        } else {
+            let ms = tok.parse::<u64>().ok()?.clamp(1, 1000);
+            let mut frame = [0u8; W * H * 3];
+            for (i, &v) in px.iter().enumerate() {
+                frame[i * 3..i * 3 + 3].fill(v);
+            }
+            frames.push((frame, Duration::from_millis(ms)));
+            idx = 0;
+        }
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+/// Кадр `volume.led` для процента 0..100. Чёткие числа без дымки стоят на 10 %:
+/// 0 → кадр 0, 10 % → 49, 20 % → 99, … 90 % → 449, 100 % → 499. Между ними идёт
+/// прокрутка (кадр = 5 × процент), поэтому для числа берём кадр на единицу раньше —
+/// он попадает ровно на чёткую позицию.
+fn volume_frame(pct: f32) -> f32 {
+    if pct <= 0.0 {
+        0.0
+    } else if pct >= 100.0 {
+        VOLUME_MAX_FRAME
+    } else {
+        (pct * 5.0 - 1.0).clamp(0.0, VOLUME_MAX_FRAME)
+    }
+}
+
+/// Шкала громкости поверх часов. Уровень — процент 0..100; кадр `volume.led` = 5 × процент.
+/// Показанная позиция плавно догоняет цель по кадрам анимации, поэтому между цифрами
+/// видны промежуточные кадры прокрутки, а не прыжок.
+struct Volume {
+    target: f32,
+    pos: f32,
+    changed_at: Instant,
+    last: Instant,
+    /// Палец на кольце: пока он там, шкала не гаснет.
+    touching: bool,
+}
+
+struct Clip {
+    frames: Arc<Vec<(Pixels, Duration)>>,
+    started: Instant,
+    total: Duration,
+}
+
 pub(super) struct Screen {
     file: File,
+    dev: PathBuf,
+    screen_dir: PathBuf,
     shown: Option<Pixels>,
     writes: u32,
     pub(super) errors: u64,
+    volume: Option<Volume>,
+    volume_frames: Option<Arc<Vec<Pixels>>>,
+    clip: Option<Clip>,
+    clips: HashMap<String, Arc<Vec<(Pixels, Duration)>>>,
+    /// Анимация только что закончилась: после итогового кадра надо пнуть драйвер.
+    kick_pending: bool,
 }
 
 impl Screen {
@@ -67,13 +171,26 @@ impl Screen {
             }
         }
         let file = OpenOptions::new().write(true).open(dev).ok()?;
-        Some(Self { file, shown: None, writes: 0, errors: 0 })
+        Some(Self {
+            file,
+            dev: dev.to_path_buf(),
+            screen_dir: PathBuf::from(SCREEN_DIR),
+            shown: None,
+            writes: 0,
+            errors: 0,
+            volume: None,
+            volume_frames: None,
+            clip: None,
+            clips: HashMap::new(),
+            kick_pending: false,
+        })
     }
 
     fn write(&mut self, pixels: Pixels) {
         // Раз в минуту повторяем и тот же кадр: экран мог очистить кто-то ещё.
         self.writes = self.writes.wrapping_add(1);
         if self.shown == Some(pixels) && self.writes % 60 != 0 {
+            self.after_frame();
             return;
         }
         match self.file.rewind().and_then(|_| self.file.write_all(&pixels)) {
@@ -82,6 +199,28 @@ impl Screen {
                 self.shown = None;
                 self.errors += 1;
             }
+        }
+        self.after_frame();
+    }
+
+    /// Пинок драйверу матрицы (gowin_led_device): свежее открытие и чтение fb1 без записи.
+    /// Драйвер показывает кадр с задержкой в один кадр и иногда не выводит последний кадр
+    /// серии (шкала, Pause/Resume/Next), хотя в памяти fb1 кадр уже новый; чтение
+    /// заставляет его переслать текущий буфер на панель.
+    fn kick(&self) {
+        if let Ok(mut f) = File::open(&self.dev) {
+            let mut buf = [0u8; W * H * 3];
+            let _ = f.read(&mut buf);
+        }
+    }
+
+    fn after_frame(&mut self) {
+        // Драйвер матрицы показывает кадр только после следующего обращения к fb1,
+        // поэтому во время оверлея пинаем его после каждого кадра, а после конца —
+        // после итогового кадра часов.
+        if self.kick_pending || self.animating() {
+            self.kick_pending = false;
+            self.kick();
         }
     }
 
@@ -95,12 +234,160 @@ impl Screen {
         self.write(pixels);
     }
 
+    /// Показать кадр оверлея (шкала громкости или анимация) как есть.
+    pub(super) fn show_pixels(&mut self, pixels: Pixels) {
+        self.write(pixels);
+    }
+
+    /// Шкала громкости: `level` 0..10, `touching` — палец сейчас на кольце.
+    /// Уровень квантуется в целые проценты (дрожание сенсора не качает шкалу),
+    /// показ идёт прокруткой кадров; пока палец на кольце, срок показа не идёт.
+    pub(super) fn show_volume(&mut self, level: f64, touching: bool) {
+        let pct = (level.clamp(0.0, 10.0) * 10.0).round() as f32;
+        let target = volume_frame(pct);
+        let now = Instant::now();
+        match &mut self.volume {
+            Some(volume) => {
+                // Тот же уровень (дрожание пальца, эхо-вызов) не продлевает показ шкалы:
+                // иначе таймер возврата к часам никогда не доходит до конца.
+                if (target - volume.target).abs() > 0.01 {
+                    volume.changed_at = now;
+                    volume.target = target;
+                }
+                volume.touching = touching;
+            }
+            None => {
+                self.volume = Some(Volume { target, pos: target, changed_at: now, last: now, touching });
+            }
+        }
+    }
+
+    /// Палец отпустил кольцо: шкала гаснет через `VOLUME_LINGER`.
+    pub(super) fn release_volume(&mut self) {
+        if let Some(volume) = &mut self.volume {
+            volume.touching = false;
+            volume.changed_at = Instant::now();
+        }
+    }
+
+    pub(super) fn hide_volume(&mut self) {
+        self.volume = None;
+    }
+
+    /// Проиграть штатную анимацию поверх часов (пауза/плей, треки, mute).
+    pub(super) fn play(&mut self, name: &str) -> bool {
+        let Some(frames) = self.clip_frames(name) else { return false };
+        let total = frames.iter().map(|(_, d)| *d).sum();
+        self.volume = None;
+        self.clip = Some(Clip { frames, started: Instant::now(), total });
+        true
+    }
+
+    fn clip_frames(&mut self, name: &str) -> Option<Arc<Vec<(Pixels, Duration)>>> {
+        if let Some(frames) = self.clips.get(name) {
+            return Some(frames.clone());
+        }
+        let rel = clip_path(name)?;
+        let frames = Arc::new(load_frames(&self.screen_dir.join(rel))?);
+        self.clips.insert(name.to_string(), frames.clone());
+        Some(frames)
+    }
+
+    fn volume_frames(&mut self) -> Option<Arc<Vec<Pixels>>> {
+        if self.volume_frames.is_none() {
+            let frames: Vec<Pixels> = load_frames(&self.screen_dir.join("volume.led"))?
+                .into_iter()
+                .map(|(frame, _)| frame)
+                .collect();
+            self.volume_frames = Some(Arc::new(frames));
+        }
+        self.volume_frames.clone()
+    }
+
+    /// Активна ли анимация: пока да, поток подсветки рисует чаще 1 раза в секунду.
+    pub(super) fn animating(&self) -> bool {
+        self.volume.is_some() || self.clip.is_some()
+    }
+
+    /// Текущий кадр оверлея, если шкала или анимация активны. Когда оверлей
+    /// заканчивается, взводит `kick_pending`, чтобы пнуть драйвер после итогового кадра.
+    pub(super) fn overlay(&mut self, now: Instant) -> Option<Pixels> {
+        if self.volume.is_some() {
+            if let Some(frames) = self.volume_frames() {
+                let volume = self.volume.as_mut().unwrap();
+                let dt = now.saturating_duration_since(volume.last).as_secs_f32();
+                volume.last = now;
+                // Позиция идёт к цели по кадрам анимации: 1 % = 5 кадров, ~100 мс;
+                // большой скачок прокручивается не дольше ~150 мс, чтобы не отставать от пальца.
+                let diff = volume.target - volume.pos;
+                let speed = VOLUME_SPEED.max(diff.abs() / 0.15);
+                let step = speed * dt;
+                if diff.abs() <= step {
+                    volume.pos = volume.target;
+                } else {
+                    volume.pos += step * diff.signum();
+                }
+                let expire = !volume.touching
+                    && now.saturating_duration_since(volume.changed_at) >= VOLUME_LINGER;
+                if expire {
+                    self.volume = None;
+                    self.kick_pending = true;
+                } else {
+                    let len = frames.len();
+                    if len > 0 {
+                        let pos = volume.pos.clamp(0.0, (len - 1) as f32);
+                        let idx = pos.floor() as usize;
+                        let frac = pos - idx as f32;
+                        let frame = if frac > 0.02 && idx + 1 < len {
+                            // Дробный кадр: смешиваем соседние, чтобы прокрутка шла мельче.
+                            let (a, b) = (&frames[idx], &frames[idx + 1]);
+                            let mut out = [0u8; W * H * 3];
+                            for (k, px) in out.iter_mut().enumerate() {
+                                *px = (f32::from(a[k]) * (1.0 - frac) + f32::from(b[k]) * frac).round() as u8;
+                            }
+                            out
+                        } else {
+                            frames[idx]
+                        };
+                        return Some(frame);
+                    }
+                    self.volume = None;
+                    self.kick_pending = true;
+                }
+            } else {
+                self.volume = None;
+                self.kick_pending = true;
+            }
+        }
+        if let Some(clip) = &self.clip {
+            let elapsed = now.saturating_duration_since(clip.started);
+            if elapsed < clip.total {
+                let mut t = elapsed;
+                let mut frame = clip.frames.last().map_or([0u8; W * H * 3], |(f, _)| *f);
+                for (f, d) in clip.frames.iter() {
+                    if t < *d {
+                        frame = *f;
+                        break;
+                    }
+                    t -= *d;
+                }
+                return Some(frame);
+            }
+            self.clip = None;
+            self.kick_pending = true;
+        }
+        None
+    }
+
     /// Часы снова рисует Алиса: её кадр не трогаем.
     pub(super) fn forget(&mut self) {
         self.shown = None;
     }
 
     pub(super) fn clear(&mut self) {
+        self.volume = None;
+        self.clip = None;
+        self.kick_pending = false;
         if self.shown.is_some() {
             self.writes = 0;
             self.write([0; W * H * 3]);
@@ -111,6 +398,17 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_screen(dir: &Path) -> Screen {
+        let fb = dir.join("fb1");
+        fs::write(&fb, [9; W * H * 3]).unwrap();
+        for (attr, value) in [("name", "YNDX LED screen\n"), ("virtual_size", "21,12\n"), ("stride", "63\n")] {
+            fs::write(dir.join(attr), value).unwrap();
+        }
+        let mut screen = Screen::open("station3", dir, &fb).unwrap();
+        screen.screen_dir = dir.join("patterns");
+        screen
+    }
 
     #[test]
     fn draws_time_across_the_whole_screen() {
@@ -164,6 +462,73 @@ mod tests {
         screen.clear();
         assert_eq!(fs::read(&fb).unwrap(), [0; W * H * 3]);
         assert_eq!(screen.errors, 0);
+        drop(screen);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn volume_follows_level_and_lingers_while_touching() {
+        let dir = std::env::temp_dir().join(format!("station3-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let mut screen = test_screen(&dir);
+        screen.volume_frames = Some(Arc::new((0..500).map(|i| [i as u8; W * H * 3]).collect()));
+        // палец ведёт шкалу: 40 % — чёткий кадр 199
+        screen.show_volume(4.0, true);
+        let t0 = Instant::now();
+        assert_eq!(screen.overlay(t0), Some([199; W * H * 3]));
+        // 46 % = кадр 229: прокрутка идёт через промежуточные кадры, а не прыжком
+        screen.show_volume(4.62, true);
+        let mid = screen.overlay(t0 + Duration::from_millis(50)).unwrap();
+        let mid_level = mid[0];
+        assert!((199..229).contains(&mid_level), "промежуточный кадр {mid_level}");
+        assert_eq!(screen.overlay(t0 + Duration::from_secs(2)), Some([229; W * H * 3]));
+        // пока палец на кольце, шкала не гаснет даже спустя срок
+        let later = t0 + Duration::from_secs(4);
+        assert!(screen.overlay(later).is_some());
+        assert!(screen.animating());
+        // отпустил — гаснет через VOLUME_LINGER и просит пинок драйверу
+        screen.release_volume();
+        let after = Instant::now() + VOLUME_LINGER + Duration::from_millis(50);
+        assert_eq!(screen.overlay(after), None);
+        assert!(screen.kick_pending);
+        assert!(!screen.animating());
+        drop(screen);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn volume_frame_lands_on_crisp_numbers() {
+        assert_eq!(volume_frame(0.0), 0.0);
+        for pct in (10..100).step_by(10) {
+            assert_eq!(volume_frame(pct as f32), pct as f32 * 5.0 - 1.0);
+        }
+        assert_eq!(volume_frame(100.0), 499.0);
+        assert_eq!(volume_frame(46.0), 229.0);
+    }
+
+    #[test]
+    fn same_level_does_not_rearm_volume_and_clip_ends_with_kick() {
+        let dir = std::env::temp_dir().join(format!("station3-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let mut screen = test_screen(&dir);
+        screen.volume_frames = Some(Arc::new(vec![[5; W * H * 3]; 500]));
+        screen.show_volume(3.0, false);
+        let deadline = Instant::now() + VOLUME_LINGER;
+        // тот же уровень не продлевает показ
+        screen.show_volume(3.0, false);
+        assert_eq!(screen.overlay(deadline + Duration::from_millis(10)), None);
+        // анимация Pause.led из файла: два кадра по 30 мс
+        fs::create_dir_all(dir.join("patterns/media")).unwrap();
+        let mut led = String::new();
+        for _ in 0..2 {
+            led.push_str(&vec!["112233"; W * H].join(" "));
+            led.push_str(" 30 ");
+        }
+        fs::write(dir.join("patterns/media/Pause.led"), led).unwrap();
+        assert!(screen.play("pause"));
+        assert!(screen.overlay(Instant::now()).is_some());
+        assert_eq!(screen.overlay(Instant::now() + Duration::from_millis(100)), None);
+        assert!(screen.kick_pending);
         drop(screen);
         fs::remove_dir_all(dir).unwrap();
     }

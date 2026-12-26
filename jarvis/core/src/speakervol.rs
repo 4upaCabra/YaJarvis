@@ -325,6 +325,49 @@ pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
     Ok(pct)
 }
 
+/// Громкость кольца Orion: дробный уровень 0..10, шкала идёт за пальцем без ступенек.
+/// Без Алисы пишем ALSA Master напрямую, поэтому уровень не округляется до 5 %.
+pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
+    let level = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(lvl as f64);
+    }
+    let master = direct_master_pct_f(level);
+    // Палец шлёт события часто: если Master уже такой же, amixer не дёргаем.
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+    let cached = fresh && FINE.lock().unwrap().is_some_and(|(_, pct)| pct == master);
+    let applied = if cached { Some(master) } else { amixer_set_read(&format!("{master}%"))? };
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, applied.unwrap_or(master)));
+    let pct = (level * 10.0).round() as i64;
+    let mut last = FINE_LOG.lock().unwrap();
+    if *last != Some(pct) {
+        *last = Some(pct);
+        log::info!("громкость колонки: {pct}%");
+    }
+    Ok(level)
+}
+
+static FINE_LOG: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
+
+/// Текущая дробная громкость 0..10 (шаг 0.5) — для плавной шкалы на кольце Orion.
+pub fn current_fine_level() -> f64 {
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+    let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
+    cached.unwrap_or_else(|| {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+            .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
+    })
+}
+
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
     let _write = VOLUME_WRITE.lock().unwrap();
