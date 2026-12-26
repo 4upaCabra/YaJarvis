@@ -211,6 +211,7 @@ impl Proxy {
             };
             tokio::select! {
                 _ = self.notify.notified() => {}
+                _ = host.vpn_changed.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -435,6 +436,39 @@ mod tests {
         .await
         .unwrap();
     }
+    /// Плагин перезапустили или обновили: адрес туннеля уже другой, старый нельзя держать до сверки по таймеру.
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn restarted_plugin_drops_the_old_address_at_once() {
+        let dir = std::env::temp_dir().join(format!("jarvis-vpn-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins").join("my-vpn");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"my-vpn","name":"VPN","version":"1","kind":"lua","main":"main.lua","provides":["vpn"]}).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), "return {}").unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update(|s| -> Result<(), std::io::Error> {
+            s.vless = "vless://first".into();
+            s.vpn.insert("openai".into(), true);
+            Ok(())
+        }).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        host.set_enabled("my-vpn", true).await.unwrap();
+        let proxy = Proxy::new(store);
+        let run = tokio::spawn(proxy.clone().run(host.clone()));
+        // Первая сверка прошла, следующая по таймеру через 3 секунды.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for on in [false, true] {
+            proxy.st.write().unwrap().tun = Some(Tunnel { socks: "127.0.0.1:1080".into(), user: "u".into(), pass: "p".into(), ..Default::default() });
+            host.set_enabled("my-vpn", on).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(matches!(proxy.route("openai"), Route::Blocked(_)), "ядро держит старый адрес туннеля, плагин включён: {on}");
+        }
+        run.abort();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn changed_or_starting_vpn_never_uses_direct_or_old_route() {
         let dir = std::env::temp_dir().join(format!("jarvis-vpn-{}", crate::settings::rand_hex(6)));

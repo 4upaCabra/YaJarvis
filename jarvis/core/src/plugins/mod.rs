@@ -1050,6 +1050,8 @@ pub struct Host {
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
     yandex_accounts: Mutex<Option<Value>>,
+    /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
+    pub(crate) vpn_changed: tokio::sync::Notify,
 }
 
 /// Аккаунты Яндекс Музыки, как их видит плагин.
@@ -1104,6 +1106,7 @@ impl Host {
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
             yandex_accounts: Mutex::default(),
+            vpn_changed: tokio::sync::Notify::new(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
@@ -1466,6 +1469,9 @@ impl Host {
             }
         }
         self.sync_wake_training(&g);
+        if m.provides("vpn") {
+            self.vpn_changed.notify_one();
+        }
     }
 
     /// Ночное обслуживание: поднять включённые, но не работающие плагины и убрать недокачанные архивы.
@@ -1502,8 +1508,9 @@ impl Host {
     }
 
     pub async fn stop(&self, id: &str) {
-        let (rt, music_manifest) = {
+        let (rt, music_manifest, vpn) = {
             let mut g = self.inner.lock().unwrap();
+            let vpn = g.plugins.get(id).is_some_and(|p| p.manifest.provides("vpn"));
             let (rt, music_manifest) = match g.plugins.get_mut(id) {
                 Some(p) => {
                     let rt = p.rt.take();
@@ -1514,13 +1521,16 @@ impl Host {
                 None => (None, None),
             };
             self.sync_wake_training(&g);
-            (rt, music_manifest)
+            (rt, music_manifest, vpn)
         };
         if let Some(rt) = rt {
             rt.stop().await;
             if let Some(manifest) = music_manifest {
                 (self.hooks.event)(&manifest, "exit", Value::Null);
             }
+        }
+        if vpn {
+            self.vpn_changed.notify_one();
         }
     }
 

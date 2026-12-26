@@ -97,6 +97,9 @@ impl Official {
             done.send_replace(true);
             if let Some(host) = exit_host.upgrade() {
                 host.refresh_wake_training();
+                if exit_manifest.provides("vpn") {
+                    host.vpn_changed.notify_one();
+                }
                 if exit_manifest.provides("music") || exit_manifest.provides("youtube") {
                     (host.hooks.event)(&exit_manifest, "exit", Value::Null);
                 }
