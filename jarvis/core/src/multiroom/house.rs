@@ -541,22 +541,16 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             let _guard = EDIT.lock().await;
             if let Some(g) = current().filter(|g| g.cfg.host.is_none()
                 && g.active_partners().iter().any(|id| id == &link.peer.id)) {
-                let partners = g.active_partners();
-                if partners.len() > 1 {
-                    let remaining: Vec<String> = partners
-                        .into_iter()
-                        .filter(|id| id != &link.peer.id)
-                        .collect();
-                    g.set_partners(&app, remaining)?;
-                } else {
-                    let output = *g.output.lock().unwrap();
+                let (partners, output, pause) = after_release(g.active_partners(), &link.peer.id, *g.output.lock().unwrap());
+                if pause {
                     // Do not unmute the other room when the receiver starts its own player.
-                    if output == Output::Remote {
-                        app.engine.music.pause_all(&app.plugins).await;
-                    } else if output != Output::Local {
-                        g.sticky.store(false, Release);
-                        g.set_output(&app, Output::Local)?;
-                    }
+                    app.engine.music.pause_all(&app.plugins).await;
+                }
+                let alone = partners.is_empty();
+                g.set_output(&app, output)?;
+                g.set_partners(&app, partners)?;
+                if alone {
+                    g.sticky.store(false, Release);
                 }
                 Ok("Готово".into())
             } else {
@@ -1524,6 +1518,17 @@ fn starts_local_session(op: &str, queued: bool) -> bool {
     !queued && ADDRESSED_PLAY.try_with(|_| ()).is_err() && matches!(op,
         "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" |
         "resume_saved" | "propose" | "queue_play" | "resume" | "start")
+}
+
+/// Колонка вышла из группы ради своей музыки. Её убираем из списка: слушать она уже перестала,
+/// и вернуть её может только новое приглашение, а не смена вывода на ведущей.
+fn after_release(partners: Vec<String>, id: &str, output: Output) -> (Vec<String>, Output, bool) {
+    let left: Vec<String> = partners.into_iter().filter(|x| x != id).collect();
+    if left.is_empty() {
+        (left, Output::Local, output == Output::Remote)
+    } else {
+        (left, output, false)
+    }
 }
 
 fn should_return_local(output: Output, sticky: bool) -> bool {
@@ -3015,6 +3020,18 @@ mod tests {
             left: false,
             sync_volume: false,
         }
+    }
+    #[test]
+    fn speaker_that_left_for_its_own_music_must_be_invited_again() {
+        let ids = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let shared = Output::Shared(Side::Both);
+        // Последняя ушла: в списке её нет, иначе «обе колонки» включит только ведущую.
+        assert_eq!(after_release(ids(&["b"]), "b", shared), (vec![], Output::Local, false));
+        // Музыка звучала только там: ставим на паузу, а не переносим сюда.
+        assert_eq!(after_release(ids(&["b"]), "b", Output::Remote), (vec![], Output::Local, true));
+        // Остальные продолжают играть.
+        assert_eq!(after_release(ids(&["b", "c"]), "b", shared), (ids(&["c"]), shared, false));
+        assert_eq!(after_release(ids(&["b", "c"]), "c", Output::Remote), (ids(&["b"]), Output::Remote, false));
     }
     #[test]
     fn remote_volume_echo_suppression_and_legacy_home_sync_flag() {
