@@ -24,6 +24,7 @@ fn def(name: &str) -> Value {
 #[derive(Clone, Debug, Default)]
 pub struct MusicPlayRequest {
     pub query: String,
+    pub shorts: bool,
     pub source: Option<String>,
     pub account: Option<String>,
     pub speaker: Option<crate::bio::SpeakerMatch>,
@@ -870,7 +871,7 @@ impl Tools {
                 let main = main_music.map(|p| format!(" Основной сервис хозяина: {}. Играй в нём и не передавай source, пока хозяин сам не назвал другой сервис.", p.name)).unwrap_or_default();
                 format!("Музыка через Алису выключена в настройках: любую музыку, песню или радио включай только этим инструментом, сразу.{main}")
             };
-            let (desc, props) = if only_youtube {
+            let (desc, mut props) = if only_youtube {
                 (
                     format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
                     json!({
@@ -899,6 +900,12 @@ impl Tools {
                     }),
                 )
             };
+            if music_providers.iter().any(|p| p.id == "youtube") {
+                props["shorts"] = json!({
+                    "type": "boolean",
+                    "description": "true, если просят найти и включить YouTube Shorts (шортс, шортсы). В query передай тему или название ролика."
+                });
+            }
             defs.push(json!({
                 "type": "function",
                 "name": "play_music",
@@ -1187,8 +1194,13 @@ impl Tools {
             let mut source = (!src.is_empty()).then_some(src);
             let acc = field("account");
             let account = (!acc.is_empty()).then_some(acc);
+            let shorts = a["shorts"] == true || source.as_deref().is_none_or(|s| s == "youtube")
+                && (user_text.as_deref().is_some_and(youtube_shorts_intent) || youtube_shorts_intent(&q));
+            if shorts {
+                source = Some("youtube".into());
+            }
             let mut normalized = normalized;
-            if account.is_none()
+            if !shorts && account.is_none()
                 && let Some(user) = user_text.as_deref()
                 && let Some(drop_source) = guessed_music(&self.host.music_providers(), &normalized, user)
             {
@@ -1212,6 +1224,7 @@ impl Tools {
             };
             let req = MusicPlayRequest {
                 query: normalized,
+                shorts,
                 source,
                 account,
                 speaker,
@@ -2420,14 +2433,38 @@ mod tests {
             assert_eq!(tools.call("play_music", args).await, "Ок.", "{args}");
         }
 
+        for args in [
+            r#"{"query":"Иван Золо","shorts":true}"#,
+            r#"{"query":"шортсы про Ивана Золо"}"#,
+        ] {
+            assert_eq!(tools.call("play_music", args).await, "Ок.", "{args}");
+        }
+        assert!(!youtube_shorts_intent("Включи песню из шортса"));
+        assert!(!youtube_shorts_intent("Включи трек, который звучал в shorts"));
         let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 6);
+        assert_eq!(calls.len(), 8);
+        assert!(calls[..6].iter().all(|req| !req.shorts));
+        assert!(calls[6..].iter().all(|req| req.shorts && req.source.as_deref() == Some("youtube")));
         assert_eq!(calls[0].account.as_deref(), Some("Аня"));
         assert!(calls[0].speaker.is_none());
         assert!(calls[1].account.is_none());
         assert_eq!(calls[1].speaker.as_ref().map(|s| s.id.as_str()), Some("vp-dima"));
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+fn youtube_shorts_intent(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut previous = "";
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()) {
+        if matches!(word, "shorts" | "шортс" | "шортсы")
+            && matches!(previous, "" | "включи" | "найди" | "поищи" | "поставь" | "запусти" | "youtube" | "ютуб")
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
 }
 
 fn normalize_timer_shift(args: &mut Value, text: Option<&str>, now: &jiff::Zoned) {

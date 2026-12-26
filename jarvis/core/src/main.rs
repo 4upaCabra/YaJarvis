@@ -698,6 +698,9 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                     .await;
                 }
+                if req.shorts {
+                    return music.play_youtube_shorts(&host, &req.query, queue).await;
+                }
                 music
                     .play_with_options(
                         &host,
