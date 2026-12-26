@@ -1679,6 +1679,16 @@ const WEEKDAYS: [(&str, &str, &str); 7] = [
     ("воскресенье", "воскресенье", "воскресеньям"),
 ];
 
+fn voice_reminder_label(words: &[&str]) -> String {
+    let subject = match words {
+        ["чтобы", "ты", "напомнил" | "напомнила", rest @ ..]
+        | ["чтобы", "напомнил" | "напомнила", rest @ ..] => rest.strip_prefix(&["мне"]).unwrap_or(rest),
+        ["чтобы", "ты", "мне", "напомнил" | "напомнила", rest @ ..] => rest,
+        _ => words,
+    };
+    subject.join(" ")
+}
+
 fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> {
     let weekday = |w: &str| WEEKDAYS.iter().position(|&(name, acc, plural)| [name, acc, plural].contains(&w));
     for (i, _) in words.iter().enumerate() {
@@ -1742,7 +1752,7 @@ fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> 
                 return Some(TimerCmd::Clarify("До какого времени напоминать?"));
             }
         }
-        let label = label.join(" ");
+        let label = voice_reminder_label(&label);
         return Some(match reminder_schedule(now, &args) {
             Ok(schedule) => TimerCmd::SetReminder { schedule, label },
             Err(msg) => TimerCmd::Clarify(msg),
@@ -1811,10 +1821,11 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
                 }
                 _ => continue,
             };
-            let label = rest.iter().enumerate().filter_map(|(idx,w)| {
+            let subject = rest.iter().enumerate().filter_map(|(idx,w)| {
                 (!(i..=i+consumed).contains(&idx) && Some(idx) != day &&
                     !(*w == "на" && day == Some(idx+1))).then_some(*w)
-            }).collect::<Vec<_>>().join(" ");
+            }).collect::<Vec<_>>();
+            let label = voice_reminder_label(&subject);
             return Some(TimerCmd::SetReminder { schedule: ReminderSchedule::once(fire_at), label });
         }
         // «Напомни, как работает…» остаётся обычным вопросом.
@@ -2474,6 +2485,23 @@ mod tests {
         assert!(t.handle_tool(&json!({"action":"set_reminder","in_minutes":7,"label":"Чай"}), &z).contains("10:07"));
         assert_eq!(t.preview().unwrap().kind, Kind::Reminder);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn spoken_reminder_label_excludes_request_to_remind() {
+        let now = test_now();
+        for (phrase, expected, repeat) in [
+            ("Поставь напоминание через минуту, чтобы ты напомнил мне проверить звук", "проверить звук", false),
+            ("Поставь напоминание, чтобы ты мне напомнила проверить звук каждую минуту", "проверить звук", true),
+            ("Напомни через минуту, чтобы я проверил звук", "чтобы я проверил звук", false),
+        ] {
+            let Some(TimerCmd::SetReminder { schedule, label }) = parse_voice_command(phrase, &now) else {
+                panic!("Не удалось распознать: {phrase}");
+            };
+            assert_eq!(label, expected);
+            assert_eq!(schedule.fire_at, now.timestamp().as_second() + 60);
+            assert_eq!(schedule.interval.map(|i| i.seconds), repeat.then_some(60));
+        }
     }
 
     #[test]
