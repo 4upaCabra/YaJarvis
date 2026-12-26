@@ -104,9 +104,7 @@ impl Engine {
                 return Ok(answer);
             }
             if let Some(answer)=crate::led::lamp_voice(command) {
-                if !answer.starts_with("На этой колонке нет") {
-                    *iot_sound.lock().unwrap() = Some(command.to_string());
-                }
+                *iot_sound.lock().unwrap() = Some(command.to_string());
                 return Ok(answer)
             }
             if let Some(question) = fastcmd::clarification(command) {

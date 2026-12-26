@@ -37,6 +37,7 @@
   let reviewed = $state(0);
   let prompt = $state("");
   let badSample = $state(null);
+  let badReason = $state("");
   let previewUrl = $state("");
   let audio = $state();
   let modelPicker = $state();
@@ -67,6 +68,7 @@
       const match = operation === "train" && /(?:«Фраза |В записи )(\d+)/iu.exec(error.message);
       if (match && +match[1] >= 1 && +match[1] <= positives) {
         badSample = +match[1] - 1;
+        badReason = error.message;
         listen(badSample);
       } else {
         toast(error.message, true);
@@ -254,7 +256,7 @@
             <button id="wake-record" class="btn" type="button" disabled={!!busy || complete} onclick={() => record(samples.length)}>Записать</button>
           </span>
           {#if badSample !== null && !busy}
-            <small class="err" role="alert">«{sampleLabel(badSample)}» — перезапишите с короткой паузой до и после. Остальные записи сохранены.</small>
+            <small class="err" role="alert">{badReason} Остальные записи сохранены.</small>
           {:else}
             <small role="status">{instructions}</small>
           {/if}

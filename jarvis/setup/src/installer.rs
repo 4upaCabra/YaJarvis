@@ -1020,6 +1020,11 @@ fn local_payload(dir: &Path, name: &str, require_checksum: bool) -> Result<Optio
     match std::fs::read_to_string(dir.join("SHA256SUMS")) {
         Ok(sums) => verify_payload(&bytes, &sums, name)?,
         Err(error) if !require_checksum && error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(format!(
+                "Рядом с установщиком лежит {name}, но нет файла SHA256SUMS. Скачайте его из того же релиза на GitHub и положите рядом или уберите {name}: установщик скачает пакет сам"
+            ));
+        }
         Err(error) => return Err(format!("Не удалось прочитать SHA256SUMS рядом с {name}: {error}")),
     }
     Ok(Some(bytes))
@@ -1205,7 +1210,8 @@ mod payload_tests {
         assert!(local_payload(dir, name, true).unwrap().is_none());
         let bytes = b"test payload";
         std::fs::write(dir.join(name), bytes).unwrap();
-        assert!(local_payload(dir, name, true).is_err());
+        let error = local_payload(dir, name, true).unwrap_err();
+        assert!(error.contains("нет файла SHA256SUMS") && error.contains(&format!("уберите {name}")), "{error}");
         assert_eq!(local_payload(dir, name, false).unwrap().unwrap(), bytes);
         let digest = format!("{:x}", Sha256::digest(bytes));
         std::fs::write(dir.join("SHA256SUMS"), format!("{digest}  {name}\n")).unwrap();

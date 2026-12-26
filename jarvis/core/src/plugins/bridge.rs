@@ -285,6 +285,10 @@ impl Host {
                 (self.hooks.say)(clip(params["text"].as_str().unwrap_or(""), 600));
                 Ok(Value::Null)
             }
+            "dialog.close" if has("dialog") => {
+                Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
+            }
+            "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)
@@ -331,6 +335,28 @@ mod tests {
         assert_eq!(clamp_timeout(Some(10)), MIN_TIMEOUT);
         assert_eq!(clamp_timeout(Some(600_000)), MAX_TIMEOUT);
         assert_eq!(clamp_timeout(None), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn dialog_close_needs_the_permission_and_passes_the_mode() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dialog-perm-{}", crate::settings::rand_hex(6)));
+        let calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_close: Box::new(move |id, now| { log.lock().unwrap().push((id.into(), now)); true }),
+            dialog_active: Box::new(|| true),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let book = |permissions: Vec<String>| Manifest { id: "book".into(), kind: "rust".into(), api: 2, permissions, ..Default::default() };
+        assert!(host.plugin_rpc(&book(vec![]), "dialog.close", json!({})).await.is_err());
+        assert!(host.plugin_rpc(&book(vec!["say".into()]), "dialog.active", json!({})).await.is_err());
+        let allowed = book(vec!["dialog".into()]);
+        assert_eq!(host.plugin_rpc(&allowed, "dialog.active", Value::Null).await, Ok(json!(true)));
+        assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
+        assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
+        assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

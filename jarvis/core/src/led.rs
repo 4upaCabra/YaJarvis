@@ -272,6 +272,12 @@ struct Midi {
     timer_signal: bool,
     title: Option<crate::led_midi::TrackTitle>,
     playback: PlaybackDisplayState,
+    /// Местное время для часов, которые рисует прошивка: по нему видно, что минута сменилась.
+    wall_fn: Option<Box<dyn Fn() -> (u8, u8) + Send + Sync>>,
+    /// Время, которое было на часах прошивки, когда начался разговор, и пишет ли она ноль перед часом.
+    saved_minute: Option<(u8, u8, bool)>,
+    /// С какого момента часы Джарвиса выключены (см. `read_clock`).
+    hidden_since: std::cell::Cell<Option<Instant>>,
     /// Последний кадр кольца и кнопки музыки — чтобы при остановке они гасли плавно.
     music_last: Option<([crate::led_midi::Rgb; crate::led_midi::RING], [crate::led_midi::Rgb; crate::led_midi::LOGO])>,
     /// Штатный звонок будильника и таймера на кольце (загружается при первом звонке).
@@ -710,6 +716,27 @@ pub fn clock_digits_mask(hh: u8, mm: u8) -> [[bool; 7]; 4] {
     ]
 }
 
+fn firmware_digits(hh: u8, mm: u8, leading_zero: bool) -> [[bool; 7]; 4] {
+    let mut mask = clock_digits_mask(hh, mm);
+    if hh < 10 && !leading_zero {
+        mask[0] = [false; 7];
+    }
+    mask
+}
+
+fn unix_now() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Прошивка меняет минуту в начале минуты и рисует цифры поверх нашей анимации.
+fn minute_edge(since_epoch: Duration) -> bool {
+    let ms = since_epoch.as_millis() % 60_000;
+    !(2_000..59_900).contains(&ms)
+}
+
+/// Сколько выключенные часы Джарвиса ещё гасят дисплей, прежде чем отдать его другой программе.
+const HIDDEN_CLOCK_RELEASE: Duration = Duration::from_secs(10);
+
 fn clock_seg_lit(seg: &str, one_based: bool, mask: &[[bool; 7]; 4]) -> Option<bool> {
     let b = seg.trim_start_matches(['-', '_', ':']).as_bytes();
     if b.len() != 2 || !b[1].is_ascii_digit() {
@@ -1016,7 +1043,15 @@ impl St {
         if self.auto_dim && self.ambient.has_sample() {
             time.brightness = time.auto_ceiling;
         }
-        Some(time)
+        // Часы выключены: гасим дисплей и отпускаем его. Иначе Джарвис вечно затирал бы чёрным
+        // часы другой программы, например Pulsar (#223).
+        if time.brightness > 0 || time.timer || time.preview || time.timer_elapsed.is_some() {
+            self.midi.hidden_since.set(None);
+            return Some(time);
+        }
+        let since = self.midi.hidden_since.get().unwrap_or_else(Instant::now);
+        self.midi.hidden_since.set(Some(since));
+        (since.elapsed() < HIDDEN_CLOCK_RELEASE).then_some(time)
     }
 
     fn take_triggers(&mut self) {
@@ -1560,7 +1595,7 @@ impl St {
         let t = self.since.elapsed().as_secs_f64();
         let speaking = self.mode == Mode::Speaking;
         let fresh = (self.lvl_at.elapsed() < Duration::from_millis(400)).then_some(self.level.min(1.0));
-        let voice = speaking.then(|| fresh.unwrap_or_else(|| 0.3 + 0.3 * (2.0 * PI * t * 1.7).sin().max(0.0).powi(2)));
+        let voice = speaking.then(|| fresh.unwrap_or_else(|| self.speech_level(t)));
 
         // Дисплей: клип события, глазки состояния или настроения, эквалайзер, часы.
         let expression = mood.filter(|_| self.eyes && !self.wave).map(|show| Expression::Mood(show.mood))
@@ -1702,7 +1737,7 @@ impl St {
             if self.mode == Mode::Off || self.midi.display.is_some() {
                 self.draw_clock_time();
             } else {
-                self.draw_clock_mode(t);
+                self.draw_clock_mode(t, minute_edge(unix_now()));
             }
         }
     }
@@ -1937,13 +1972,54 @@ impl St {
         }
     }
 
+    /// Перед разговором запоминаем, что на часах прошивки было именно время, а не её таймер.
+    fn remember_firmware_minute(&mut self) {
+        self.midi.saved_minute = self.midi.wall_fn.as_ref().map(|now| now()).and_then(|(hh, mm)| {
+            // Утром прошивка может писать и «09:05», и « 9:05».
+            [true, false].into_iter().find(|&zero| {
+                let mask = firmware_digits(hh, mm, zero);
+                let mut digits = self.clock.iter()
+                    .filter_map(|c| Some((clock_seg_lit(&c.color, self.clock_one_based, &mask)?, *self.saved.get(&c.path)?)))
+                    .peekable();
+                digits.peek().is_some() && digits.all(|(lit, value)| lit == (value > 0))
+            }).map(|zero| (hh, mm, zero))
+        });
+    }
+
+    /// Пока шёл разговор, минута могла смениться: возвращаем верное время прежней яркостью.
+    fn advance_firmware_minute(&mut self) {
+        let Some(then) = self.midi.saved_minute.take() else { return };
+        let Some(now) = self.midi.wall_fn.as_ref().map(|now| now()).filter(|now| *now != (then.0, then.1)) else { return };
+        let mask = firmware_digits(now.0, now.1, then.2);
+        let level = self.clock.iter()
+            .filter(|c| clock_seg_lit(&c.color, self.clock_one_based, &mask).is_some())
+            .filter_map(|c| self.saved.get(&c.path)).copied().max().unwrap_or(0);
+        for c in &self.clock {
+            if let Some(lit) = clock_seg_lit(&c.color, self.clock_one_based, &mask)
+                && let Some(value) = self.saved.get_mut(&c.path)
+            {
+                *value = if lit { level } else { 0 };
+            }
+        }
+    }
+
+    /// Громкость речи для анимации. Куски голоса приходят быстрее, чем звучат: когда они закончились,
+    /// а очередь плеера ещё играет, полоски дышат сами, как кольцо.
+    fn speech_level(&self, t: f64) -> f64 {
+        if self.mode != Mode::Speaking || self.lvl_at.elapsed() < Duration::from_millis(400) {
+            return self.level;
+        }
+        0.3 + 0.3 * (2.0 * PI * t * 1.7).sin().max(0.0).powi(2)
+    }
+
     /// Старая анимация состояний на часах — когда глазки выключены.
-    fn draw_clock_mode(&mut self, t: f64) {
+    fn draw_clock_mode(&mut self, t: f64, minute_edge: bool) {
         let pal = self.palette.get(self.mode);
-        let (mode, one_based, level, hear) = (self.mode, self.clock_one_based, self.level, self.hear);
+        let (mode, one_based, level, hear) = (self.mode, self.clock_one_based, self.speech_level(t), self.hear);
         self.frames += 1;
         let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
-        let rewrite = self.frames % 12 == 0;
+        // В начале минуты прошивка рисует свои цифры, а кеш сегментов об этом не знает.
+        let rewrite = minute_edge || self.frames % 12 == 0;
         // Здесь яркость умножается после гаммы, поэтому нижняя граница своя.
         let dim = if self.auto_dim && self.midi.ring.is_none() && self.midi.display.is_none() {
             active_dim(self.ambient.factor(Instant::now()), ACTIVE_CLOCK_DIM, true)
@@ -2151,7 +2227,7 @@ impl St {
         }
         // Волна идёт и поверх часов Алисы: после разговора сегменты возвращаются как были (#149).
         if !display_playing && !self.clock.is_empty() {
-            self.draw_clock_mode(t);
+            self.draw_clock_mode(t, minute_edge(unix_now()));
         }
         let style = self.effective_style().to_string();
         if style != "builtin"
@@ -2780,6 +2856,11 @@ impl Leds {
         self.inner.wake.notify_one();
     }
 
+    /// Местное время: им сверяются часы, которые рисует прошивка.
+    pub fn set_wall_clock(&self, f: Box<dyn Fn() -> (u8, u8) + Send + Sync>) {
+        self.inner.st.lock().unwrap().midi.wall_fn = Some(f);
+    }
+
     pub fn set_clock_source(&self, f: ClockSource) {
         self.inner.st.lock().unwrap().clock_fn = Some(f);
         self.inner.wake.notify_one();
@@ -3132,18 +3213,8 @@ pub fn show_weather_text(text: &str) {
 
 /// Голосовая команда ночника или лампы: ответ, который сказать, или None — это не она.
 pub fn lamp_voice(command: &str) -> Option<String> {
-    let wanted = crate::led_scene::lamp_command(command)?;
-    let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade)?;
-    if !inner.st.lock().unwrap().supports_ring() {
-        return Some("На этой колонке нет кольца подсветки.".into());
-    }
-    let before = inner.st.lock().unwrap().lamp.as_ref().map(|l| l.lamp);
-    inner.set_lamp(wanted);
-    Some(match (wanted, before) {
-        (Some(lamp), _) => format!("Включил {}.", lamp_accusative(lamp)),
-        (None, Some(lamp)) => format!("Выключил {}.", lamp_accusative(lamp)),
-        (None, None) => "Уже выключено.".into(),
-    })
+    crate::led_scene::lamp_command(command)?;
+    GLOBAL.get().and_then(std::sync::Weak::upgrade)?.lamp_voice(command)
 }
 
 fn lamp_accusative(lamp: crate::led_scene::Lamp) -> &'static str {
@@ -3180,6 +3251,21 @@ pub fn moods_available() -> bool {
 }
 
 impl Inner {
+    fn lamp_voice(&self, command: &str) -> Option<String> {
+        let wanted = crate::led_scene::lamp_command(command)?;
+        // Без кольца показывать нечего: «ночник» здесь может быть лампой умного дома (#230).
+        if !self.st.lock().unwrap().supports_ring() {
+            return None;
+        }
+        let before = self.st.lock().unwrap().lamp.as_ref().map(|l| l.lamp);
+        self.set_lamp(wanted);
+        Some(match (wanted, before) {
+            (Some(lamp), _) => format!("Включил {}.", lamp_accusative(lamp)),
+            (None, Some(lamp)) => format!("Выключил {}.", lamp_accusative(lamp)),
+            (None, None) => "Уже выключено.".into(),
+        })
+    }
+
     fn set_lamp(&self, lamp: Option<crate::led_scene::Lamp>) -> bool {
         let mut st = self.st.lock().unwrap();
         if !st.supports_ring() {
@@ -3279,6 +3365,7 @@ impl Inner {
                 let v = read_int(&p);
                 st.saved.insert(p, v);
             }
+            st.remember_firmware_minute();
             if display_playing {
                 // Дисплей сейчас у клипа или эквалайзера: он сам вернёт часы, старый снимок не нужен.
                 let St { clock, saved, .. } = &mut *st;
@@ -3301,6 +3388,7 @@ impl Inner {
         }
         if mode == Mode::Off {
             let display_playing = st.midi.display.as_ref().is_some_and(|d| d.pending());
+            st.advance_firmware_minute();
             let St { chans, clock, saved, .. } = &mut *st;
             for c in chans.iter_mut() {
                 // Для каналов со штатным триггером ядра (ledfb-logo на Мини 3, led_ring_fb на Лайт 2)
@@ -4501,6 +4589,8 @@ mod tests {
         assert!(leds.inner.st.lock().unwrap().vol_flash.is_some());
     }
 
+    // Мини 2 узнаётся по имени «mini2:white:…», а двоеточие в имени папки Windows не разрешает.
+    #[cfg(unix)]
     #[test]
     fn clock_displays_show_playback_progress_unless_timer_is_active() {
         let dir = std::env::temp_dir().join(format!("mini2-progress-{}", crate::settings::rand_hex(6)));
@@ -4554,6 +4644,159 @@ mod tests {
         assert!(read_int(&dir.join("mini2:white:clock-g1/brightness")) > 0);
         assert_eq!(read_int(&dir.join("mini2:white:clock-f1/brightness")), 0);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Часы из файлов: сегменты a1..g4, как у Мини 3 и Лайт с часами.
+    fn file_clock(name: &str) -> (PathBuf, Vec<Chan>) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", crate::settings::rand_hex(6)));
+        let clock = (1..=4).flat_map(|d| "abcdefg".chars().map(move |c| format!("{c}{d}"))).map(|seg| {
+            let folder = dir.join(format!("clock-{seg}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: seg, color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect();
+        (dir, clock)
+    }
+
+    fn firmware_shows(st: &St, hh: u8, mm: u8, value: i64) {
+        let mask = clock_digits_mask(hh, mm);
+        for c in &st.clock {
+            let lit = clock_seg_lit(&c.color, true, &mask).unwrap();
+            std::fs::write(&c.path, if lit { value } else { 0 }.to_string()).unwrap();
+        }
+    }
+
+    fn shown(st: &St) -> Vec<i64> { st.clock.iter().map(|c| read_int(&c.path)).collect() }
+
+    fn inner_of(st: St) -> Inner {
+        Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }
+    }
+
+    #[test]
+    fn lamp_command_is_left_to_others_without_a_ring() {
+        let (dir, clock) = file_clock("no-ring");
+        let inner = inner_of(state_with_clock(clock));
+        assert_eq!(inner.lamp_voice("включи ночник"), None);
+        assert_eq!(inner.lamp_voice("выключи ночник"), None);
+        let chans = ["red", "green", "blue"].iter().enumerate().map(|(i, color)| {
+            let folder = dir.join(format!("pickle-{color}-ring0"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: (*color).into(), color_idx: i, max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect::<Vec<_>>();
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.chans = chans;
+            st.groups = 1;
+        }
+        assert_eq!(inner.lamp_voice("включи ночник").as_deref(), Some("Включил ночник."));
+        assert_eq!(inner.lamp_voice("выключи ночник").as_deref(), Some("Выключил ночник."));
+        assert_eq!(inner.lamp_voice("включи свет"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn firmware_clock_shows_the_current_minute_after_a_dialogue() {
+        let (dir, clock) = file_clock("minute");
+        let minute = Arc::new(std::sync::atomic::AtomicU64::new(51));
+        let mut st = state_with_clock(clock);
+        let m = minute.clone();
+        st.midi.wall_fn = Some(Box::new(move || (22, m.load(std::sync::atomic::Ordering::Relaxed) as u8)));
+        firmware_shows(&st, 22, 51, 13);
+        let inner = inner_of(st);
+        inner.set_inner(Mode::Listening, false);
+        inner.set_inner(Mode::Speaking, false);
+        minute.store(52, std::sync::atomic::Ordering::Relaxed);
+        inner.set_inner(Mode::Off, false);
+        let after = shown(&inner.st.lock().unwrap());
+        firmware_shows(&inner.st.lock().unwrap(), 22, 52, 13);
+        assert_eq!(after, shown(&inner.st.lock().unwrap()));
+
+        // Утро без нуля перед часом.
+        let minute2 = minute.clone();
+        inner.st.lock().unwrap().midi.wall_fn = Some(Box::new(move || (9, minute2.load(std::sync::atomic::Ordering::Relaxed) as u8)));
+        let blank_zero = |mm: u8| {
+            let st = inner.st.lock().unwrap();
+            firmware_shows(&st, 9, mm, 13);
+            for c in st.clock.iter().filter(|c| c.color.ends_with('1')) { std::fs::write(&c.path, "0").unwrap(); }
+        };
+        blank_zero(52);
+        inner.set_inner(Mode::Listening, false);
+        minute.store(54, std::sync::atomic::Ordering::Relaxed);
+        inner.set_inner(Mode::Off, false);
+        let after = shown(&inner.st.lock().unwrap());
+        blank_zero(54);
+        assert_eq!(after, shown(&inner.st.lock().unwrap()));
+
+        // На часах было не время (таймер Алисы): возвращаем как было.
+        firmware_shows(&inner.st.lock().unwrap(), 4, 59, 13);
+        let timer = shown(&inner.st.lock().unwrap());
+        inner.set_inner(Mode::Listening, false);
+        minute.store(53, std::sync::atomic::Ordering::Relaxed);
+        inner.set_inner(Mode::Off, false);
+        assert_eq!(shown(&inner.st.lock().unwrap()), timer);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn firmware_digits_do_not_stay_over_the_speech_animation() {
+        assert!(minute_edge(Duration::from_millis(60_000 * 7 + 300)));
+        assert!(minute_edge(Duration::from_millis(60_000 * 7 - 50)));
+        assert!(!minute_edge(Duration::from_millis(60_000 * 7 + 30_000)));
+        let (dir, clock) = file_clock("overlay");
+        let mut st = state_with_clock(clock);
+        st.mode = Mode::Speaking;
+        st.frames = 100;
+        st.draw_clock_mode(0.5, true);
+        firmware_shows(&st, 22, 52, 13);
+        st.draw_clock_mode(0.53, true);
+        let digits = st.clock.iter().filter(|c| !c.color.starts_with('g')).map(|c| read_int(&c.path)).sum::<i64>();
+        assert_eq!(digits, 0, "цифры прошивки остались поверх анимации");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn speech_bars_move_while_queued_audio_still_plays() {
+        let (dir, clock) = file_clock("bars");
+        let mut st = state_with_clock(clock);
+        st.mode = Mode::Speaking;
+        st.palette.speaking = [1.0; 4];
+        // Куски голоса закончились 5 с назад, в очереди плеера звук ещё есть.
+        st.lvl_at = Instant::now() - Duration::from_secs(5);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..20 {
+            st.draw_clock_mode(i as f64 * 0.05, true);
+            seen.insert(shown(&st));
+        }
+        assert!(seen.len() > 5, "полоски замерли: {} разных кадров", seen.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switched_off_clock_leaves_the_display_to_another_program() {
+        let (dir, clock) = file_clock("pulsar");
+        let mut st = state_with_clock(clock);
+        let bright = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let b = bright.clone();
+        st.clock_fn = Some(Box::new(move || {
+            let brightness = b.load(std::sync::atomic::Ordering::Relaxed) as u8;
+            Some(ClockReading { hh: 9, mm: 5, brightness, dot: None, timer: false, preview: false, auto_ceiling: brightness, timer_elapsed: None })
+        }));
+        firmware_shows(&st, 12, 30, 100);
+        st.draw_clock_time();
+        assert!(shown(&st).iter().all(|v| *v == 0), "при выключении часы гаснут");
+        st.midi.hidden_since.set(Some(Instant::now() - HIDDEN_CLOCK_RELEASE));
+        firmware_shows(&st, 12, 31, 100);
+        let theirs = shown(&st);
+        for _ in 0..130 { st.draw_clock_time(); }
+        assert_eq!(shown(&st), theirs, "выключенные часы Джарвиса затирают чужие");
+        assert!(st.read_clock().is_none());
+        bright.store(100, std::sync::atomic::Ordering::Relaxed);
+        st.draw_clock_time();
+        assert_ne!(shown(&st), theirs, "включённые часы снова видны");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

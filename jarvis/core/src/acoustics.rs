@@ -41,7 +41,16 @@ fn levels(pcm: &[i16]) -> [f64; 5] {
         amps[1]
     })
 }
-fn estimate(noise: &[i16], pcm: &[i16]) -> Result<[i64; 5], &'static str> {
+/// Итог замера: поправка и уровни, по которым она посчитана (дБ, полосы как в `BANDS`).
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct Measured {
+    eq: [i64; 5],
+    levels_db: [f64; 5],
+    noise_db: [f64; 5],
+    median_db: f64,
+}
+
+fn estimate(noise: &[i16], pcm: &[i16]) -> Result<Measured, &'static str> {
     if pcm.len() < 16000 || pcm.iter().filter(|v| v.unsigned_abs() > 32000).count() > 8 {
         return Err("Не удалось измерить звук. Попробуйте уменьшить громкость.");
     }
@@ -60,7 +69,13 @@ fn estimate(noise: &[i16], pcm: &[i16]) -> Result<[i64; 5], &'static str> {
     let mut sorted = result;
     sorted.sort_by(f64::total_cmp);
     let median = sorted[2];
-    Ok(result.map(|v| (-(v - median - 2.) * 0.65).round().clamp(-6., 0.) as i64))
+    let short = |v: f64| (v * 10.).round() / 10.;
+    Ok(Measured {
+        eq: result.map(|v| (-(v - median - 2.) * 0.65).round().clamp(-6., 0.) as i64),
+        levels_db: result.map(short),
+        noise_db: floor.map(|v| short(20. * v.max(1e-3).log10())),
+        median_db: short(median),
+    })
 }
 
 pub async fn measure(State(app): State<App>) -> Response {
@@ -129,8 +144,17 @@ pub async fn measure(State(app): State<App>) -> Response {
     }
     let n = e.raw_mic.count().saturating_sub(cursor).min(48000);
     match estimate(&noise, &e.raw_mic.recent(n as usize)) {
-        Ok(eq) => reply(StatusCode::OK, serde_json::json!({"eq":eq})),
-        Err(msg) => bad(msg),
+        Ok(measured) => {
+            log::info!(
+                "акустика комнаты: полосы {BANDS:?} Гц, уровни {:?} дБ, шум {:?} дБ, медиана {} дБ, поправка {:?} дБ",
+                measured.levels_db, measured.noise_db, measured.median_db, measured.eq
+            );
+            reply(StatusCode::OK, serde_json::json!(measured))
+        }
+        Err(msg) => {
+            log::info!("акустика комнаты: замер не получился: {msg}");
+            bad(msg)
+        }
     }
 }
 #[cfg(test)]
@@ -140,13 +164,21 @@ mod tests {
     fn neutral_loud_and_unusable_rooms() {
         let noise = vec![0; 6400];
         let mut x = probe(16000);
-        assert_eq!(estimate(&noise, &x), Ok([0; 5]));
+        let flat = estimate(&noise, &x).unwrap();
+        assert_eq!(flat.eq, [0; 5]);
+        assert!(flat.levels_db.iter().all(|v| (v - flat.median_db).abs() < 2.8), "{flat:?}");
+        let answer = serde_json::json!(flat);
+        assert_eq!(answer["eq"], serde_json::json!([0, 0, 0, 0, 0]));
+        assert_eq!(answer["levels_db"].as_array().map(Vec::len), Some(5));
+        assert!(answer["noise_db"].is_array() && answer["median_db"].is_number());
         for (i, s) in x.iter_mut().enumerate() {
             for f in [190., 200., 210.] {
                 *s += (1800. * (std::f32::consts::TAU * i as f32 * f / 16000.).sin()) as i16;
             }
         }
-        let eq = estimate(&noise, &x).unwrap();
+        let loud = estimate(&noise, &x).unwrap();
+        assert!(loud.levels_db[1] > loud.median_db + 2.0);
+        let eq = loud.eq;
         assert!(eq[1] <= -4 && eq.iter().all(|v| (-6..=0).contains(v)));
         assert!(estimate(&noise, &vec![0; 32000]).is_err());
         assert!(estimate(&noise, &vec![32767; 32000]).is_err());

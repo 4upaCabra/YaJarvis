@@ -413,7 +413,8 @@ fn gemini_stt_result(value: &Value) -> Result<Value, String> {
         }
     }
     let text = answer.trim();
-    if text.is_empty() {
+    // Тишина и шум дают пустой ответ. Ошибка только тогда, когда Gemini не ответил вовсе.
+    if text.is_empty() && value["candidates"].as_array().is_none_or(Vec::is_empty) {
         return Err("Gemini не распознал речь".into());
     }
     Ok(json!({"text": text}))
@@ -1442,5 +1443,14 @@ mod tests {
         assert!(seen[0].starts_with("post /v1beta/interactions "), "{seen:?}");
         assert!(seen[1].starts_with("get /v1beta/interactions/inter-1 "), "{seen:?}");
         assert!(seen[2].starts_with("get /v1beta/agents "), "{seen:?}");
+    }
+
+    #[cfg(feature = "gemini")]
+    #[test]
+    fn gemini_stt_silence_is_empty_text_not_an_error() {
+        assert_eq!(gemini_stt_result(&json!({"candidates":[{"finishReason":"STOP"}]})), Ok(json!({"text": ""})));
+        assert_eq!(gemini_stt_result(&json!({"candidates":[{"content":{"parts":[{"text":" \n"}]}}]})), Ok(json!({"text": ""})));
+        assert_eq!(gemini_stt_result(&json!({"candidates":[{"content":{"parts":[{"text":" привет "}]}}]})), Ok(json!({"text": "привет"})));
+        assert!(gemini_stt_result(&json!({"promptFeedback":{"blockReason":"SAFETY"}})).is_err());
     }
 }

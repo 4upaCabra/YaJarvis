@@ -412,6 +412,11 @@ pub struct RingTouch {
     confirmed: bool,
 }
 
+/// Кольцо громкости описанного вида есть только у Станции 3.
+fn ring_model(id: &str) -> bool {
+    id == "station3"
+}
+
 const RING_PADS: u16 = 10;
 const RING_RANGE: i32 = 1000;
 /// Быстрый смах на смену трека: не меньше трёх площадок и не дольше 0,7 с.
@@ -838,6 +843,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 })
                 .collect();
             let mut resolver = ButtonResolver::default();
+            // Другие сенсоры (Мини 1, Станция 2) шлют те же коды осей с другим смыслом.
+            let has_ring = ring_model(crate::hardware::station_model().id);
             let mut ring = RingTouch::default();
             let mut exclusive=false;
             let mut grabbed=Vec::new();
@@ -917,7 +924,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                                 if let Some(muted) = latches[i].and_then(|latch| latch.read(p.fd)) {
                                     on_action(ButtonAction::MicSwitch(muted));
                                 }
-                            } else if typ == 3 && matches!(code, 0 | 47 | 53) {
+                            } else if has_ring && typ == 3 && matches!(code, 0 | 47 | 53) {
                                 for act in ring.handle(code, val, Instant::now()) {
                                     on_action(act);
                                 }
@@ -1310,6 +1317,14 @@ fn persist_mic_muted_writes_only_without_hardware_switch() {
     persist_mic_muted(&dir, None, false);
     assert_eq!(std::fs::read(&flag).unwrap(), b"0");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn volume_ring_gestures_are_read_only_on_station3() {
+    assert!(ring_model("station3"));
+    for id in ["mini1", "mini2", "mini3", "mini3pro", "station2", "midi", "lite", "lite2", "street", ""] {
+        assert!(!ring_model(id), "{id}");
+    }
 }
 
 #[test]

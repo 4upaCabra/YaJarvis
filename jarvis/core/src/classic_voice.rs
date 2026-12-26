@@ -8,7 +8,7 @@ use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
-    closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,stop:tokio::sync::Notify,
+    closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -93,6 +93,14 @@ async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,tim
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
+/// Голос ответа уже отдаётся в плеер. Снимается и при отмене задачи.
+struct Sounding<'a>(&'a AtomicBool);
+impl<'a> Sounding<'a> {
+    fn new(flag:&'a AtomicBool)->Self{flag.store(true,Ordering::SeqCst);Self(flag)}
+}
+impl Drop for Sounding<'_> {
+    fn drop(&mut self){self.0.store(false,Ordering::SeqCst);}
+}
 impl Classic {
     pub fn open(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String)->Arc<Self>{
         Self::open_with(rt,host,tools,journal,settings,profile,instructions,phrase,None,None,24.0,None)
@@ -101,16 +109,20 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
-        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
+        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
-            let mut vad=Capture::new(silence_s,initial_background,boost_db);let mut tasks=tokio::task::JoinSet::new();
+            let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
+            // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
+            let mut tasks=tokio::task::JoinSet::new();
+            let mut hearing=tokio::task::JoinSet::<(u64,Result<String,String>)>::new();
+            let (mut phrases,mut answered)=(0u64,0u64);
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
                 Some(text)=messages.recv()=>{
-                    tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
+                    hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
@@ -125,6 +137,31 @@ impl Classic {
                         }
                     }
                 },
+                heard=hearing.join_next(),if !hearing.is_empty()=>{
+                    actor.dialog.working(-1);
+                    let Some(Ok((phrase,heard)))=heard else { continue };
+                    match heard {
+                        // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
+                        Ok(_) if phrase<answered => {},
+                        Ok(text) if text.is_empty() => {
+                            if single_reply { actor.dialog.provider_turn_complete(); }
+                        },
+                        Ok(text) => {
+                            answered=phrase;
+                            if !tasks.is_empty() {
+                                tasks.abort_all();
+                                actor.generation.fetch_add(1,Ordering::SeqCst);
+                                actor.interrupted.store(true,Ordering::SeqCst);
+                            }
+                            let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
+                            actor.dialog.working(1);tasks.spawn(async move{me.answer(&context,&text,generation).await});
+                        },
+                        Err(error) => {
+                            actor.dialog.finish_turn(&error);
+                            if actor.last_failure.lock().unwrap().is_some() { break; }
+                        },
+                    }
+                },
                 Some(pcm)=input.recv()=>{
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
@@ -134,7 +171,7 @@ impl Classic {
                     if vad.speaking {
                         actor.dialog.confirmed_speech(std::time::Instant::now());
                     }
-                    if started && !tasks.is_empty() {
+                    if started && barge && actor.sounding.load(Ordering::SeqCst) {
                         tasks.abort_all();
                         actor.generation.fetch_add(1,Ordering::SeqCst);
                         actor.interrupted.store(true,Ordering::SeqCst);
@@ -144,22 +181,30 @@ impl Classic {
                         if single_reply {
                             actor.dialog.block_followups();
                         }
-                        let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
-                        actor.dialog.working(1);tasks.spawn(async move{me.turn(&context,utt,generation).await});
+                        phrases+=1;
+                        let me=actor.clone();let context=context.clone();let phrase=phrases;
+                        actor.dialog.working(1);hearing.spawn(async move{(phrase,me.recognize(&context,utt).await)});
                         if single_reply {
                             break;
                         }
                     }
                 },
             }}
-            tasks.shutdown().await;actor.out.lock().unwrap().take();
+            hearing.shutdown().await;tasks.shutdown().await;actor.out.lock().unwrap().take();
         });me
     }
     fn record_failure(&self, context: &Context, provider: &str, stage: crate::voice_error::Stage, err: &str) {
         let vpn_blocked = context.proxy.as_ref().is_some_and(|p| matches!(p.route(provider), crate::vpn::Route::Blocked(_)));
         *self.last_failure.lock().unwrap() = Some(crate::voice_error::classify(provider, stage, err, None, vpn_blocked));
     }
+    #[cfg(test)]
     async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
+        let text=self.recognize(context,pcm).await?;
+        if text.is_empty() { return Ok(()); }
+        self.answer(context,&text,generation).await
+    }
+    /// Фраза в текст. Пустая строка: в записи не было речи.
+    async fn recognize(&self,context:&Context,pcm:Vec<i16>)->Result<String,String>{
         let stt=context.profile.effective_stt_engine();
         let wav_b64=B64.encode(wav(&pcm));
         let response=match stt {
@@ -185,7 +230,11 @@ impl Classic {
             },
         };
         crate::lat::mark("STT готов");
-        let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
+        let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
+        if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
+        Ok(text.to_owned())
+    }
+    async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.dialog.on_user_final(text);
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
@@ -223,7 +272,7 @@ impl Classic {
         }
         if let Some(answer) = crate::led::lamp_voice(command) {
             self.dialog.annotate("подсветка", &answer);
-            if self.dialog.user_turns()==1 && !answer.starts_with("На этой колонке нет") {
+            if self.dialog.user_turns()==1 {
                 self.play_confirmation(context,command,generation).await?;
                 self.dialog.request_close();
             } else {
@@ -458,6 +507,7 @@ impl Classic {
                 (if s.native { v * 0.16 } else { v }) as i16
             }).collect()
         };
+        let _sounding = Sounding::new(&self.sounding);
         for chunk in samples.chunks(1200) {
             let mut pcm = chunk.to_vec();
             loop {
@@ -531,6 +581,7 @@ impl Classic {
         let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
         let samples=resample_pcm(&samples,rate,24000);
         crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+        let _sounding=Sounding::new(&self.sounding);
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
@@ -585,6 +636,12 @@ impl Default for Capture {
 }
 
 impl Capture {
+    /// Звук уже усилен на `boost_db`: фон усиливаем так же, а порог второй раз не опускаем.
+    fn boosted(silence_s: f64, background: f32, boost_db: i64) -> Self {
+        let gain = 10f32.powf(boost_db.clamp(0, 24) as f32 / 20.0);
+        Self::new(silence_s, background * gain, 0)
+    }
+
     fn new(silence_s: f64, initial_background: f32, boost_db: i64) -> Self {
         let silence_limit = (silence_s.clamp(0.4, 5.0) * 16000.0).round() as usize;
         Self {
@@ -955,5 +1012,107 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Разговор целиком: фразы подаются микрофоном, распознавание отвечает по списку,
+    /// модель думает `llm_ms`, голос синтезируется плагином.
+    #[cfg(feature="lua")]
+    async fn noisy_talk(heard: &[&str], llm_ms: u64, reply_samples: usize, barge: bool) -> (Arc<Classic>, Receiver<Vec<i16>>, Arc<Journal>, Arc<Host>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-classic-noise-{}", crate::settings::rand_hex(6)));
+        let heard = heard.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
+        let audio = reply_samples * 2 / 3; // столько раз «AQEB» (три байта 0x01)
+        for (id, provides, src) in [
+            ("my-stt", "stt", format!("local n=0;local heard={{{heard}}};return {{transcribe=function() n=n+1;return {{text=heard[n] or ''}} end}}")),
+            ("my-llm", "llm", format!("return {{chat=function(req) jarvis.test_sleep({llm_ms});return 'ответ на '..req.messages[#req.messages].content end}}")),
+            ("my-tts", "tts", format!("return {{speak=function() return {{audio=string.rep('AQEB',{audio}),rate=24000}} end}}")),
+        ] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("plugin.json"), json!({"id":id,"name":id,"version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":[provides]}).to_string()).unwrap();
+            std::fs::write(pdir.join("main.lua"), src).unwrap();
+        }
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let journal = Arc::new(Journal::default());
+        let profile = Profile { mode: "classic".into(), engine: "classic".into(), stt_engine: "my-stt".into(), llm_engine: "my-llm".into(), llm_model: "m".into(), tts_engine: "my-tts".into(), tts_voice: "v".into(), ..Default::default() };
+        let settings = Settings { voice_barge_in: barge, ..Settings::default() };
+        let sess = Classic::open(&tokio::runtime::Handle::current(), host.clone(), tools, journal.clone(), settings, profile, "inst".into(), "Джарвис".into());
+        let rx = sess.take_audio().unwrap();
+        (sess, rx, journal, host, dir)
+    }
+
+    #[cfg(feature="lua")]
+    async fn phrase(sess: &Classic) {
+        sess.feed(&sine_wave(4800, 2000));
+        sess.feed(&vec![0; 12800]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    #[cfg(feature="lua")]
+    async fn heard_answer(rx: &Receiver<Vec<i16>>, wait: Duration) -> bool {
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until {
+            if rx.try_recv().is_ok() { return true; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn noise_does_not_cancel_an_answer_that_is_being_prepared() {
+        for barge in [false, true] {
+            let (sess, rx, journal, host, dir) = noisy_talk(&["погода", "", ""], 900, 100, barge).await;
+            phrase(&sess).await;
+            phrase(&sess).await;
+            phrase(&sess).await;
+            assert!(heard_answer(&rx, Duration::from_secs(5)).await, "ответ пропал, перебивание {barge}");
+            assert!(journal.items(10).iter().any(|t| t.answer == "ответ на погода"));
+            assert!(!sess.interrupted());
+            sess.close(); host.stop_all().await; let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_phrase_replaces_the_answer_that_is_being_prepared() {
+        let (sess, rx, journal, host, dir) = noisy_talk(&["погода", "время"], 700, 100, true).await;
+        phrase(&sess).await;
+        phrase(&sess).await;
+        assert!(heard_answer(&rx, Duration::from_secs(5)).await);
+        assert!(!heard_answer(&rx, Duration::from_millis(1200)).await, "прозвучал и старый ответ");
+        let items = journal.items(10);
+        assert!(items.iter().any(|t| t.answer == "ответ на время"));
+        assert!(!items.iter().any(|t| t.answer == "ответ на погода"));
+        sess.close(); host.stop_all().await; let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sounding_answer_is_cut_only_when_barge_in_is_on() {
+        for barge in [true, false] {
+            // 10 с голоса: очередь плеера (64 куска) полна, ответ ещё отдаётся
+            let (sess, rx, _journal, host, dir) = noisy_talk(&["погода", ""], 0, 240_000, barge).await;
+            phrase(&sess).await;
+            assert!(heard_answer(&rx, Duration::from_secs(5)).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sess.feed(&sine_wave(4800, 2000));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(sess.interrupted(), barge);
+            sess.close(); host.stop_all().await; let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn microphone_gain_is_counted_once() {
+        // Тихий шум 3 с усилением 12 дБ приходит уже как 12: это не речь.
+        let mut capture = Capture::boosted(0.7, 4.0, 12);
+        assert!(!capture.feed_chunks(&sine_wave(16000, 28)).0);
+        // И после полной тишины, когда выученный фон ушёл к нулю, порог остаётся обычным.
+        capture.feed_chunks(&vec![0; 48000]);
+        assert!(!capture.feed_chunks(&sine_wave(16000, 28)).0);
+        assert!(capture.feed_chunks(&sine_wave(8000, 400)).0);
     }
 }

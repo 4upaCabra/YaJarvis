@@ -434,6 +434,16 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            dialog_close: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, now| {
+                    cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.close_dialog_by_plugin(plugin, now))
+                })
+            },
+            dialog_active: {
+                let cell = engine_cell.clone();
+                Box::new(move || cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.dialog_active()))
+            },
             info: Box::new(move || info(&st)),
             ask: {
                 let cell = engine_cell.clone();
@@ -579,6 +589,11 @@ async fn run(f: Flags, store: settings::Store) {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
         let (t, st_clock) = (timers.clone(), store.clone());
         let own_display = leds.display_available() && hardware::station_model().id == "midi";
+        let st_wall = store.clone();
+        leds.set_wall_clock(Box::new(move || {
+            let now = st_wall.now();
+            (now.hour() as u8, now.minute() as u8)
+        }));
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
             if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {

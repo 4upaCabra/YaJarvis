@@ -292,6 +292,37 @@ def check_system_sounds(browser, width):
     page.close()
 
 
+def check_wake_training(browser, width):
+    fixture = Fixture()
+    fixture.routes["/api/train/wake/profiles"]["training"] = True
+    page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    # Паузы перед записью в тесте не нужны
+    page.add_init_script("const wait = setTimeout; window.setTimeout = (f, ms, ...a) => wait(f, ms === 700 ? 0 : ms, ...a)")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/train/wake/capture", lambda route: route.fulfill(body=b"\0" * 102400, content_type="application/octet-stream"))
+    replies = ["«Фраза 2» — не слышно речи. Скажите фразу громче или подойдите ближе к колонке. Ещё не подошли: 5."]
+    page.route("**/api/train/wake/train?*", lambda route: route.fulfill(status=400, json=dict(error=replies[0])))
+    page.goto(ORIGIN + "/plugins/training")
+    record = page.locator("#wake-record")
+    for done in range(1, 14):
+        record.click()
+        page.get_by_text(f"Записи · {done} из 13").wait_for()
+    page.locator("#wake-train").click()
+    # Видна причина и все неудачные записи, выбрана первая из них
+    alert = page.locator("section [role=alert]")
+    expect(alert).to_contain_text(replies[0])
+    expect(alert).to_contain_text("Остальные записи сохранены.")
+    expect(page.get_by_label("Запись для прослушивания")).to_have_value("1")
+    page.get_by_role("button", name="Перезаписать").click()
+    expect(alert).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert not errors, errors
+    page.close()
+
+
 def check_vpn(browser, width):
     fixture = Fixture()
     fixture.routes["/api/plugins"]["installed"].append(dict(id="vpn", name="VPN", kind="rust", version="0.4.0",
@@ -454,6 +485,7 @@ def check_wake_keyboard(page, fixture):
 def check(browser, width):
     check_profile_voices(browser, width)
     check_system_sounds(browser, width)
+    check_wake_training(browser, width)
     check_vpn(browser, width)
     fixture = Fixture()
     errors = []
@@ -655,6 +687,10 @@ def check(browser, width):
     click('button:text-is("Применить")')
     page.locator('button:text-is("Отключить")').wait_for()
     assert fixture.settings["room_eq"] == [0, -3, 0, 0, 0]
+    # Повторный замер дал то же самое: применять нечего
+    click('#room-measure')
+    page.get_by_text("Замер совпал с текущей поправкой, менять нечего.").wait_for()
+    assert not page.locator('button:text-is("Применить")').count()
     click('button:text-is("Отключить")')
     assert fixture.settings["room_eq"] == [0] * 5
     assert not page.locator("#room-delay, #invite-text, #room-lead").count()

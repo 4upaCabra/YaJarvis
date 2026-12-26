@@ -400,6 +400,8 @@ pub struct Manifest {
     pub tls_roots: Vec<String>,
 }
 
+/// Сколько удаление ждёт, пока плагин приберёт за собой: зависший плагин всё равно удалится.
+const UNINSTALL_WAIT: Duration = Duration::from_secs(6);
 /// Сколько сетевые плагины ждут сеть после включения. Дальше запускаются как есть.
 const NETWORK_WAIT: Duration = Duration::from_secs(60);
 
@@ -732,6 +734,10 @@ pub struct Hooks {
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
+    pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
+    /// Идёт ли сейчас разговор с ассистентом.
+    pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
@@ -745,6 +751,8 @@ impl Default for Hooks {
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            dialog_close: Box::new(|_, _| false),
+            dialog_active: Box::new(|| false),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
@@ -895,6 +903,15 @@ impl Runtime {
             Runtime::Native(n) => n.stop(),
             #[cfg(feature = "lua")]
             Runtime::Lua(n) => n.stop().await,
+        }
+    }
+    /// Сказать плагину, что его сейчас удалят. Старые Rust-плагины (`api: 1`) этого вызова не знают.
+    pub async fn uninstall(&self, api: i64) -> Result<(), String> {
+        match self {
+            Self::Process(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
+            #[cfg(feature = "lua")]
+            Self::Lua(n) => n.uninstall().await.map(|_| ()),
+            _ => Ok(()),
         }
     }
     pub async fn request(&self, method:&str, params:Value, timeout:Duration)->Result<Value,String> {
@@ -2002,7 +2019,13 @@ impl Host {
 
     pub async fn uninstall(&self, id: &str) -> Result<(), String> {
         let _operation = self.install_lock.lock().await;
-        let dir = self.inner.lock().unwrap().plugins.get(id).map(|p| p.dir.clone()).ok_or("нет такого плагина")?;
+        let (dir, rt, api) = self.inner.lock().unwrap().plugins.get(id)
+            .map(|p| (p.dir.clone(), p.rt.clone(), p.manifest.api)).ok_or("нет такого плагина")?;
+        if let Some(rt) = rt
+            && let Err(error) = rt.uninstall(api).await
+        {
+            log::info!("плагин {id}: уборка перед удалением: {}", clip(&error, 200));
+        }
         self.stop(id).await;
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
             std::fs::remove_dir_all(path).or_else(|error| {

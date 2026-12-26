@@ -1,5 +1,5 @@
 //! Lua 5.4 внутри процесса. У каждого плагина своя VM и ограниченная очередь вызовов.
-use super::{Host, Manifest, valid_tool_name};
+use super::{Host, Manifest, UNINSTALL_WAIT, valid_tool_name};
 use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, VmState};
 use serde_json::{Map, Value, json};
 use std::{
@@ -191,6 +191,8 @@ impl Vm {
             })?,
         )?;
         api.set("json", json_api)?;
+        #[cfg(test)]
+        api.set("test_sleep", lua.create_function(|_, ms: u64| { std::thread::sleep(Duration::from_millis(ms)); Ok(()) })?)?;
         lua.globals().set("jarvis", api)?;
         let exports: Table = lua
             .load(&source)
@@ -368,6 +370,13 @@ impl Vm {
                 self.budget_for(5);
                 self.exports.get::<Function>("volume")?
             }
+            "uninstall" => {
+                self.budget_for(5);
+                match self.exports.get::<Option<Function>>("on_uninstall")? {
+                    Some(f) => f,
+                    None => return Ok(Value::Null),
+                }
+            }
             "service" => {
                 self.budget_for(25);
                 self.exports.get::<Function>("service")?
@@ -527,6 +536,10 @@ impl Script {
         } else {
             self.tools.clone()
         }
+    }
+    /// Плагин удаляют: он ещё работает и может отозвать токен или прибрать за собой (#232).
+    pub(super) async fn uninstall(&self) -> Result<Value, String> {
+        self.request_timeout("uninstall", Value::Null, UNINSTALL_WAIT).await
     }
     pub(super) async fn panel_action(&self, args: Value) -> Result<Value, String> {
         self.request("panel.action", args).await
@@ -2093,6 +2106,69 @@ mod tests {
         let (host, dir) = fixture(src, vec!["commands"]).await;
         assert_eq!(host.command_outcome("pass me", None).await, super::super::CommandOutcome::Passthrough);
         assert_eq!(host.command("pass me").await, None);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn uninstall_lets_the_plugin_clean_up_and_never_gets_stuck_on_it() {
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        for (body, expected) in [
+            ("jarvis.say('прибрал ' .. tostring(jarvis.store.get('token')))", vec!["прибрал t1"]),
+            ("error('сломан')", vec![]),
+            ("while true do end", vec![]),
+        ] {
+            said.lock().unwrap().clear();
+            let log = said.clone();
+            let hooks = Hooks { say: Box::new(move |text| log.lock().unwrap().push(text)), ..Default::default() };
+            let src = format!("jarvis.store.set('token','t1'); return {{on_uninstall=function() {body} end}}");
+            let (host, dir) = fixture_hooks(&src, vec!["storage", "say"], hooks).await;
+            let started = std::time::Instant::now();
+            host.uninstall("demo").await.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(9), "{body}");
+            assert_eq!(*said.lock().unwrap(), expected, "{body}");
+            assert!(!dir.join("plugins/demo").exists() && !dir.join("plugins-data/demo.json").exists(), "{body}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Обновление и выключение хук не вызывают: вход в аккаунт остаётся на месте
+        let log = said.clone();
+        said.lock().unwrap().clear();
+        let hooks = Hooks { say: Box::new(move |text| log.lock().unwrap().push(text)), ..Default::default() };
+        let (host, dir) = fixture_hooks("jarvis.store.set('token','t1'); return {on_uninstall=function() jarvis.say('зря') end}", vec!["storage", "say"], hooks).await;
+        host.stop("demo").await;
+        assert!(said.lock().unwrap().is_empty() && dir.join("plugins-data/demo.json").exists());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_ends_the_dialog_only_with_permission() {
+        let src = r#"
+            return {
+                tools = {{
+                    name = 'play_book', description = 'x', parameters = {type='object', properties={}},
+                    handler = function()
+                        if not jarvis.dialog then return 'нет права' end
+                        local was = jarvis.dialog.active()
+                        return tostring(was) .. tostring(jarvis.dialog.close()) .. tostring(jarvis.dialog.close({now = true}))
+                    end,
+                }}
+            }
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_close: Box::new(move |id, now| { log.lock().unwrap().push((id.into(), now)); true }),
+            dialog_active: Box::new(|| true),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog"], hooks).await;
+        assert_eq!(host.call_tool("play_book", "{}").await.unwrap(), "truetruetrue");
+        assert_eq!(calls.lock().unwrap().iter().map(|c| c.1).collect::<Vec<_>>(), [false, true]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("play_book", "{}").await.unwrap(), "нет права");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

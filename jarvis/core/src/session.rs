@@ -171,6 +171,15 @@ impl Dialog {
         self.close_after_reply.load(Ordering::SeqCst)
     }
 
+    /// Плагин просит закончить разговор (#236). Обычно даём договорить ответ, `now` обрывает сразу.
+    pub fn close_by_plugin(&self, now: bool, sounding: bool) {
+        if now || (!sounding && self.is_turn_complete() && self.delegations() == 0) {
+            self.request_close();
+        } else {
+            self.request_close_after_reply();
+        }
+    }
+
     pub fn block_followups(&self) {
         self.followups_blocked.store(true, Ordering::Release);
     }
@@ -866,6 +875,31 @@ mod tests {
         d.on_bot("Ясно");
         d.finish_turn("");
         assert_eq!(j.history()[1].answer, "Ясно");
+    }
+
+    #[test]
+    fn plugin_closes_the_dialog_after_the_answer_or_at_once() {
+        let dialog = || Dialog::new(Arc::new(Journal::default()), "тест", "m");
+        // ответ ещё готовится: дать договорить
+        let d = dialog();
+        d.on_user_final("включи книгу");
+        d.close_by_plugin(false, false);
+        assert!(d.close_after_reply_requested() && !d.close_requested());
+        // ответ получен и ещё звучит
+        let d = dialog();
+        d.provider_turn_complete();
+        d.close_by_plugin(false, true);
+        assert!(d.close_after_reply_requested() && !d.close_requested());
+        // ответ давно отзвучал, колонка просто слушает: ждать нечего
+        let d = dialog();
+        d.provider_turn_complete();
+        d.close_by_plugin(false, false);
+        assert!(d.close_requested());
+        // просьба закрыть немедленно
+        let d = dialog();
+        d.on_user_final("включи книгу");
+        d.close_by_plugin(true, true);
+        assert!(d.close_requested());
     }
 
     #[test]

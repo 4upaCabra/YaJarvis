@@ -1048,10 +1048,25 @@ fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            // #214: звук ушёл в общий вывод, а тот стоит. По состоянию видно, кто его держит.
+            let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap_or_default();
+            if !status.is_empty() {
+                log::warn!("проигрыватель не завершился вовремя, вывод ALSA: {}", output_state(&status));
+            }
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "проигрыватель не завершился вовремя"));
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// «state: PREPARED, owner_pid: 812, delay: 0, avail: 8192, hw_ptr: 0, appl_ptr: 8192» одной строкой.
+fn output_state(status: &str) -> String {
+    ["state", "owner_pid", "delay", "avail", "hw_ptr", "appl_ptr"].iter()
+        .filter_map(|key| status.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim() == *key).then(|| format!("{key}: {}", value.trim()))
+        }))
+        .collect::<Vec<_>>().join(", ")
 }
 
 /// Дождаться aplay после нашего же SIGINT. Его «write error: Interrupted system call» и underrun
@@ -1137,7 +1152,14 @@ pub(crate) fn classify_platformd_maps(maps: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MultiMic, classify_platformd_maps, parse_multi, quiet_chunk, why_from_state};
+    use super::{MultiMic, classify_platformd_maps, output_state, parse_multi, quiet_chunk, why_from_state};
+
+    #[test]
+    fn stuck_output_state_fits_one_log_line() {
+        let raw = "state: PREPARED\nowner_pid   : 812\ntrigger_time: 0.000000000\ndelay       : 0\navail       : 8192\navail_max   : 8192\n-----\nhw_ptr      : 0\nappl_ptr    : 8192\n";
+        assert_eq!(output_state(raw), "state: PREPARED, owner_pid: 812, delay: 0, avail: 8192, hw_ptr: 0, appl_ptr: 8192");
+        assert_eq!(output_state("closed\n"), "");
+    }
 
     #[test]
     fn multi_channel_frames_parse_and_stay_aligned() {

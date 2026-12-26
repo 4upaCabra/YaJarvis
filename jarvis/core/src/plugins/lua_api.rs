@@ -573,6 +573,27 @@ pub fn install(
         )?;
         api.set("music", table)?;
     }
+    if m.permissions.iter().any(|p| p == "dialog") {
+        let table = lua.create_table()?;
+        let (h, id) = (host.clone(), m.id.clone());
+        table.set(
+            "close",
+            lua.create_function(move |_, options: Option<Table>| {
+                let now = options.map(|o| o.get::<Option<bool>>("now")).transpose()?.flatten().unwrap_or(false);
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                Ok((host.hooks.dialog_close)(&id, now))
+            })?,
+        )?;
+        let h = host.clone();
+        table.set(
+            "active",
+            lua.create_function(move |_, ()| {
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                Ok((host.hooks.dialog_active)())
+            })?,
+        )?;
+        api.set("dialog", table)?;
+    }
     if m.permissions.iter().any(|p| p == "udp") {
         let udp = Arc::new(Mutex::new(Udp::default()));
         let (allowed, stop) = (m.network_allow.clone(), stopped.clone());

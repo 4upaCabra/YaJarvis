@@ -787,8 +787,13 @@ fn main() -> io::Result<()> {
             .unwrap();
         assert_eq!(reply, true);
         assert_eq!(process.request("ping", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
+        let runtime = super::super::Runtime::Process(process.clone());
+        assert_eq!(runtime.uninstall(2).await, Ok(()));
         process.stop().await;
         assert!(!process.running());
+        // api 1 об удалении не спрашивают, а до остановленного api 2 просьба не доходит
+        assert_eq!(runtime.uninstall(1).await, Ok(()));
+        assert!(runtime.uninstall(2).await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2424,8 +2424,7 @@ impl Engine {
         }
         if !alarm && let Some(reply) = crate::led::lamp_voice(&cmd) {
             self.journal.note("подсветка",&text,&reply);
-            if reply.starts_with("На этой колонке нет") { self.speak_local(&reply); }
-            else { self.iot_earcon(&cmd,true); }
+            self.iot_earcon(&cmd,true);
             return true;
         }
         if !alarm && BUILTIN_PHRASES.contains(&crate::phrasespot::norm(&cmd).as_str()) {
@@ -2690,6 +2689,22 @@ impl Engine {
     }
 
     /// Идёт ли разговор (или он открывается).
+    pub fn dialog_active(&self) -> bool {
+        self.st.lock().unwrap().live.is_some()
+    }
+
+    /// Плагин включил книгу или музыку и просит ассистента замолчать.
+    pub fn close_dialog_by_plugin(&self, plugin: &str, now: bool) -> bool {
+        let (live, sounding) = {
+            let st = self.st.lock().unwrap();
+            (st.live.clone(), st.playback_ends_at.is_some_and(|end| Instant::now() < end + PLAYBACK_TAIL_GRACE))
+        };
+        let Some(live) = live else { return false };
+        log::info!("плагин {plugin}: закончить разговор{}", if now { " сразу" } else { " после ответа" });
+        live.dialog().close_by_plugin(now, sounding);
+        true
+    }
+
     pub fn talking(&self) -> bool {
         let st = self.st.lock().unwrap();
         st.busy || st.live.is_some() || self.saying.load(Ordering::Relaxed)
@@ -4365,7 +4380,7 @@ impl Engine {
                     self.cancel_listening();
                     events.ended("stop");
                 } else {
-                    log::info!("разговор: музыка включена — закрываю разговор");
+                    log::info!("разговор: команда выполнена — закрываю разговор");
                     events.ended("command");
                 }
                 x.dialog().finish_turn("");
@@ -4510,7 +4525,7 @@ impl Engine {
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
-                        || crate::led_scene::lamp_command(&command).is_some() || is_stop
+                        || (crate::led_scene::lamp_command(&command).is_some() && crate::led::lamp_available()) || is_stop
                         || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
@@ -4804,7 +4819,7 @@ impl Engine {
             quiet();
             log::info!("Джарвис: «{text}» → подсветка ({from})");
             note("подсветка", &answer);
-            if x.dialog().user_turns() == 1 && !answer.starts_with("На этой колонке нет") {
+            if x.dialog().user_turns() == 1 {
                 self.iot_earcon(&cmd, true);
                 return HandleResult::Done;
             }

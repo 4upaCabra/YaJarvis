@@ -33,6 +33,7 @@
   }
   function apply(eq){void save("room_eq",()=>({room_eq:eq}),"Акустика обновлена");proposal=null}
   let cuts=$derived(settings.room_eq||[0,0,0,0,0]);
+  let changed=$derived(!!proposal && proposal.some((value,i)=>value!==cuts[i]));
 </script>
 
 <section class="sec">
@@ -45,7 +46,7 @@
         <button id="room-measure" class="btn primary" disabled={!!busy} onclick={()=>action("measure")}>{busy==="measure"?"Измеряю…":"Измерить"}</button>
       </span>
       <small>
-        {#if proposal && !manual}{proposal.some(Boolean)?"Можно приглушить выделяющиеся частоты — проверьте поправку ниже.":"Заметных пиков нет, коррекция не нужна."}
+        {#if proposal && !manual}{!changed?(cuts.some(Boolean)?"Замер совпал с текущей поправкой, менять нечего.":"Заметных пиков нет, коррекция не нужна."):proposal.some(Boolean)?"Можно приглушить выделяющиеся частоты — проверьте поправку ниже.":"Заметных пиков нет, текущую поправку можно убрать."}
         {:else}{cuts.some(Boolean)?"Включена.":"Выключена."} Убирает гул и резкие частоты, эквалайзер сохранится. Перед замером остановите музыку — прозвучит короткий сигнал.{/if}
       </small>
     </div>
@@ -66,7 +67,7 @@
           }}/>
       </div>
     {/each}
-    {#if proposal}
+    {#if changed}
       <div class="f">
         <label for="room-apply">Новая поправка</label>
         <span class="ctl">
