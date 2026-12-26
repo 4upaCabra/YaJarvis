@@ -278,6 +278,8 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
         .route("/api/music", get(music::get).post(music::post))
+        .route("/api/audio-bridge/outputs", get(audio_bridge_outputs))
+        .route("/api/audio-bridge/output", post(audio_bridge_set_output))
         .route("/api/music/search", get(music::music_search))
         .route("/api/music/suggest", get(music::music_suggest))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
@@ -496,6 +498,347 @@ async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool) -> std::i
     }
 }
 
+fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
+    let local_name = house["local_name"].as_str().unwrap_or("Колонка").to_string();
+    let house_local_active = house["local_active"].as_bool().unwrap_or(true);
+    let peers = house["peers"].as_array().cloned().unwrap_or_default();
+    let stereo_side = house["stereo_side"].as_str().unwrap_or("off");
+    let stereo_partner_id = house["stereo_partner_id"].as_str();
+    let is_follower = house["is_follower"].as_bool().unwrap_or(false);
+    let lead_name = house.get("lead_name").cloned().unwrap_or(Value::Null);
+    let sync_volume = house["sync_volume"].as_bool().unwrap_or(false);
+    let can_stereo = house["can_stereo"]
+        .as_bool()
+        .unwrap_or_else(|| !is_follower && peers.iter().any(|p| p["online"].as_bool().unwrap_or(false)));
+    let local_channel = match stereo_side {
+        "left" => json!("L"),
+        "right" => json!("R"),
+        _ => Value::Null,
+    };
+
+    let virt_outputs = virt
+        .and_then(|v| v["outputs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let virt_nodes: Vec<&Value> = virt_outputs
+        .iter()
+        .filter(|o| o["kind"] == "node" || o["group"] == "virtual")
+        .collect();
+    let virt_active_nodes: Vec<String> = virt
+        .and_then(|v| v["active_node_ids"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let virt_local = virt
+        .and_then(|v| v["active_local"].as_bool())
+        .unwrap_or(true);
+    let sync_buffer_ms = virt
+        .and_then(|v| v["sync_buffer_ms"].as_u64())
+        .unwrap_or(260);
+
+    let local_active = if !virt_active_nodes.is_empty() {
+        virt_local && house_local_active
+    } else {
+        house_local_active
+    };
+
+    let mut outputs = vec![json!({
+        "id": "station",
+        "kind": "station",
+        "group": "physical",
+        "label": local_name,
+        "sub": "эта колонка",
+        "online": true,
+        "active": local_active,
+        "channel": local_channel,
+    })];
+    let mut active_ids = Vec::new();
+    let mut active_names = Vec::new();
+    let mut all_online_ids = vec!["station".to_string()];
+    if local_active {
+        active_ids.push("station".to_string());
+        active_names.push(local_name.clone());
+    }
+    for p in &peers {
+        let id = p["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let name = p["name"].as_str().unwrap_or("Колонка").to_string();
+        let online = p["online"].as_bool().unwrap_or(false);
+        let active = online && p["active"].as_bool().unwrap_or(false);
+        let wire_id = format!("house:{id}");
+        if online {
+            all_online_ids.push(wire_id.clone());
+        }
+        if active {
+            active_ids.push(wire_id.clone());
+            active_names.push(name.clone());
+        }
+        let partner_channel = match (stereo_side, stereo_partner_id == Some(id)) {
+            ("left", true) => json!("R"),
+            ("right", true) => json!("L"),
+            _ => Value::Null,
+        };
+        outputs.push(json!({
+            "id": wire_id,
+            "kind": "house",
+            "house_id": id,
+            "group": "physical",
+            "label": name,
+            "sub": "колонка в доме",
+            "online": online,
+            "active": active,
+            "channel": partner_channel,
+        }));
+    }
+    for n in &virt_nodes {
+        let nid = n["id"].as_str().unwrap_or("");
+        if nid.is_empty() {
+            continue;
+        }
+        let label = n["label"].as_str().unwrap_or("Виртуальная колонка").to_string();
+        let online = n["online"].as_bool().unwrap_or(false);
+        if !online {
+            continue;
+        }
+        let node_raw_id = n["node_id"].as_str().unwrap_or("");
+        let active = virt_active_nodes.iter().any(|x| x == node_raw_id);
+        all_online_ids.push(nid.to_string());
+        if active {
+            active_ids.push(nid.to_string());
+            active_names.push(label.clone());
+        }
+        outputs.push((*n).clone());
+        if let Some(last) = outputs.last_mut().and_then(Value::as_object_mut) {
+            last.insert("active".into(), json!(active));
+            last.insert("group".into(), json!("virtual"));
+        }
+    }
+
+    let online_count = all_online_ids.len();
+    let all_active = online_count >= 2 && active_ids.len() == online_count;
+    let mut active_label = if all_active {
+        format!("Все колонки ({})", active_ids.len())
+    } else if active_names.len() == 1 {
+        active_names[0].clone()
+    } else if active_names.len() == 2 {
+        format!("{} + {}", active_names[0], active_names[1])
+    } else if active_names.len() > 2 {
+        format!("{} + ещё {}", active_names[0], active_names.len() - 1)
+    } else {
+        local_name.clone()
+    };
+    if matches!(stereo_side, "left" | "right") {
+        active_label.push_str(" · L/R");
+    }
+    json!({
+        "available": true,
+        "has_virtual": outputs.iter().any(|o| o["group"] == "virtual"),
+        "has_extra": online_count >= 2,
+        "local_name": local_name,
+        "active_ids": active_ids,
+        "active_label": active_label,
+        "all_active": all_active,
+        "online_count": online_count,
+        "sync_buffer_ms": sync_buffer_ms,
+        "stereo_side": stereo_side,
+        "stereo_partner_id": stereo_partner_id,
+        "is_follower": is_follower,
+        "lead_name": lead_name,
+        "sync_volume": sync_volume,
+        "can_stereo": can_stereo,
+        "outputs": outputs,
+    })
+}
+
+fn plan_merged_selection(
+    house: &Value,
+    virt: Option<&Value>,
+    v: &Value,
+) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    let peers = house["peers"].as_array().cloned().unwrap_or_default();
+    let online_house: Vec<String> = peers
+        .iter()
+        .filter(|p| p["online"].as_bool().unwrap_or(false))
+        .filter_map(|p| p["id"].as_str().map(str::to_string))
+        .collect();
+    let virt_outputs = virt
+        .and_then(|x| x["outputs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let online_nodes: Vec<String> = virt_outputs
+        .iter()
+        .filter(|o| o["online"].as_bool().unwrap_or(false) && (o["kind"] == "node" || o["group"] == "virtual"))
+        .filter_map(|o| o["node_id"].as_str().map(str::to_string))
+        .collect();
+
+    let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
+    let cur_house_ids: Vec<String> = house["active_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| online_house.iter().any(|x| x == id))
+        .map(str::to_string)
+        .collect();
+    let cur_node_ids: Vec<String> = virt
+        .and_then(|x| x["active_node_ids"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| online_nodes.iter().any(|x| x == id))
+        .map(str::to_string)
+        .collect();
+    let cur_local = if !cur_node_ids.is_empty() {
+        virt.and_then(|x| x["active_local"].as_bool()).unwrap_or(true) && cur_house_local
+    } else {
+        cur_house_local
+    };
+
+    if let Some(arr) = v["targets"].as_array() {
+        let mut local = false;
+        let mut house_ids = Vec::new();
+        let mut node_ids = Vec::new();
+        for item in arr {
+            let s = item.as_str().unwrap_or("");
+            if s == "all" {
+                local = true;
+                house_ids = online_house.clone();
+                node_ids = online_nodes.clone();
+                break;
+            } else if s == "station" {
+                local = true;
+            } else if let Some(hid) = s.strip_prefix("house:")
+                && online_house.iter().any(|x| x == hid)
+                && !house_ids.iter().any(|x| x == hid)
+            {
+                house_ids.push(hid.to_string());
+            } else if let Some(nid) = s.strip_prefix("node:")
+                && online_nodes.iter().any(|x| x == nid)
+                && !node_ids.iter().any(|x| x == nid)
+            {
+                node_ids.push(nid.to_string());
+            }
+        }
+        if !local && house_ids.is_empty() && node_ids.is_empty() {
+            return Err("Выберите хотя бы одну колонку.".into());
+        }
+        return Ok((local, house_ids, node_ids));
+    }
+
+    if let Some(toggle) = v["toggle"].as_str() {
+        let mut local = cur_local;
+        let mut house_ids = cur_house_ids;
+        let mut node_ids = cur_node_ids;
+        if toggle == "station" {
+            local = !local;
+        } else if let Some(hid) = toggle.strip_prefix("house:") {
+            if let Some(pos) = house_ids.iter().position(|x| x == hid) {
+                house_ids.remove(pos);
+            } else if online_house.iter().any(|x| x == hid) {
+                house_ids.push(hid.to_string());
+            } else {
+                return Err("Эта колонка сейчас не в сети.".into());
+            }
+        } else if let Some(nid) = toggle.strip_prefix("node:") {
+            if let Some(pos) = node_ids.iter().position(|x| x == nid) {
+                node_ids.remove(pos);
+            } else if online_nodes.iter().any(|x| x == nid) {
+                node_ids.push(nid.to_string());
+            } else {
+                return Err("Эта виртуальная колонка сейчас не подключена.".into());
+            }
+        } else {
+            return Err("Неизвестная колонка.".into());
+        }
+        if !local && house_ids.is_empty() && node_ids.is_empty() {
+            return Err("Должна остаться хотя бы одна колонка.".into());
+        }
+        return Ok((local, house_ids, node_ids));
+    }
+
+    let target = v["target"].as_str().unwrap_or("station");
+    if target == "all" {
+        Ok((true, online_house, online_nodes))
+    } else if target == "station" {
+        Ok((true, Vec::new(), Vec::new()))
+    } else if let Some(hid) = target.strip_prefix("house:") {
+        if online_house.iter().any(|x| x == hid) {
+            Ok((false, vec![hid.to_string()], Vec::new()))
+        } else {
+            Err("Эта колонка сейчас не в сети.".into())
+        }
+    } else if let Some(nid) = target.strip_prefix("node:") {
+        if online_nodes.iter().any(|x| x == nid) {
+            Ok((false, Vec::new(), vec![nid.to_string()]))
+        } else {
+            Err("Эта виртуальная колонка сейчас не подключена.".into())
+        }
+    } else {
+        Err("Неизвестная колонка.".into())
+    }
+}
+
+async fn audio_bridge_outputs(State(_app): State<App>) -> Response {
+    let house = crate::multiroom::house::physical_snapshot();
+    reply(StatusCode::OK, merge_outputs_snapshot(&house, None))
+}
+
+pub(crate) async fn apply_bridge_output_command(
+    _plugins: &crate::plugins::Host,
+    v: &Value,
+) -> Result<Value, String> {
+    let virt: Option<Value> = None;
+    if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
+        crate::multiroom::house::disconnect_current().await?;
+        let house_after = crate::multiroom::house::physical_snapshot();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(enabled) = v.get("sync_volume").and_then(Value::as_bool) {
+        crate::multiroom::house::apply_sync_volume_current(enabled).await?;
+        let house_after = crate::multiroom::house::physical_snapshot();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(stereo) = v.get("stereo").and_then(Value::as_object) {
+        let partner_id = stereo.get("partner_id").and_then(Value::as_str).unwrap_or("");
+        let side = stereo.get("side").and_then(Value::as_str).unwrap_or("");
+        let house_after = crate::multiroom::house::set_stereo_mode(partner_id, side).await?;
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    let house = crate::multiroom::house::physical_snapshot();
+    let (want_local, want_house_ids, _want_node_ids) = plan_merged_selection(&house, virt.as_ref(), v)?;
+
+    let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
+    let cur_house_ids: Vec<String> = house["active_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let phys_changed = want_house_ids != cur_house_ids
+        || (!want_house_ids.is_empty() && want_local != cur_house_local)
+        || (want_house_ids.is_empty() && !cur_house_ids.is_empty());
+
+    let house_after = if phys_changed {
+        crate::multiroom::house::set_physical_outputs(want_local, &want_house_ids).await?
+    } else {
+        house
+    };
+
+    Ok(merge_outputs_snapshot(&house_after, None))
+}
+
+async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    match apply_bridge_output_command(&app.plugins, &v).await {
+        Ok(snap) => reply(StatusCode::OK, snap),
+        Err(err) => bad(err),
+    }
+}
+
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit, app.data_dir.join("no-alice").exists()).await?;
     remote_access::restore(&app.data_dir).await;
@@ -575,5 +918,87 @@ mod tests {
         std::fs::write(cfg.join("quasar.cfg"), r#"{"firstrund":{"httpPort":9090}}"#).unwrap();
         assert!(!system_needs_8080("midi", false, &root));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_exposes_stereo_channels_and_follower_state() {
+        let house = json!({
+            "local_name": "Зал",
+            "local_active": true,
+            "is_follower": false,
+            "lead_name": null,
+            "stereo_side": "left",
+            "stereo_partner_id": "p1",
+            "sync_volume": true,
+            "can_stereo": true,
+            "active_peers": ["p1"],
+            "peers": [
+                { "id": "p1", "name": "Кухня", "online": true, "active": true },
+                { "id": "p2", "name": "Спальня", "online": true, "active": false }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, None);
+        assert_eq!(merged["active_label"], "Зал + Кухня · L/R");
+        assert_eq!(merged["stereo_side"], "left");
+        assert_eq!(merged["stereo_partner_id"], "p1");
+        assert_eq!(merged["sync_volume"], true);
+        assert_eq!(merged["can_stereo"], true);
+        assert_eq!(merged["is_follower"], false);
+        let outputs = merged["outputs"].as_array().unwrap();
+        assert_eq!(outputs[0]["channel"], "L");
+        assert_eq!(outputs[1]["channel"], "R");
+        assert!(outputs[2]["channel"].is_null());
+
+        let follower = json!({
+            "local_name": "Кухня",
+            "local_active": true,
+            "is_follower": true,
+            "lead_name": "Зал",
+            "stereo_side": "off",
+            "stereo_partner_id": null,
+            "sync_volume": false,
+            "can_stereo": false,
+            "active_peers": [],
+            "peers": [
+                { "id": "lead", "name": "Зал", "online": true, "active": false }
+            ]
+        });
+        let merged_f = merge_outputs_snapshot(&follower, None);
+        assert_eq!(merged_f["is_follower"], true);
+        assert_eq!(merged_f["lead_name"], "Зал");
+        assert_eq!(merged_f["can_stereo"], false);
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_hides_offline_virtual_nodes() {
+        let house = json!({
+            "local_name": "Зал",
+            "local_active": true,
+            "peers": []
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": ["off1"],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false },
+                { "id": "node:on1", "node_id": "on1", "kind": "node", "group": "virtual", "label": "ESP32", "online": true }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        assert_eq!(merged["has_virtual"], true);
+        let outputs = merged["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1]["id"], "node:on1");
+
+        let all_offline = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false }
+            ]
+        });
+        let merged_none = merge_outputs_snapshot(&house, Some(&all_offline));
+        assert_eq!(merged_none["has_virtual"], false);
+        assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
     }
 }

@@ -1039,6 +1039,32 @@ impl Music {
         let _ = self.call(host, next, Value::Null).await;
     }
 
+    pub fn suppress_alice_button(&self) {
+        self.button.lock().unwrap().at = Some(Instant::now());
+    }
+
+    pub async fn remote_toggle(&self, host: &Host) -> Result<&'static str, String> {
+        if let Some(result) = self.phone_command("toggle").await {
+            return result;
+        }
+        let op = {
+            let st = self.state.lock().unwrap();
+            let mut button = self.button.lock().unwrap();
+            if st.playing {
+                button.at = Some(Instant::now());
+                button.youtube_pause = true;
+                "pause"
+            } else if st.paused {
+                button.at = Some(Instant::now());
+                button.youtube_pause = false;
+                "resume"
+            } else {
+                return Ok("idle");
+            }
+        };
+        self.call(host, op, Value::Null).await.map(|_| op)
+    }
+
     fn init_history(&self, data_dir: &Path, providers: &[MusicProvider]) {
         let _ = self.data_dir.set(data_dir.to_path_buf());
         if !providers.is_empty() {

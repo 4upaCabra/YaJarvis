@@ -21,6 +21,7 @@
       if(op==="password")toast("Колонки с этим паролем объединятся сами");
       if(op==="name")name=null;
       if(op==="note_voice")toast("Озвучка сообщений сохранена");
+      if(op==="sync_volume")toast(body==="on"?"Синхронизация громкости включена":"Синхронизация громкости выключена");
       if(op==="sync_facts"||op==="sync_characters")toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
       if(op==="message"||op==="schedule")text="";
       if(data.answer||op==="name")toast(data.answer||"Имя сохранено");
@@ -164,6 +165,14 @@
               <small>{audioStatus}</small>
             </div>
           {/if}
+          <div class="f">
+            <label for="house-sync-volume">Синхронизация громкости</label>
+            <SettingSelect id="house-sync-volume" label="Синхронизация громкости"
+              value={Boolean($household.sync_volume ?? audio?.sync_volume)}
+              disabled={!!busy}
+              onchange={on => run("sync_volume", on ? "on" : "off")} />
+            <small>Менять громкость сразу на всех колонках стереопары — с кнопок, голосом и из панели.</small>
+          </div>
         </div>
       </section>
     {/if}

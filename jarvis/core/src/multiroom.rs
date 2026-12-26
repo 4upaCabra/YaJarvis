@@ -31,7 +31,7 @@ const PORT: u16 = 42780;
 const FILE: &str = "speaker-group.json";
 const BUFFER: i64 = 260_000;
 const LIMIT: usize = 32768;
-fn us() -> i64 {
+pub(crate) fn us() -> i64 {
     static ZERO: OnceLock<Instant> = OnceLock::new();
     ZERO.get_or_init(Instant::now).elapsed().as_micros() as i64
 }
@@ -78,6 +78,29 @@ struct Config {
     local_only: bool,
     #[serde(default)]
     partner: Option<String>,
+    #[serde(default)]
+    partners: Vec<String>,
+    #[serde(default)]
+    sticky: bool,
+    #[serde(default)]
+    sync_volume: bool,
+}
+
+impl Config {
+    fn all_partners(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(p) = self.partner.as_deref()
+            && !p.is_empty()
+        {
+            out.push(p.to_string());
+        }
+        for p in &self.partners {
+            if !p.is_empty() && !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,6 +134,10 @@ struct Group {
     cfg: Config,
     // Preserve the authenticated stream while switching stereo sides.
     output: Mutex<Output>,
+    partners: Mutex<Vec<String>>,
+    sticky: AtomicBool,
+    sync_volume: AtomicBool,
+    local_detached: AtomicBool,
     app: Weak<crate::web::Web>,
     tx: broadcast::Sender<Frame>,
     listener_failed: AtomicBool,
@@ -131,10 +158,27 @@ fn current() -> Option<Arc<Group>> {
 pub fn receiving() -> bool {
     current().is_some_and(|g| {
         g.cfg.host.is_some()
+            && !g.local_detached.load(Acquire)
             && g.peers.load(Acquire) > 0
             && g.last.load(Acquire) != 0
             && (us() as u64).saturating_sub(g.last.load(Acquire)) < 600_000
     })
+}
+pub fn follower_active() -> bool {
+    current().is_some_and(|g| {
+        g.cfg.host.is_some()
+            && !g.local_detached.load(Acquire)
+            && g.peers.load(Acquire) > 0
+            && g.app.upgrade().is_none_or(|app| !app.engine.music.playing())
+    })
+}
+pub(crate) fn detach_follower_local() -> bool {
+    let Some(g) = current().filter(|g| g.cfg.host.is_some() && !g.local_detached.load(Acquire)) else {
+        return false;
+    };
+    g.local_detached.store(true, Release);
+    g.last.store(0, Release);
+    true
 }
 fn local(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local()
@@ -155,6 +199,10 @@ fn install(app: &App, cfg: Option<Config>, save: bool) -> io::Result<()> {
     if let Some(cfg) = cfg {
         let g = Arc::new(Group {
             output: Mutex::new(Output::from_config(&cfg)),
+            partners: Mutex::new(cfg.all_partners()),
+            sticky: AtomicBool::new(cfg.sticky),
+            sync_volume: AtomicBool::new(cfg.sync_volume),
+            local_detached: AtomicBool::new(false),
             cfg,
             app: Arc::downgrade(app),
             tx: broadcast::channel(24).0,
@@ -199,8 +247,10 @@ pub async fn restore(app: &App) {
     {
         // Pairing survives a restart. A destination selected for an old
         // playback session must never send a new song to another room.
-        let cfg = if cfg.host.is_none() && cfg.partner.is_some() {
-            Output::Local.apply(&cfg)
+        let cfg = if cfg.host.is_none() && !cfg.all_partners().is_empty() {
+            let mut c = Output::Local.apply(&cfg);
+            c.sticky = false;
+            c
         } else { cfg };
         let _ = install(app, Some(cfg), false);
     }
@@ -211,6 +261,7 @@ fn state() -> Value {
     };
     let output = *g.output.lock().unwrap();
     json!({"mode":if g.cfg.host.is_none() {"lead"}else{"follow"},"host":g.cfg.host,"side":output.side(),"local_only":output==Output::Local,
+        "sync_volume":g.sync_volume.load(Acquire),
         "listener_failed":g.listener_failed.load(Acquire),"delay":g.cfg.delay,"peers":g.peers.load(Acquire),"receiving":receiving(),"streaming":g.peers.load(Acquire)>0 && g.last.load(Acquire)>0 && (us() as u64).saturating_sub(g.last.load(Acquire))<600_000})
 }
 pub async fn status() -> Response {
@@ -236,6 +287,9 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
                 remote_only: false,
                 local_only: false,
                 partner: None,
+                partners: Vec::new(),
+                sticky: false,
+                sync_volume: false,
                 delay,
             })
         }
@@ -264,6 +318,9 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
                 remote_only: false,
                 local_only: false,
                 partner: None,
+                partners: Vec::new(),
+                sticky: false,
+                sync_volume: false,
                 delay,
             })
         }
@@ -275,6 +332,14 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
                 delay,
                 ..g.config()
             })
+        }
+        Some("sync_volume") => {
+            let enabled = v["sync_volume"].as_bool().unwrap_or(false);
+            drop(_guard);
+            if let Err(err) = house::apply_sync_volume_setting(&app, enabled).await {
+                return bad(err);
+            }
+            return reply(StatusCode::OK, state());
         }
         Some("invite") => {
             let Some(g) = old.filter(|g| g.cfg.host.is_none()) else {
@@ -460,7 +525,7 @@ fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
     }
     out
 }
-async fn wait_until(at: i64) {
+pub(crate) async fn wait_until(at: i64) {
     if let Ok(delta) = u64::try_from(at - us()) {
         sleep(Duration::from_micros(delta)).await;
     }
@@ -528,7 +593,8 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
         }
         let app = g.app.upgrade().ok_or_else(invalid)?;
         let e = &app.engine;
-        if house::in_call()
+        if g.local_detached.load(Acquire)
+            || house::in_call()
             || e.timers.is_ringing()
             || e.is_alarm_streaming()
             || e.is_alarm_previewing()
@@ -599,11 +665,38 @@ pub struct Lead {
 }
 impl Group {
     fn config(&self) -> Config {
-        self.output.lock().unwrap().apply(&self.cfg)
+        let mut cfg = self.output.lock().unwrap().apply(&self.cfg);
+        let list = self.active_partners();
+        cfg.partner = list.first().cloned();
+        cfg.partners = list.into_iter().skip(1).collect();
+        cfg.sticky = self.sticky.load(Acquire);
+        cfg.sync_volume = self.sync_volume.load(Acquire);
+        cfg
+    }
+
+    fn is_detached(&self) -> bool {
+        self.local_detached.load(Acquire)
+    }
+
+    fn set_sync_volume(&self, app: &App, enabled: bool) -> io::Result<()> {
+        self.sync_volume.store(enabled, Release);
+        let cfg = self.config();
+        crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)
+    }
+
+    fn active_partners(&self) -> Vec<String> {
+        self.partners.lock().unwrap().clone()
+    }
+
+    fn set_partners(&self, app: &App, next: Vec<String>) -> io::Result<()> {
+        *self.partners.lock().unwrap() = next;
+        self.sticky.store(true, Release);
+        let cfg = self.config();
+        crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)
     }
 
     fn set_output(&self, app: &App, output: Output) -> io::Result<()> {
-        let cfg = output.apply(&self.cfg);
+        let cfg = output.apply(&self.config());
         crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)?;
         *self.output.lock().unwrap() = output;
         Ok(())
@@ -644,9 +737,10 @@ impl Lead {
         if !group.routes_music() {
             return None;
         }
+        let buf = BUFFER;
         Some(Self {
             group,
-            next: us() + BUFFER,
+            next: us() + buf,
             queue: Default::default(),
         })
     }
@@ -658,9 +752,10 @@ impl Lead {
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> io::Result<()> {
         let g = &self.group;
-        let at = self.next.max(us() + BUFFER - 60_000);
+        let buf = BUFFER;
+        let at = self.next.max(us() + buf - 60_000);
         self.next = at + (bytes.len() as i64 * 1_000_000) / 192000;
-        wait_until(at - BUFFER).await;
+        wait_until(at - buf).await;
         let output = frame_output(*g.output.lock().unwrap());
         let local_side = output.side();
         let sent = output != Output::Local && current().is_some_and(|x| Arc::ptr_eq(g, &x))
@@ -681,12 +776,13 @@ impl Lead {
         }
         let side = if sent { local_side } else { Side::Both };
         let deadline = at + g.cfg.delay * 1000;
+        let mute_local = output == Output::Remote;
         let send_ref = !mono
-            && output != Output::Remote
+            && !mute_local
             && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
         self.queue.push_back((
             deadline,
-            if output == Output::Remote {
+            if mute_local {
                 vec![0; bytes.len() / if mono { 2 } else { 1 }]
             } else {
                 convert(bytes, side, eq, mono)
@@ -696,7 +792,7 @@ impl Lead {
         while self
             .queue
             .front()
-            .is_some_and(|(t, _, _)| *t <= self.next - BUFFER)
+            .is_some_and(|(t, _, _)| *t <= self.next - buf)
         {
             self.output(writer).await?;
         }
@@ -757,15 +853,15 @@ impl PluginOutput {
             }
             return Ok(resp);
         }
-        if slot
-            .as_ref()
-            .is_some_and(|s| s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && Lead::connected().is_some()))
-        {
+        let lead_now = Lead::connected();
+        if slot.as_ref().is_some_and(|s| {
+            s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && lead_now.is_some())
+        }) {
             // Buffer belongs to the old pair or transitioning between solo EQ and multiroom.
             *slot = None;
         }
         if slot.is_none() {
-            if let Some(lead) = Lead::connected() {
+            if let Some(lead) = lead_now {
                 *slot = Some(Self { lead: Some(lead), eq: MusicEq::new() });
             } else if crate::mp3_stream::eq_active() {
                 *slot = Some(Self { lead: None, eq: MusicEq::new() });
@@ -841,6 +937,7 @@ mod tests {
         let mut cfg = Config {
             host: None, key: [2; 16], side: Side::Right, delay: -5,
             remote_only: false, local_only: false, partner: Some("partner".into()),
+            partners: Vec::new(), sticky: false, sync_volume: false,
         };
         for wanted in [Output::Remote, Output::Local, Output::Shared(Side::Left)] {
             cfg = serde_json::from_slice(&serde_json::to_vec(&wanted.apply(&cfg)).unwrap()).unwrap();
@@ -851,14 +948,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn config_all_partners_deduplicates_and_deserializes_legacy_json() {
+        let legacy = json!({
+            "host": null,
+            "key": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            "side": "both",
+            "delay": 0,
+            "partner": "p1"
+        });
+        let cfg: Config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(cfg.all_partners(), vec!["p1"]);
+        assert!(!cfg.sticky);
+
+        let multi = Config {
+            partners: vec!["p1".into(), "p2".into(), "p3".into(), "p2".into()],
+            sticky: true,
+            ..cfg
+        };
+        assert_eq!(multi.all_partners(), vec!["p1", "p2", "p3"]);
+        assert!(multi.sticky);
+    }
+
     #[tokio::test]
     async fn moving_music_silences_pcm_already_queued_on_the_leader() {
         let group = Arc::new(Group {
             cfg: Config {
                 host: None, key: [3; 16], side: Side::Both, delay: 0,
                 remote_only: false, local_only: false, partner: Some("listener".into()),
+                partners: Vec::new(), sticky: false, sync_volume: false,
             },
             output: Mutex::new(Output::Shared(Side::Both)),
+            partners: Mutex::new(vec!["listener".into()]),
+            sticky: AtomicBool::new(false),
+            sync_volume: AtomicBool::new(false),
+            local_detached: AtomicBool::new(false),
             app: Weak::new(),
             tx: broadcast::channel(24).0,
             listener_failed: AtomicBool::new(false),
@@ -889,5 +1013,38 @@ mod tests {
         assert_eq!(convert(&input, Side::Left, &mut eq, false), [12, 0, 12, 0]);
         assert_eq!(convert(&input, Side::Right, &mut eq, true), [20, 0]);
         assert_eq!(convert(&input, Side::Both, &mut eq, true), [16, 0]);
+    }
+
+    #[test]
+    fn detach_follower_local_hides_follower_and_receiving_without_dropping_group() {
+        let group = Arc::new(Group {
+            cfg: Config {
+                host: Some(Ipv4Addr::LOCALHOST),
+                key: [5; 16],
+                side: Side::Both,
+                delay: 0,
+                remote_only: false,
+                local_only: false,
+                partner: Some("lead".into()),
+                partners: Vec::new(),
+                sticky: false,
+                sync_volume: false,
+            },
+            output: Mutex::new(Output::Shared(Side::Both)),
+            partners: Mutex::new(vec!["lead".into()]),
+            sticky: AtomicBool::new(false),
+            sync_volume: AtomicBool::new(false),
+            local_detached: AtomicBool::new(false),
+            app: Weak::new(),
+            tx: broadcast::channel(4).0,
+            listener_failed: AtomicBool::new(false),
+            peers: AtomicUsize::new(1),
+            last: AtomicU64::new(us() as u64),
+        });
+        assert!(!group.is_detached());
+        group.local_detached.store(true, Release);
+        group.last.store(0, Release);
+        assert!(group.is_detached());
+        assert_eq!(group.peers.load(Acquire), 1);
     }
 }

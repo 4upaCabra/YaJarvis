@@ -1,5 +1,6 @@
 <script>
   import CoverBackground from "#components/CoverBackground.svelte";
+  import OutputPicker from "#components/OutputPicker.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -218,6 +219,7 @@
           <a class="cbtn" href={link} target="_blank" rel="noopener" aria-label="Открыть в браузере"
             data-tip={yandex ? "Открыть в Яндекс Музыке" : isYoutube ? "Открыть на YouTube" : `Открыть (${source})`}>{@html icon("ext")}<span>Открыть</span></a>
         {/if}
+        <OutputPicker />
       </div>
       <div class={styles.controls}>
         <button class="cbtn" id="pl-stop" type="button" disabled={!active || pending} data-tip="Выключить" aria-label="Выключить"
