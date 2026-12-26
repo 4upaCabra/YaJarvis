@@ -97,7 +97,7 @@ fn default_music_color() -> String { "#8d5cff".into() }
 
 fn default_music_brightness() -> i64 { 100 }
 
-/// Эквалайзер на дисплее часов Миди, пока играет музыка.
+/// Что показывает дисплей часов во время воспроизведения музыки или аудиокниг.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MusicDisplayStyle {
@@ -109,8 +109,22 @@ pub enum MusicDisplayStyle {
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
     Eyes,
+    /// Прошло с начала текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Elapsed,
+    /// Осталось до конца текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Remaining,
+    /// Прошло с начала книги (если источник передаёт общий прогресс, иначе как `Elapsed`).
+    TotalElapsed,
+    /// Осталось до конца книги (если источник передаёт общий прогресс, иначе как `Remaining`).
+    TotalRemaining,
     /// Выключен — дисплей показывает часы.
     Off,
+}
+
+impl MusicDisplayStyle {
+    pub fn is_progress(self) -> bool {
+        matches!(self, Self::Elapsed | Self::Remaining | Self::TotalElapsed | Self::TotalRemaining)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -132,6 +146,9 @@ pub struct LedSettings {
     #[serde(default = "default_music_brightness")]
     pub music_brightness: i64,
     pub music_display: MusicDisplayStyle,
+    /// Чередовать время с номером главы (напр. `2-16` / `2/16`), когда источник передаёт главы.
+    #[serde(default = "default_true")]
+    pub music_display_chapter: bool,
     #[serde(default)]
     pub alice_preset: AliceSpectrum,
     /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
@@ -176,6 +193,7 @@ pub fn default_led() -> LedSettings {
         music_color: default_music_color(),
         music_brightness: default_music_brightness(),
         music_display: MusicDisplayStyle::default(),
+        music_display_chapter: true,
         alice_preset: AliceSpectrum::default(),
         eyes: true,
         eye_style: default_eye_style(),

@@ -30,8 +30,15 @@ const VOLUME_MAX_FRAME: f32 = 499.0;
 /// Скорость прокрутки `volume.led`: 500 кадров на 0→100%, родные 20 мс на кадр.
 const VOLUME_SPEED: f32 = 50.0;
 
-/// Точки экрана для времени. `alarm` — точка справа вверху, если включён будильник.
-fn picture(digits: &[[bool; 7]; 4], alarm: bool) -> Mask {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Separator {
+    Colon,
+    Slash,
+    None,
+}
+
+/// Точки экрана для времени или номера главы. `alarm` — точка справа вверху, если включён будильник.
+fn picture(digits: &[[bool; 7]; 4], sep: Separator, alarm: bool) -> Mask {
     let mut out = [[false; W]; H];
     let mid = DIGIT_H / 2;
     for (left, seg) in DIGITS.into_iter().zip(digits) {
@@ -52,8 +59,18 @@ fn picture(digits: &[[bool; 7]; 4], alarm: bool) -> Mask {
             }
         }
     }
-    out[TOP + 2][COLON] = true;
-    out[TOP + 6][COLON] = true;
+    match sep {
+        Separator::Colon => {
+            out[TOP + 2][COLON] = true;
+            out[TOP + 6][COLON] = true;
+        }
+        Separator::Slash => {
+            for (row, col) in [(1, 11), (2, 11), (3, 10), (4, 10), (5, 10), (6, 9), (7, 9)] {
+                out[TOP + row][col] = true;
+            }
+        }
+        Separator::None => {}
+    }
     out[0][W - 1] = alarm;
     out
 }
@@ -225,8 +242,18 @@ impl Screen {
     }
 
     pub(super) fn clock(&mut self, digits: &[[bool; 7]; 4], alarm: bool, level: u8) {
+        self.render_mask(picture(digits, Separator::Colon, alarm), level);
+    }
+
+    pub(super) fn chapter(&mut self, current: u32, total: u32, alarm: bool, level: u8) {
+        let (digits, has_sep) = crate::led_midi::chapter_digits_mask(current, total, true);
+        let sep = if has_sep { Separator::Slash } else { Separator::None };
+        self.render_mask(picture(&digits, sep, alarm), level);
+    }
+
+    fn render_mask(&mut self, mask: Mask, level: u8) {
         let mut pixels = [0; W * H * 3];
-        for (rgb, on) in pixels.chunks_exact_mut(3).zip(picture(digits, alarm).as_flattened()) {
+        for (rgb, on) in pixels.chunks_exact_mut(3).zip(mask.as_flattened()) {
             if *on {
                 rgb.fill(level);
             }
@@ -412,7 +439,7 @@ mod tests {
 
     #[test]
     fn draws_time_across_the_whole_screen() {
-        let rows: Vec<String> = picture(&super::super::clock_digits_mask(12, 34), true)
+        let rows: Vec<String> = picture(&super::super::clock_digits_mask(12, 34), Separator::Colon, true)
             .iter()
             .map(|r| r.iter().map(|on| if *on { '#' } else { '.' }).collect())
             .collect();
@@ -433,6 +460,19 @@ mod tests {
                 ".....................",
             ]
         );
+    }
+
+    #[test]
+    fn draws_chapter_with_diagonal_slash() {
+        let (digits, has_sep) = crate::led_midi::chapter_digits_mask(2, 16, true);
+        assert!(has_sep);
+        let mask = picture(&digits, Separator::Slash, false);
+        assert!(mask[TOP + 1][11]);
+        assert!(mask[TOP + 4][10]);
+        assert!(mask[TOP + 7][9]);
+        // Первый разряд пустой, двоеточие не нарисовано.
+        assert!(!mask[TOP][0]);
+        assert!(!mask[TOP + 2][COLON]);
     }
 
     #[test]

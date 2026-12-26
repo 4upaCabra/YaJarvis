@@ -48,6 +48,8 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let mut tick = tokio::time::interval(Duration::from_millis(400));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let own_display = crate::hardware::station_model().id == "midi";
+    let has_midi_music = leds.music_available() || leds.display_available();
+    let has_clock = leds.clock_display_available();
     let mut last_cover = None;
     let mut last_title = String::new();
     let mut palette = None::<Palette>;
@@ -60,8 +62,12 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         // С анимациями Алисы кольцо под её музыку и блютуз рисует прошивка, наше — только для плагинов.
         // Экран Миди прошивка под музыку не занимает (часы Алисы выключены), там эквалайзер всегда наш.
         let hers = crate::alice::draws_ring() && !music.plugin_playing();
-        let ring_active = settings.music && !hers && playing_now;
-        let display_active = playing_now && (!hers || own_display) && settings.music_display != crate::settings::MusicDisplayStyle::Off;
+        let ring_active = settings.music && !hers && playing_now && leds.music_available();
+        let progress_mode = settings.music_display.is_progress();
+        let display_active = playing_now
+            && (!hers || own_display)
+            && ((leds.display_available() && settings.music_display != crate::settings::MusicDisplayStyle::Off)
+                || (has_clock && progress_mode));
         let title = if display_active && settings.music_display == crate::settings::MusicDisplayStyle::Title {
             music.playing_title()
         } else {
@@ -70,6 +76,14 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         if title != last_title {
             leds.set_track_title(&title);
             last_title = title;
+        }
+        if has_clock {
+            let progress = if display_active && progress_mode {
+                music.playing_progress()
+            } else {
+                None
+            };
+            leds.set_music_progress(progress);
         }
         let ring_count = settings.music_mode.cover_count().filter(|_| ring_active);
         // Плагинам (#146) палитра обложки нужна и без подсветки по обложке.
@@ -91,11 +105,13 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             if feed {
                 crate::plugin_feed::publish_cover(&[]);
             }
-            if !ring_active && !display_active {
-                leds.set_music(None);
-                continue;
+            if has_midi_music {
+                if !ring_active && !(display_active && leds.display_available()) {
+                    leds.set_music(None);
+                } else {
+                    leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0)));
+                }
             }
-            leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0)));
             continue;
         }
         let playing = music.playing_cover();
@@ -127,13 +143,15 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             palette = None;
         }
         crate::plugin_feed::publish_cover(palette.as_deref().unwrap_or_default());
-        match ring_count {
-            Some(count) => {
-                let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
-                leds.set_music(Some(look(&settings, !hers, colors, used)));
+        if has_midi_music {
+            match ring_count {
+                Some(count) => {
+                    let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
+                    leds.set_music(Some(look(&settings, !hers, colors, used)));
+                }
+                None if !ring_active && !(display_active && leds.display_available()) => leds.set_music(None),
+                None => leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0))),
             }
-            None if !ring_active && !display_active => leds.set_music(None),
-            None => leds.set_music(Some(look(&settings, !hers, [[0.; 3]; 3], 0))),
         }
     }
 }

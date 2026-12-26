@@ -422,7 +422,7 @@ const PEAK_GRAVITY: f64 = 2.2;
 impl Equalizer {
     pub fn frame(&mut self, style: MusicDisplayStyle, sound: &Sound) -> Frame {
         let mut frame = [0u8; SEGMENTS.len()];
-        if style == MusicDisplayStyle::Off {
+        if style != MusicDisplayStyle::Bars {
             return frame;
         }
         let dt = sound.dt.clamp(0.001, 0.1);
@@ -624,6 +624,257 @@ pub fn number_frame(value: u32, right: bool, level: u8) -> Frame {
         }
     }
     frame
+}
+
+/// Что именно показывают 4 разряда дисплея в режиме прогресса воспроизведения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockView {
+    /// Время `ММ:СС` (до часа) или `ЧЧ:ММ` (от часа) с двоеточием.
+    Time(u8, u8),
+    /// Номер главы и общее число глав (`2-16` на 7-сегм. дисплее, `2/16` на матрице Станции 3).
+    Chapter { current: u32, total: u32 },
+}
+
+/// Прошедшее время на 4-разрядном дисплее: до часа — `ММ:СС`, от часа — `ЧЧ:ММ`.
+pub fn elapsed_digits(pos_s: f64) -> (u8, u8) {
+    let s = if pos_s.is_finite() { pos_s.max(0.0).floor() as u64 } else { 0 };
+    if s >= 3600 {
+        ((s / 3600).min(99) as u8, ((s % 3600) / 60) as u8)
+    } else {
+        ((s / 60) as u8, (s % 60) as u8)
+    }
+}
+
+/// Оставшееся время на 4-разрядном дисплее: округление вверх, как у кухонного таймера.
+pub fn remaining_digits(left_s: f64) -> (u8, u8) {
+    let s = if left_s.is_finite() { left_s.max(0.0).ceil() as u64 } else { 0 };
+    if s >= 3600 {
+        ((s / 3600).min(99) as u8, ((s % 3600) / 60) as u8)
+    } else {
+        ((s / 60) as u8, (s % 60) as u8)
+    }
+}
+
+/// Цикл показа на экране: 5,5 с время, 2,5 с номер главы (если есть и включён).
+const PROGRESS_CYCLE_MS: u128 = 8_000;
+const PROGRESS_TIME_MS: u128 = 5_500;
+
+pub fn progress_view(
+    style: MusicDisplayStyle,
+    p: &crate::music::PlaybackProgress,
+    show_chapter: bool,
+    since_cycle_start: Duration,
+) -> Option<ClockView> {
+    if !style.is_progress() {
+        return None;
+    }
+    let use_total = matches!(style, MusicDisplayStyle::TotalElapsed | MusicDisplayStyle::TotalRemaining);
+    let (pos, dur) = match (use_total, p.total_pos, p.total_dur) {
+        (true, Some(tp), Some(td)) if td > 0.0 => (tp, td),
+        _ => (p.pos, p.dur),
+    };
+    let time = match style {
+        MusicDisplayStyle::Elapsed | MusicDisplayStyle::TotalElapsed => {
+            let clamped = if dur > 0.0 { pos.min(dur) } else { pos };
+            elapsed_digits(clamped)
+        }
+        MusicDisplayStyle::Remaining | MusicDisplayStyle::TotalRemaining => {
+            if dur <= 0.0 {
+                return None;
+            }
+            remaining_digits((dur - pos).max(0.0))
+        }
+        _ => return None,
+    };
+    if show_chapter
+        && let (Some(current), Some(total)) = (p.chapter, p.chapters)
+        && current > 0
+        && total > 0
+        && (since_cycle_start.as_millis() % PROGRESS_CYCLE_MS) >= PROGRESS_TIME_MS
+    {
+        return Some(ClockView::Chapter { current, total });
+    }
+    Some(ClockView::Time(time.0, time.1))
+}
+
+fn digit_mask(d: u8) -> [bool; 7] {
+    let mut m = [false; 7];
+    for b in DIGIT_SHAPES[(d % 10) as usize].bytes() {
+        m[(b - b'a') as usize] = true;
+    }
+    m
+}
+
+/// 7-сегментная маска номера главы для 4-разрядного экрана.
+/// При `has_center_dash = true` (Миди, Мини 3, Станция 3): до 99 глав — `[ ][2]` и `[1][6]`
+/// с отдельным центральным разделителем (`m1`/`m2`, `DM` или `/` на матрице).
+/// При `has_center_dash = false` (Мини 2 без `m1`/`m2`): при главе 1..9 рисуем дефис
+/// средним сегментом `g` (`2-16`, ` 2-8`), при 10..99 — `12 16` без двоеточия.
+/// Свыше 99 глав: компактная запись `c136` (возвращает `false` — без разделителя).
+pub fn chapter_digits_mask(current: u32, total: u32, has_center_dash: bool) -> ([[bool; 7]; 4], bool) {
+    let blank = [false; 7];
+    let dash = [false, false, false, false, false, false, true]; // только средний сегмент g
+    if current <= 99 && total <= 99 {
+        if !has_center_dash && current < 10 {
+            if total >= 10 {
+                return (
+                    [
+                        digit_mask(current as u8),
+                        dash,
+                        digit_mask((total / 10) as u8),
+                        digit_mask((total % 10) as u8),
+                    ],
+                    false,
+                );
+            }
+            return ([blank, digit_mask(current as u8), dash, digit_mask(total as u8)], false);
+        }
+        let d0 = if current >= 10 { digit_mask((current / 10) as u8) } else { blank };
+        let d1 = digit_mask((current % 10) as u8);
+        let (d2, d3) = if total >= 10 {
+            (digit_mask((total / 10) as u8), digit_mask((total % 10) as u8))
+        } else {
+            (digit_mask(total as u8), blank)
+        };
+        ([d0, d1, d2, d3], has_center_dash)
+    } else {
+        // Буква 'c' (segments a, d, e, f) + до 3 цифр номера текущей главы.
+        let letter_c = [true, false, false, true, true, true, false];
+        let n = current.min(999);
+        let d1 = if n >= 100 { digit_mask((n / 100) as u8) } else { blank };
+        let d2 = if n >= 10 { digit_mask(((n / 10) % 10) as u8) } else { blank };
+        let d3 = digit_mask((n % 10) as u8);
+        ([letter_c, d1, d2, d3], false)
+    }
+}
+
+/// Кадр 45-сегментного дисплея (Миди / Мини 3 / Мини 2) для прогресса воспроизведения или главы.
+pub fn progress_frame(
+    view: ClockView,
+    level: u8,
+    dot: Option<usize>,
+    has_center_dash: bool,
+    scroll: Option<(&TrackTitle, Instant)>,
+) -> Frame {
+    let mut frame = [0u8; SEGMENTS.len()];
+    match view {
+        ClockView::Time(hh, mm) => {
+            let mask = crate::led::clock_digits_mask(hh, mm);
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            frame[36] = level; // p3 (верхняя точка двоеточия)
+            frame[41] = level; // q3 (нижняя точка двоеточия)
+            if let Some(d) = dot { frame[d] = level; }
+        }
+        ClockView::Chapter { current, total } => {
+            if (current > 99 || total > 99)
+                && let Some((title, now)) = scroll
+            {
+                let mut f = title.frame(now, level);
+                if let Some(d) = dot { f[d] = level; }
+                return f;
+            }
+            let (mask, has_sep) = chapter_digits_mask(current, total, has_center_dash);
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            if has_sep {
+                frame[32] = level; // m1 (среднее тире между цифрами 2 и 3; на Мини 3 — DM)
+                frame[33] = level; // m2
+            }
+            if let Some(d) = dot { frame[d] = level; }
+        }
+    }
+    frame
+}
+
+#[test]
+fn progress_digits_and_chapter_alternation_work_for_books_and_tracks() {
+    assert_eq!(elapsed_digits(0.4), (0, 0));
+    assert_eq!(elapsed_digits(255.9), (4, 15));
+    assert_eq!(elapsed_digits(3665.0), (1, 1));
+    assert_eq!(remaining_digits(0.2), (0, 1));
+    assert_eq!(remaining_digits(255.0), (4, 15));
+    assert_eq!(remaining_digits(3725.0), (1, 2));
+
+    let book = crate::music::PlaybackProgress {
+        pos: 75.0,
+        dur: 300.0,
+        total_pos: Some(3660.0),
+        total_dur: Some(36000.0),
+        chapter: Some(2),
+        chapters: Some(16),
+    };
+    // Первые 5,5 с — время, дальше 2,5 с — номер главы.
+    assert_eq!(
+        progress_view(MusicDisplayStyle::Elapsed, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(1, 15)),
+    );
+    assert_eq!(
+        progress_view(MusicDisplayStyle::Remaining, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(3, 45)),
+    );
+    assert_eq!(
+        progress_view(MusicDisplayStyle::TotalElapsed, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(1, 1)),
+    );
+    assert_eq!(
+        progress_view(MusicDisplayStyle::TotalRemaining, &book, true, Duration::from_secs(2)),
+        Some(ClockView::Time(8, 59)),
+    );
+    assert_eq!(
+        progress_view(MusicDisplayStyle::Remaining, &book, true, Duration::from_secs(6)),
+        Some(ClockView::Chapter { current: 2, total: 16 }),
+    );
+    assert_eq!(
+        progress_view(MusicDisplayStyle::Remaining, &book, false, Duration::from_secs(6)),
+        Some(ClockView::Time(3, 45)),
+    );
+
+    // Обычный трек без total_pos/total_dur в режиме TotalRemaining откатывается на остаток трека.
+    let track = crate::music::PlaybackProgress {
+        pos: 30.0, dur: 180.0, total_pos: None, total_dur: None, chapter: None, chapters: None,
+    };
+    assert_eq!(
+        progress_view(MusicDisplayStyle::TotalRemaining, &track, true, Duration::from_secs(6)),
+        Some(ClockView::Time(2, 30)),
+    );
+    // Прямой эфир без длительности: для Remaining возвращаем None (остаются часы).
+    let stream = crate::music::PlaybackProgress {
+        pos: 42.0, dur: 0.0, total_pos: None, total_dur: None, chapter: None, chapters: None,
+    };
+    assert_eq!(progress_view(MusicDisplayStyle::Remaining, &stream, true, Duration::ZERO), None);
+    assert_eq!(progress_view(MusicDisplayStyle::Elapsed, &stream, true, Duration::ZERO), Some(ClockView::Time(0, 42)));
+
+    // Кадр главы 2/16 на Миди/Мини 3: первый разряд пустой, двоеточие выключено, горит среднее тире m1/m2.
+    let ch_frame = progress_frame(ClockView::Chapter { current: 2, total: 16 }, 50, None, true, None);
+    assert!(ch_frame[..7].iter().all(|&v| v == 0));
+    assert!(ch_frame[7..14].iter().any(|&v| v == 50));
+    assert_eq!(ch_frame[32], 50);
+    assert_eq!(ch_frame[33], 50);
+    assert_eq!(ch_frame[36], 0);
+    assert_eq!(ch_frame[41], 0);
+
+    // Кадр главы 2/16 на Мини 2 (без m1/m2): рисуется `2-16` через средний сегмент g во втором разряде.
+    let mini2_ch = progress_frame(ClockView::Chapter { current: 2, total: 16 }, 50, None, false, None);
+    assert!(mini2_ch[..7].iter().any(|&v| v == 50)); // '2'
+    assert_eq!(&mini2_ch[7..14], &[0, 0, 0, 0, 0, 0, 50]); // '-'
+    assert_eq!(mini2_ch[32], 0);
+    assert_eq!(mini2_ch[36], 0);
+    // Глава 2/8 на Мини 2: ` 2-8`.
+    let (mini2_small, sep) = chapter_digits_mask(2, 8, false);
+    assert!(!sep);
+    assert_eq!(mini2_small[0], [false; 7]);
+    assert_eq!(mini2_small[2], [false, false, false, false, false, false, true]);
 }
 
 /// Соседние столбики не бывают одинаковыми: если два рядом почти равны, тот, что тише,
