@@ -361,6 +361,9 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
         *last = Some(pct);
         log::info!("громкость колонки: {pct}%");
     }
+    drop(last);
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(pct);
     Ok(level)
 }
 
