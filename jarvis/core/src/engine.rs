@@ -2423,9 +2423,11 @@ impl Engine {
                 } else {
                     let cmd = fastcmd::command_for_phrase(text, wake);
                     let short = fastcmd::is_stop(&cmd) || crate::offline_voice::asks_time(&cmd);
-                    let gap = if short { 180 } else if text.is_empty() || fastcmd::unfinished(&cmd)
-                        || matches!(crate::timers::parse_voice_command(&cmd, &self.store.now()),
-                            Some(crate::timers::TimerCmd::Clarify(_) | crate::timers::TimerCmd::SetReminder { .. })) {
+                    let schedule = crate::timers::parse_voice_command(&cmd, &self.store.now());
+                    let gap = if short { 180 } else if schedule.as_ref().is_some_and(crate::timers::TimerCmd::needs_details) {
+                        850
+                    } else if text.is_empty() || fastcmd::unfinished(&cmd)
+                        || matches!(schedule, Some(crate::timers::TimerCmd::SetReminder { .. })) {
                         550
                     } else { 340 };
                     if final_audio.is_some() || silence >= gap * 16 { break text.clone(); }
@@ -4616,7 +4618,10 @@ impl Engine {
                 let question = (!set_alarm_music)
                     .then(|| fastcmd::clarification(&command))
                     .flatten();
-                let schedule = if question.is_some() || (!is_stop && !set_alarm_music && fastcmd::unfinished(&command)) {
+                let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
+                let local_pending = local_timers && crate::timers::parse_voice_command(&command, &self.store.now())
+                    .is_some_and(|cmd| cmd.needs_details());
+                let schedule = if question.is_some() || local_pending || (!is_stop && !set_alarm_music && fastcmd::unfinished(&command)) {
                     fastcmd::AliceSchedule::Pending
                 } else {
                     fastcmd::alice_schedule(&command)
@@ -4624,7 +4629,6 @@ impl Engine {
                 if id != pre_checked || text != pre_checked_text {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);
-                    let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
                     let should_pre_mute = crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)

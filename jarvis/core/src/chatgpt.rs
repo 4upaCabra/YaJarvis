@@ -618,15 +618,18 @@ fn names_device(task: &[String], device: &str) -> bool {
 fn direct_reply(text: &str, name: &str, args: &str, result: &str) -> Option<String> {
     let task = text.rsplit(TASK_MARK).next().unwrap_or(text);
     let r = result.trim();
+    let args = serde_json::from_str::<Value>(args).ok()?;
+    let action = args["action"].as_str()?;
+    // The reminder tool closes the dialog after saving, including after a clarification.
+    if (name, action) == ("schedule", "set_reminder") {
+        return r.starts_with("Напомню ").then(|| r.to_owned());
+    }
     if !single_command(task) || r.chars().count() > 160 || r.contains('\n') {
         return None;
     }
-    let args = serde_json::from_str::<Value>(args).ok()?;
-    let action = args["action"].as_str()?;
     match (name, action) {
         ("schedule", "set_timer") => (r.starts_with("Хорошо, ") && r.ends_with("отсчёт пошёл.")).then(|| r.to_owned()),
         ("schedule", "set_alarm") => r.starts_with("Будильник поставлен на ").then(|| r.to_owned()),
-        ("schedule", "set_reminder") => r.starts_with("Напомню ").then(|| r.to_owned()),
         ("delayed_action", "set") => r.starts_with("Запланировал: ").then(|| r.to_owned()),
         ("home_assistant", "turn_on" | "turn_off") => {
             let (state, done) = if action == "turn_on" { ("включено", "включён") } else { ("выключено", "выключен") };
@@ -899,6 +902,10 @@ mod tests {
         assert_eq!(sched("поставь таймер", "set_timer", "Могу поставить таймер от 1 секунды до 24 часов."), None);
         assert_eq!(sched("поставь таймер на 5 минут и на 10", "set_timer", "Хорошо, 5 минут, отсчёт пошёл."), None);
         assert_eq!(sched("отмени таймер", "cancel", "Отменено."), None);
+        let reminder = "Напомню сегодня в 21:17, раз в 5 минут.";
+        let clarification = "Через пять минут давай, давай через пять минут";
+        assert_eq!(sched(clarification, "set_reminder", reminder).as_deref(), Some(reminder));
+        assert_eq!(sched(clarification, "set_reminder", "Укажите время напоминания"), None);
     }
 
     #[test]

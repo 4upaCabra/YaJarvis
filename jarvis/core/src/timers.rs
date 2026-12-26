@@ -167,6 +167,12 @@ pub enum TimerCmd {
     AlarmVolume(u8),
 }
 
+impl TimerCmd {
+    pub(crate) fn needs_details(&self) -> bool {
+        matches!(self, Self::Clarify(_)) || matches!(self, Self::SetReminder { label, .. } if label.is_empty())
+    }
+}
+
 struct State {
     items: Vec<Item>,
     ringing: Option<(Item, Instant)>,
@@ -1146,12 +1152,27 @@ impl Timers {
                 ) { return e; }
                 format!("Будильник поставлен на {hour:02}:{minute:02}.")
             }
-            "set_reminder" => match reminder_schedule(now, args) {
-                Ok(schedule) => self.create_command(TimerCmd::SetReminder { schedule, label }, now, default_alarm_dismiss)
-                    .unwrap_or_else(|e| e),
-                Err(_) if label.is_empty() => "О чём напомнить?".into(),
-                Err(message) => message.into(),
-            },
+            "set_reminder" => {
+                if label.is_empty() { return "О чём напомнить?".into(); }
+                let mut args = args.clone();
+                if let Some(fields) = args.as_object_mut() {
+                    for key in ["time", "date", "repeat_until"] {
+                        if fields.get(key).and_then(Value::as_str).is_some_and(|s| s.trim().is_empty()) {
+                            fields.remove(key);
+                        }
+                    }
+                    for key in ["seconds", "minutes", "in_minutes", "hours", "repeat_seconds"] {
+                        if fields.get(key).and_then(Value::as_i64) == Some(0) {
+                            fields.remove(key);
+                        }
+                    }
+                }
+                match reminder_schedule(now, &args) {
+                    Ok(schedule) => self.create_command(TimerCmd::SetReminder { schedule, label }, now, default_alarm_dismiss)
+                        .unwrap_or_else(|e| e),
+                    Err(message) => message.into(),
+                }
+            }
             _ => "Неизвестное действие schedule.".into(),
         }
     }
@@ -1739,6 +1760,10 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
         return None;
     }
     if words.len() > 1 && matches!(words[0], "можешь" | "можно" | "давай") { words.remove(0); }
+    if let Some(rest) = words.strip_prefix(&["я", "говорю"]).or_else(|| words.strip_prefix(&["я", "же", "говорю"]))
+        && matches!(rest, ["напомни" | "напоминание", ..] | [_, "напоминание", ..] | [_, "мне", "напоминание", ..]) {
+        words.drain(..words.len() - rest.len());
+    }
     if words.first() == Some(&"не") { return None; }
     let clean = words.join(" ");
     let create = matches!(words[0], "поставь" | "создай" | "добавь" | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "поставить" | "создать");
@@ -2090,6 +2115,37 @@ mod tests {
         assert_eq!(reminder.label, "выключить плиту");
         assert!(!t.is_pending(&reminder.id));
         assert!(Timers::open(&p).check_due(now + 302, &z).is_none());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn recurring_reminder_accepts_subscription_defaults_and_spoken_request() {
+        let now = test_now();
+        let p = std::env::temp_dir().join(format!("repeat-defaults-{}.json", rand_hex(6)));
+        let timers = Timers::open(&p);
+        let args = json!({
+            "action": "set_reminder", "label": "пора проверить звук",
+            "repeat_seconds": 300, "repeat_until": "", "repeat_days": [],
+            "date": "", "time": "", "in_minutes": 0, "minutes": 0, "hours": 0, "seconds": 0,
+        });
+        let expected = timers.handle_tool(&args, &now);
+        assert!(expected.starts_with("Напомню "), "{expected}");
+        let mut with_start = args.clone();
+        with_start["in_minutes"] = json!(2);
+        assert!(timers.handle_tool(&with_start, &now).starts_with("Напомню "));
+        for prefix in ["сделай напоминание мне", "я говорю сделай напоминание мне"] {
+            let text = format!("Джарвис, {prefix} каждые пять минут, пора проверить звук");
+            assert_eq!(timers.handle_voice(&text, &now).unwrap(), expected);
+        }
+        let items = timers.list();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].fire_at, now.timestamp().as_second() + 120);
+        for item in &items[1..] {
+            assert_eq!(item.fire_at, now.timestamp().as_second() + 300);
+            assert_eq!(item.reminder_interval, Some(ReminderInterval { seconds: 300, until_at: None }));
+        }
+        assert!(parse_voice_command("сделай напоминание мне", &now).unwrap().needs_details());
+        assert!(parse_voice_command("сделай напоминание мне каждые пять минут", &now).unwrap().needs_details());
         let _ = std::fs::remove_file(p);
     }
 
