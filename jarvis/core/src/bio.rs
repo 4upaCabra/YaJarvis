@@ -13,6 +13,8 @@ use std::{
 pub const GUEST_THRESHOLD: f32 = 0.66;
 pub const CONFIDENCE_THRESHOLD: f32 = 0.815;
 pub const CONFIDENCE_DIFF_THRESHOLD: f32 = 0.02;
+/// Насколько второй человек должен отстать, чтобы голос ниже порога считать похожим.
+const LIKELY_LEAD: f32 = 0.15;
 /// Образцов на человека.
 pub const MAX_SAMPLES: usize = 5;
 /// Сколько открытие разговора ждёт имя. Не успели — разговор идёт без имени.
@@ -23,6 +25,8 @@ const NAME_WAIT: std::time::Duration = std::time::Duration::from_millis(450);
 pub enum Heard {
     Pending,
     Unknown,
+    /// Похож на этого человека и явно не на других, но до порога не дотянул.
+    Likely(String),
     Known(String),
 }
 
@@ -41,6 +45,9 @@ pub async fn speaker_note(speaker: Option<Speaker>) -> String {
     match heard {
         Heard::Known(name) => format!(
             "\nПо голосу сейчас говорит {name}. Можно обращаться по имени. Это догадка по звуку, а не подтверждение прав доступа."
+        ),
+        Heard::Likely(name) => format!(
+            "\nГолос похож на {name}, но узнан не точно. Можно осторожно обратиться по имени. Если ответ зависит от того, кто говорит, сначала уточни."
         ),
         _ => "\nГолос собеседника не узнан, не обращайся к нему по имени.".into(),
     }
@@ -341,6 +348,25 @@ impl BioStore {
         v["score"].as_f64().map(|x| x as f32)
     }
 
+    /// Кто говорит: совпадение для плагинов и подсказка для ассистента.
+    pub fn hear(&self, emb: &[f32], threshold: f32) -> (Option<SpeakerMatch>, Heard) {
+        let found = self.match_speaker(emb, threshold);
+        let Some(m) = &found else { return (None, Heard::Unknown) };
+        let second = self.prints.lock().unwrap().iter().filter(|p| p.id != m.id).map(|p| best_score(p, emb)).fold(0.0, f32::max);
+        let heard = if m.confident {
+            Heard::Known(m.name.clone())
+        } else if m.score - second >= LIKELY_LEAD {
+            Heard::Likely(m.name.clone())
+        } else {
+            Heard::Unknown
+        };
+        log::info!(
+            "биометрия: голос «{}» (сходство {:.2}, порог {threshold:.2}, второй {second:.2}, уверен={})",
+            m.name, m.score, m.confident
+        );
+        (found, heard)
+    }
+
     pub fn match_speaker(&self, emb: &[f32], threshold: f32) -> Option<SpeakerMatch> {
         let prints = self.prints.lock().unwrap();
         match_embedding(&prints, emb, threshold)
@@ -535,6 +561,28 @@ mod tests {
         assert_eq!(profile_threshold(&s, "p"), CONFIDENCE_THRESHOLD);
         s.bio_thresholds.insert("p".into(), 70.0);
         assert!((profile_threshold(&s, "p") - 0.7).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #244: свой голос чуть ниже порога, второй человек далеко. Имя не теряется, но и не выдаётся за точное.
+    #[tokio::test]
+    async fn a_clear_leader_below_the_threshold_is_a_guess_not_a_stranger() {
+        let (dir, st) = store();
+        st.enroll("Иван", "", vec![1.0, 0.0, 0.0], None).unwrap();
+        st.enroll("Анна", "", vec![0.0, 1.0, 0.0], None).unwrap();
+        // Сходство: Анна 0.8, Иван 0.1
+        let anna = [0.1, 0.8, 0.591_6];
+        let (found, heard) = st.hear(&anna, 0.9);
+        assert!(!found.unwrap().confident, "плагины по-прежнему видят неуверенное совпадение");
+        assert_eq!(heard, Heard::Likely("Анна".into()));
+        assert_eq!(st.hear(&anna, 0.75).1, Heard::Known("Анна".into()));
+        // Двое рядом: угадывать нельзя.
+        assert_eq!(st.hear(&[0.71, 0.70, 0.0], 0.9).1, Heard::Unknown);
+        assert_eq!(st.hear(&[0.1, 0.1, 0.99], 0.9).1, Heard::Unknown);
+        let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
+        tx.send(Heard::Likely("Анна".into())).unwrap();
+        let note = speaker_note(Some(rx)).await;
+        assert!(note.contains("Анна") && note.contains("не точно"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4029,17 +4029,12 @@ impl Engine {
                     slot_tx.finish(None);
                     return;
                 };
-                let found = bio.match_speaker(&a.emb, threshold);
-                if let Some(m) = &found {
-                    log::info!("биометрия: голос «{}» (сходство {:.2}, уверен={})", m.name, m.score, m.confident);
-                } else if crate::bio::is_child(a.age) {
+                let (found, heard) = bio.hear(&a.emb, threshold);
+                if found.is_none() && crate::bio::is_child(a.age) {
                     log::info!("биометрия: детский голос (age {:.2})", a.age);
                 }
-                slot_tx.finish(found.clone());
-                let _ = tx.send(match found {
-                    Some(m) if m.confident => crate::bio::Heard::Known(m.name),
-                    _ => crate::bio::Heard::Unknown,
-                });
+                slot_tx.finish(found);
+                let _ = tx.send(heard);
             });
             slot
         } else {
