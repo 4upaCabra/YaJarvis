@@ -793,6 +793,9 @@ pub struct Settings {
     /// Ночное обслуживание: копия настроек на колонке, самопроверка, подъём упавших плагинов.
     #[serde(default)]
     pub maintenance: bool,
+    /// Сторож: перезапускает jarvisd, если пропал микрофон или зависла панель. Выключен, пока хозяин не включит.
+    #[serde(default)]
+    pub watchdog: bool,
     /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
@@ -943,6 +946,7 @@ impl Default for Settings {
             alarm_button_only: false,
             alarm_repeat: false,
             maintenance: false,
+            watchdog: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
