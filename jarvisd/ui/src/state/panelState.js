@@ -160,10 +160,10 @@ export const voiceEnabled = (engine) => {
   return builtin.includes(id) || !!S.plugins?.enabled?.includes(id);
 };
 export const isClassicProfile = (p) => !!p && p.engine !== "eleven_realtime" && (p.mode === "classic" || p.engine === "elevenlabs" || p.engine === "classic");
-export const sttReady = (id) => ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
-export const ttsReady = (id) => id === "none" ? true : ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.tts_plugins || []).some((x) => x.id === id);
+export const sttReady = (id) => ["openai", "elevenlabs", "gemini"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
+export const ttsReady = (id) => id === "none" ? true : ["openai", "elevenlabs", "gemini"].includes(id) ? voiceEnabled(id) : (S.tts_plugins || []).some((x) => x.id === id);
 export const classicEnabled = () =>
-  voiceEnabled("openai") || voiceEnabled("elevenlabs") || (S.stt_plugins || []).length > 0;
+  voiceEnabled("openai") || voiceEnabled("elevenlabs") || voiceEnabled("gemini") || (S.stt_plugins || []).length > 0;
 export const engineName = (p) => {
   if (isClassicProfile(p)) {
     const stt = p.stt_engine || "elevenlabs";
@@ -184,7 +184,7 @@ export function readSidebar(state) {
   const profiles = state.profiles.map((p) => {
     const classic = isClassicProfile(p);
     const tts = p.tts_engine || (p.engine === "openai" ? "openai" : "elevenlabs");
-    const showVoice = classic ? tts === "openai" && ttsReady(tts) : voiceEnabled(p.engine);
+    const showVoice = classic ? ["openai", "gemini"].includes(tts) && ttsReady(tts) : voiceEnabled(p.engine);
     const sideVoice = showVoice && p.voice ? voiceName(p.voice) : "";
     const wakes = profileWakeWords(p).map((w) => wakeWordPhrase(w, state)).filter(Boolean);
     const parts = [];

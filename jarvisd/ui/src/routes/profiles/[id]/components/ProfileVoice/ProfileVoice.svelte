@@ -59,6 +59,17 @@
   let draft = $state({ ...initialProfile });
   const ttsSelections = new Map([[initialProfile.ttsProvider, initialProfile.ttsVoice || ""]]);
   const pluginVoices = new SvelteMap();
+  const geminiTtsDefaultVoice = "Kore";
+  const geminiTtsVoices = [
+    ["Zephyr", "светлый"], ["Puck", "энергичный"], ["Charon", "низкий"], ["Kore", "спокойный"],
+    ["Fenrir", "напористый"], ["Leda", "юный"], ["Orus", "уверенный"], ["Aoede", "лёгкий"],
+    ["Callirrhoe", "ровный"], ["Autonoe", "светлый"], ["Enceladus", "хрипловатый"], ["Iapetus", "чистый"],
+    ["Umbriel", "беззаботный"], ["Algieba", "мягкий"], ["Despina", "мягкий"], ["Erinome", "чистый"],
+    ["Algenib", "хриплый"], ["Rasalgethi", "мужественный"], ["Laomedeia", "бодрый"], ["Achernar", "мягкий"],
+    ["Alnilam", "уверенный"], ["Schedar", "ровный"], ["Gacrux", "зрелый"], ["Pulcherrima", "выразительный"],
+    ["Achird", "дружелюбный"], ["Zubenelgenubi", "неформальный"], ["Vindemiatrix", "нежный"], ["Sadachbia", "живой"],
+    ["Sadaltager", "знающий"], ["Sulafat", "тёплый"],
+  ].map(([id, note]) => ({ id, name: id, note }));
   let engine = $state("");
   let ttsProvider = $state("");
   let ready = $state(false);
@@ -104,7 +115,8 @@
   let classic = $derived(engine === "classic");
   let eleven = $derived(ttsProvider === "elevenlabs");
   let noneTts = $derived(classic && ttsProvider === "none");
-  let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai");
+  let geminiTts = $derived(classic && ttsProvider === "gemini");
+  let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai" && !geminiTts);
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
   let selected = $derived(classic || eleven ? draft.ttsVoice : draft.voice);
   let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
@@ -180,6 +192,10 @@
       return;
     }
     if (nextEngine === "classic" && provider === "none") {
+      return;
+    }
+    if (nextEngine === "classic" && provider === "gemini") {
+      if (!draft.ttsVoice) choose(geminiTtsDefaultVoice, false);
       return;
     }
     if (nextEngine === "classic" && provider !== "openai") {
@@ -540,6 +556,8 @@
         {@render options(subscriptionVoices)}
       {:else if noneTts}
         <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
+      {:else if geminiTts}
+        {@render options(geminiTtsVoices)}
       {:else if pluginTts}
         {#if !pluginVoicesState || pluginVoicesState.loading}
           <p class="note" role="status">Загружаю голоса плагина…</p>

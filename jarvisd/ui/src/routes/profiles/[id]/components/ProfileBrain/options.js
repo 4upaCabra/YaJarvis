@@ -22,6 +22,10 @@ const sttModels = {
     ["gpt-4o-transcribe", "GPT-4o Transcribe"],
     ["whisper-1", "Whisper v1"],
   ],
+  gemini: [
+    ["gemini-3.5-transcribe", "Gemini 3.5 Transcribe — быстрая расшифровка"],
+    ["gemini-transcribe-1", "Gemini Transcribe 1"],
+  ],
 };
 
 const ttsModels = {
@@ -30,6 +34,13 @@ const ttsModels = {
   ].map((id) => [id, id]),
   openai: [
     ["gpt-4o-mini-tts", "GPT-4o mini TTS"], ["tts-1", "TTS-1"], ["tts-1-hd", "TTS-1 HD"],
+  ],
+  gemini: [
+    ["gemini-3.1-flash-tts-preview", "Gemini 3.1 Flash TTS"],
+    ["gemini-3.8-flash-tts", "Gemini 3.8 Flash TTS"],
+    ["gemini-3.8-flash-lite-tts", "Gemini 3.8 Flash Lite TTS"],
+    ["gemini-2.5-flash-preview-tts", "Gemini 2.5 Flash TTS"],
+    ["gemini-2.5-pro-preview-tts", "Gemini 2.5 Pro TTS"],
   ],
 };
 
@@ -41,8 +52,8 @@ const liveModels = [
   ["gpt-live-1.2", "GPT-Live 1.2"],
   ["gpt-live-1", "GPT-Live 1"],
 ];
-const defaultStt = { elevenlabs: "scribe_v2", openai: "gpt-4o-mini-transcribe" };
-const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts" };
+const defaultStt = { elevenlabs: "scribe_v2", openai: "gpt-4o-mini-transcribe", gemini: "gemini-3.5-transcribe" };
+const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts", gemini: "gemini-3.1-flash-tts-preview" };
 const textProviders = [
   ["openai", "OpenAI"], ["chatgpt", "ChatGPT по подписке"], ["gemini", "Google Gemini"], ["grok", "xAI Grok"],
 ];
@@ -52,7 +63,7 @@ const defaultTextProviders = [
 ];
 const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
 
-export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
+export const modelKind = (provider) => ["elevenlabs", "openai", "gemini"].includes(provider) ? provider : "custom";
 
 export function availableEngines() {
   const builtin = engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
@@ -111,9 +122,9 @@ export function brainOptions(state, profile) {
   const geminiModels = savedGemini.length ? [...new Set(savedGemini)] : (defaultGemini ? [defaultGemini] : []);
   return {
     providers: {
-      stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
+      stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]], state.stt_plugins, profile.stt_engine),
       llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
-      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
+      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },

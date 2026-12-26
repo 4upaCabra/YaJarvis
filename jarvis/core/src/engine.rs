@@ -1061,6 +1061,7 @@ pub fn stt_missing(host: &Host, s: &Settings, p: &Profile) -> String {
     match p.effective_stt_engine() {
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
+        "gemini" => key_missing(host, s, "gemini"),
         id => {
             if host.supports_stt(id) {
                 String::new()
@@ -1079,6 +1080,7 @@ pub fn tts_missing(host: &Host, s: &Settings, p: &Profile) -> String {
         "none" => String::new(),
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
+        "gemini" => key_missing(host, s, "gemini"),
         id => {
             if host.supports_tts(id) {
                 String::new()

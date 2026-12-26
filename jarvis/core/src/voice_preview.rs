@@ -224,7 +224,7 @@ impl Request {
             if !crate::plugins::valid_id(&tts_engine) {
                 return Err("Неверный идентификатор плагина озвучки".into());
             }
-            let builtin = matches!(tts_engine.as_str(), "openai" | "elevenlabs");
+            let builtin = matches!(tts_engine.as_str(), "openai" | "elevenlabs" | "gemini");
             let voice_ok = self.voice.len() <= 128
                 && if builtin {
                     !self.voice.is_empty()

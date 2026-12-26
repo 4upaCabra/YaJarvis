@@ -2,7 +2,7 @@
 use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Journal,session::{Session,Dialog}};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
-use serde_json::json;
+use serde_json::{Value,json};
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
 pub struct Classic {
@@ -18,6 +18,80 @@ struct Context {
     history:Mutex<Vec<crate::llm::Turn>>,
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
+}
+fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
+    let language=language.trim();
+    let prompt=if language.is_empty(){
+        "Дословно расшифруй речь из этого аудио. Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.".to_string()
+    }else{
+        format!("Дословно расшифруй речь из этого аудио (подсказка языка: {language}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.")
+    };
+    json!({
+        "contents":[{
+            "role":"user",
+            "parts":[
+                {"text":prompt},
+                {"inlineData":{"mimeType":"audio/wav","data":audio_b64}}
+            ]
+        }]
+    })
+}
+fn gemini_tts_body(text:&str,voice:&str)->Value{
+    json!({
+        "contents":[{"parts":[{"text":text}]}],
+        "generationConfig":{
+            "responseModalities":["AUDIO"],
+            "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":voice}}}
+        }
+    })
+}
+async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,timeout:Duration)->Result<Value,String>{
+    let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
+    if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
+    let provider=context.host.provider("gemini")?;
+    let models=vec![model.to_string()];
+    let now=crate::gemini_pool::now_unix();
+    let candidates=match context.gemini_pool.as_ref(){
+        Some(pool)=>pool.candidates(&all_keys,&context.settings.gemini_key,&models,now),
+        None=>all_keys.iter().enumerate().map(|(key_index,key)| crate::gemini_pool::Candidate{
+            key_index,key:key.clone(),tail:crate::gemini_pool::key_tail(key),model:model.to_string(),
+        }).collect(),
+    };
+    let tz=jiff::tz::TimeZone::get(&context.settings.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+    if candidates.is_empty(){
+        if let Some(pool)=context.gemini_pool.as_ref(){
+            return Err(pool.all_exhausted_failure(&all_keys,&models,now,&tz).detail);
+        }
+        return Err("Нет доступных ключей Gemini".into());
+    }
+    let vpn_blocked=context.proxy.as_ref().is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
+    let mut last_err:Option<String>=None;
+    for (i,cand) in candidates.iter().enumerate(){
+        match provider.request("gemini",json!({"op":op,"key":&cand.key,"model":&cand.model,"body":&body}),timeout).await{
+            Ok(value)=>{
+                if let Some(pool)=context.gemini_pool.as_ref(){pool.record_success(&cand.key,&cand.model);}
+                return Ok(value);
+            }
+            Err(err)=>{
+                let overloaded=err.contains("503")||err.contains("UNAVAILABLE")||err.contains("overloaded")||err.contains("не ответил вовремя");
+                if let Some(pool)=context.gemini_pool.as_ref(){
+                    if !overloaded{
+                        let failure=crate::voice_error::classify("gemini",crate::voice_error::Stage::Connect,&err,None,vpn_blocked);
+                        if pool.record_failure(&cand.key,cand.key_index,&cand.model,&failure,crate::gemini_pool::now_unix(),&tz).is_some(){
+                            last_err=Some(err);
+                            if i+1<candidates.len(){continue;}
+                            return Err(pool.all_exhausted_failure(&all_keys,&models,crate::gemini_pool::now_unix(),&tz).detail);
+                        }
+                        return Err(err);
+                    }
+                }
+                last_err=Some(err);
+                if i+1<candidates.len(){continue;}
+                return Err(last_err.unwrap_or_else(||"Gemini не ответил".into()));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
 impl Classic {
     pub fn open(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String)->Arc<Self>{
@@ -95,6 +169,14 @@ impl Classic {
                 match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { log::warn!("классический STT ({stt}): {e}"); self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                }
+            },
+            "gemini"=>{
+                let model=crate::settings::batch_stt_model("gemini",&context.profile.stt_model);
+                let body=gemini_stt_body(&wav_b64,&context.settings.language);
+                match gemini_voice_request(context,"stt",model,body,Duration::from_secs(45)).await {
+                    Ok(v) => v,
+                    Err(e) => { log::warn!("классический STT (gemini): {e}"); self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
             },
             id=>match context.host.plugin_stt(id,json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language})).await {
@@ -411,7 +493,7 @@ impl Classic {
                 )
                 .await;
         }
-        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
+        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
         let result=match provider {
             "openai"=>{
                 let model=if context.profile.tts_model.is_empty(){"gpt-4o-mini-tts"}else{&context.profile.tts_model};
@@ -427,6 +509,14 @@ impl Classic {
                 match context.host.provider("elevenlabs")?.request("elevenlabs",json!({"op":"tts","key":&context.settings.elevenlabs_key,"voice":voice,"body":body}),Duration::from_secs(60)).await {
                     Ok(v) => v,
                     Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                }
+            },
+            "gemini"=>{
+                let model=if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model};
+                let body=gemini_tts_body(text,voice);
+                match gemini_voice_request(context,"tts",model,body,Duration::from_secs(60)).await {
+                    Ok(v) => v,
+                    Err(e) => { self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
             },
             id=>match context.host.plugin_tts(id,json!({"text":text,"voice":voice,"model":context.profile.tts_model,"language":context.settings.language})).await {
