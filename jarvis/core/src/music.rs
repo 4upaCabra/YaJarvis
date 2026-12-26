@@ -1530,11 +1530,23 @@ impl Music {
             Ok(results) => results,
             Err(err) => return format!("Не получилось найти YouTube Shorts: {err}"),
         };
-        let Some(id) = first_youtube_short(&results) else {
+        let shorts = youtube_short_selection(&results);
+        let Some(first) = shorts.first() else {
             return "По этому запросу не нашёл YouTube Shorts.".into();
         };
-        let url = format!("https://www.youtube.com/shorts/{id}");
-        self.play_with_source(host, &url, Some("youtube"), queue).await
+        let (op, args) = if queue {
+            ("enqueue", json!({"id": first["ID"], "title": first["Title"], "author": first["Author"]}))
+        } else {
+            ("play_id", json!({"shorts": shorts}))
+        };
+        match self.call_provider(host, "youtube", op, args).await {
+            Ok(track) if queue => format!("В очереди: {}.", title(&track)),
+            Ok(track) => format!("Включил с YouTube: {}.", title(&track)),
+            Err(err) if !queue && err == "Неверный ID видео YouTube" => {
+                "Обновите YouTube-плагин для запуска подборок Shorts.".into()
+            }
+            Err(err) => format!("Не получилось: {err}"),
+        }
     }
 
     pub async fn play_with_options(
@@ -2500,11 +2512,19 @@ pub struct AlarmStreamTarget {
     pub canonical_url: String,
 }
 
-fn first_youtube_short(results: &Value) -> Option<&str> {
-    results["items"].as_array()?.iter().find_map(|item| {
+fn youtube_short_selection(results: &Value) -> Vec<Value> {
+    let mut ids = HashSet::new();
+    results["items"].as_array().into_iter().flatten().filter_map(|item| {
         let id = item["ID"].as_str()?;
-        (item["is_short"] == true && valid_yt_id(id)).then_some(id)
-    })
+        if item["is_short"] != true || !valid_yt_id(id) || !ids.insert(id) {
+            return None;
+        }
+        Some(json!({
+            "ID": id,
+            "Title": item["Title"].as_str().unwrap_or_default(),
+            "Author": item["Author"].as_str().unwrap_or_default(),
+        }))
+    }).take(6).collect()
 }
 
 fn valid_yt_id(id: &str) -> bool {
@@ -4144,15 +4164,20 @@ mod tests {
     }
 
     #[test]
-    fn youtube_shorts_search_uses_the_first_valid_short() {
+    fn youtube_shorts_selection_keeps_only_distinct_shorts_in_search_order() {
         let items = json!({"items": [
             {"ID": "not_a_short"},
             {"ID": "invalid", "is_short": true},
+            {"ID": "valid_short", "Title": "Первый", "is_short": true},
             {"ID": "valid_short", "is_short": true},
             {"ID": "other_short", "is_short": true}
         ]});
-        assert_eq!(first_youtube_short(&items), Some("valid_short"));
-        assert_eq!(first_youtube_short(&json!({"items": []})), None);
+        let tracks = youtube_short_selection(&items);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["ID"], "valid_short");
+        assert_eq!(tracks[0]["Title"], "Первый");
+        assert_eq!(tracks[1]["ID"], "other_short");
+        assert!(youtube_short_selection(&json!({"items": []})).is_empty());
     }
 
     #[test]
