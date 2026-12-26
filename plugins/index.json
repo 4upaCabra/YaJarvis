@@ -37,8 +37,8 @@
       "kind": "rust",
       "category": "home",
       "name": "Home Assistant",
-      "version": "1.2.2",
-      "size": 1488986,
+      "version": "1.2.4",
+      "size": 1493045,
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"
@@ -92,10 +92,10 @@
       "kind": "rust",
       "category": "system",
       "name": "VPN",
-      "version": "0.3.9",
-      "size": 1318941,
+      "version": "0.4.0",
+      "size": 1451484,
       "icon": "shield",
-      "description": "Подключение по ссылке VLESS или через прокси SOCKS5 / HTTP / HTTPS для выбранных сервисов.",
+      "description": "Подключение через WireGuard, VLESS, SOCKS5, HTTP или HTTPS для выбранных сервисов.",
       "min_core": "0.10.0"
     },
     {
@@ -103,8 +103,8 @@
       "kind": "rust",
       "category": "media",
       "name": "YouTube",
-      "version": "1.1.17",
-      "size": 2209474,
+      "version": "1.1.18",
+      "size": 2231597,
       "icon": "music",
       "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
       "min_core": "0.10.0"
@@ -125,8 +125,8 @@
       "kind": "rust",
       "category": "system",
       "name": "Обучение слова",
-      "version": "1.4.1",
-      "size": 1402802,
+      "version": "1.4.2",
+      "size": 1398054,
       "icon": "mic",
       "description": "Смена фразы активации, голосовая и ручная разметка срабатываний, обучение и экспорт примеров.",
       "min_core": "0.10.0"
