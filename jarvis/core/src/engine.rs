@@ -1892,11 +1892,15 @@ impl Engine {
                         if paused != resume_pause {
                             resume_pause = paused;
                             resume_capture = paused.filter(|_| crate::rnnt::available()).map(|_| {
-                                crate::classic_voice::Capture::local(0.42, activity.background(), boost_db)
+                                let gain = 10f32.powf(e.store.mic_gain_db() as f32 / 20.0);
+                                crate::classic_voice::Capture::local(0.42, activity.background() / gain, 0)
                             });
                         }
                         if let (Some(at), Some(capture)) = (paused, &mut resume_capture) {
-                            for pcm in capture.feed_chunks(&raw).1 {
+                            // На +24 дБ тихий фон сливается с командой в одну длинную реплику.
+                            let input = multi.as_deref().map(|m| m.iter().map(|f| f[0]).collect())
+                                .or_else(|| spot_feed_input(&raw, e.store.mic_gain_db(), true));
+                            for pcm in capture.feed_chunks(input.as_deref().unwrap_or(&raw)).1 {
                                 if pcm.len() > 2 * RATE { continue; }
                                 let me = e.clone();
                                 e.rt.spawn(async move {
@@ -6666,10 +6670,9 @@ fn should_ignore_spot_volume(talking: bool, player_playing: bool, fresh_wake: bo
 }
 
 /// Штатный распознаватель команд рассчитан на звук без нашего усиления микрофона.
-/// Пока играет музыка и разговора нет, отдаём ему звук без усиления: на Миди с +15 дБ
-/// остаток музыки после эхоподавления раз в несколько минут становился «громче» или «тише».
-fn spot_feed_input(raw: &[i16], gain_db: i64, quiet_music: bool) -> Option<Vec<i16>> {
-    if !quiet_music || gain_db <= 0 {
+/// При отсутствии отдельного канала VQE убираем усиление для музыки и паузы секундомера.
+fn spot_feed_input(raw: &[i16], gain_db: i64, remove_gain: bool) -> Option<Vec<i16>> {
+    if !remove_gain || gain_db <= 0 {
         return None;
     }
     let k = 10f32.powf(-(gain_db as f32) / 20.0);
@@ -8927,6 +8930,21 @@ end}"#).unwrap();
         assert!(!super::should_ignore_spot_volume(true, false, false));
         assert!(!super::should_ignore_spot_volume(false, true, false));
         assert!(!super::should_ignore_spot_volume(false, false, false));
+    }
+
+    #[test]
+    fn stopwatch_resume_separates_speech_from_amplified_background() {
+        let mut capture = crate::classic_voice::Capture::local(0.42, 8.0, 0);
+        let mut phrases = Vec::new();
+        // Кадры Миди по 10 мс. Пауза с тихим фоном, слово и ещё полсекунды фона.
+        for i in 0..700 {
+            let level = if (600..650).contains(&i) { 4800 } else { 128 };
+            let raw = [level; 160];
+            let pcm = super::spot_feed_input(&raw, 24, true).unwrap();
+            phrases.extend(capture.feed_chunks(&pcm).1);
+        }
+        assert_eq!(phrases.len(), 1);
+        assert!(phrases[0].len() < 2 * super::RATE);
     }
 
     #[test]
