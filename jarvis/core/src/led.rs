@@ -1087,6 +1087,21 @@ fn current_trigger(raw: &str) -> &str {
 }
 
 impl StopwatchLight {
+    fn ring_frame(self, now: Instant, midi: bool) -> ([crate::led_midi::Rgb; crate::led_midi::RING], crate::led_midi::Rgb) {
+        use crate::led_midi::RING;
+        if midi && let Self::Running(start) = self {
+            let phase = now.saturating_duration_since(start).subsec_nanos() as f64 / 1e9;
+            let position = phase * RING as f64;
+            let i = position as usize;
+            let mut ring = [[0.0; 3]; RING];
+            let color = [0.0, 0.8, 0.66];
+            ring[i] = color.map(|v| v * (1.0 - position.fract()));
+            ring[(i + 1) % RING] = color.map(|v| v * position.fract());
+            return (ring, if phase < 0.2 { color } else { [0.0; 3] });
+        }
+        (std::array::from_fn(|i| self.pixel(now, i, RING)), [0.0; 3])
+    }
+
     fn pixel(self, now: Instant, index: usize, count: usize) -> [f64; 3] {
         let n = count.max(1);
         match self {
@@ -1893,8 +1908,8 @@ impl St {
                 self.midi_mode_lights(t, dt, fresh);
                 true
             } else if let Some(light) = watch {
-                let ring = self.calibrate(std::array::from_fn(|i| light.pixel(now, i, crate::led_midi::RING)));
-                self.midi_paint(&ring, &[[0.0; 3]; crate::led_midi::LOGO], self.bright_k);
+                let (ring, logo) = light.ring_frame(now, crate::hardware::station_model().id == "midi");
+                self.midi_paint(&self.calibrate(ring), &self.calibrate([logo; crate::led_midi::LOGO]), self.bright_k);
                 true
             } else {
                 false
@@ -2772,7 +2787,9 @@ impl Leds {
                                 || st.mini1.is_some() || !st.chans.is_empty();
                             if has_lights && let Some(light) = st.stopwatch_light() {
                                 st.frame();
-                                let ms = if light == StopwatchLight::Paused { 500 } else { 50 };
+                                let ms = if light == StopwatchLight::Paused { 500 }
+                                    else if crate::hardware::station_model().id == "midi" { 25 }
+                                    else { 50 };
                                 let wait = st.next_frame_wait(Duration::from_millis(ms));
                                 st = inner.wake.wait_timeout(st, wait).unwrap().0;
                                 continue;
@@ -3740,6 +3757,23 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_stopwatch_blinks_and_laps_once_per_second() {
+        let start = Instant::now();
+        let running = StopwatchLight::Running(start);
+        let frame = |ms| running.ring_frame(start + Duration::from_millis(ms), true);
+        let (ring, logo) = frame(0);
+        assert!(logo[1] > 0.0 && ring[0] == logo);
+        assert_eq!(frame(199).1, logo);
+        assert_eq!(frame(200).1, [0.0; 3]);
+        for q in 0..4 {
+            assert_eq!(frame(q * 250).0[q as usize * 6], logo);
+        }
+        assert_eq!(frame(1000), frame(0));
+        assert_eq!(running.ring_frame(start, false).1, [0.0; 3]);
+        assert_eq!(StopwatchLight::Paused.ring_frame(start, true).1, [0.0; 3]);
+    }
 
     #[test]
     fn stopwatch_light_tracks_seconds_and_yields_to_station_modes() {
