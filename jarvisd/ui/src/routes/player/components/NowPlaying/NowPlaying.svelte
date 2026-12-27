@@ -107,7 +107,7 @@
       if (await music({ action: "mark_censored", id, marked, replacement: url })) {
         if (markTrackId === id) markTrackId = "";
         toast(!marked ? "Отметка снята" : url.trim()
-          ? "Замена сохранена и применится при следующем запуске." : "Отметка сохранена");
+          ? "Замена сохранена" : "Отметка сохранена");
       }
     } finally {
       markPending = false;
