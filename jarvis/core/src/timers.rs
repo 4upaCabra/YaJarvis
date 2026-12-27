@@ -2193,6 +2193,23 @@ mod tests {
     }
 
     #[test]
+    fn spoken_reminder_label_excludes_request_to_remind() {
+        let now = test_now();
+        for (phrase, expected, repeat) in [
+            ("Поставь напоминание через минуту, чтобы ты напомнил мне проверить звук", "проверить звук", false),
+            ("Поставь напоминание, чтобы ты мне напомнила проверить звук каждую минуту", "проверить звук", true),
+            ("Напомни через минуту, чтобы я проверил звук", "чтобы я проверил звук", false),
+        ] {
+            let Some(TimerCmd::SetReminder { schedule, label }) = parse_voice_command(phrase, &now) else {
+                panic!("Не удалось распознать: {phrase}");
+            };
+            assert_eq!(label, expected);
+            assert_eq!(schedule.fire_at, now.timestamp().as_second() + 60);
+            assert_eq!(schedule.interval.map(|i| i.seconds), repeat.then_some(60));
+        }
+    }
+
+    #[test]
     fn spoken_cutoff_clause_stays_out_of_the_reminder_text() {
         let now: jiff::Zoned = "2026-12-26T21:23:12+03:00[Europe/Moscow]".parse().unwrap();
         let end: jiff::Zoned = "2026-12-26T22:00:00+03:00[Europe/Moscow]".parse().unwrap();
@@ -2485,23 +2502,6 @@ mod tests {
         assert!(t.handle_tool(&json!({"action":"set_reminder","in_minutes":7,"label":"Чай"}), &z).contains("10:07"));
         assert_eq!(t.preview().unwrap().kind, Kind::Reminder);
         let _ = std::fs::remove_file(p);
-    }
-
-    #[test]
-    fn spoken_reminder_label_excludes_request_to_remind() {
-        let now = test_now();
-        for (phrase, expected, repeat) in [
-            ("Поставь напоминание через минуту, чтобы ты напомнил мне проверить звук", "проверить звук", false),
-            ("Поставь напоминание, чтобы ты мне напомнила проверить звук каждую минуту", "проверить звук", true),
-            ("Напомни через минуту, чтобы я проверил звук", "чтобы я проверил звук", false),
-        ] {
-            let Some(TimerCmd::SetReminder { schedule, label }) = parse_voice_command(phrase, &now) else {
-                panic!("Не удалось распознать: {phrase}");
-            };
-            assert_eq!(label, expected);
-            assert_eq!(schedule.fire_at, now.timestamp().as_second() + 60);
-            assert_eq!(schedule.interval.map(|i| i.seconds), repeat.then_some(60));
-        }
     }
 
     #[test]
