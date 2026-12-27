@@ -74,6 +74,7 @@ class Player(panel.Fixture):
                 self.music.update(repeat_mode=body["mode"], repeat=body["mode"] == "one")
             elif op == "mark_censored":
                 self.music.update(censored=body["marked"], uncensored_replacement=body["replacement"])
+                self.music.pop("uncensored_suggestion", None)
         return super().intercept(route)
 
 
@@ -138,6 +139,22 @@ def check(browser, width):
     fixture.music["track"]["ID"] = "Y3SKjM_2M5k"
     page.reload()
     expect(badge).to_have_count(0)
+    for original, possible in [("WOBqcF6PW_8", "apWlgn-nrEE"), ("y6lDQfLIioU", "Vzy7u7I6Z0U")]:
+        fixture.music.update(
+            uncensored_enabled=True, censor_target=original, censored=True,
+            uncensored_replacement=None, uncensored_suggestion=possible,
+            track=dict(ID=original, Title="Исходный трек", Author="Исполнитель"),
+        )
+        page.reload()
+        suggestion = page.get_by_role("link", name="Возможная замена")
+        expect(suggestion).to_have_attribute("href", f"https://youtu.be/{possible}")
+        expect(badge).to_have_count(0)
+        page.get_by_role("button", name="Сохранить замену").click()
+        expect(suggestion).to_have_count(0)
+        assert fixture.commands[-1] == dict(
+            action="mark_censored", id=original, marked=True, replacement=possible,
+        )
+    fixture.music["uncensored_enabled"] = False
     page.goto(panel.ORIGIN + "/plugins/youtube")
     summary = page.get_by_text("Замены YouTube", exact=True)
     enabled = page.get_by_role("switch", name="Искать версии без цензуры")
