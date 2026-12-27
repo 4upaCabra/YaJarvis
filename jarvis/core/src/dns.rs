@@ -8,6 +8,8 @@ pub const MAX_SERVERS: usize = 3;
 
 const OLD_HEAD_MARKERS: &[&str] = &["# jarvis-dns: managed-head", "# jarvis-dns: managed"];
 const HOOK_MARKER: &str = "# jarvis-dns-filter";
+#[cfg(any(target_os = "linux", test))]
+const HOOK_ANCHOR: &str = "if change_file /etc/unbound/unbound.conf \"$ucf\"; then";
 #[cfg(target_os = "linux")]
 const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf";
 #[cfg(target_os = "linux")]
@@ -155,29 +157,53 @@ pub fn servers(text: &str) -> Vec<Entry> {
         })
 }
 
-pub fn info() -> serde_json::Value {
-    #[cfg(target_os = "android")]
-    {
-        return serde_json::json!({"backend": "android", "dot": false});
+fn dns_error_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("dns").join("error.txt")
+}
+
+fn read_dns_error(data_dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dns_error_path(data_dir)).ok()?;
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+#[cfg(target_os = "linux")]
+fn record_dns_result(data_dir: &std::path::Path, result: Result<(), String>) -> Result<(), String> {
+    let path = dns_error_path(data_dir);
+    match &result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Err(e) => {
+            let _ = std::fs::create_dir_all(data_dir.join("dns"));
+            let _ = atomic_write(&path, format!("{e}\n").as_bytes(), 0o600);
+        }
     }
+    result
+}
+
+pub fn info(data_dir: &std::path::Path) -> serde_json::Value {
+    #[cfg(target_os = "android")]
+    let mut out = serde_json::json!({"backend": "android", "dot": false});
     #[cfg(target_os = "linux")]
-    {
+    let mut out = {
         use std::sync::OnceLock;
         static INFO: OnceLock<serde_json::Value> = OnceLock::new();
-        return INFO
-            .get_or_init(|| {
-                let unbound = unbound_available();
-                serde_json::json!({
-                    "backend": if unbound { "unbound" } else { "none" },
-                    "dot": unbound && ca_bundle().is_some() && unbound_tls_supported(),
-                })
+        INFO.get_or_init(|| {
+            let unbound = unbound_available();
+            serde_json::json!({
+                "backend": if unbound { "unbound" } else { "none" },
+                "dot": unbound && ca_bundle().is_some() && unbound_tls_supported(),
             })
-            .clone();
-    }
+        })
+        .clone()
+    };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        serde_json::json!({"backend": "none", "dot": false})
+    let mut out = serde_json::json!({"backend": "none", "dot": false});
+    if let Some(error) = read_dns_error(data_dir) {
+        out["error"] = error.into();
     }
+    out
 }
 
 // ---------- Unbound: разбор и генерация конфига (чистые функции) ----------
@@ -277,33 +303,6 @@ fn addr_ip(token: &str) -> Option<String> {
         .parse::<IpAddr>()
         .ok()
         .map(|ip| ip.to_string())
-}
-
-fn cloud_addrs(head: &[&str]) -> std::collections::BTreeSet<String> {
-    let mut out = std::collections::BTreeSet::new();
-    if let Some((s, e)) = root_forward_block(head) {
-        for tok in forward_addrs(&head[s..e]) {
-            if let Some(ip) = addr_ip(&tok) {
-                out.insert(ip);
-            }
-        }
-    }
-    out
-}
-
-fn dhcp_dns(base: &[&str], cloud: &std::collections::BTreeSet<String>) -> Vec<String> {
-    let Some((s, e)) = root_forward_block(base) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for tok in forward_addrs(&base[s..e]) {
-        if let Some(ip) = addr_ip(&tok) {
-            if !cloud.contains(&ip) && !out.contains(&ip) {
-                out.push(ip);
-            }
-        }
-    }
-    out
 }
 
 fn parse_saved_dhcp(text: &str) -> Vec<String> {
@@ -462,19 +461,35 @@ fn parse_dhcp_env(get: &dyn Fn(&str) -> Option<String>) -> DhcpState {
     DhcpState { servers, domains }
 }
 
-fn merge_dhcp_state(old: DhcpState, new: DhcpState) -> DhcpState {
-    DhcpState {
-        servers: if new.servers.is_empty() { old.servers } else { new.servers },
-        domains: if new.domains.is_empty() { old.domains } else { new.domains },
-    }
+#[cfg(any(target_os = "linux", test))]
+fn dhcp_lease_ended(reason: &str) -> bool {
+    matches!(
+        reason,
+        "EXPIRE" | "EXPIRE6" | "RELEASE" | "RELEASE6" | "NAK" | "NAK6" | "TIMEOUT" | "STOP" | "DEPARTED"
+    )
 }
 
-fn parse_dhcp_from_stock(conf: &str, head: &str, resolv: &str) -> DhcpState {
-    let conf_lines: Vec<&str> = conf.lines().collect();
-    let head_lines: Vec<&str> = head.lines().collect();
-    let servers = dhcp_dns(&conf_lines, &cloud_addrs(&head_lines));
-    let domains = parse_domain_list(&search_domains(resolv).join(" "));
-    DhcpState { servers, domains }
+/// Актуальное состояние аренды после события dhcpcd: без данных прошлой аренды.
+#[cfg(any(target_os = "linux", test))]
+fn current_dhcp_state(
+    reason: &str,
+    env: DhcpState,
+    uservers: Vec<String>,
+    resolv_domains: Vec<String>,
+) -> DhcpState {
+    if dhcp_lease_ended(reason) {
+        return DhcpState::default();
+    }
+    let mut state = env;
+    if !uservers.is_empty() {
+        state.servers = uservers;
+    }
+    if state.servers.is_empty() {
+        state.domains.clear();
+    } else if state.domains.is_empty() {
+        state.domains = resolv_domains;
+    }
+    state
 }
 
 fn uservers_text(servers: &[String]) -> String {
@@ -993,12 +1008,17 @@ fn shell_quote(s: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn gated_hook_anchor() -> String {
+    let rest = HOOK_ANCHOR.strip_prefix("if ").unwrap_or(HOOK_ANCHOR);
+    format!("if [ -z \"${{_jarvis_dns_failed:-}}\" ] && {rest}")
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn patch_hook_text(stock: &str, exe: &str, data_dir: &str) -> Result<String, String> {
     if stock.contains(HOOK_MARKER) {
         return Ok(stock.to_string());
     }
-    let anchor = "if change_file /etc/unbound/unbound.conf \"$ucf\"; then";
-    let Some(pos) = stock.lines().position(|l| l.contains(anchor)) else {
+    let Some(pos) = stock.lines().position(|l| l.contains(HOOK_ANCHOR)) else {
         return Err("в штатном хуке 21-unbound.conf не найден вызов change_file для unbound.conf".into());
     };
     let lines: Vec<&str> = stock.lines().collect();
@@ -1007,18 +1027,22 @@ fn patch_hook_text(stock: &str, exe: &str, data_dir: &str) -> Result<String, Str
     let qdata = shell_quote(data_dir);
     let settings = format!("{}/settings.json", data_dir.trim_end_matches('/'));
     let qsettings = shell_quote(&settings);
+    let gated = gated_hook_anchor();
     let snippet = format!(
         "{ind}{HOOK_MARKER}\n\
+         {ind}_jarvis_dns_failed=\n\
          {ind}if [ -x {qexe} ] && {qexe} core-info 2>/dev/null | grep -q '\"dns_filter\":true' && [ -f {qsettings} ]; then\n\
-         {ind}{ind}{qexe} dns-filter {qdata} \"$ucf\" \"$uservers\" >/dev/null 2>&1 || :\n\
+         {ind}{ind}{qexe} dns-filter {qdata} \"$ucf\" \"$uservers\" >/dev/null 2>&1 || _jarvis_dns_failed=1\n\
          {ind}fi\n"
     );
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate() {
         if i == pos {
             out.push_str(&snippet);
+            out.push_str(&line.replacen(HOOK_ANCHOR, &gated, 1));
+        } else {
+            out.push_str(line);
         }
-        out.push_str(line);
         out.push('\n');
     }
     if !stock.ends_with('\n') {
@@ -1064,7 +1088,8 @@ fn unpatch_hook_text(text: &str) -> Option<String> {
         }
         i = j;
     }
-    let mut res = out.join("\n");
+    let gated = gated_hook_anchor();
+    let mut res = out.join("\n").replace(&gated, HOOK_ANCHOR);
     if text.ends_with('\n') && !res.is_empty() {
         res.push('\n');
     }
@@ -1213,26 +1238,32 @@ fn replace_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_dhcp_state(mode: Mode, current_conf: &str, head: &str, saved: DhcpState, resolv: &str) -> DhcpState {
-    let resolv_domains = parse_domain_list(&search_domains(resolv).join(" "));
-    let mut dhcp = saved;
-    if !resolv_domains.is_empty() {
-        dhcp.domains = resolv_domains;
+fn appended_uservers(current_conf: &str, head: &str) -> Option<Vec<String>> {
+    let rest = current_conf.strip_prefix(head)?;
+    for line in rest.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if option_value(t, "forward-addr").is_none() {
+            return None;
+        }
     }
-    if mode == Mode::Auto {
-        if let Some(rest) = current_conf.strip_prefix(head) {
-            dhcp.servers = parse_uservers(rest);
-        }
-    } else if dhcp.servers.is_empty() {
-        let appended = current_conf.strip_prefix(head).map(parse_uservers).unwrap_or_default();
-        if !appended.is_empty() {
-            dhcp.servers = appended;
-        } else {
-            let parsed = parse_dhcp_from_stock(current_conf, head, resolv);
-            if !parsed.servers.is_empty() {
-                dhcp.servers = parsed.servers;
-            }
-        }
+    Some(parse_uservers(rest))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_dhcp_state(current_conf: &str, head: &str, saved: DhcpState, resolv: &str) -> DhcpState {
+    let resolv_domains = parse_domain_list(&search_domains(resolv).join(" "));
+    if let Some(servers) = appended_uservers(current_conf, head) {
+        let domains = if servers.is_empty() { Vec::new() } else { resolv_domains };
+        return DhcpState { servers, domains };
+    }
+    let mut dhcp = saved;
+    if dhcp.servers.is_empty() {
+        dhcp.domains.clear();
+    } else if !resolv_domains.is_empty() {
+        dhcp.domains = resolv_domains;
     }
     dhcp
 }
@@ -1246,20 +1277,10 @@ fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, use
     let old = read_dhcp_state(data_dir);
     let env_state = parse_dhcp_env(&|k| std::env::var(k).ok());
     let uv = parse_uservers(uservers);
-    let new_servers = !uv.is_empty();
+    let reason = std::env::var("reason").unwrap_or_default();
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let resolv_domains = parse_domain_list(&search_domains(&resolv).join(" "));
-    let mut state = merge_dhcp_state(old.clone(), env_state.clone());
-    if new_servers {
-        state.servers = uv;
-    }
-    if !env_state.domains.is_empty() {
-        state.domains = env_state.domains;
-    } else if !resolv_domains.is_empty() {
-        state.domains = resolv_domains;
-    } else if !env_state.servers.is_empty() || new_servers {
-        state.domains.clear();
-    }
+    let state = current_dhcp_state(&reason, env_state, uv, resolv_domains);
     if state != old {
         save_dhcp_state(data_dir, &state)?;
     }
@@ -1301,7 +1322,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
     let (head, _from_data) = read_current_head();
     let current_conf = std::fs::read_to_string(conf_path).unwrap_or_default();
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let dhcp = resolve_dhcp_state(mode, &current_conf, &head, read_dhcp_state(data_dir), &resolv);
+    let dhcp = resolve_dhcp_state(&current_conf, &head, read_dhcp_state(data_dir), &resolv);
     let target = render_conf(&head, mode, entries, &dhcp, ca)?;
     validate_unbound(&target, data_dir)?;
     let exe = std::env::current_exe().map_err(|e| format!("не удалось определить путь jarvis: {e}"))?;
@@ -1538,7 +1559,7 @@ fn load_settings(data_dir: &std::path::Path) -> Result<crate::settings::Settings
 pub fn cli_filter(data_dir: &std::path::Path, conf_path: &std::path::Path, uservers: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        return filter_conf_file(data_dir, conf_path, uservers);
+        return record_dns_result(data_dir, filter_conf_file(data_dir, conf_path, uservers));
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1549,7 +1570,7 @@ pub fn cli_filter(data_dir: &std::path::Path, conf_path: &std::path::Path, userv
 
 #[cfg(target_os = "linux")]
 pub fn apply(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
-    sync_unbound(data_dir, mode, entries)
+    record_dns_result(data_dir, sync_unbound(data_dir, mode, entries))
 }
 
 #[cfg(target_os = "android")]
@@ -1566,13 +1587,25 @@ pub fn apply(_data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Resu
     }
 }
 
+pub fn restore_hook(data_dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        return restore_stock_hook(data_dir);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = data_dir;
+        Ok(())
+    }
+}
+
 pub fn init(store: crate::settings::Store, data_dir: std::path::PathBuf) {
     #[cfg(target_os = "linux")]
     {
         let (mode_text, servers_text) = store.with(|s| (s.dns_mode.clone(), s.dns_servers.clone()));
         let mode = Mode::effective(&mode_text, &servers_text);
         let entries = servers(&servers_text);
-        if let Err(e) = sync_unbound(&data_dir, mode, &entries) {
+        if let Err(e) = apply(&data_dir, mode, &entries) {
             log::warn!("DNS: {e}");
         }
     }
@@ -1596,15 +1629,6 @@ forward-zone:
     name: "."
     forward-addr: 77.88.8.1
     forward-addr: 77.88.8.8
-"#;
-
-    const STOCK: &str = r#"server:
-    local-zone: "clck.yandex.net." refuse
-forward-zone:
-    name: "."
-    forward-addr: 77.88.8.1
-    forward-addr: 77.88.8.8
-    forward-addr: 192.168.1.1
 "#;
 
     fn entries(text: &str) -> Vec<Entry> {
@@ -1720,19 +1744,23 @@ forward-zone:
     }
 
     #[test]
-    fn auto_resolves_live_append_and_uses_saved_only_for_filtered_conf() {
+    fn resolves_live_append_and_uses_saved_only_for_filtered_conf() {
         let saved = DhcpState { servers: vec!["192.168.1.1".into()], domains: vec!["old.lan".into()] };
         let live_uv = uservers_text(&["192.168.1.2".into()]);
         let current = format!("{HEAD}{live_uv}");
-        let resolved = resolve_dhcp_state(Mode::Auto, &current, HEAD, saved.clone(), "search new.lan\n");
+        let resolved = resolve_dhcp_state(&current, HEAD, saved.clone(), "search new.lan\n");
         assert_eq!(resolved.servers, ["192.168.1.2"]);
         assert_eq!(resolved.domains, ["new.lan"]);
         let filtered = render_conf(HEAD, Mode::Custom, &entries("1.1.1.1"), &saved, None).unwrap();
-        let resolved = resolve_dhcp_state(Mode::Auto, &filtered, HEAD, saved.clone(), "");
+        let resolved = resolve_dhcp_state(&filtered, HEAD, saved.clone(), "");
         assert_eq!(resolved.servers, ["192.168.1.1"]);
         assert_eq!(resolved.domains, ["old.lan"]);
-        let stock_no_dns = resolve_dhcp_state(Mode::Auto, HEAD, HEAD, saved.clone(), "");
+        let stock_no_dns = resolve_dhcp_state(HEAD, HEAD, saved.clone(), "");
         assert!(stock_no_dns.servers.is_empty());
+        let custom_no_dns = render_conf(HEAD, Mode::Custom, &entries("1.1.1.1"), &DhcpState::default(), None).unwrap();
+        let resolved = resolve_dhcp_state(&custom_no_dns, HEAD, DhcpState::default(), "search old.lan\n");
+        assert!(resolved.servers.is_empty(), "custom DNS must not be treated as DHCP");
+        assert!(resolved.domains.is_empty());
     }
 
     #[test]
@@ -1769,13 +1797,15 @@ forward-zone:
         let stock = "build_resolv_conf()\n{\n\tprintf %s \"$uservers\" >> $ucf\n\tif change_file /etc/unbound/unbound.conf \"$ucf\"; then\n\t\treload\n\tfi\n}\n";
         let patched = patch_hook_text(stock, "/opt/jarvis", "/data/opt/jarvisd").unwrap();
         assert!(patched.contains(HOOK_MARKER));
-        assert!(patched.find(HOOK_MARKER).unwrap() < patched.find("if change_file").unwrap());
-        let expected = "\t# jarvis-dns-filter\n\tif [ -x '/opt/jarvis' ] && '/opt/jarvis' core-info 2>/dev/null | grep -q '\"dns_filter\":true' && [ -f '/data/opt/jarvisd/settings.json' ]; then\n\t\t'/opt/jarvis' dns-filter '/data/opt/jarvisd' \"$ucf\" \"$uservers\" >/dev/null 2>&1 || :\n\tfi\n\tif change_file";
+        assert!(patched.find(HOOK_MARKER).unwrap() < patched.find("change_file /etc/unbound/unbound.conf").unwrap());
+        let expected = "\t# jarvis-dns-filter\n\t_jarvis_dns_failed=\n\tif [ -x '/opt/jarvis' ] && '/opt/jarvis' core-info 2>/dev/null | grep -q '\"dns_filter\":true' && [ -f '/data/opt/jarvisd/settings.json' ]; then\n\t\t'/opt/jarvis' dns-filter '/data/opt/jarvisd' \"$ucf\" \"$uservers\" >/dev/null 2>&1 || _jarvis_dns_failed=1\n\tfi\n\tif [ -z \"${_jarvis_dns_failed:-}\" ] && change_file";
         assert!(patched.contains(expected), "{patched}");
         assert!(!patched.lines().any(|l| l.trim_start().starts_with("exit")));
         assert_eq!(patch_hook_text(&patched, "/other/jarvis", "/other").unwrap(), patched);
         assert_eq!(unpatch_hook_text(&patched).unwrap(), stock);
         assert_eq!(unpatch_hook_text(stock).unwrap(), stock);
+        let old_patch = "build_resolv_conf()\n{\n\tprintf %s \"$uservers\" >> $ucf\n\t# jarvis-dns-filter\n\tif [ -x /opt/jarvis ]; then\n\t\t/opt/jarvis dns-filter /data \"$ucf\" \"$uservers\" >/dev/null 2>&1 || :\n\tfi\n\tif change_file /etc/unbound/unbound.conf \"$ucf\"; then\n\t\treload\n\tfi\n}\n";
+        assert_eq!(unpatch_hook_text(old_patch).unwrap(), stock);
         let patched = patch_hook_text(stock, "/opt/a'b", "/data/x y").unwrap();
         assert!(patched.contains("'/opt/a'\\''b'"));
         assert!(patched.contains("'/data/x y'"));
@@ -1806,20 +1836,54 @@ forward-zone:
     }
 
     #[test]
-    fn merges_empty_dhcp_env_with_saved_state() {
+    fn resets_lease_on_expire_and_uses_only_current_event_data() {
         let old = DhcpState { servers: vec!["192.168.1.1".into()], domains: vec!["lan".into()] };
-        let new = DhcpState { servers: vec![], domains: vec!["home.lan".into()] };
-        let merged = merge_dhcp_state(old.clone(), new);
-        assert_eq!(merged.servers, ["192.168.1.1"]);
-        assert_eq!(merged.domains, ["home.lan"]);
-        assert_eq!(merge_dhcp_state(old.clone(), DhcpState::default()), old);
+        for reason in ["EXPIRE", "EXPIRE6", "RELEASE", "RELEASE6", "NAK", "NAK6", "TIMEOUT", "STOP", "DEPARTED"] {
+            let state = current_dhcp_state(
+                reason,
+                old.clone(),
+                vec!["192.168.1.9".into()],
+                vec!["stale.lan".into()],
+            );
+            assert_eq!(state, DhcpState::default(), "{reason}");
+        }
+        let empty_bound = current_dhcp_state("BOUND", DhcpState::default(), vec![], vec!["stale.lan".into()]);
+        assert_eq!(empty_bound, DhcpState::default());
+        let current = current_dhcp_state(
+            "BOUND",
+            DhcpState { servers: vec!["10.0.0.1".into()], domains: vec!["new.lan".into()] },
+            vec!["192.168.1.2".into()],
+            vec!["old.lan".into()],
+        );
+        assert_eq!(current.servers, ["192.168.1.2"]);
+        assert_eq!(current.domains, ["new.lan"]);
+        let with_resolv = current_dhcp_state(
+            "RENEW",
+            DhcpState { servers: vec!["192.168.1.2".into()], domains: vec![] },
+            vec![],
+            vec!["home.lan".into()],
+        );
+        assert_eq!(with_resolv.domains, ["home.lan"]);
+        let domains_without_servers = current_dhcp_state(
+            "BOUND",
+            DhcpState { servers: vec![], domains: vec!["loan.lan".into()] },
+            vec![],
+            vec!["stale.lan".into()],
+        );
+        assert_eq!(domains_without_servers, DhcpState::default());
     }
 
     #[test]
-    fn discovers_dhcp_servers_from_stock_conf() {
-        let parsed = parse_dhcp_from_stock(STOCK, HEAD, "domain lan\nnameserver 127.0.0.1\n");
-        assert_eq!(parsed.servers, ["192.168.1.1"]);
-        assert_eq!(parsed.domains, ["lan"]);
+    fn info_includes_persisted_error_and_ignores_empty() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dns-info-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("dns").join("error.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "не удалось применить DNS\n").unwrap();
+        assert_eq!(info(&dir)["error"], "не удалось применить DNS");
+        std::fs::write(&path, " \n").unwrap();
+        assert!(info(&dir).get("error").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

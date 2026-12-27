@@ -176,6 +176,17 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("dns-filter") {
         let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Some(dir) = args.first() {
+            let data_dir = std::path::Path::new(dir);
+            jlog::init();
+            if let Ok(data) = std::fs::read(data_dir.join("settings.json"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&data)
+                && let Some(tz) = settings.get("timezone").and_then(|v| v.as_str())
+            {
+                jlog::set_timezone(tz);
+            }
+            logkeep::start(data_dir);
+        }
         let result = match (args.first(), args.get(1), args.get(2)) {
             (Some(dir), Some(conf), Some(uservers)) => dns::cli_filter(
                 std::path::Path::new(dir),
@@ -183,6 +194,20 @@ fn main() {
                 uservers,
             ),
             _ => Err("usage: jarvis dns-filter <data_dir> <conf> <uservers>".into()),
+        };
+        if let Err(e) = result {
+            log::warn!("DNS: {e}");
+            logkeep::flush();
+            eprintln!("DNS: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-restore-hook") {
+        let dir = std::env::args().nth(2);
+        let result = match dir.as_deref() {
+            Some(dir) => dns::restore_hook(std::path::Path::new(dir)),
+            None => Err("usage: jarvis dns-restore-hook <data_dir>".into()),
         };
         if let Err(e) = result {
             eprintln!("DNS: {e}");

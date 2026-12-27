@@ -162,7 +162,10 @@
     if (pending.has(key)) return writes;
     pending.add(key);
     const operation = writes.then(write).catch((error) => {
-      if (!signal.aborted) toast(error.message, true);
+      if (!signal.aborted) {
+        toast(error.message, true);
+        void refresh().catch(() => {});
+      }
     }).finally(() => pending.delete(key));
     writes = operation;
     return operation;
@@ -448,6 +451,9 @@
       <small>Через запятую или пробел, до трёх адресов: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
     {:else}
       <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью.</small>
+    {/if}
+    {#if state.dns?.error}
+      <p class="err" role="alert">{state.dns.error}</p>
     {/if}
   </div>
   <div class="f">

@@ -358,7 +358,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "repo": crate::DEFAULT_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,
     });
-    out["dns"] = crate::dns::info();
+    out["dns"] = crate::dns::info(&app.data_dir);
     let o = out.as_object_mut().unwrap();
     for (k, v) in catalog() {
         o.insert(k.clone(), v.clone());
