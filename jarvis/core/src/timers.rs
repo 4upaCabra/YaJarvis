@@ -164,6 +164,7 @@ const MISSED_TEXT_CHARS: usize = 300;
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
 
 pub struct Timers {
+    pub stopwatch: crate::stopwatch::Stopwatch,
     path: PathBuf,
     st: Mutex<State>,
     missed: Mutex<Vec<Missed>>,
@@ -216,6 +217,7 @@ impl Timers {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Arc::new(Self {
+            stopwatch: Default::default(),
             missed: Mutex::new(missed),
             path,
             st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),

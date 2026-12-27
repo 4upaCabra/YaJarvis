@@ -1,0 +1,165 @@
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Start,
+    Pause,
+    Resume,
+    Reset,
+    Status,
+}
+
+pub fn parse(text: &str) -> Option<Action> {
+    let cmd = crate::fastcmd::norm_text(text);
+    let cmd = cmd.strip_suffix(" пожалуйста").unwrap_or(&cmd);
+    let cmd = cmd.strip_prefix("пожалуйста ").unwrap_or(cmd);
+    Some(match cmd {
+        "запусти секундомер" | "включи секундомер" | "старт секундомера" | "секундомер старт" => {
+            Action::Start
+        }
+        "останови секундомер"
+        | "выключи секундомер"
+        | "секундомер стоп"
+        | "стоп секундомер"
+        | "поставь секундомер на паузу"
+        | "приостанови секундомер"
+        | "секундомер пауза" => Action::Pause,
+        "продолжи секундомер"
+        | "возобнови секундомер"
+        | "продолжай секундомер"
+        | "сними секундомер с паузы" => Action::Resume,
+        "сбрось секундомер" | "обнули секундомер" | "сброс секундомера" => {
+            Action::Reset
+        }
+        "секундомер"
+        | "покажи секундомер"
+        | "сколько на секундомере"
+        | "сколько времени на секундомере"
+        | "сколько прошло на секундомере"
+        | "сколько времени прошло на секундомере"
+        | "что на секундомере" => Action::Status,
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+struct State {
+    started: Option<Instant>,
+    accumulated: Duration,
+    paused: Option<Instant>,
+}
+
+impl State {
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.accumulated + self.started.map_or(Duration::ZERO, |start| now - start)
+    }
+
+    fn apply(&mut self, action: Action, now: Instant) -> String {
+        match action {
+            Action::Reset => {
+                *self = Self::default();
+                "Секундомер сброшен.".into()
+            }
+            Action::Start | Action::Resume if self.started.is_some() => {
+                "Секундомер уже идёт.".into()
+            }
+            Action::Resume | Action::Pause | Action::Status
+                if self.started.is_none() && self.paused.is_none() =>
+            {
+                "Секундомер не запущен.".into()
+            }
+            Action::Start | Action::Resume => {
+                self.started = Some(now);
+                if self.paused.take().is_some() {
+                    "Продолжаю отсчёт.".into()
+                } else {
+                    "Секундомер запущен.".into()
+                }
+            }
+            Action::Pause | Action::Status => {
+                let elapsed = self.elapsed(now);
+                if action == Action::Pause || self.paused.is_some() {
+                    self.accumulated = elapsed;
+                    self.started = None;
+                    self.paused = Some(now);
+                }
+                let time = crate::timers::format_duration_spoken_ru(elapsed.as_secs() as i64);
+                if self.paused.is_some() {
+                    format!("Секундомер остановлен. {time}.")
+                } else {
+                    format!("На секундомере {time}.")
+                }
+            }
+        }
+    }
+
+    fn digits(&self, now: Instant) -> Option<(u8, u8)> {
+        if self.started.is_some()
+            || self
+                .paused
+                .is_some_and(|at| now - at < Duration::from_secs(5))
+        {
+            Some(crate::led_midi::elapsed_digits(
+                self.elapsed(now).as_secs_f64(),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Stopwatch(Mutex<State>);
+
+impl Stopwatch {
+    pub fn apply(&self, action: Action) -> String {
+        self.0.lock().unwrap().apply(action, Instant::now())
+    }
+
+    pub fn digits(&self) -> Option<(u8, u8)> {
+        self.0.lock().unwrap().digits(Instant::now())
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let state = self.0.lock().unwrap();
+        serde_json::json!({
+            "running": state.started.is_some(),
+            "paused": state.paused.is_some(),
+            "elapsed_ms": state.elapsed(Instant::now()).as_millis(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopwatch_voice_and_display() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert_eq!(parse("стоп"), None);
+        assert_eq!(parse("не запускай секундомер"), None);
+        assert_eq!(parse("останови таймер"), None);
+        state.apply(parse("запусти секундомер").unwrap(), start);
+        state.apply(Action::Start, at(10));
+        assert_eq!(state.digits(at(65)), Some((1, 5)));
+        state.apply(parse("останови секундомер").unwrap(), at(65));
+        assert_eq!(state.digits(at(69)), Some((1, 5)));
+        assert_eq!(state.digits(at(70)), None);
+        assert!(
+            state
+                .apply(parse("сколько на секундомере").unwrap(), at(80))
+                .contains("1 минута 5 секунд")
+        );
+        state.apply(parse("продолжи секундомер").unwrap(), at(90));
+        assert_eq!(state.digits(at(91)), Some((1, 6)));
+        assert_eq!(state.digits(at(3625)), Some((1, 0)));
+        state.apply(parse("сбрось секундомер").unwrap(), at(3626));
+        assert_eq!(state.digits(at(3626)), None);
+        assert_eq!(state.elapsed(at(3627)), Duration::ZERO);
+    }
+}

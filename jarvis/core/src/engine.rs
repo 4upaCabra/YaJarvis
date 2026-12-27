@@ -2562,6 +2562,12 @@ impl Engine {
             self.execute_ha_phrase(&crate::phrasespot::norm(&cmd), epoch);
             return true;
         }
+        if !alarm && let Some(action) = crate::stopwatch::parse(&cmd) {
+            let reply = self.timers.stopwatch.apply(action);
+            self.journal.note("секундомер", &text, &reply);
+            self.speak_local(&reply);
+            return true;
+        }
         if !alarm && crate::offline_voice::asks_time(&cmd) {
             self.timers.show_clock();
             let now=self.store.now();
@@ -4709,7 +4715,8 @@ impl Engine {
                     pre_checked_text.clone_from(&text);
                     let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = crate::multiroom::house::matches(&command)
+                    let should_pre_mute = crate::stopwatch::parse(&command).is_some()
+                        || crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
@@ -4942,6 +4949,15 @@ impl Engine {
             quiet();
             note("аккумулятор", &reply);
             return HandleResult::DoneSay(reply);
+        }
+        if let Some(action) = crate::stopwatch::parse(&cmd) {
+            if !x.dialog().claim_local_schedule() {
+                return HandleResult::Pass;
+            }
+            quiet();
+            let answer = self.timers.stopwatch.apply(action);
+            note("секундомер", &answer);
+            return HandleResult::DoneSay(answer);
         }
         if fastcmd::no_schedule_action(&cmd) {
             quiet();

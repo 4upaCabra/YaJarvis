@@ -162,6 +162,11 @@ fn delayed_json(now_z: &jiff::Zoned) -> Vec<Value> {
     }).collect()
 }
 
+pub async fn stopwatch(State(app): State<App>, Json(action): Json<crate::stopwatch::Action>) -> Response {
+    app.timers.stopwatch.apply(action);
+    ok()
+}
+
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
@@ -170,6 +175,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
         .ringing_item()
         .map(|item| timer_item_json(&app, &now_z, &item));
     Json(json!({
+        "stopwatch": app.timers.stopwatch.snapshot(),
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
         "delayed": delayed_json(&now_z),
