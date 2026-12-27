@@ -1890,7 +1890,7 @@ impl Engine {
                             || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire))
                             || offline_home
                             || e.timers.is_ringing()
-                            || e.timers.stopwatch.running()
+                            || e.timers.stopwatch.active()
                             || e.saying.load(Ordering::Relaxed)
                             || e.player.playing()
                         {
@@ -2628,14 +2628,15 @@ impl Engine {
         });
     }
 
-    fn pause_stopwatch_if_idle(&self, phrase: &str) -> Option<String> {
+    fn stopwatch_short_command(&self, phrase: &str) -> Option<String> {
         if self.talking() || self.player.playing() || self.music_playing() || self.timers.is_ringing() {
             return None;
         }
-        if !matches!(fastcmd::norm_text(phrase).as_str(), "стоп" | "stop" | "пауза") {
-            return None;
-        }
-        let answer = self.timers.stopwatch.pause_running()?;
+        let answer = match fastcmd::norm_text(phrase).as_str() {
+            "стоп" | "stop" | "пауза" => self.timers.stopwatch.pause_running()?,
+            "продолжи" => self.timers.stopwatch.resume_paused()?,
+            _ => return None,
+        };
         self.journal.note("секундомер", phrase, &answer);
         Some(answer)
     }
@@ -2670,7 +2671,7 @@ impl Engine {
                 self.music.paused_recently()
             );
         }
-        if self.pause_stopwatch_if_idle(phrase).is_some() {
+        if self.stopwatch_short_command(phrase).is_some() {
             return;
         }
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
@@ -7583,9 +7584,15 @@ mod tests {
         let watch = &timers.stopwatch;
         let now = engine.store.get().now();
 
+        engine.on_command("продолжи");
+        assert!(!watch.active());
         watch.apply(Action::Start);
         engine.on_command("стоп");
         assert_eq!(watch.snapshot()["paused"], true);
+        assert!(watch.active());
+        engine.on_command("продолжи");
+        assert_eq!(watch.snapshot()["running"], true);
+        engine.on_command("пауза");
         assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");
         assert!(watch.digits().is_none());
 
@@ -7593,12 +7600,12 @@ mod tests {
         timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() + 60, 60, "".into(), vec![]);
         timers.handle_voice("сбрось таймер", &now).unwrap();
         assert!(timers.list().is_empty());
-        assert!(watch.running());
+        assert_eq!(watch.snapshot()["running"], true);
         timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
         timers.check_due(now.timestamp().as_second(), &now).unwrap();
         engine.on_command("стоп");
         assert!(!timers.is_ringing());
-        assert!(watch.running());
+        assert_eq!(watch.snapshot()["running"], true);
         engine.on_command("пауза");
         assert_eq!(watch.snapshot()["paused"], true);
         let _ = std::fs::remove_dir_all(dir);

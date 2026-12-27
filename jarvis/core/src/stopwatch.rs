@@ -128,8 +128,15 @@ impl State {
 pub struct Stopwatch(Mutex<State>);
 
 impl Stopwatch {
-    pub fn running(&self) -> bool {
-        self.0.lock().unwrap().started.is_some()
+    pub fn active(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        state.started.is_some() || state.paused.is_some()
+    }
+
+    pub fn resume_paused(&self) -> Option<String> {
+        let mut state = self.0.lock().unwrap();
+        state.paused?;
+        Some(state.apply(Action::Resume, Instant::now()))
     }
 
     pub fn pause_running(&self) -> Option<String> {
