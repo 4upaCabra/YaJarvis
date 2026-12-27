@@ -151,7 +151,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("core-info") {
         let image = jarvis_station::Image { format: jarvis_station::IDENTITY.into(), version: version().into(),
             arch: jarvis_station::arch().into(), modules: plugins::compiled_modules() };
-        println!("{}", serde_json::to_string(&image).unwrap());
+        let mut info = serde_json::to_value(&image).unwrap();
+        info["dns_filter"] = true.into();
+        println!("{}", serde_json::to_string(&info).unwrap());
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("patch-launch") {
@@ -169,8 +171,20 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("dns-sync") {
-        let dir = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| "/data/opt/jarvisd".into());
-        if let Err(e) = dns::cli_sync(&dir) {
+        // старый хук 20-jarvis-dns мог вызвать dns-sync до обновления; не поднимаем демон из dhcpcd
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-filter") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let result = match (args.first(), args.get(1), args.get(2)) {
+            (Some(dir), Some(conf), Some(uservers)) => dns::cli_filter(
+                std::path::Path::new(dir),
+                std::path::Path::new(conf),
+                uservers,
+            ),
+            _ => Err("usage: jarvis dns-filter <data_dir> <conf> <uservers>".into()),
+        };
+        if let Err(e) = result {
             eprintln!("DNS: {e}");
             std::process::exit(1);
         }
