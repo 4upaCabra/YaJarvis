@@ -1189,6 +1189,10 @@ struct Live {
 
 const REFRESH: Duration = Duration::from_millis(100);
 const LIVE_FRAME: Duration = Duration::from_millis(33);
+/// Как часто сверяем яркость двух контроллеров дисплея Миди.
+const DRIVE_CHECK: Duration = Duration::from_secs(1);
+/// Запись яркости теряется по дороге к контроллеру, а файл помнит её как удачную. Поэтому повторяем.
+const DRIVE_REPEAT: Duration = Duration::from_secs(10);
 
 pub struct Display {
     sync: Vec<PathBuf>,
@@ -1199,6 +1203,31 @@ pub struct Display {
     live: Option<Live>,
     /// Приглушение по освещённости комнаты (1 — как есть).
     dim: f64,
+    drive: Option<Drive>,
+}
+
+/// Общая яркость двух контроллеров дисплея Миди. Алиса меняет её по датчику света, каждому по очереди.
+struct Drive {
+    paths: [PathBuf; 2],
+    seen: Option<[u8; 2]>,
+    checked: Option<Instant>,
+    written: Option<Instant>,
+}
+
+/// Какую яркость поставить обоим контроллерам; None — трогать нечего.
+fn drive_level(seen: Option<[u8; 2]>, now: [u8; 2], alice: bool) -> Option<u8> {
+    if !alice {
+        return (now != [u8::MAX; 2]).then_some(u8::MAX);
+    }
+    if now[0] == now[1] {
+        return None;
+    }
+    // Алиса пишет в контроллеры по очереди, и одна запись может потеряться: верна та яркость, что изменилась.
+    match seen.map(|old| [old[0] != now[0], old[1] != now[1]]) {
+        Some([true, false]) => Some(now[0]),
+        Some([false, true]) => Some(now[1]),
+        _ => Some(now[0].min(now[1])),
+    }
 }
 
 impl Display {
@@ -1228,9 +1257,35 @@ impl Display {
             let channels = SEGMENTS.map(|segment| Some(base.join(format!("{prefix}:white:clock-{segment}/brightness"))));
             (sync.to_vec(), channels)
         };
+        let drive = base.join("cucumber:sync:clock-0/brightness").is_file()
+            .then(|| ["3-0037", "3-0021"].map(|chip| Path::new("/sys/bus/i2c/devices").join(chip).join("current")))
+            .filter(|paths| paths.iter().all(|p| p.is_file()))
+            .map(|paths| Drive { paths, seen: None, checked: None, written: None });
         sync.iter().chain(channels.iter().flatten()).all(|p| p.is_file()).then_some(Self {
-            sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0,
+            sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0, drive,
         })
+    }
+
+    /// Держит оба контроллера дисплея на одной яркости: без этого часть цифр бывает заметно ярче.
+    pub fn balance(&mut self, alice: bool, now: Instant) {
+        let Some(drive) = &mut self.drive else { return };
+        if drive.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
+            return;
+        }
+        drive.checked = Some(now);
+        let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
+        let (Some(first), Some(second)) = (read(&drive.paths[0]), read(&drive.paths[1])) else { return };
+        let levels = [first, second];
+        let level = drive_level(drive.seen, levels, alice);
+        let levels = level.map_or(levels, |v| [v; 2]);
+        drive.seen = Some(levels);
+        let repeat = drive.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
+        if level.is_some() || repeat {
+            drive.written = Some(now);
+            for (path, level) in drive.paths.iter().zip(levels) {
+                let _ = fs::write(path, level.to_string());
+            }
+        }
     }
 
     /// Превью из панели: всегда поверх событий; None — остановить и вернуть дисплей.
@@ -1413,7 +1468,7 @@ impl Display {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::led::gamma_brightness;
     use super::*;
 
@@ -1494,6 +1549,56 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    /// Дисплей из обычных файлов.
+    pub(crate) fn file_display(dir: &Path) -> Display {
+        fs::create_dir_all(dir).unwrap();
+        let channels = SEGMENTS.map(|name| Some(dir.join(name)));
+        for p in channels.iter().flatten() { fs::write(p, "0").unwrap(); }
+        Display {
+            channels, sync: vec![dir.join("sync-a"), dir.join("sync-b")],
+            current: None, saved: None, live: None, last_frame: None, dim: 1.0,
+            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], seen: None, checked: None, written: None }),
+        }
+    }
+
+    #[test]
+    fn both_halves_of_the_clock_keep_one_brightness() {
+        // Фото из чата: три последние секции ярко, остальные по освещённости комнаты.
+        assert_eq!(drive_level(None, [13, 255], true), Some(13));
+        // Алиса изменила яркость, вторая запись потерялась: верим той, что изменилась.
+        assert_eq!(drive_level(Some([172, 172]), [170, 172], true), Some(170));
+        assert_eq!(drive_level(Some([13, 13]), [13, 200], true), Some(200));
+        assert_eq!(drive_level(Some([13, 13]), [40, 40], true), None);
+        // Без Алисы яркостью управляет сам Джарвис, контроллеры на полной.
+        assert_eq!(drive_level(Some([13, 13]), [13, 13], false), Some(255));
+        assert_eq!(drive_level(None, [255, 255], false), None);
+
+        let dir = std::env::temp_dir().join(format!("midi-drive-{}", std::process::id()));
+        let mut d = file_display(&dir);
+        let (a, b) = (dir.join("current-a"), dir.join("current-b"));
+        let both = || [&a, &b].map(|p| fs::read_to_string(p).unwrap().trim().parse::<u8>().unwrap());
+        fs::write(&a, "13\n").unwrap();
+        fs::write(&b, "255\n").unwrap();
+        let t0 = Instant::now();
+        d.balance(true, t0);
+        assert_eq!(both(), [13, 13]);
+        // Каждый кадр файлы не читаем, но через секунду расхождение замечаем.
+        fs::write(&b, "90").unwrap();
+        d.balance(true, t0 + Duration::from_millis(100));
+        assert_eq!(both(), [13, 90]);
+        d.balance(true, t0 + Duration::from_millis(1100));
+        assert_eq!(both(), [90, 90]);
+        // Запись могла не дойти до контроллера, хотя файл её помнит: раз в 10 секунд повторяем.
+        fs::write(&a, "90\n").unwrap();
+        d.balance(true, t0 + Duration::from_millis(3000));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "90\n");
+        d.balance(true, t0 + Duration::from_millis(11_200));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "90");
+        d.balance(false, t0 + Duration::from_millis(12_300));
+        assert_eq!(both(), [255, 255]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn idle_clock_rewrites_missing_segments_and_releases_both_controllers() {
         let dir = std::env::temp_dir().join(format!("midi-clock-{}", std::process::id()));
@@ -1501,7 +1606,7 @@ mod tests {
         let mut d = Display {
             channels: SEGMENTS.map(|name| Some(dir.join(name))),
             sync: vec![dir.join("sync-a"), dir.join("sync-b")],
-            current: None, saved: None, live: None, last_frame: None, dim: 1.0,
+            current: None, saved: None, live: None, last_frame: None, dim: 1.0, drive: None,
         };
         let mut f = [0; SEGMENTS.len()];
         f[..28].fill(100);

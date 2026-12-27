@@ -52,6 +52,14 @@ const liveModels = [
   ["gpt-live-1.2", "GPT-Live 1.2"],
   ["gpt-live-1", "GPT-Live 1"],
 ];
+/** Переписка, поиск и поручения у Gemini Live: разговорная модель их не выполняет. */
+export const geminiTextModels = [
+  ["", "Автоматически"],
+  ["gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
+  ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"],
+  ["gemini-2.5-flash", "Gemini 2.5 Flash"],
+];
 const defaultStt = { elevenlabs: "scribe_v2", openai: "gpt-4o-mini-transcribe", gemini: "gemini-3.5-transcribe" };
 const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts", gemini: "gemini-3.1-flash-tts-preview" };
 const textProviders = [
@@ -121,6 +129,8 @@ export function brainOptions(state, profile) {
     : (usesOpenAiModel(profile.llm_engine) ? "" : profile.llm_model);
   const tts = modelOptions(ttsModels, defaultTts, profile.tts_engine, profile.tts_model);
   const defaultGemini = chosen(gemini, profile.live_model);
+  // От прежнего движка могла остаться модель OpenAI: для Gemini она не подходит.
+  const geminiText = profile.engine === "gemini" && profile.llm_model?.startsWith("gemini-") ? profile.llm_model : "";
   const knownGemini = new Set(geminiInfo.map(({ id }) => id));
   const savedGemini = Array.isArray(profile.gemini_models)
     ? profile.gemini_models.filter((id) => typeof id === "string" && id.trim() && knownGemini.has(id.trim()))
@@ -134,11 +144,12 @@ export function brainOptions(state, profile) {
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },
-    models: { backend, gemini, geminiInfo, realtime: realtimeModels, live: optionsWithCurrent(liveModels, profile.engine === "openai" ? profile.live_model : ""), stt: stt.options, tts: tts.options },
+    models: { backend, gemini, geminiInfo, geminiText: optionsWithCurrent(geminiTextModels, geminiText), realtime: realtimeModels, live: optionsWithCurrent(liveModels, profile.engine === "openai" ? profile.live_model : ""), stt: stt.options, tts: tts.options },
     initial: {
       backend: chosen(backend, profile.backend_model),
       gemini: defaultGemini,
       geminiModels,
+      geminiText,
       realtime: chosen(realtimeModels, profile.live_model),
       live: (profile.engine === "openai" && profile.live_model) || liveModels[0][0],
       stt: stt.values,

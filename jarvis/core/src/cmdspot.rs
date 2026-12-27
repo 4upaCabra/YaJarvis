@@ -15,7 +15,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub type OnHit = Arc<dyn Fn(String) + Send + Sync>;
+pub type OnHit = Arc<dyn Fn(String, Option<f32>) + Send + Sync>;
+
+pub(crate) fn parse_hit_line(line: &str) -> Option<(String, Option<f32>)> {
+    let rest = line.strip_prefix("HIT ")?;
+    let (raw_phrase, raw_conf) = match rest.split_once('\t') {
+        Some((p, c)) => (p, Some(c)),
+        None => (rest, None),
+    };
+    let phrase = raw_phrase.trim();
+    if phrase.is_empty() {
+        return None;
+    }
+    let conf = raw_conf
+        .and_then(|c| c.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    Some((phrase.to_string(), conf))
+}
 
 #[derive(Default)]
 struct St {
@@ -339,6 +355,21 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn parse_hit_line_extracts_phrase_and_optional_confidence() {
+        assert_eq!(parse_hit_line("HIT стоп"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\t0.4840"), Some(("стоп".into(), Some(0.484))));
+        assert_eq!(
+            parse_hit_line("HIT  включи свет \t0.9123 "),
+            Some(("включи свет".into(), Some(0.9123)))
+        );
+        assert_eq!(parse_hit_line("HIT стоп\tbad"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\t-1.0"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\tNaN"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("OTHER стоп"), None);
+        assert_eq!(parse_hit_line("HIT "), None);
+    }
 }
 
 const IDLE_STOP: Duration = Duration::from_secs(120);
@@ -355,6 +386,8 @@ pub struct CmdSpotter {
     active: Arc<AtomicBool>,
     /// spotcmd умеет три канала (JARVIS_SPOT_CH3): модели слова Яндекса получают их как у Алисы.
     ch3: bool,
+    /// Подстраивать пороги «стоп»/«пауза» только для встроенного распознавателя команд.
+    tune_stop: bool,
 }
 
 /// Новый spotcmd понимает JARVIS_SPOT_CH3; старый (с прежней установки) — только моно.
@@ -501,6 +534,7 @@ impl CmdSpotter {
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
             ch3: false,
+            tune_stop: true,
         })
     }
 
@@ -531,6 +565,7 @@ impl CmdSpotter {
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
+            tune_stop: false,
         })
     }
 
@@ -598,6 +633,10 @@ impl CmdSpotter {
         }
         if self.ch3 {
             cmd.env("JARVIS_SPOT_CH3", "1");
+        }
+        if self.tune_stop {
+            cmd.env("JARVIS_SPOT_STOP_THR", "0.30");
+            cmd.env("JARVIS_SPOT_PAUSE_THR", "0.45");
         }
         cmd.env(
             "LD_LIBRARY_PATH",
@@ -684,8 +723,8 @@ impl CmdSpotter {
             (self.on_hit.clone(), self.st.clone(), self.active.clone(), self.models.clone());
         let _ = std::thread::Builder::new().name("spotcmd-out".into()).stack_size(128 * 1024).spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(p) = line.strip_prefix("HIT ") {
-                    on_hit(p.trim().to_string());
+                if let Some((phrase, conf)) = parse_hit_line(&line) {
+                    on_hit(phrase, conf);
                 }
             }
             let status = child.wait();

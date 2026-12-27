@@ -1182,15 +1182,20 @@ fn reminder_day(now: &jiff::Zoned, target: &jiff::Zoned) -> String {
     else { target.strftime("%d.%m.%Y").to_string() }
 }
 
+/// Поле от модели: пустая строка — то же, что его нет.
+pub(crate) fn given<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
 pub(crate) fn reminder_fire(now: &jiff::Zoned, args: &Value) -> Result<i64, &'static str> {
     let current = now.timestamp().as_second();
-    if args["time"].is_null() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
+    if given(args, "time").is_none() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
         let secs = duration_arg(args);
         if !(1..=31_536_000).contains(&secs) { return Err("Укажите задержку от секунды до года"); }
         return Ok(current + secs);
     }
     let (h,m) = args["time"].as_str().and_then(parse_hhmm).ok_or("Укажите время напоминания")?;
-    let Some(date) = args.get("date").filter(|v| !v.is_null()) else {
+    let Some(date) = given(args, "date") else {
         return next_clock_fire(now, h, m, &[]).ok_or("Не удалось вычислить время напоминания");
     };
     let date = date.as_str().and_then(|d| d.parse::<jiff::civil::Date>().ok())
@@ -2134,6 +2139,22 @@ mod tests {
         assert!(reminder_fire(&z, &json!({"date":"2026-11-28","time":"08:00"})).is_err());
         assert!(reminder_fire(&z, &json!({"date":"2026-11-31","time":"12:00"})).is_err());
         assert!(reminder_fire(&z, &json!({"in_minutes":i64::MAX})).is_err());
+    }
+
+    /// ChatGPT по подписке заполняет все поля: чего нет, то пустая строка и нули (#350).
+    #[test]
+    fn empty_time_and_date_mean_not_given() {
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let full = |seconds: i64, minutes: i64, time: &str, date: &str| json!({"seconds":seconds,"minutes":minutes,"hours":0,"time":time,"date":date,"id":"","all":false});
+        assert_eq!(reminder_fire(&z, &full(60, 0, "", "")), Ok(now + 60));
+        assert_eq!(reminder_fire(&z, &full(0, 1, "", "")), Ok(now + 60));
+        assert_eq!(reminder_fire(&z, &full(0, 1, " ", " ")), Ok(now + 60));
+        // Время назвали, а дату оставили пустой: ближайшее такое время.
+        assert_eq!(reminder_fire(&z, &full(0, 0, "12:00", "")), reminder_fire(&z, &json!({"time":"12:00"})));
+        // Не назвали ничего: по-прежнему просим время.
+        assert!(reminder_fire(&z, &full(0, 0, "", "")).is_err());
+        assert!(reminder_fire(&z, &full(0, 0, "", "2026-11-29")).is_err());
     }
 
     #[test]

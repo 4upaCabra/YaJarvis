@@ -91,4 +91,19 @@ mod tests {
         assert_eq!(shares.len(), 2 + 4 + 1216 + 4 + 32);
         assert_eq!(hello.extensions[&65037].len(), 281);
     }
+
+    #[test]
+    fn firefox_profile_works_without_a_server_name() {
+        // Вместо имени сервера адрес: rustls не кладёт SNI, и раньше профиль firefox отказывался подключаться.
+        let key = URL_SAFE_NO_PAD.encode(PublicKey::from(&StaticSecret::from([42; 32])).as_bytes());
+        let link = format!(
+            "vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:443?security=reality&pbk={key}&sid=&sni=127.0.0.1&flow=xtls-rprx-vision&fp=firefox"
+        );
+        let mut client = reality::client(&Config::parse(&link).unwrap()).unwrap();
+        let mut wire = Vec::new();
+        client.write_tls(&mut wire).unwrap();
+        let hello = Hello::parse(&wire[5..]).unwrap();
+        assert!(!hello.extensions.contains_key(&0));
+        assert_eq!(hello.extensions.len(), 14);
+    }
 }

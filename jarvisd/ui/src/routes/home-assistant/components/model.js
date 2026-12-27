@@ -162,7 +162,7 @@ export const hasColorTemp = (e) =>
     || colorModes(e).includes("color_temp"));
 
 /** Эффекты лампы без повторов: WLED отдаёт одинаковые названия, а список на странице повторов не терпит. */
-export const effectsOf = (e) => [...new Set(Array.isArray(e?.attributes?.effect_list) ? e.attributes.effect_list : [])];
+export const effectsOf = (e) => [...new Set(Array.isArray(e?.attributes?.effect_list) ? e.attributes.effect_list.filter(Boolean) : [])];
 
 export const hasEffects = (e) => domain(e) === "light" && effectsOf(e).length > 0;
 

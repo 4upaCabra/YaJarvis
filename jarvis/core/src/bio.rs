@@ -42,15 +42,16 @@ pub async fn speaker_note(speaker: Option<Speaker>) -> String {
             return String::new();
         }
     };
-    match heard {
+    let note = match heard {
         Heard::Known(name) => format!(
             "\nПо голосу сейчас говорит {name}. Можно обращаться по имени. Это догадка по звуку, а не подтверждение прав доступа."
         ),
         Heard::Likely(name) => format!(
             "\nГолос похож на {name}, но узнан не точно. Можно осторожно обратиться по имени. Если ответ зависит от того, кто говорит, сначала уточни."
         ),
-        _ => "\nГолос собеседника не узнан, не обращайся к нему по имени.".into(),
-    }
+        _ => "\nГолос собеседника не узнан, не обращайся к нему по имени.".to_string(),
+    };
+    note + " В прошлых репликах мог говорить другой человек: кто говорит сейчас, решает эта строка, а не история."
 }
 
 /// Имя попадает в инструкции модели, поэтому только буквы, пробел, дефис и апостроф.
@@ -614,6 +615,16 @@ mod tests {
         let note = speaker_note(Some(rx)).await;
         assert!(note.contains("Анна") && note.contains("не точно"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_voice_now_beats_the_name_from_past_talks() {
+        for heard in [Heard::Known("Анна".into()), Heard::Likely("Анна".into()), Heard::Unknown] {
+            let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
+            tx.send(heard.clone()).unwrap();
+            let note = speaker_note(Some(rx)).await;
+            assert!(note.contains("В прошлых репликах мог говорить другой человек"), "{heard:?}: {note}");
+        }
     }
 
     #[tokio::test]

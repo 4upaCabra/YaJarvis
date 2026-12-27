@@ -526,6 +526,7 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
+        if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
@@ -1056,8 +1057,7 @@ fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool
             if let Some(status) = child.try_wait()? {
                 log_aplay_exit(child, status);
             } else {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_player(child);
             }
             // #214: звук ушёл в общий вывод, а тот стоит. По состоянию видно, кто его держит.
             let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap_or_default();
@@ -1087,8 +1087,14 @@ fn reap_interrupted(child: &mut Child) {
         if !matches!(child.try_wait(), Ok(None)) { return; }
         thread::sleep(Duration::from_millis(10));
     }
+    kill_player(child);
+}
+
+/// Убить зависший плеер и убрать за ним: иначе следующий звук зависнет (#312).
+fn kill_player(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+    crate::dmix::free_abandoned();
 }
 
 fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
@@ -1096,8 +1102,8 @@ fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
         if child.try_wait()?.is_some() { return Ok(()); }
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    child.wait().map(|_| ())
+    kill_player(child);
+    Ok(())
 }
 
 /// Отправить WAV (16 кГц моно) в сокет микрофона кусками по 10 мс в реальном времени — для проверки на колонке.

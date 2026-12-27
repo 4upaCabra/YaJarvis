@@ -271,6 +271,8 @@ struct Midi {
     // До выхода из Mode::Alarm не показываем волны будильника после остановки таймера.
     timer_signal: bool,
     title: Option<crate::led_midi::TrackTitle>,
+    /// На дисплее отсчёт таймера самой Алисы (#291).
+    alice_timer: bool,
     playback: PlaybackDisplayState,
     /// Местное время для часов, которые рисует прошивка: по нему видно, что минута сменилась.
     wall_fn: Option<Box<dyn Fn() -> (u8, u8) + Send + Sync>>,
@@ -1603,6 +1605,14 @@ impl St {
         } else {
             self.midi.expression = None;
         }
+        // Отсчёт и звонок таймера Алисы рисует она сама: наши часы и музыка поверх мигали бы вперемешку (#291).
+        if self.midi.alice_timer {
+            xfade.forget();
+            if display.pending() {
+                display.discard();
+            }
+            return true;
+        }
         // Эквалайзер, бегущая строка или прогресс / текст от плагина.
         let show_progress = self.midi.music.is_some_and(|l| l.display.is_progress())
             || self.midi.playback.has_custom_text();
@@ -2239,6 +2249,10 @@ impl St {
         self.dim = self.ambient_dim(Instant::now());
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
+            let alice = crate::alice::present();
+            display.balance(alice, Instant::now());
+            // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
+            self.midi.alice_timer &= alice;
         }
         self.draw_station3_clock();
         if self.midi.ring.is_some() {
@@ -2799,6 +2813,14 @@ impl Leds {
     pub fn clock_display_available(&self) -> bool {
         let st = self.inner.st.lock().unwrap();
         st.midi.display.is_some() || !st.clock.is_empty() || st.station3.is_some()
+    }
+
+    pub fn set_alice_timer(&self, shown: bool) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.midi.alice_timer != shown {
+            st.midi.alice_timer = shown;
+            self.inner.wake.notify_one();
+        }
     }
 
     pub fn set_track_title(&self, title: &str) {
@@ -5044,6 +5066,39 @@ mod tests {
         assert!(read_int(&dir.join("mini2:white:clock-f1/brightness")) > 0);
         assert_eq!(read_int(&dir.join("mini2:white:clock-g1/brightness")), 0);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn jarvis_clock_leaves_the_display_to_alices_timer() {
+        let dir = std::env::temp_dir().join(format!("alice-timer-{}", crate::settings::rand_hex(6)));
+        let mut st = state_with_clock(vec![]);
+        st.midi.display = Some(crate::led_midi::tests::file_display(&dir));
+        let own_timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let own = own_timer.clone();
+        st.clock_fn = Some(Box::new(move || Some(ClockReading {
+            hh: 5, mm: 31, brightness: 100, dot: None, timer: own.load(std::sync::atomic::Ordering::Relaxed),
+            preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        let top = dir.join("a1");
+        let draw = |st: &mut St| {
+            std::fs::write(&top, "7").unwrap(); // сюда рисует Алиса
+            if !st.render_display(None) { st.draw_clock_time(); }
+            read_int(&top)
+        };
+        assert_eq!(draw(&mut st), 255);
+        // Алиса ведёт отсчёт: Джарвис не пишет ни одного сегмента.
+        st.midi.alice_timer = true;
+        assert_eq!(draw(&mut st), 7);
+        // Свой таймер Джарвиса и разговор по-прежнему видны.
+        own_timer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(draw(&mut st), 255);
+        own_timer.store(false, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(draw(&mut st), 7);
+        st.midi.alice_timer = false;
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(draw(&mut st), 255);
         let _ = std::fs::remove_dir_all(dir);
     }
 

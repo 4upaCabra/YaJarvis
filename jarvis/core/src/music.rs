@@ -151,6 +151,8 @@ fn snapshot_cover(snapshot: &Value, id: &str) -> Option<String> {
 }
 
 const LOCAL_RESUME_WINDOW: Duration = Duration::from_secs(300);
+/// Сколько секунд верим времени трека без вестей от плагина.
+const PROGRESS_STALE: f64 = 20.0;
 const RECENT_HISTORY_FILE: &str = "music-history.json";
 const RECENT_HISTORY_MAX: usize = 60;
 const UNIFIED_HISTORY_MAX: usize = 50;
@@ -609,11 +611,12 @@ impl Music {
     pub(crate) fn playing_progress(&self) -> Option<PlaybackProgress> {
         let state = self.state.lock().unwrap();
         if state.playing {
-            let dt = self
-                .remote_at
-                .lock()
-                .unwrap()
-                .map_or(0.0, |at| at.elapsed().as_secs_f64().min(5.0));
+            let age = self.remote_at.lock().unwrap().map_or(0.0, |at| at.elapsed().as_secs_f64());
+            // Играющий плагин сообщает о себе каждую секунду. Замолчал — время трека на дисплее уже неправда.
+            if age > PROGRESS_STALE {
+                return None;
+            }
+            let dt = age.min(5.0);
             let cur_dur = state
                 .cur
                 .as_object()
@@ -666,7 +669,7 @@ impl Music {
         drop(state);
         let alice = self.alice.lock().unwrap();
         if alice.playing() {
-            let (pos, dur) = alice.progress();
+            let (pos, dur) = alice.progress()?;
             return Some(PlaybackProgress {
                 pos,
                 dur,
@@ -2057,7 +2060,7 @@ impl Music {
         }
         let (op, args, answer) = command?;
         if op == "status" {
-            return Some(self.state().status);
+            return Some(now_playing(&self.state()));
         }
         if op == "upcoming" {
             return Some(self.upcoming(host).await);
@@ -3431,6 +3434,28 @@ fn track_id(v: &Value) -> String {
     String::new()
 }
 
+/// Что сейчас играет, словами для модели: в статусе плагина обычно одно название,
+/// и на «кто поёт?» отвечать было нечем (#338).
+fn now_playing(state: &Remote) -> String {
+    let Some(cur) = state.cur.as_object() else { return state.status.clone() };
+    let title = str_field(cur, &["Title", "title"]);
+    let author = str_field(cur, &["Author", "author"]);
+    let album = str_field(cur, &["Album", "album"]);
+    if title.is_empty() || !state.status.contains(title) || author.is_empty() || state.status.contains(author) {
+        return state.status.clone();
+    }
+    with_artist(state.status.trim_end_matches('.'), author, album)
+}
+
+pub(crate) fn with_artist(playing: &str, author: &str, album: &str) -> String {
+    let album = album.trim_matches(|c| matches!(c, '«' | '»' | '"' | ' '));
+    match (author.is_empty(), album.is_empty()) {
+        (true, _) => format!("{playing}."),
+        (_, true) => format!("{playing}, исполнитель {author}."),
+        _ => format!("{playing}, исполнитель {author}, альбом «{album}»."),
+    }
+}
+
 fn track_title(v: &Value) -> String {
     v.as_object()
         .map(|obj| str_field(obj, &["Title", "title"]).to_owned())
@@ -3637,6 +3662,41 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn now_playing_names_the_artist_and_album() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("jarvis-now-playing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let ask = |state: Value| {
+            let m = Music::default();
+            m.event_from("yandex-music", "music.state", state);
+            let host = host.clone();
+            async move { m.control(&host, "что играет").await.unwrap() }
+        };
+        let song = |status: &str, cur: Value| json!({"active": true, "playing": true, "status": status, "cur": cur});
+        // #338: плагин пишет в статус только название, на «кто поёт?» модель отвечать нечем.
+        let queen = json!({"ID": "1", "Title": "I Want To Break Free", "Author": "Queen", "Album": "«Богемская рапсодия»"});
+        assert_eq!(
+            ask(song("Играет «I Want To Break Free»", queen.clone())).await,
+            "Играет «I Want To Break Free», исполнитель Queen, альбом «Богемская рапсодия»."
+        );
+        assert_eq!(
+            ask(song("На паузе «I Want To Break Free»", queen.clone())).await,
+            "На паузе «I Want To Break Free», исполнитель Queen, альбом «Богемская рапсодия»."
+        );
+        // Плагин уже назвал исполнителя сам, или статус не про эту песню: не повторяем и не добавляем.
+        assert_eq!(ask(song("Играет Queen: I Want To Break Free", queen.clone())).await, "Играет Queen: I Want To Break Free");
+        assert_eq!(ask(song("Загружаю", queen)).await, "Загружаю");
+        // Исполнителя или альбома нет: лишних слов нет.
+        assert_eq!(ask(song("Играет «Шум дождя»", json!({"ID": "2", "Title": "Шум дождя"}))).await, "Играет «Шум дождя»");
+        assert_eq!(
+            ask(song("Играет «Кукла»", json!({"ID": "3", "Title": "Кукла", "Author": "Кино", "Album": ""}))).await,
+            "Играет «Кукла», исполнитель Кино."
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn delayed_stop_is_not_run_at_once() {
         for phrase in [
@@ -4892,6 +4952,18 @@ mod tests {
             "cur": {"ID": "trk-2", "Title": "Two"}
         }));
         assert!(m.voice_pause.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_player_state_does_not_freeze_track_time_on_the_display() {
+        // Плагин перестал сообщать о себе: 00:23 так и висело на часах вместо времени.
+        let m = Music::default();
+        m.set_remote(Remote { playing: true, active: true, cur: json!({"ID": "t1"}), pos: 18.0, dur: Some(200.0), ..Default::default() });
+        let age = |s: u64| *m.remote_at.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(s));
+        age(12);
+        assert!(m.playing_progress().is_some());
+        age(21);
+        assert!(m.playing_progress().is_none());
     }
 
     #[test]

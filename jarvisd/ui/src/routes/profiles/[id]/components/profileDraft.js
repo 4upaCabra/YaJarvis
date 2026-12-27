@@ -96,7 +96,9 @@ export function profilePayload(profile, models) {
   } else {
     payload.mode = "live";
     // Модель OpenAI нужна только движкам, которые ходят в OpenAI. Gemini и Grok берут свою (#81).
-    payload.llm_model = payload.backend_model = ["gemini", "grok"].includes(profile.engine) ? "" : models.backend;
+    const own = ["gemini", "grok"].includes(profile.engine);
+    payload.backend_model = own ? "" : models.backend;
+    payload.llm_model = profile.engine === "gemini" ? models.geminiText : payload.backend_model;
     payload.llm_engine = payload.llm_plugin = profile.llm_plugin || "";
     payload.live_model = models.live;
     payload.gemini_models = profile.engine === "gemini" ? (models.geminiModels || []) : [];

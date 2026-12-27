@@ -4,7 +4,7 @@
   import { api, tip } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
   import { pluginModels, spareAssistants, usesOpenAiModel } from "../profileDraft.js";
-  import { brainOptions, modelKind } from "./options.js";
+  import { brainOptions, geminiTextModels, modelKind } from "./options.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
@@ -91,7 +91,7 @@
     return {
       backend: draft.backend, stt, tts: draft.tts[ttsKind].trim(), customLlm,
       live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
-      geminiModels,
+      geminiModels, geminiText: draft.geminiText,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
   }
@@ -209,8 +209,13 @@
         {:else}
           <div class="f" id="p-llm-custom-box">
             <label for="p-llm-model-custom">Модель (необязательно)</label>
-            <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
+            <input id="p-llm-model-custom" type="text" maxlength="160" list={profile.llm_engine === "gemini" ? "gemini-text-models" : undefined} bind:value={draft.customLlm} oninput={onchange}
               placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
+            {#if profile.llm_engine === "gemini"}
+              <datalist id="gemini-text-models">
+                {#each geminiTextModels.slice(1) as [id, label] (id)}<option value={id}>{label}</option>{/each}
+              </datalist>
+            {/if}
           </div>
         {/if}
       {/if}
@@ -266,6 +271,15 @@
           {/each}
         </div>
       </div>
+      {#if !profile.llm_plugin}
+        <div class="f">
+          <label for="p-gemini-text">Текстовая модель</label>
+          <select id="p-gemini-text" bind:value={draft.geminiText} onchange={onchange}>
+            {@render options(models.geminiText)}
+          </select>
+          <small class="meta">Переписка, поиск и поручения. Если модель перегружена или отвечает долго, ответит запасная.</small>
+        </div>
+      {/if}
     {/if}
 
     {#if engineReady && usesGemini}

@@ -1174,7 +1174,7 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
         let hooks = Hooks {
-            network: Box::new(|| json!({"error":"VPN blocked"})),
+            network: Box::new(|_| json!({"error":"VPN blocked"})),
             ..Default::default()
         };
         let (host, dir) = fixture_hooks(&source, vec!["tools", "network"], hooks).await;

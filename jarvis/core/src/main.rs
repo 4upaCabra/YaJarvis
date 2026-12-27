@@ -1,6 +1,6 @@
 //! jarvis — голосовой ассистент «Джарвис» целиком на Яндекс Станции: без своего сервера.
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod alice;
 mod alice_music;
@@ -20,6 +20,7 @@ mod speakervol;
 mod cmdspot;
 mod counter;
 mod delayed;
+mod dmix;
 mod memory;
 mod mp3_stream;
 mod music;
