@@ -40,7 +40,8 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<PluginVoice>>>> = LazyLock:
 pub struct Open {
     pub host: Arc<Host>,
     pub plugin: String,
-    pub tools: Arc<Tools>,
+    pub tools: Option<Arc<Tools>>,
+    pub plugin_started: bool,
     pub journal: Arc<Journal>,
     pub instructions: String,
     pub voice: String,
@@ -54,7 +55,7 @@ pub struct PluginVoice {
     plugin: String,
     dialog: Dialog,
     rt: tokio::runtime::Handle,
-    tools: Arc<Tools>,
+    tools: Option<Arc<Tools>>,
     pending: Mutex<Vec<i16>>,
     out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
@@ -82,7 +83,8 @@ impl PluginVoice {
         let s = Arc::new(PluginVoice {
             id: new_id(),
             plugin: o.plugin.clone(),
-            dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model }),
+            dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model })
+                .with_plugin_opening(o.plugin_started),
             rt: rt.clone(),
             tools: o.tools.clone(),
             pending: Mutex::default(),
@@ -124,7 +126,10 @@ impl PluginVoice {
         };
         *self.provider.lock().unwrap() = Some(n.clone());
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
-        let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
+        let (context, tools) = match &self.tools {
+            Some(tools) => tools.prepare_except(Some(&self.plugin)).await,
+            None => (String::new(), Vec::new()),
+        };
         let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
         let open = n.request(
@@ -266,6 +271,7 @@ pub fn on_event(plugin: &str, p: Value) {
 /// `realtime.tool {id, name, arguments}`: выполнить инструмент Джарвиса. Ответ: `{result}`.
 pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let s = session(plugin, &p).ok_or("Разговор уже закрыт")?;
+    let tools = s.tools.as_ref().ok_or("Инструменты недоступны в этом разговоре")?;
     let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?.to_string();
     let arguments = match &p["arguments"] {
         Value::String(raw) => raw.clone(),
@@ -277,15 +283,21 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         "ask_gemini_agent" => 100,
         _ => 15,
     };
+    if !s.dialog.can_delegate() && !s.dialog.wait_for_plugin_reply(s.dialog.user_turn_snapshot().has_recent_input).await {
+        return Ok(json!({"result": "Человек ещё не ответил. Ничего не выполняй до его ответа."}));
+    }
+    if s.cancelled.load(Ordering::SeqCst) {
+        return Err("Разговор уже закрыт".into());
+    }
     s.dialog.note_tool_call();
     s.dialog.working(1);
-    let result = match s.tools.taken_by_speaker(&name, &arguments).await {
+    let result = match tools.taken_by_speaker(&name, &arguments).await {
         Some(reply) => reply,
-        None => match tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments)).await {
+        None => match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
             Ok(result) => result,
             Err(_) => {
                 if name == "play_music" {
-                    s.tools.cancel_loading_music().await;
+                    tools.cancel_loading_music().await;
                 }
                 "Инструмент не ответил вовремя".into()
             }
@@ -329,4 +341,26 @@ impl Session for PluginVoice {
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         self.last_failure.lock().unwrap().clone()
     }
+}
+
+#[tokio::test]
+async fn opening_session_accepts_audio_but_never_tools() {
+    let dir = std::env::temp_dir().join(format!("jarvis-realtime-{}", new_id()));
+    let s = PluginVoice::open(&tokio::runtime::Handle::current(), Open {
+        host: Host::new(dir.clone(), crate::plugins::Hooks::default()),
+        plugin: "voice".into(), tools: None, plugin_started: false,
+        journal: Arc::new(Journal::default()), instructions: String::new(),
+        voice: String::new(), model: String::new(), language: "ru".into(), speaker: None,
+    });
+    SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+    let audio = s.take_audio().unwrap();
+    on_event("voice", json!({"id":s.id, "kind":"audio", "value":B64.encode([1u8, 0, 2, 0])}));
+    assert_eq!(audio.try_recv().unwrap(), [1, 2]);
+    let call = json!({"id":s.id, "name":"play_music", "arguments":{}});
+    assert_eq!(on_tool("voice", call).await.unwrap_err(), "Инструменты недоступны в этом разговоре");
+    on_event("voice", json!({"id":s.id, "kind":"error", "value":"stream interrupted"}));
+    assert!(s.last_failure().is_some());
+    SESSIONS.lock().unwrap().remove(&s.id);
+    s.cancel();
+    let _ = std::fs::remove_dir_all(dir);
 }

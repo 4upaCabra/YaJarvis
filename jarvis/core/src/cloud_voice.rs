@@ -43,6 +43,7 @@ impl Drop for MusicLoadGuard {
 }
 
 pub struct VoiceOptions {
+    pub plugin_started: bool,
     pub gemini_pool: Option<Arc<GeminiPool>>,
     pub store: Option<Store>,
     pub proxy: Option<Arc<Proxy>>,
@@ -54,6 +55,7 @@ pub struct VoiceOptions {
 impl Default for VoiceOptions {
     fn default() -> Self {
         Self {
+            plugin_started: false,
             gemini_pool: None,
             store: None,
             proxy: None,
@@ -190,7 +192,7 @@ impl Voice {
         let (commands, command_rx) = tokio::sync::mpsc::channel(16);
         let me = Arc::new(Self {
             id: id.clone(),
-            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model)),
+            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model).with_plugin_opening(opts.plugin_started)),
             rt: rt.clone(),
             pending: Mutex::default(),
             output: Mutex::new(Some(tx)),
@@ -1094,14 +1096,26 @@ impl Voice {
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
                         let dialog = self.dialog.clone();
-                        let turn_id = dialog.user_turn_snapshot().turn_id;
-                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action")) {
+                        let can_delegate = dialog.can_delegate();
+                        let turn = dialog.user_turn_snapshot();
+                        let turn_id = turn.turn_id;
+                        let mark_call = declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
+                        if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
                         self.dialog.working(1);
                         let music_loading = music_loading.clone();
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
+                            if !can_delegate && !dialog.wait_for_plugin_reply(turn.has_recent_input).await {
+                                let result = "Человек ещё не ответил. Ничего не выполняй до его ответа.".to_owned();
+                                let payload = match id.as_str() {
+                                    "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
+                                    _ => tool_output(&id, &call["call_id"], &result),
+                                };
+                                return (name, String::new(), result, payload);
+                            }
+                            if !can_delegate && mark_call { dialog.note_tool_call(); }
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());

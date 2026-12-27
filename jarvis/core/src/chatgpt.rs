@@ -107,6 +107,7 @@ pub fn valid_dot_id(id: &str) -> bool {
 }
 
 pub struct Open {
+    pub plugin_started: bool,
     pub dot_id: String,
     /// Кто говорит. Только для GPT-Live: Dot своих инструкций не принимает.
     pub speaker: Option<crate::bio::Speaker>,
@@ -135,7 +136,7 @@ impl ChatGptSession {
                 Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL)
             } else {
                 Dialog::new(o.journal.clone(), "ChatGPT Dot", "ChatGPT Dot")
-            },
+            }.with_plugin_opening(o.plugin_started),
             journal: o.journal,
             memory: o.memory,
             rt: rt.clone(),
@@ -489,6 +490,10 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let id = params.get("id").or(params.get("ID")).and_then(Value::as_str).unwrap_or("");
     let task = params.get("task").or(params.get("Task")).and_then(Value::as_str).unwrap_or("");
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
+    if !s.dialog.can_delegate() && !s.dialog.wait_for_plugin_reply(s.dialog.user_turn_snapshot().has_recent_input).await {
+        return Ok(Value::String("Человек ещё не ответил. Ничего не выполняй до его ответа.".into()));
+    }
+    if s.cancelled.load(Ordering::SeqCst) { return Err("session closed".into()); }
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
@@ -841,6 +846,33 @@ mod tests {
         assert_eq!(choices, super::VOICES);
     }
 
+    #[tokio::test]
+    async fn plugin_dialog_does_not_delegate_the_opening_to_the_backend() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-{}", new_id()));
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
+            plugin_started: true, dot_id: String::new(), speaker: None, host,
+            voice: "cove".into(), thread: Value::Null, instructions: String::new(),
+            brain: Some(Arc::new(|task| Box::pin(async move {
+                assert_eq!(task.rsplit_once(TASK_MARK).map(|(_, task)| task), Some("ответ"));
+                Ok(BrainReply { text: "понял".into(), close_dialog: false })
+            }))),
+            journal: Arc::new(Journal::default()), memory: None, proxy: None,
+        });
+        // Без сетевого соединения подставляем только обратный вызов голосовой модели.
+        SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+        let ask = |task: &str| brain_request(json!({"id": s.id, "task": task}));
+        s.dialog.confirmed_speech(Instant::now());
+        s.dialog.on_user_final("да");
+        assert_ne!(ask("вопрос").await.unwrap(), "понял");
+        s.dialog.heard_input(Instant::now());
+        assert_eq!(ask("ответ").await.unwrap(), "понял");
+        SESSIONS.lock().unwrap().remove(&s.id);
+        s.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn pre_connect_queue_preserves_quiet_input() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -851,6 +883,7 @@ mod tests {
             let s = super::ChatGptSession::open(
                 &tokio::runtime::Handle::current(),
                 super::Open {
+                    plugin_started: false,
                     dot_id: String::new(),
                     speaker: None,
                     host,

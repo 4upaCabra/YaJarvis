@@ -5,6 +5,7 @@ pub mod catalog;
 mod notes;
 pub mod card;
 pub mod wake_access;
+pub mod dialog_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -674,6 +675,8 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_start_allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_access: Option<wake_access::Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -690,7 +693,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
     }
 }
 
@@ -744,6 +747,8 @@ pub struct Hooks {
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Начать разговор с первой реплики плагина (id, текст). При отказе вернуть причину.
+    pub dialog_start: Box<dyn Fn(&str, &str) -> Result<(), &'static str> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
@@ -761,6 +766,7 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             dialog_close: Box::new(|_, _| false),
             dialog_active: Box::new(|| false),
+            dialog_start: Box::new(|_, _| Err("unavailable")),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
@@ -2216,6 +2222,7 @@ impl Host {
                 let mut v = serde_json::to_value(&m).unwrap_or(json!({}));
                 let o = v.as_object_mut().unwrap();
                 o.insert("enabled".into(), st.enabled.into());
+                o.insert("dialog_start_allowed".into(), st.dialog_start_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
                 o.insert("official".into(), st.official.into());
                 o.insert("source".into(), st.source.into());

@@ -243,6 +243,20 @@ impl Host {
 }
 
 impl Host {
+    /// Общая для Lua и Rust проверка разрешения и первой реплики.
+    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>) -> Value {
+        if !self.dialog_start_allowed(id) {
+            return json!({"ok": false, "reason": "permission_denied"});
+        }
+        let Some(text) = text.map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 600) else {
+            return json!({"ok": false, "reason": "invalid_text"});
+        };
+        match (self.hooks.dialog_start)(id, text) {
+            Ok(()) => json!({"ok": true}),
+            Err(reason) => json!({"ok": false, "reason": reason}),
+        }
+    }
+
     /// Обратные вызовы Rust-плагина api 2. Доступно только то, что разрешено манифестом.
     pub async fn plugin_rpc(&self, m: &Manifest, method: &str, params: Value) -> Result<Value, String> {
         self.plugin_rpc_with_pcm(m, None, method, params).await
@@ -289,6 +303,7 @@ impl Host {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
             "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
+            "dialog.start" if has("dialog.start") => Ok(self.dialog_start(&m.id, params["text"].as_str())),
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -336,6 +351,50 @@ mod tests {
         assert_eq!(clamp_timeout(Some(10)), MIN_TIMEOUT);
         assert_eq!(clamp_timeout(Some(600_000)), MAX_TIMEOUT);
         assert_eq!(clamp_timeout(None), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn dialog_start_validates_text_and_owner_grant() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dialog-start-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |id, text| {
+                log.lock().unwrap().push((id.into(), text.into()));
+                if text == "busy" { Err("busy") } else { Ok(()) }
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let manifest = Manifest {
+            id: "test".into(), kind: "rust".into(), api: 2,
+            permissions: vec!["dialog.start".into()], ..Default::default()
+        };
+        assert!(host.plugin_rpc(&Manifest::default(), "dialog.start", json!({"text":"hello"})).await.is_err());
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.plugins.insert(manifest.id.clone(), super::super::Plugin {
+                manifest: manifest.clone(), dir: dir.clone(), rt: None, err: String::new(),
+            });
+            state.state.insert(manifest.id.clone(), super::super::PluginState::default());
+        }
+        host.set_dialog_start_allowed("test", true).unwrap();
+        for text in [json!(null), json!(42), json!("  "), json!("я".repeat(601))] {
+            assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":text})).await.unwrap(),
+                json!({"ok":false, "reason":"invalid_text"}));
+        }
+        let max = "я".repeat(600);
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":max})).await.unwrap(), json!({"ok":true}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":" busy "})).await.unwrap(),
+            json!({"ok":false, "reason":"busy"}));
+        host.set_dialog_start_allowed("test", false).unwrap();
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        assert_eq!(*calls.lock().unwrap(), vec![("test".into(), max), ("test".into(), "busy".into())]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

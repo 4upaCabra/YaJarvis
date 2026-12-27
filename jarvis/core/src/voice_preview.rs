@@ -478,12 +478,14 @@ impl Engine {
                 Some(self.proxy.clone()),
                 24.0,
                 None,
+                None,
             );
         }
         match profile.engine.as_str() {
             "chatgpt" => chatgpt::ChatGptSession::open(
                 &self.rt,
                 chatgpt::Open {
+                    plugin_started: false,
                     dot_id: String::new(),
                     speaker: None,
                     host: self.host.clone(),
@@ -505,6 +507,7 @@ impl Engine {
                 profile,
                 instructions.into(),
                 crate::cloud_voice::VoiceOptions {
+                    plugin_started: false,
                     speaker: None,
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: if allow_failover { Some(self.store.clone()) } else { None },

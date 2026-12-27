@@ -2201,6 +2201,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_starts_dialog_only_with_explicit_grant() {
+        let src = r#"
+            return {tools = {{
+                name = 'start_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    if not jarvis.dialog or not jarvis.dialog.start then return 'missing' end
+                    local r = jarvis.dialog.start('  Как дела?  ')
+                    return tostring(r.ok) .. ':' .. (r.reason or '')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |id, text| {
+                log.lock().unwrap().push((id.into(), text.into()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start"], hooks).await;
+        assert_eq!(host.call_tool("start_test", "{}").await.unwrap(), "false:permission_denied");
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("start_test", "{}").await.unwrap(), "true:");
+        host.set_dialog_start_allowed("demo", false).unwrap();
+        assert_eq!(host.call_tool("start_test", "{}").await.unwrap(), "false:permission_denied");
+        assert_eq!(*calls.lock().unwrap(), vec![("demo".into(), "Как дела?".into())]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools", "dialog"]).await;
+        assert_eq!(host.call_tool("start_test", "{}").await.unwrap(), "missing");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn delivers_dialog_events_with_permission() {
         let src = r#"
             local log = {}

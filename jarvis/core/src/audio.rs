@@ -17,7 +17,18 @@ use std::{
 
 pub const MIC_RATE: u32 = 16000;
 
-pub type Frame = Arc<[i16]>;
+/// Время приёма до постановки в очередь. Медленный подписчик может
+/// получить кадр уже после смены режима микрофона.
+#[derive(Clone)]
+pub struct Frame {
+    pub received_at: Instant,
+    pcm: Arc<[i16]>,
+}
+
+impl std::ops::Deref for Frame {
+    type Target = [i16];
+    fn deref(&self) -> &[i16] { &self.pcm }
+}
 
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -202,12 +213,13 @@ impl Mic {
     }
 
     fn publish_inner(&self, mut pcm: Vec<i16>) {
+        let received_at = Instant::now();
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
         } else {
             gain_pcm(&mut pcm, (self.gain_db)());
         }
-        let f: Frame = pcm.into();
+        let f = Frame { received_at, pcm: pcm.into() };
         self.seen.store(now_ms(), Ordering::Relaxed);
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();

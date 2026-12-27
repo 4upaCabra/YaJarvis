@@ -108,7 +108,7 @@
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime` (`realtime` — только Rust с `api: 2`, `0.11.2+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `network` — права обратных вызовов (`network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
+- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`. Для запуска разговора нужно отдельное право `dialog.start`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start`, `network` — права обратных вызовов (`network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
 - `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
   - точный хост: `api.example.com`, `[::1]` (регистр не важен);
   - origin: `https://api.example.com:8443` (схема + хост + порт, без пути);
@@ -185,7 +185,7 @@
 - По правам в `permissions`:
   - `"station_diagnostics"`: `jarvis.station_diagnostics(section, source?, limit?)` возвращает `{ observed_at, data }` или `{ error }`. Разделы `status`, `settings`, `logs`. Для `logs` источники `jarvis` (по умолчанию), `alice`, `media`, лимит 1–25. Доступны состояние, выбранные настройки и коды событий, без исходных строк журнала. Проверяй наличие функции на сборках без этого API.
   - `"events"`: подписка на события жизненного цикла диалога через экспорт `on_event(ev)` (лимит 500 мс CPU / 3 с wall). Таблица `ev`: `{ type, ts, profile, engine, ... }`:
-    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"`, опц. `prob`)
+    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"|"plugin"`, опц. `prob`)
     - `"dialog.thinking"` (опц. `text`)
     - `"dialog.speaking_start"`
     - `"dialog.speaking_end"` (`interrupted`: boolean)
@@ -196,6 +196,14 @@
     - `jarvis.dialog.close()` -> `true|false`: ассистент договорит текущий ответ, и разговор закроется. `false` — разговора сейчас нет.
     - `jarvis.dialog.close({ now = true })`: закрыть сразу, ответ обрывается.
     - `jarvis.dialog.active()` -> `true|false`: идёт ли разговор.
+  - `"dialog.start"` — первым начать разговор, например по таймеру. Владелец колонки должен включить «Начинать голосовой диалог» на странице плагина. Права `say` и `dialog` для этого не нужны.
+    - `jarvis.dialog.start("Как прошёл день?")` -> `{ ok = true }` или `{ ok = false, reason = "..." }`. На старых версиях проверяй `jarvis.dialog and jarvis.dialog.start`.
+    - `ok = true` — ядро приняло запрос. Отдельно вызывать `jarvis.say` не нужно. Первая реплика — от 1 до 600 символов без пробелов по краям, до 20 с звука.
+    - Джарвис произнесёт вопрос и через 0,25 с начнёт слушать (`dialog.listening` с `source = "plugin"`, право `events`). Можно ответить без слова активации. Если вопрос не прозвучал, микрофон для ответа не откроется.
+    - В «Своём пайплайне» вопрос попадает в историю как реплика ассистента, в живом разговоре — в контекст как цитата. В живом разговоре ядро выполняет вызовы своих инструментов только после голосового ответа и непустой расшифровки. Само право `dialog.start` не даёт плагину звук с микрофона.
+    - При молчании разговор закончится по тайм-ауту ассистента. Если отозвать разрешение, начатый плагином разговор сразу закончится.
+    - В GPT-Live по подписке вопрос озвучивает отдельная сессия без истории и инструментов. Вторая сессия получает вопрос и слушает ответ. Стороннему провайдеру для первой реплики нужен `realtime.say`, инструменты в этой сессии недоступны.
+    - Причины отказа — `invalid_text` (пустая или слишком длинная реплика), `permission_denied` (нет согласия), `busy`, `muted`, `do_not_disturb`, `unavailable` (например, нет звука с микрофона), `unsupported_profile` (выключена озвучка или выбран готовый GPT в ChatGPT).
   - `"ask"`: `jarvis.ask(text, { speak = false })` -> `{ ok = true, answer = "..." }` или `{ ok = false, error = "..." }` (таймаут 95 с, продлевает wall-clock плагина; также открывает `transcribe`).
   - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (таймаут 90 с).
   - `"storage"`: `jarvis.store.get(key)` / `jarvis.store.set(key, val)` (`nil` удаляет; ключ 1..256 байт; всего <= 256 КБ; файл `plugins-data/<id>.json` переживает обновление).
@@ -355,6 +363,7 @@ strip = true
   - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
   - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
   - `host.call("dialog.close", json!({"now": false}), dur)` и `host.call("dialog.active", json!({}), dur)` -> `true|false` (право `dialog`, `0.11.6+`);
+  - `host.call("dialog.start", json!({"text": "Как прошёл день?"}), dur)` -> `{ "ok": true }` или `{ "ok": false, "reason": "..." }` (право `dialog.start` и согласие в панели, причины отказа те же, что у `jarvis.dialog.start` в Lua).
   - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
 - **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).
   - Ядро -> плагин:

@@ -497,6 +497,14 @@ impl Host {
                 },
             );
             let st = g.state.entry(m.id.clone()).or_insert_with(PluginState::default);
+            // У двух разных ZIP источник одинаковый («file»). При загрузке из файла
+            // и при смене репозитория разрешение нужно дать заново.
+            if !had || source == "file" || !st.source.eq_ignore_ascii_case(source)
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.start"))
+                || !m.permissions.iter().any(|p| p == "dialog.start")
+            {
+                st.dialog_start_allowed = false;
+            }
             st.source = source.into();
             st.official = official;
             st.installed_at = super::now_rfc3339();

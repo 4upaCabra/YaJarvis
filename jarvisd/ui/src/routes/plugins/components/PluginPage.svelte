@@ -3,9 +3,10 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
   import VpnPage from "#components/ServiceEditor/VpnPage.svelte";
-  import { reload } from "#state/panelState.js";
+  import { reload, refreshRoute } from "#state/panelState.js";
+  import { api, toast } from "#helpers/core.js";
   import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin } from "#state/connections.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
+  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
   import PluginName from "./PluginName.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
@@ -17,6 +18,7 @@
   // От item, а не installed: каталог приходит позже, сам плагин при этом не меняется.
   let update = $derived(plCatItem(item.x.inst));
   let toggling = $state(false);
+  let changingDialogAccess = $state(false);
   let meta = $derived([
     installed.version && "версия " + installed.version,
     installed.official ? "официальный" : "неофициальный",
@@ -29,6 +31,19 @@
     toggling = true;
     try { await setConnectionPluginEnabled(installed.id, next); }
     finally { toggling = false; }
+  }
+
+  async function setDialogAccess(next) {
+    changingDialogAccess = true;
+    try {
+      await api("POST", "/api/plugins/" + encodeURIComponent(installed.id) + "/dialog-start-access", { allowed: next });
+      await plLoad();
+      refreshRoute();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      changingDialogAccess = false;
+    }
   }
 
   async function remove(event) {
@@ -70,6 +85,15 @@
       {/if}
       <small>{meta}</small>
     </div>
+    {#if installed.permissions?.includes("dialog.start") && (installed.kind === "lua" || (installed.kind === "rust" && installed.api === 2))}
+      <div class="f">
+        <label for="plugin-dialog-start">Начинать голосовой диалог</label>
+        <SettingSelect id="plugin-dialog-start" label="Разрешить начинать голосовой диалог"
+          value={!!installed.dialog_start_allowed} onchange={setDialogAccess}
+          disabled={changingDialogAccess || (!installed.enabled && !installed.dialog_start_allowed)} />
+        <small>Плагин сможет сам задать вопрос. Когда загорится индикатор, можно ответить без слова активации. Ответ услышит выбранный ассистент.</small>
+      </div>
+    {/if}
     {#if plHasUpdate(installed, update)}
       {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}
     {/if}
