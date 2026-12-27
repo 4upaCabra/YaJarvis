@@ -12,8 +12,9 @@ pub enum Action {
 }
 
 pub fn parse(text: &str) -> Option<Action> {
-    let cmd = crate::fastcmd::norm_text(text);
-    let cmd = cmd.strip_suffix(" пожалуйста").unwrap_or(&cmd);
+    let cmd = crate::fastcmd::canon_name(text);
+    let cmd = cmd.strip_prefix("джарвис ").unwrap_or(&cmd);
+    let cmd = cmd.strip_suffix(" пожалуйста").unwrap_or(cmd);
     let cmd = cmd.strip_prefix("пожалуйста ").unwrap_or(cmd);
     Some(match cmd {
         "запусти секундомер" | "включи секундомер" | "старт секундомера" | "секундомер старт" => {
@@ -141,6 +142,7 @@ mod tests {
         let mut state = State::default();
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
+        assert_eq!(parse("Джарвис, запусти секундомер!"), Some(Action::Start));
         assert_eq!(parse("стоп"), None);
         assert_eq!(parse("не запускай секундомер"), None);
         assert_eq!(parse("останови таймер"), None);

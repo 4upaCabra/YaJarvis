@@ -68,6 +68,9 @@ impl Engine {
             if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
                 return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
             }
+            if let Some(action) = crate::stopwatch::parse(command) {
+                return Ok(self.timers.stopwatch.apply(action));
+            }
             if fastcmd::no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
