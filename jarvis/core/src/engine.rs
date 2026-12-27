@@ -1544,9 +1544,13 @@ impl Engine {
                 &self.data,
                 alice_models,
                 "активация «Алиса»",
-                Arc::new(move |_| {
+                Arc::new(move |heard: String| {
                     if let Some(e) = w.upgrade() {
-                        e.on_named_spotter_wake("alice", "алиса", "Алиса");
+                        if named_spotter_phrase_allowed("alice", &heard) {
+                            e.on_named_spotter_wake("alice", "алиса", "Алиса");
+                        } else {
+                            log::debug!("активация «Алиса»: игнорирую постороннее событие «{heard}»");
+                        }
                     }
                 }),
             ) {
@@ -1562,9 +1566,13 @@ impl Engine {
                 &self.data,
                 yandex_models,
                 "активация «Яндекс»",
-                Arc::new(move |_| {
+                Arc::new(move |heard: String| {
                     if let Some(e) = w.upgrade() {
-                        e.on_named_spotter_wake("yandex", "яндекс", "Яндекс");
+                        if named_spotter_phrase_allowed("yandex", &heard) {
+                            e.on_named_spotter_wake("yandex", "яндекс", "Яндекс");
+                        } else {
+                            log::debug!("активация «Яндекс»: игнорирую постороннее событие «{heard}»");
+                        }
                     }
                 }),
             ) {
@@ -8460,6 +8468,49 @@ mod tests {
             "https://music.yandex.ru/album/12345/track/67890"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn named_spotter_phrase_filter_rejects_vad_and_unrelated_hits() {
+        assert!(super::named_spotter_phrase_allowed("alice", "алиса"));
+        assert!(super::named_spotter_phrase_allowed("alice", "Алиса"));
+        assert!(super::named_spotter_phrase_allowed("alice", "привет, Алиса"));
+        assert!(super::named_spotter_phrase_allowed("alice", "alisa"));
+        assert!(super::named_spotter_phrase_allowed("alice", ""));
+        assert!(!super::named_spotter_phrase_allowed("alice", "<speech_started>"));
+        assert!(!super::named_spotter_phrase_allowed("alice", "<speech_finished>"));
+        assert!(!super::named_spotter_phrase_allowed("alice", "filler"));
+        assert!(!super::named_spotter_phrase_allowed("alice", "SIL"));
+        assert!(!super::named_spotter_phrase_allowed("alice", "яндекс"));
+
+        assert!(super::named_spotter_phrase_allowed("yandex", "яндекс"));
+        assert!(super::named_spotter_phrase_allowed("yandex", "Яндекс"));
+        assert!(super::named_spotter_phrase_allowed("yandex", "yandex"));
+        assert!(super::named_spotter_phrase_allowed("yandex", ""));
+        assert!(!super::named_spotter_phrase_allowed("yandex", "<speech_started>"));
+        assert!(!super::named_spotter_phrase_allowed("yandex", "алиса"));
+    }
+}
+
+/// Фильтр фраз встроенного распознавателя слов активации: пустая строка допустима
+/// (на старых прошивках библиотека может не возвращать текст фразы), но служебные
+/// события вроде `<speech_started>`/`<speech_finished>` и чужие слова отклоняются.
+fn named_spotter_phrase_allowed(wake_key: &str, heard: &str) -> bool {
+    let trimmed = heard.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        return false;
+    }
+    let norm = crate::fastcmd::norm_text(trimmed);
+    if norm.is_empty() || matches!(norm.as_str(), "filler" | "sil") {
+        return false;
+    }
+    match wake_key {
+        "alice" | "alisa" => norm.contains("алис") || norm.contains("alisa") || norm.contains("alice"),
+        "yandex" => norm.contains("яндекс") || norm.contains("yandex"),
+        _ => true,
     }
 }
 

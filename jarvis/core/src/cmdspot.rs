@@ -256,6 +256,48 @@ mod tests {
     }
 
     #[test]
+    fn activation_models_skip_vad_submodels_on_midi_layout() {
+        // Реальная раскладка Миди: alisa/multiflags.txt (с «human-vad» в version),
+        // alisa/0 — модель «алиса», alisa/1 — seam-vad-decoder (<speech_started>/<speech_finished>).
+        let root = std::env::temp_dir().join(format!("jarvis-midi-vad-{}", crate::settings::rand_hex(6)));
+        let alisa = root.join("activation/alisa");
+        std::fs::create_dir_all(alisa.join("0")).unwrap();
+        std::fs::create_dir_all(alisa.join("1")).unwrap();
+        std::fs::create_dir_all(alisa.join("2")).unwrap();
+        std::fs::write(
+            alisa.join("multiflags.txt"),
+            "n-configs 2\nversion ru-RU-cucumber-alisa-04Apr24-verifier-human-vad-50k\n",
+        ).unwrap();
+        std::fs::write(
+            alisa.join("0/flags.txt"),
+            "spotter-type chen14\nuse-vad false\nversion ru-RU-minispeakers-alisa-23May23-attention-fp16\n",
+        ).unwrap();
+        std::fs::write(alisa.join("0/words.txt"), "filler 0\nалиса 1\n").unwrap();
+        // 1/ отсеивается и по spotter-type/version, и по words.txt
+        std::fs::write(
+            alisa.join("1/flags.txt"),
+            "spotter-type seam-vad-decoder\nversion vad-human-detector-20Oct23-50k-rt\n",
+        ).unwrap();
+        std::fs::write(alisa.join("1/words.txt"), "<speech_finished> 0\n<speech_started> 1\n").unwrap();
+        // 2/ отсеивается только по words.txt со служебными тегами
+        std::fs::write(alisa.join("2/flags.txt"), "spotter-type chen14\n").unwrap();
+        std::fs::write(alisa.join("2/words.txt"), "filler 0\n<speech_started> 1\n").unwrap();
+
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[], &[&root]),
+            vec![alisa.clone(), alisa.join("0")]
+        );
+        // Даже если spotter.json прямо укажет на VAD-подмодель, она не попадёт в кандидаты.
+        let cfg = root.join("spotter.json");
+        std::fs::write(&cfg, serde_json::json!({"models":[{"type":"activation/alisa","path":alisa.join("1")}]}).to_string()).unwrap();
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[&cfg], &[&root]),
+            vec![alisa.clone(), alisa.join("0")]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detects_userland_arch_across_quasar_fallbacks() {
         let dir = std::env::temp_dir().join(format!("jarvis-spot-arch-{}", crate::settings::rand_hex(6)));
         let libs = dir.join("libs");
@@ -709,13 +751,61 @@ pub(crate) fn model_ready(dir: &Path) -> bool {
     dir.join("multiflags.txt").is_file() || dir.join("flags.txt").is_file()
 }
 
+/// Проверяет, что каталог содержит именно модель слова активации, а не вспомогательный
+/// детектор речи (например, `activation/alisa/1` на Миди — `seam-vad-decoder` с `<speech_started>`).
+fn is_activation_model(dir: &Path) -> bool {
+    if dir.join("multiflags.txt").is_file() {
+        return true;
+    }
+    let flags_path = dir.join("flags.txt");
+    if !flags_path.is_file() {
+        return false;
+    }
+    if let Ok(flags) = std::fs::read_to_string(&flags_path) {
+        for line in flags.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(key), Some(val)) = (parts.next(), parts.next()) else { continue };
+            let val_lc = val.to_ascii_lowercase();
+            if key.eq_ignore_ascii_case("spotter-type")
+                && (val_lc.contains("vad") || val_lc.contains("intonation"))
+            {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("version") && val_lc.starts_with("vad-") {
+                return false;
+            }
+        }
+    }
+    if let Ok(words) = std::fs::read_to_string(dir.join("words.txt")) {
+        let mut saw_any = false;
+        let mut has_real_word = false;
+        for line in words.lines() {
+            let Some(word) = line.split_whitespace().next() else { continue };
+            let lower = word.to_ascii_lowercase();
+            if matches!(lower.as_str(), "filler" | "sil" | "<sil>") {
+                continue;
+            }
+            saw_any = true;
+            if !(word.starts_with('<') && word.ends_with('>')) {
+                has_real_word = true;
+                break;
+            }
+        }
+        if saw_any && !has_real_word {
+            return false;
+        }
+    }
+    true
+}
+
 // Some firmware stores the actual models under activation/{alisa,yandex}/{0,1}.
-// Do not accept verifier-model or counteractivation-features as wake detectors.
+// Do not accept verifier-model, counteractivation-features, or VAD submodels
+// (such as activation/alisa/1 seam-vad-decoder on Midi) as wake detectors.
 // The directory itself goes first: with multiflags.txt its numbered parts are not
 // standalone models, and the library refuses them.
 fn activation_variants(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if model_ready(dir) {
+    if is_activation_model(dir) {
         out.push(dir.to_path_buf());
     }
     let mut numbered: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
@@ -725,7 +815,7 @@ fn activation_variants(dir: &Path) -> Vec<PathBuf> {
         .filter_map(|e| {
             let n = e.file_name().to_str()?.parse::<u32>().ok()?;
             let p = e.path();
-            model_ready(&p).then_some((n, p))
+            is_activation_model(&p).then_some((n, p))
         })
         .collect();
     numbered.sort();
