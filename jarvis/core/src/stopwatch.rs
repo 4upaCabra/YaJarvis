@@ -153,6 +153,12 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Light {
+    Running(Instant),
+    Paused,
+}
+
 #[derive(Default)]
 pub struct Stopwatch(Mutex<State>);
 
@@ -164,6 +170,15 @@ impl Stopwatch {
     pub fn active(&self) -> bool {
         let state = self.0.lock().unwrap();
         state.started.is_some() || state.paused.is_some()
+    }
+
+    pub fn light(&self) -> Option<Light> {
+        let state = self.0.lock().unwrap();
+        if let Some(start) = state.started {
+            Some(Light::Running(start - state.accumulated))
+        } else {
+            state.paused.map(|_| Light::Paused)
+        }
     }
 
     pub fn paused_at(&self) -> Option<Instant> {
@@ -220,6 +235,21 @@ impl Stopwatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_keeps_the_position_across_a_pause() {
+        let watch = Stopwatch::default();
+        assert_eq!(watch.light(), None);
+        watch.apply(Action::Start);
+        watch.pause_running().unwrap();
+        assert_eq!(watch.light(), Some(Light::Paused));
+        watch.0.lock().unwrap().accumulated = Duration::from_secs(17);
+        watch.resume_paused(None).unwrap();
+        let Some(Light::Running(start)) = watch.light() else { panic!() };
+        assert_eq!(start.elapsed().as_secs(), 17);
+        watch.reset_active().unwrap();
+        assert_eq!(watch.light(), None);
+    }
 
     #[test]
     fn elapsed_question_uses_only_an_active_stopwatch() {
