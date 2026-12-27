@@ -1751,6 +1751,8 @@ impl Engine {
                 let (_, rx) = e.mic.subscribe(256);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
+                let mut resume_pause = None;
+                let mut resume_capture = None;
                 let mut voice_proc: Option<VoiceProcessor> = None;
                 let mut render_chunk: Vec<i16> = Vec::with_capacity(1024);
                 let mut clean: Vec<i16> = Vec::with_capacity(320);
@@ -1880,6 +1882,30 @@ impl Engine {
                     }
                     if busy || live.is_some() {
                         e.leds.hear(peak(&raw) / 9000.0);
+                    }
+                    // В словаре команд Миди есть «продолжи», но нет «продолжай».
+                    // Пока секундомер на паузе, короткие реплики проверяет местная RNNT.
+                    if cfg!(bundled_rnnt) {
+                        let paused = e.timers.stopwatch.paused_at().filter(|_| {
+                            !mic_muted && !muted_input && !holding && e.can_control_stopwatch()
+                        });
+                        if paused != resume_pause {
+                            resume_pause = paused;
+                            resume_capture = paused.filter(|_| crate::rnnt::available()).map(|_| {
+                                crate::classic_voice::Capture::local(0.42, activity.background(), boost_db)
+                            });
+                        }
+                        if let (Some(at), Some(capture)) = (paused, &mut resume_capture) {
+                            for pcm in capture.feed_chunks(&raw).1 {
+                                if pcm.len() > 2 * RATE { continue; }
+                                let me = e.clone();
+                                e.rt.spawn(async move {
+                                    if let Some(text) = crate::rnnt::recognize(&me.data, &pcm).await {
+                                        me.stopwatch_short_command(&text, Some(at));
+                                    }
+                                });
+                            }
+                        }
                     }
                     if let Some(c) = e.cmds.get() {
                         let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
@@ -2628,14 +2654,20 @@ impl Engine {
         });
     }
 
-    fn stopwatch_short_command(&self, phrase: &str) -> Option<String> {
-        if self.talking() || self.player.playing() || self.music_playing() || self.timers.is_ringing() {
+    fn can_control_stopwatch(&self) -> bool {
+        !self.talking() && !self.player.playing() && !self.music_playing() && !self.timers.is_ringing()
+    }
+
+    fn stopwatch_short_command(&self, phrase: &str, resume_at: Option<Instant>) -> Option<String> {
+        if !self.can_control_stopwatch() || (resume_at.is_some() && self.mic.is_muted()) {
             return None;
         }
         let answer = match fastcmd::norm_text(phrase).as_str() {
+            "продолжи" | "продолжай" => self.timers.stopwatch.resume_paused(resume_at)?,
+            // Запоздалый результат RNNT может только возобновить ту же паузу.
+            _ if resume_at.is_some() => return None,
             "стоп" | "stop" => self.timers.stopwatch.reset_active()?,
             "пауза" => self.timers.stopwatch.pause_running()?,
-            "продолжи" => self.timers.stopwatch.resume_paused()?,
             _ => return None,
         };
         self.journal.note("секундомер", phrase, &answer);
@@ -2672,7 +2704,7 @@ impl Engine {
                 self.music.paused_recently()
             );
         }
-        if self.stopwatch_short_command(phrase).is_some() {
+        if self.stopwatch_short_command(phrase, None).is_some() {
             return;
         }
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
@@ -7597,12 +7629,29 @@ mod tests {
         engine.on_command("стоп");
         assert_eq!(watch.snapshot(), reset);
         engine.on_command("продолжи");
+        engine.on_command("продолжай");
         assert_eq!(watch.snapshot(), reset);
 
         watch.apply(Action::Start);
         engine.on_command("пауза");
+        let pause = watch.paused_at().unwrap();
+        for other in ["не продолжай", "продолжай музыку", "стоп"] {
+            assert!(engine.stopwatch_short_command(other, Some(pause)).is_none());
+        }
+        assert_eq!(watch.paused_at(), Some(pause));
+        assert!(engine.stopwatch_short_command("Продолжай!", Some(pause)).is_some());
+        assert_eq!(watch.snapshot()["running"], true);
+        engine.on_command("пауза");
         engine.on_command("стоп");
         assert_eq!(watch.snapshot(), reset);
+
+        watch.apply(Action::Start);
+        engine.on_command("пауза");
+        assert!(engine.stopwatch_short_command("продолжай", Some(pause)).is_none());
+        assert_eq!(watch.snapshot()["paused"], true);
+        engine.on_command("продолжай");
+        assert_eq!(watch.snapshot()["running"], true);
+        engine.on_command("стоп");
 
         watch.apply(Action::Start);
         assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");

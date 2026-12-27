@@ -133,9 +133,16 @@ impl Stopwatch {
         state.started.is_some() || state.paused.is_some()
     }
 
-    pub fn resume_paused(&self) -> Option<String> {
+    pub fn paused_at(&self) -> Option<Instant> {
+        self.0.lock().unwrap().paused
+    }
+
+    pub fn resume_paused(&self, expected: Option<Instant>) -> Option<String> {
         let mut state = self.0.lock().unwrap();
-        state.paused?;
+        let paused = state.paused?;
+        if expected.is_some_and(|at| at != paused) {
+            return None;
+        }
         Some(state.apply(Action::Resume, Instant::now()))
     }
 
