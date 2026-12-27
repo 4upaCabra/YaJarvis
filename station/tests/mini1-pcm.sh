@@ -87,7 +87,7 @@ for signal in INT TERM; do
 done
 # 2. Убитый посреди игры оставил мусор: следующий запуск играет, а не виснет.
 say log-killed || fail "не заиграл" log-killed
-stop KILL $pid; sleep 1.2
+stop KILL $pid; sleep 2.2 # память моложе двух секунд помощник считает чужой и не трогает
 say log-next || { fail "завис на мусоре от убитого" log-next; kill -KILL $pid; drop; say log-next || true; }
 first=$pid
 # 3. Память, которой кто-то пользуется (Алиса), не трогаем.
