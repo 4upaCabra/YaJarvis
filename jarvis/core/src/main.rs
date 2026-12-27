@@ -195,11 +195,18 @@ fn main() {
             ),
             _ => Err("usage: jarvis dns-filter <data_dir> <conf> <uservers>".into()),
         };
-        if let Err(e) = result {
-            log::warn!("DNS: {e}");
-            logkeep::flush();
-            eprintln!("DNS: {e}");
-            std::process::exit(1);
+        match result {
+            Ok(Some(warning)) => {
+                log::warn!("DNS: {warning}");
+                logkeep::flush();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("DNS: {e}");
+                logkeep::flush();
+                eprintln!("DNS: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

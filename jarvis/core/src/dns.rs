@@ -168,16 +168,22 @@ fn read_dns_error(data_dir: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn record_dns_result(data_dir: &std::path::Path, result: Result<(), String>) -> Result<(), String> {
+fn write_dns_error(data_dir: &std::path::Path, error: &str) {
     let path = dns_error_path(data_dir);
+    let _ = std::fs::create_dir_all(data_dir.join("dns"));
+    let _ = atomic_write(&path, format!("{error}\n").as_bytes(), 0o600);
+}
+
+#[cfg(target_os = "linux")]
+fn clear_dns_error(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dns_error_path(data_dir));
+}
+
+#[cfg(target_os = "linux")]
+fn record_dns_result(data_dir: &std::path::Path, result: Result<(), String>) -> Result<(), String> {
     match &result {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&path);
-        }
-        Err(e) => {
-            let _ = std::fs::create_dir_all(data_dir.join("dns"));
-            let _ = atomic_write(&path, format!("{e}\n").as_bytes(), 0o600);
-        }
+        Ok(()) => clear_dns_error(data_dir),
+        Err(e) => write_dns_error(data_dir, e),
     }
     result
 }
@@ -680,6 +686,35 @@ fn render_conf(
         }
     }
     Ok(format!("{}\n", out.join("\n").trim_end_matches('\n')))
+}
+
+/// Fail-closed конфиг на время потери DHCP-аренды: убирает корневой forward-zone
+/// (облачные и прошлые DHCP-серверы) и отвечает REFUSED на внешние имена.
+#[cfg(any(target_os = "linux", test))]
+fn render_blocked_conf(stock_head: &str) -> String {
+    let mut lines: Vec<&str> = stock_head.lines().collect();
+    if let Some((s, e)) = root_forward_block(&lines) {
+        lines.drain(s..e);
+    }
+    let has_root_local = lines.iter().any(|l| {
+        option_value(l, "local-zone").is_some_and(|v| {
+            v.trim_matches(|c| c == '"' || c == '\'').trim_end_matches('.').is_empty()
+        })
+    });
+    let mut out: Vec<String> = Vec::new();
+    let mut inserted = has_root_local;
+    for line in lines {
+        out.push(line.to_string());
+        if !inserted && section_keyword(line).as_deref() == Some("server") {
+            out.push("    local-zone: \".\" refuse".to_string());
+            inserted = true;
+        }
+    }
+    if !inserted {
+        out.insert(0, "    local-zone: \".\" refuse".to_string());
+        out.insert(0, "server:".to_string());
+    }
+    format!("{}\n", out.join("\n").trim_end_matches('\n'))
 }
 
 // ---------- Linux: управление /data/unbound.conf.head и штатным Unbound ----------
@@ -1269,7 +1304,7 @@ fn resolve_dhcp_state(current_conf: &str, head: &str, saved: DhcpState, resolv: 
 }
 
 #[cfg(target_os = "linux")]
-fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, uservers: &str) -> Result<(), String> {
+fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, uservers: &str) -> Result<Option<String>, String> {
     let _lock = lock_dns_dir(data_dir)?;
     let s = load_settings(data_dir)?;
     let mode = Mode::effective(&s.dns_mode, &s.dns_servers);
@@ -1285,7 +1320,7 @@ fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, use
         save_dhcp_state(data_dir, &state)?;
     }
     if mode == Mode::Auto {
-        return Ok(());
+        return Ok(None);
     }
     let conf = std::fs::read_to_string(conf_path)
         .map_err(|e| format!("не удалось прочитать {}: {e}", conf_path.display()))?;
@@ -1295,12 +1330,21 @@ fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, use
     }
     let ca_path = ca_bundle();
     let ca = ca_path.as_deref().and_then(|p| p.to_str());
-    let target = render_conf(&head, mode, &entries, &state, ca)?;
+    let mut warning = None;
+    let target = if mode == Mode::Dhcp && state.servers.is_empty() {
+        warning = Some(
+            "DNS из DHCP не найден — внешнее DNS-разрешение временно заблокировано до получения новой аренды"
+                .to_string(),
+        );
+        render_blocked_conf(&head)
+    } else {
+        render_conf(&head, mode, &entries, &state, ca)?
+    };
     validate_unbound(&target, data_dir)?;
     if target != conf {
         replace_file(conf_path, target.as_bytes())?;
     }
-    Ok(())
+    Ok(warning)
 }
 
 #[cfg(target_os = "linux")]
@@ -1556,15 +1600,25 @@ fn load_settings(data_dir: &std::path::Path) -> Result<crate::settings::Settings
 }
 
 /// \u0412\u044b\u0437\u044b\u0432\u0430\u0435\u0442\u0441\u044f \u0438\u0437 \u043f\u0440\u043e\u043f\u0430\u0442\u0447\u0435\u043d\u043d\u043e\u0433\u043e dhcpcd-\u0445\u0443\u043a\u0430: \u043f\u0440\u0430\u0432\u0438\u0442 \u0438\u0442\u043e\u0433\u043e\u0432\u044b\u0439 unbound.conf \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c Jarvis.
-pub fn cli_filter(data_dir: &std::path::Path, conf_path: &std::path::Path, uservers: &str) -> Result<(), String> {
+pub fn cli_filter(
+    data_dir: &std::path::Path,
+    conf_path: &std::path::Path,
+    uservers: &str,
+) -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
-        return record_dns_result(data_dir, filter_conf_file(data_dir, conf_path, uservers));
+        let result = filter_conf_file(data_dir, conf_path, uservers);
+        match &result {
+            Ok(Some(error)) => write_dns_error(data_dir, error),
+            Ok(None) => clear_dns_error(data_dir),
+            Err(error) => write_dns_error(data_dir, error),
+        }
+        return result;
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (data_dir, conf_path, uservers);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1669,6 +1723,20 @@ forward-zone:
         assert!(conf.contains("name: \".\"\n    forward-addr: 1.1.1.1\n    forward-addr: 8.8.8.8\n"));
         assert!(conf.contains("name: \"lan\"\n    forward-addr: 192.168.1.1\n"));
         assert_eq!(conf.matches("forward-zone:").count(), 2);
+    }
+
+    #[test]
+    fn renders_blocked_conf_without_forwarders() {
+        let blocked = render_blocked_conf(HEAD);
+        assert!(blocked.contains("local-zone: \"clck.yandex.net.\" refuse"));
+        assert!(blocked.contains("local-zone: \".\" refuse"));
+        assert!(!blocked.contains("forward-zone:"));
+        assert!(!blocked.contains("forward-addr:"));
+        assert_eq!(blocked.matches("server:").count(), 1);
+        let no_server = "forward-zone:\n    name: \".\"\n    forward-addr: 77.88.8.1\n";
+        let blocked = render_blocked_conf(no_server);
+        assert!(blocked.starts_with("server:\n    local-zone: \".\" refuse\n"));
+        assert!(!blocked.contains("forward-zone:"));
     }
 
     #[test]
