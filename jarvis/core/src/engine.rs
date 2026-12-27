@@ -1675,6 +1675,9 @@ impl Engine {
                 let mut clean: Vec<i16> = Vec::with_capacity(320);
                 let mut late: Vec<i16> = Vec::new();
                 let mut last_render_gen: u64 = 0;
+                let mut rawmic_cursor: u64 = 0;
+                let mut rawmic_was_online = false;
+                let mut echo_in: Vec<i16> = Vec::with_capacity(1024);
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
@@ -1737,13 +1740,17 @@ impl Engine {
                     // нейросеть получала его вместо первых слов.
                     if let Some(before) = before_wake.filter(|_| !mic_muted) {
                         let mut vp = VoiceProcessor::new();
+                        rawmic_cursor = e.raw_mic.count();
                         vp.process_capture(&before, &mut clean, false);
                         voice_proc = Some(vp);
                         late.clear();
                         e.st.lock().unwrap().preroll_clean = std::mem::take(&mut clean);
                     }
                     if (live.is_some() || holding) && !mic_muted {
-                        let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
+                        let vp = voice_proc.get_or_insert_with(|| {
+                            rawmic_cursor = e.raw_mic.count();
+                            VoiceProcessor::new()
+                        });
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
                         playing_voice = is_playing;
                         if rgen != last_render_gen {
@@ -1753,7 +1760,24 @@ impl Engine {
                         if !render_chunk.is_empty() {
                             vp.feed_render(&render_chunk);
                         }
-                        proc_stats = vp.process_capture(&raw, &mut clean, playing_voice || muted_input);
+                        // AEC3 должен видеть линейное эхо: сырой микрофон (kind 1:0, до VQE),
+                        // а не vqe_0 — тот уже нелинейно почищен Яндексом, и линейный фильтр
+                        // на его остатке не сходится (ERLE ~0.2 дБ). Нет сырого канала — vqe_0.
+                        let rawmic_online = e.raw_mic.online();
+                        if rawmic_online {
+                            if !rawmic_was_online {
+                                rawmic_cursor = e.raw_mic.count();
+                            }
+                            echo_in.clear();
+                            e.raw_mic.take_since(&mut rawmic_cursor, &mut echo_in);
+                        }
+                        rawmic_was_online = rawmic_online;
+                        let echo_source: &[i16] = if rawmic_online { &echo_in } else { &raw };
+                        if echo_source.is_empty() {
+                            clean.clear();
+                        } else {
+                            proc_stats = vp.process_capture(echo_source, &mut clean, playing_voice || muted_input);
+                        }
                         if holding {
                             let mut st = e.st.lock().unwrap();
                             if st.live.is_some() {
