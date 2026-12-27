@@ -70,6 +70,31 @@
 
 <header class="ph"><h1>Каталог</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
 
+<section class="sec">
+  <div class="sec-h"><h2>Управление</h2></div>
+  <div class="sec-b">
+    {#if catalog?.canUpdate}
+      <div class="f">
+        <label for="cat-update">Обновления</label>
+        <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
+        <small>{#if catalog?.updates?.length}Обновятся: {catalog.updates.map((u) => u.to ? `${u.name} (${u.from} → ${u.to})` : u.name).join(", ")}.{:else}Для установленных плагинов вышли новые версии.{/if}</small>
+      </div>
+    {/if}
+    <div class="f">
+      <label for="cat-refresh">Каталог</label>
+      <button id="cat-refresh" class="btn" type="button" disabled={!!busy} onclick={() => run("refresh", refreshConnectionCatalog)}>{busy === "refresh" ? "Обновляю…" : "Обновить"}</button>
+      <small>{catalog?.freeSpace ? `Свободно на колонке ${catalog.freeSpace} МБ.` : "Список плагинов с GitHub."}</small>
+    </div>
+    <div class="f">
+      <label for="cat-file">Плагин из файла</label>
+      <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
+      <button id="cat-file" class="btn" type="button" disabled={!!busy} onclick={() => filePicker.click()}>{busy === "file" ? "Устанавливаю…" : "Выбрать .zip"}</button>
+      <small>Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете.
+        <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a></small>
+    </div>
+  </div>
+</section>
+
 <div class="cat-bar">
   <div class="cat-tools">
     <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={query}></label>
@@ -88,6 +113,10 @@
     {/each}
   </div>
 </div>
+
+{#if catalog?.officialError || catalog?.communityError}
+  <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
+{/if}
 
 <section class="sec cat-sec">
   <div class="sec-h"><h2>{source === "installed" ? "Установленные" : "Плагины"}</h2><p>{items.length ? `Показано: ${items.length}` : "Пусто"}</p></div>
@@ -119,35 +148,6 @@
     {:else}
       <p class="muted">{loading ? "Загружаю каталог…" : query || category || source !== "all" ? "Ничего не найдено." : "Каталог пуст."}</p>
     {/each}
-  </div>
-</section>
-
-{#if catalog?.officialError || catalog?.communityError}
-  <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
-{/if}
-
-<section class="sec">
-  <div class="sec-h"><h2>Управление</h2></div>
-  <div class="sec-b">
-    {#if catalog?.canUpdate}
-      <div class="f">
-        <label for="cat-update">Обновления</label>
-        <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
-        <small>{#if catalog?.updates?.length}Обновятся: {catalog.updates.map((u) => u.to ? `${u.name} (${u.from} → ${u.to})` : u.name).join(", ")}.{:else}Для установленных плагинов вышли новые версии.{/if}</small>
-      </div>
-    {/if}
-    <div class="f">
-      <label for="cat-refresh">Каталог</label>
-      <button id="cat-refresh" class="btn" type="button" disabled={!!busy} onclick={() => run("refresh", refreshConnectionCatalog)}>{busy === "refresh" ? "Обновляю…" : "Обновить"}</button>
-      <small>{catalog?.freeSpace ? `Свободно на колонке ${catalog.freeSpace} МБ.` : "Список плагинов с GitHub."}</small>
-    </div>
-    <div class="f">
-      <label for="cat-file">Плагин из файла</label>
-      <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
-      <button id="cat-file" class="btn" type="button" disabled={!!busy} onclick={() => filePicker.click()}>{busy === "file" ? "Устанавливаю…" : "Выбрать .zip"}</button>
-      <small>Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете.
-        <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a></small>
-    </div>
   </div>
 </section>
 
