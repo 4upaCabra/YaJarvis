@@ -1286,18 +1286,26 @@ impl Tools {
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
             let dialog = self.store.dialog_profile_id();
-            let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
+            let separate = self.store.with(|s| s.memory.separate);
+            let scope = separate.then(|| dialog.clone().unwrap_or_else(|| self.store.with(|s| s.active_profile().id)));
             let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
                 if q.is_empty() && d.is_empty() {
                     return "Скажи, что вспомнить: ключевые слова или день.".into();
                 }
+                // Личная память ищет и по общей семейной (если у профильной памяти есть корневая).
                 return m.search(&q, &d);
             }
             if name == "edit_memory" {
                 let words: Vec<String> = a.get("words").and_then(Value::as_array).map(|w| w.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-                return m.edit(&field("forget"), &field("remember"), &words);
+                let forget = field("forget");
+                let remember = field("remember");
+                // «Запомни в семейную память …» (scope: "family") — пишем в общий семейный слой дома.
+                if field("scope") == "family" && !remember.is_empty() && forget.is_empty() {
+                    return m.add_family(&remember);
+                }
+                return m.edit(&forget, &remember, &words);
             }
         }
         if name == "end_conversation" {

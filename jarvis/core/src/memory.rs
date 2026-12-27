@@ -5,6 +5,9 @@
 //!     в паузе разговора текстовая модель дописывает старые реплики в досье и конспект.
 //!   - Летопись: перед тем как старые реплики уходят из архива, модель сжимает их в запись месяца.
 //!   - В начале звонка модель получает досье, конспект и последние реплики дословно, со временем.
+//!   - Семейный слой: общие для всех профилей связи людей, события и договорённости. Хранится только
+//!     в корневой памяти (chatgpt-chat.json) и подмешивается компактно к личной памяти профиля.
+//!   - Жёсткий блок секретов: пароли, PIN/коды, токены и данные карт не попадают в память, архив и летопись.
 //!   - recall_conversation ищет по архиву и летописи, edit_memory забывает и исправляет.
 //!
 //! «Начать новый чат» забывает конспект и недавние реплики (досье, летопись и архив остаются), «Стереть память» — всё.
@@ -32,6 +35,9 @@ const COMPACT_TURNS: usize = 32;
 const PROFILE_MAX: usize = 4000;
 const SUMMARY_MAX: usize = 2500;
 const CHRONICLE_MAX: usize = 1500;
+/// Компактный семейный слой: связи, общие факты, события — короткими строками.
+/// В системный промпт не подмешивается: чтобы не занимать контекст, его ищут через recall_conversation.
+const FAMILY_MAX: usize = 2000;
 const COMPACT_IDLE: Duration = Duration::from_secs(45);
 // Both attempts must finish before the panel's three-minute request deadline.
 const COMPACT_BUDGET: Duration = Duration::from_secs(165);
@@ -92,6 +98,10 @@ struct Saved {
     summary_upto: i64,
     #[serde(skip_serializing_if = "is_zero")]
     summary_at: i64,
+    /// Семейный (общий) слой: связи людей, общие факты и события. Хранится только в общей
+    /// памяти (chatgpt-chat.json), чтобы быть доступным всем профилям дома.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    family: String,
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::settings::nd")]
     chronicle: Vec<ChronMonth>,
     /// формат до 0.9.67: при загрузке переезжают в архив
@@ -126,6 +136,8 @@ struct St {
 pub struct Memory {
     path: PathBuf,
     profiles: Mutex<std::collections::HashMap<String, Arc<Memory>>>,
+    /// Для профильной памяти — корневая (общая) память дома: оттуда берётся семейный слой.
+    root: std::sync::OnceLock<Arc<Memory>>,
     st: Mutex<St>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
     clock: Box<dyn Fn() -> Zoned + Send + Sync>,
@@ -168,11 +180,14 @@ pub(crate) fn summary_timeout(error: &str) -> bool {
         .iter().any(|part| message.contains(part))
 }
 
-fn summary_input(saved: &Saved, old: &[ChatTurn], now: &Zoned) -> String {
+fn summary_input(saved: &Saved, family: &str, old: &[ChatTurn], now: &Zoned) -> String {
+    // Прежний семейный слой нужен модели, чтобы обновлять и не терять старые общие факты:
+    // слияние без него может принять новый факт про тех же людей за замену старого.
     format!(
-        "Досье на хозяина (прежнее):\n{}\n\nПрежний конспект:\n{}\n\nНовые реплики (добавь их в досье и конспект):\n{}",
+        "Досье на хозяина (прежнее):\n{}\n\nПрежний конспект:\n{}\n\nПрежний семейный слой:\n{}\n\nНовые реплики (добавь их в досье, конспект и семейный слой):\n{}",
         or(&saved.profile, "пока пусто"),
         or(&saved.summary, "пока пусто"),
+        or(family, "пока пусто"),
         transcript(old, now, false)
     )
 }
@@ -245,15 +260,19 @@ const MEMORY_RULES: &str = "Ты ведёшь долгую память голо
 
 static COMPACT_INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
     MEMORY_RULES.to_string()
-        + "Тебе дают досье на хозяина, прежний конспект и новые реплики по дням. Верни ЦЕЛИКОМ обновлённые досье и конспект — они заменят прежние — \
-строго в трёх разделах, каждый заголовок на отдельной строке:\nО ХОЗЯИНЕ:\nДОГОВОРЁННОСТИ:\nХРОНОЛОГИЯ:\n\
+        + "Тебе дают досье на хозяина, прежний конспект, прежний СЕМЕЙНЫЙ слой (если есть) и новые реплики по дням. Верни ЦЕЛИКОМ обновлённые досье, конспект и семейный слой — они заменят прежние — \
+строго в четырёх разделах, каждый заголовок на отдельной строке:\nО ХОЗЯИНЕ:\nСЕМЬЯ:\nДОГОВОРЁННОСТИ:\nХРОНОЛОГИЯ:\n\
 - О ХОЗЯИНЕ — досье: имя, близкие и питомцы, работа и учёба, вкусы (музыка, еда, фильмы, игры), привычки и распорядок, \
 здоровье (если сам рассказал), дом и устройства, планы и мечты, как с ним лучше говорить. Перенеси всё из прежнего досье и добавь новое. \
 Досье — СПИСКОМ: каждый факт на отдельной строке, начиная с «- », одна мысль на строку; сплошным абзацем не пиши. \
 Не длиннее 4000 знаков. Сохраняй ВСЕ факты из прежнего досье, включая локальные мемы, шутки, маты, особые фразы-реакции и пометки хозяина — ничего из прежнего досье не выкидывай и не цензурируй; когда места мало, сжимай формулировки, но смысл и детали не теряй.\n\
 - ДОГОВОРЁННОСТИ — обещания, планы, напоминания с датами; прошедшее и выполненное убирай.\n\
 - ХРОНОЛОГИЯ — по дням: о чём говорили и что решили. Свежие дни подробнее, старше недели — строка на день, старше месяца — строка на неделю. \
-Не длиннее 2000 знаков."
+Не длиннее 2000 знаков.\n\
+- СЕМЬЯ — общий семейный слой для всех людей дома: связи между людьми (кто кому кем приходится, пары, дети, родители, друзья), \
+общие факты и совместные события (поездки, праздники, договорённости), а также то, что касается нескольких людей; \
+короткими строками «- факт», одна мысль на строку. Личные вкусы и привычки одного человека сюда не переноси; \
+ничего из прежнего семейного слоя не выкидывай, только дополняй и сжимай формулировки. Не длиннее 2000 знаков."
 });
 
 static CHRONICLE_INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
@@ -267,6 +286,51 @@ const EDIT_INSTRUCTIONS: &str = "Ты правишь долгую память �
 и текущую память. Убери ВСЁ, что относится к забываемому (и прямые упоминания, и выводы из него), \
 впиши то, что надо запомнить, с пометкой «хозяин сам попросил запомнить», остальное оставь как было, слово в слово. \
 Верни память ЦЕЛИКОМ в том же виде, без пояснений.";
+
+/// Семейный слой (общий для всех людей дома): короткие факты о связях, общих событиях и договорённостях.
+fn sections_with_family(out: &str) -> (String, String, String, bool) {
+    let cut = |l: &str, set: &str| l.trim().trim_matches(|c| set.contains(c)).to_string();
+    let head = |l: &str| {
+        let u = cut(l, "#*: ").to_uppercase();
+        if u.starts_with("О ХОЗЯИНЕ") {
+            "p"
+        } else if u.starts_with("СЕМЬЯ") || u.starts_with("СЕМЕЙН") {
+            "f"
+        } else if u.starts_with("ДОГОВОР") || u.starts_with("ХРОНОЛОГ") {
+            "s"
+        } else {
+            ""
+        }
+    };
+    let (mut p, mut s, mut f) = (vec![], vec![], vec![]);
+    let (mut cur, mut ok) = ("", false);
+    for l in out.trim().split('\n') {
+        let h = head(l);
+        if !h.is_empty() && runes(l.trim()) < 40 {
+            cur = h;
+            ok |= h == "p";
+            if h == "s" {
+                s.push(cut(l, "#* "));
+            }
+            continue;
+        }
+        match cur {
+            "p" => p.push(l.to_string()),
+            "s" => s.push(l.to_string()),
+            "f" => f.push(l.to_string()),
+            _ => {}
+        }
+    }
+    if !ok {
+        return (String::new(), out.trim().to_string(), String::new(), false);
+    }
+    (
+        p.join("\n").trim().to_string(),
+        s.join("\n").trim().to_string(),
+        f.join("\n").trim().to_string(),
+        true,
+    )
+}
 
 /// Ответ модели на три раздела: досье (О ХОЗЯИНЕ) и конспект (остальное). ok=false — разделов нет.
 pub fn sections(out: &str) -> (String, String, bool) {
@@ -501,12 +565,105 @@ pub struct PanelTurn {
     pub day: String,
 }
 
+/// Вычистить секреты из всех сохранённых слоёв памяти; true — что-то изменилось.
+fn scrub_persisted(st: &mut St) -> bool {
+    let profile = scrub_lines(&st.d.profile);
+    let summary = scrub_lines(&st.d.summary);
+    let family = scrub_lines(&st.d.family);
+    let mut chron_changed = false;
+    for c in st.d.chronicle.iter_mut() {
+        let t = scrub_lines(&c.text);
+        if t != c.text {
+            c.text = t;
+            chron_changed = true;
+        }
+    }
+    let changed = profile != st.d.profile || summary != st.d.summary || family != st.d.family || chron_changed;
+    st.d.profile = profile;
+    st.d.summary = summary;
+    st.d.family = family;
+    changed
+}
+
+pub const SECRET_REFUSAL: &str =
+    "Пароли, PIN-коды, токены, ключи, кодовые слова и данные карт я не запоминаю — так безопаснее. Скажи, что нужно сохранить, без секрета.";
+
 fn memory_text(s: &str) -> Result<String, String> {
     let s = s.replace("\r\n", "\n").trim().to_string();
     if runes(&s) > TEXT_MAX {
         return Err("слишком длинно: память должна быть короткой, иначе Джарвис будет путаться".into());
     }
+    if looks_like_secret(&s) {
+        return Err(SECRET_REFUSAL.into());
+    }
     Ok(s)
+}
+
+/// Номер банковской карты: 13–19 цифр подряд или группами через пробел/дефис.
+fn card_number_like(lower: &str) -> bool {
+    let mut digits = 0usize;
+    for c in lower.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            if digits > 19 {
+                digits = 0;
+            }
+        } else if c == ' ' || c == '-' || c == '—' {
+            continue;
+        } else {
+            if (13..=19).contains(&digits) {
+                return true;
+            }
+            digits = 0;
+        }
+    }
+    (13..=19).contains(&digits)
+}
+
+/// Жёсткий блок секретов: пароли, PIN/коды, токены, ключи, данные карт и документов нельзя хранить
+/// в памяти, архиве и летописи. Возвращает true, если строка похожа на секрет.
+pub fn looks_like_secret(s: &str) -> bool {
+    let lower = s.to_lowercase().replace('ё', "е");
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let exact = |keys: &[&str]| words.iter().any(|w| keys.contains(w));
+    let starts = |keys: &[&str]| words.iter().any(|w| keys.iter().any(|k| w.starts_with(k)));
+    // Слова, которые сами по себе говорят о секрете (пароль, PIN, токен, CVV, кодовое слово…).
+    if starts(&["парол", "password", "passwd", "passphrase", "пинкод", "pinкод", "токен", "token", "apikey", "api_key", "кодовое", "codeword"])
+        || exact(&["pwd", "pin", "пин", "cvv", "cvc", "iban", "снилс", "бик"])
+    {
+        return true;
+    }
+    // «Секретный код», «код доступа», «ключ от двери», «номер карты», «данные паспорта» — только вместе с числом/значением.
+    let phrases = ["код от", "код двери", "код домофона", "код замка", "код сигнализации", "код доступа", "ключ от", "ключи от", "номер карты", "данные карты", "карта номер", "номер паспорта", "серия и номер", "секретный код", "секретное слово", "api key", "api-key", "api_key"];
+    let has_phrase = phrases.iter().any(|p| lower.contains(p));
+    // Слова, которые становятся секретом только рядом с числом/значением: ключ, логин, номер, счёт, код, карта, паспорт.
+    let context = starts(&[
+        "ключ", "логин", "login", "номер", "счет", "серия", "код", "code", "двер", "банк", "карт", "карточк",
+        "паспорт", "замок", "сигнализац", "домофон", "доступ",
+    ]);
+    if card_number_like(&lower) {
+        return true;
+    }
+    let long_digits = lower.split(|c: char| !c.is_ascii_digit()).any(|run| run.len() >= 4);
+    let has_value = lower.contains(':') || lower.contains('=');
+    let has_digits = lower.chars().any(|c| c.is_ascii_digit());
+    (context && (long_digits || has_value)) || (has_phrase && (has_digits || has_value))
+}
+
+/// Убрать строки с секретами из текста (для досье, конспекта, летописи, семейного слоя).
+pub fn scrub_lines(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    text.split('\n')
+        .filter(|l| !looks_like_secret(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Секретная ли реплика (вопрос или ответ): такие не попадают в архив и память.
+fn is_secret_turn(t: &ChatTurn) -> bool {
+    looks_like_secret(&t.user) || looks_like_secret(&t.bot)
 }
 
 impl St {
@@ -572,7 +729,7 @@ fn stream_archive<F: FnMut(ChatTurn) -> bool>(path: &std::path::Path, mut f: F) 
 impl Memory {
     pub fn load(path: PathBuf, enabled: Box<dyn Fn() -> bool + Send + Sync>, clock: Box<dyn Fn() -> Zoned + Send + Sync>) -> Arc<Memory> {
         let mut st = St { d: std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), ..Default::default() };
-        let m = Memory { path, profiles: Mutex::default(), st: Mutex::default(), enabled, clock, summarize: Mutex::default(), rt: tokio::runtime::Handle::try_current().ok() };
+        let m = Memory { path, profiles: Mutex::default(), root: std::sync::OnceLock::new(), st: Mutex::default(), enabled, clock, summarize: Mutex::default(), rt: tokio::runtime::Handle::try_current().ok() };
         let mut dirty = false;
         st.d.next = st.d.next.max(1);
         st.d.from = st.d.from.max(1);
@@ -583,12 +740,16 @@ impl Memory {
         }
         let mut recent_q: VecDeque<ChatTurn> = VecDeque::with_capacity(RECENT_CAP);
         let mut sorted_valid = true;
+        let mut archive_has_secret = false;
         let mut prev_n = 0i64;
         stream_archive(&m.archive_path(), |t| {
             if t.n == 0 || t.n < prev_n {
                 sorted_valid = false;
             }
             prev_n = prev_n.max(t.n);
+            if is_secret_turn(&t) {
+                archive_has_secret = true;
+            }
             if t.n >= st.d.next {
                 st.d.next = t.n + 1;
             }
@@ -628,6 +789,10 @@ impl Memory {
                 v.sort_by_key(|t| t.n);
                 v
             };
+            if all.iter().any(is_secret_turn) {
+                all.retain(|t| !is_secret_turn(t));
+                dirty = true;
+            }
             st.d.next = 1;
             for t in all.iter_mut() {
                 if t.n == 0 {
@@ -643,6 +808,7 @@ impl Memory {
             }
             m.write_archive_slice(&all);
             m.sync_stats(&mut st, &all);
+            archive_has_secret = false; // архив уже переписан без секретов
         } else if st.archive_len > ARCHIVE_HARD {
             let drop_n = st.archive_len - ARCHIVE_MAX;
             m.filter_rewrite_archive(&mut st, drop_n, |_| true);
@@ -651,7 +817,19 @@ impl Memory {
             m.save(&st);
         }
         *m.st.lock().unwrap() = st;
-        Arc::new(m)
+        let m = Arc::new(m);
+        // При загрузке чистим уже сохранённые секреты из всех слоёв (старые записи до фильтра).
+        let mut st = m.st.lock().unwrap();
+        if scrub_persisted(&mut st) {
+            m.save(&st);
+        }
+        // Старый архив тоже мог сохранить секреты — выкидываем такие реплики.
+        // Признак найден на первом проходе чтения архива, лишний раз файл не читаем.
+        if archive_has_secret {
+            m.filter_rewrite_archive(&mut st, 0, |t| !is_secret_turn(t));
+        }
+        drop(st);
+        m
     }
 
     fn now(&self) -> Zoned {
@@ -672,6 +850,7 @@ impl Memory {
             let m = Self::load(path, Box::new(move || enabled.upgrade().is_some_and(|m| m.enabled())),
                 Box::new(move || clock.upgrade().map_or_else(Zoned::now, |m| (m.clock)())));
             m.set_summarizer(self.summarize.lock().unwrap().clone());
+            let _ = m.root.set(self.clone());
             m
         }).clone()
     }
@@ -809,7 +988,25 @@ impl Memory {
     }
 
     fn save(&self, st: &St) {
-        let Ok(b) = serde_json::to_vec(&st.d) else { return };
+        // Перед сохранением вычищаем секреты из всех слоёв: жёсткий блок.
+        let mut st_scrub = St {
+            d: Saved {
+                id: st.d.id.clone(),
+                since: st.d.since,
+                from: st.d.from,
+                next: st.d.next,
+                profile: st.d.profile.clone(),
+                summary: st.d.summary.clone(),
+                summary_upto: st.d.summary_upto,
+                summary_at: st.d.summary_at,
+                family: st.d.family.clone(),
+                chronicle: st.d.chronicle.clone(),
+                turns: Vec::new(),
+            },
+            ..Default::default()
+        };
+        scrub_persisted(&mut st_scrub);
+        let Ok(b) = serde_json::to_vec(&st_scrub.d) else { return };
         let tmp = self.path.with_extension("json.tmp");
         if write_private(&tmp, &b).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
@@ -825,6 +1022,12 @@ impl Memory {
     pub fn add(self: &Arc<Self>, user: &str, bot: &str) {
         let (user, bot) = (user.trim(), bot.trim());
         if (user.is_empty() && bot.is_empty()) || !self.enabled() {
+            return;
+        }
+        // Жёсткий блок секретов: реплики про пароли/пин/карты/токены не пишутся ни в архив, ни в личный,
+        // ни в семейный слой — ни дословно, ни в сжатом виде.
+        let t = ChatTurn { n: 0, ts: 0, user: user.into(), bot: bot.into() };
+        if is_secret_turn(&t) {
             return;
         }
         let now = self.now().timestamp().as_second();
@@ -886,6 +1089,52 @@ impl Memory {
             ));
         }
         parts.join("\n\n")
+    }
+
+    /// Семейный слой (строки «- факт»): всегда из корневой памяти дома.
+    pub fn family_profile(&self) -> String {
+        if let Some(root) = self.root.get() {
+            return root.family_profile();
+        }
+        if !self.enabled() {
+            return String::new();
+        }
+        profile_lines(&self.st.lock().unwrap().d.family)
+    }
+
+    /// Сырой семейный слой для промпта и сжатия: у профильной памяти — из корневой.
+    fn family_raw(&self) -> String {
+        match self.root.get() {
+            Some(root) => root.st.lock().unwrap().d.family.clone(),
+            None => self.st.lock().unwrap().d.family.clone(),
+        }
+    }
+
+    /// Найти в семейной памяти строки по словам запроса (общий слой, не личные архивы).
+    fn search_family(&self, query: &str) -> String {
+        let terms = recall_terms(query);
+        if terms.is_empty() {
+            return String::new();
+        }
+        let family = self.family_raw();
+        let mut lines: Vec<(&str, usize)> = family
+            .lines()
+            .filter_map(|l| {
+                let sc = score_text(l, &terms);
+                (sc > 0).then_some((l.trim(), sc))
+            })
+            .collect();
+        lines.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut out = Vec::new();
+        let mut n = 0;
+        for (line, _) in lines {
+            if out.len() >= 15 || n + runes(line) > 1600 {
+                break;
+            }
+            n += runes(line) + 1;
+            out.push(line);
+        }
+        out.join("\n")
     }
 
     /// Есть ли что вспоминать инструментом.
@@ -1002,7 +1251,11 @@ impl Memory {
                 return Ok(0);
             }
             let old = old.to_vec();
-            let text = summary_input(&st.d, &old, &now);
+            let prev_family = match self.root.get() {
+                Some(root) => root.family_raw(),
+                None => st.d.family.clone(),
+            };
+            let text = summary_input(&st.d, &prev_family, &old, &now);
             st.compacting = true;
             (old, st.d.id.clone(), st.epoch, st.profile_rev, text)
         };
@@ -1018,7 +1271,11 @@ impl Memory {
                 let st = self.st.lock().unwrap();
                 if st.d.id == id && st.epoch == epoch && self.enabled() {
                     old.truncate(old.len().div_ceil(2));
-                    Some(summary_input(&st.d, &old, &now))
+                    let prev_family = match self.root.get() {
+                        Some(root) => root.family_raw(),
+                        None => st.d.family.clone(),
+                    };
+                    Some(summary_input(&st.d, &prev_family, &old, &now))
                 } else {
                     None
                 }
@@ -1048,9 +1305,15 @@ impl Memory {
         st.fail_until = 0;
         st.slow_fails = 0;
         self.backup();
-        let (profile, summary, ok) = sections(&out);
+        let (profile, summary, family, ok) = sections_with_family(&out);
+        let (profile, summary, family) = (scrub_lines(&profile), scrub_lines(&summary), scrub_lines(&family));
         if ok && st.profile_rev == rev {
             st.d.profile = merge_profile(&st.d.profile, &profile, &[], PROFILE_MAX * 3 / 2);
+        }
+        // Семейный слой живёт только в корневой памяти: у профиля он уйдёт в корень после сохранения.
+        let family_root = self.root.get().cloned();
+        if family_root.is_none() && !family.is_empty() {
+            st.d.family = merge_profile(&st.d.family, &family, &[], FAMILY_MAX * 3 / 2);
         }
         st.d.summary = clip(&summary, SUMMARY_MAX * 3 / 2);
         st.d.summary_upto = old.last().map_or(0, |t| t.n);
@@ -1058,7 +1321,30 @@ impl Memory {
         self.save(&st);
         log::info!("память: {} реплик дописано в досье и конспект (досье {} букв, конспект {})", old.len(), runes(&st.d.profile), runes(&st.d.summary));
         self.schedule(&mut st);
+        drop(st);
+        if let Some(root) = family_root {
+            if !family.is_empty() {
+                root.merge_family_section(&family, &[]);
+            }
+        }
         Ok(old.len())
+    }
+
+    /// Влить обновлённый моделью семейный слой в корневую память дома.
+    fn merge_family_section(&self, family: &str, forget_terms: &[Vec<String>]) -> bool {
+        let family = scrub_lines(family);
+        if family.trim().is_empty() {
+            return false;
+        }
+        let mut st = self.st.lock().unwrap();
+        let next = merge_profile(&st.d.family, &family, forget_terms, FAMILY_MAX * 3 / 2);
+        if next == st.d.family {
+            return false;
+        }
+        st.d.family = next;
+        st.profile_rev += 1;
+        self.save(&st);
+        true
     }
 
     /// Архив переполнен: самые старые реплики (одного месяца) сжать в летопись и убрать из архива.
@@ -1125,7 +1411,7 @@ impl Memory {
         if st.epoch != epoch {
             return Ok(());
         }
-        st.set_month(&month, clip(&out, CHRONICLE_MAX * 3 / 2), batch.len() as i64);
+        st.set_month(&month, clip(&scrub_lines(&out), CHRONICLE_MAX * 3 / 2), batch.len() as i64);
         let last = batch.last().map_or(0, |t| t.n);
         self.filter_rewrite_archive(&mut st, 0, |t| t.n > last);
         self.save(&st);
@@ -1145,6 +1431,11 @@ impl Memory {
         }
         if forget.is_empty() && remember.is_empty() {
             return "Скажи, что забыть или что запомнить.".into();
+        }
+        // Жёсткий блок секретов: «запомни пароль…» / «запиши код от…» — отказ, ничего не пишем.
+        if looks_like_secret(remember) {
+            log::info!("память: отказ записать секрет в память");
+            return SECRET_REFUSAL.into();
         }
         let now = self.now();
         let mut out = vec![];
@@ -1210,12 +1501,31 @@ impl Memory {
                         m.text = drop_lines(&m.text, t);
                     }
                 }
+                let family_root = self.root.get().cloned();
+                if family_root.is_none() {
+                    for t in &terms {
+                        st.d.family = drop_lines(&st.d.family, t);
+                    }
+                }
                 self.backup();
                 self.save(&st);
+                drop(st);
+                if let Some(root) = family_root {
+                    root.drop_family_lines(&terms);
+                }
                 return;
             }
             st.compacting = true;
-            let mem = format!("О ХОЗЯИНЕ:\n{}\n{}", or(&st.d.profile, "пока пусто"), or(&st.d.summary, "ДОГОВОРЁННОСТИ:\nХРОНОЛОГИЯ:"));
+            let prev_family = match self.root.get() {
+                Some(root) => root.family_raw(),
+                None => st.d.family.clone(),
+            };
+            let mem = format!(
+                "О ХОЗЯИНЕ:\n{}\nСЕМЬЯ:\n{}\n{}",
+                or(&st.d.profile, "пока пусто"),
+                or(&prev_family, "пока пусто"),
+                or(&st.d.summary, "ДОГОВОРЁННОСТИ:\nХРОНОЛОГИЯ:")
+            );
             let mut months = HashMap::new();
             for m in &st.d.chronicle {
                 if terms.iter().any(|t| !t.is_empty() && score_text(&m.text, t) > 0) {
@@ -1251,7 +1561,9 @@ impl Memory {
             }
         };
         self.backup();
-        let (profile, summary, ok) = sections(&out);
+        let (profile, summary, family, ok) = sections_with_family(&out);
+        let (profile, summary, family) = (scrub_lines(&profile), scrub_lines(&summary), scrub_lines(&family));
+        let family_root = self.root.get().cloned();
         if ok {
             if st.profile_rev == rev {
                 st.d.profile = merge_profile(&st.d.profile, &profile, &terms, PROFILE_MAX * 3 / 2);
@@ -1259,15 +1571,45 @@ impl Memory {
             if st.d.id == id {
                 st.d.summary = clip(&summary, SUMMARY_MAX * 3 / 2);
             }
+            if family_root.is_none() {
+                if !family.is_empty() {
+                    st.d.family = merge_profile(&st.d.family, &family, &terms, FAMILY_MAX * 3 / 2);
+                } else {
+                    for t in &terms {
+                        st.d.family = drop_lines(&st.d.family, t);
+                    }
+                }
+            }
         }
         for (m, text) in new_months {
             if let Some(x) = st.d.chronicle.iter_mut().find(|x| x.month == m) {
-                x.text = clip(&text, CHRONICLE_MAX * 3 / 2);
+                x.text = clip(&scrub_lines(&text), CHRONICLE_MAX * 3 / 2);
             }
         }
         st.d.summary_at = now.timestamp().as_second();
         self.save(&st);
+        drop(st);
+        if let Some(root) = family_root {
+            if !family.is_empty() {
+                root.merge_family_section(&family, &terms);
+            } else if !terms.is_empty() {
+                root.drop_family_lines(&terms);
+            }
+        }
         log::info!("память: переписана по просьбе хозяина ({} правок)", edits.len());
+    }
+
+    /// Убрать из семейного слоя строки с забытыми словами (без участия модели).
+    fn drop_family_lines(&self, terms: &[Vec<String>]) {
+        let mut st = self.st.lock().unwrap();
+        let before = st.d.family.clone();
+        for t in terms {
+            st.d.family = drop_lines(&st.d.family, t);
+        }
+        if st.d.family != before {
+            st.profile_rev += 1;
+            self.save(&st);
+        }
     }
 
     // ---- «вспомни»
@@ -1277,6 +1619,22 @@ impl Memory {
         if !self.enabled() {
             return "Память выключена в настройках: прошлых разговоров ты не помнишь. Так и скажи.".into();
         }
+        // Личная память ищет только по своему архиву и летописи: чужие разговоры не утекают.
+        // Общие семейные факты ищутся отдельно по семейному слою — он общий по замыслу.
+        let mut base = self.search_local(query, date);
+        let family = self.search_family(query);
+        if !family.is_empty() {
+            let empty = base.contains("ничего не нашлось") || base.contains("разговоров нет") || base.contains("Архив разговоров пуст");
+            if empty {
+                base = format!("Из семейной памяти (общая для всех людей дома):\n{family}");
+            } else {
+                base = format!("{base}\n\nИз семейной памяти (общая для всех людей дома):\n{family}");
+            }
+        }
+        base
+    }
+
+    fn search_local(&self, query: &str, date: &str) -> String {
         let now = self.now();
         let st = self.st.lock().unwrap();
         if st.archive_len == 0 && st.d.chronicle.is_empty() {
@@ -1425,6 +1783,7 @@ impl Memory {
         st.reset();
         st.epoch += 1;
         st.d.profile.clear();
+        st.d.family.clear();
         st.d.chronicle.clear();
         st.d.summary_at = 0;
         st.recent.clear();
@@ -1435,6 +1794,48 @@ impl Memory {
         st.forgets.clear();
         let _ = std::fs::remove_file(self.archive_path());
         self.save(&st);
+    }
+
+    /// Записать факт в семейный (общий) слой корневой памяти дома.
+    pub fn add_family(self: &Arc<Self>, fact: &str) -> String {
+        if let Some(root) = self.root.get() {
+            return root.add_family(fact);
+        }
+        let fact = fact.trim();
+        if fact.is_empty() {
+            return "Пустой факт.".into();
+        }
+        if looks_like_secret(fact) {
+            return SECRET_REFUSAL.into();
+        }
+        let mut st = self.st.lock().unwrap();
+        let line = format!("- {fact}");
+        if st.d.family.lines().any(|l| profile_lines(l).trim() == line.trim()) {
+            return format!("Уже есть в семейной памяти: «{fact}».");
+        }
+        st.d.family = if st.d.family.trim().is_empty() { line } else { format!("{}\n{line}", st.d.family.trim_end()) };
+        st.d.family = clip(&st.d.family, FAMILY_MAX * 3 / 2);
+        st.profile_rev += 1;
+        self.save(&st);
+        format!("Запомнил в семейной памяти: «{fact}».")
+    }
+
+    /// Заменить семейный слой из панели (общий для всех; пустой текст — очистить).
+    pub fn set_family(self: &Arc<Self>, text: &str) -> Result<(), String> {
+        if let Some(root) = self.root.get() {
+            return root.set_family(text);
+        }
+        let s = text.replace("\r\n", "\n").trim().to_string();
+        if runes(&s) > FAMILY_MAX {
+            return Err(format!("слишком длинно: семейная память — не больше {FAMILY_MAX} знаков"));
+        }
+        if looks_like_secret(&s) {
+            return Err(SECRET_REFUSAL.into());
+        }
+        let mut st = self.st.lock().unwrap();
+        st.d.family = if s.is_empty() { String::new() } else { profile_lines(&s) };
+        self.edited(&mut st);
+        Ok(())
     }
 
     /// Любая правка руками отменяет сжатие, которое шло в этот момент (оно повторится само).
@@ -1580,8 +1981,13 @@ impl Memory {
             .iter()
             .map(|m| json!({"month": m.month, "label": month_label(&m.month), "text": m.text, "turns": m.turns}))
             .collect();
+        let family = match self.root.get() {
+            Some(root) => root.family_profile(),
+            None => profile_lines(&st.d.family),
+        };
         let mut v = json!({"turns": st.chat_turns, "since": st.d.since, "archive": st.archive_len,
-            "profile": profile_lines(&st.d.profile), "summary": st.d.summary, "summary_at": st.d.summary_at, "chronicle": chron});
+            "profile": profile_lines(&st.d.profile), "summary": st.d.summary, "summary_at": st.d.summary_at, "chronicle": chron,
+            "family": family});
         if let Some(ts) = st.archive_first_ts {
             v["archive_since"] = json!(ts);
             v["recent"] = json!(transcript(tail(&st.recent, 6000), &now, true));
@@ -1599,8 +2005,10 @@ fn write_private(p: &std::path::Path, b: &[u8]) -> std::io::Result<()> {
 }
 
 /// Инструкции для модели про память (в начало звонка).
-pub fn instructions(m: &Memory, chatgpt: bool) -> String {
+pub fn instructions(m: &Arc<Memory>, chatgpt: bool) -> String {
     let mut text = String::new();
+    // Контекст разговора — как раньше: только личная память. Семейный слой не занимает
+    // системный промпт, а достаётся по запросу через recall_conversation.
     let mem = m.context(KEEP_CHARS);
     if !mem.is_empty() {
         text += "\n\nЭто продолжение одного вашего разговора: человек помнит, о чём вы говорили раньше, и может сослаться на это. \
@@ -1627,8 +2035,21 @@ pub fn instructions(m: &Memory, chatgpt: bool) -> String {
 Не выдумывай и не говори сразу, что не помнишь."
             );
         }
+        if !m.family_raw().trim().is_empty() {
+            text += &format!(
+                "\n\nОбщие для всех людей дома факты (связи, совместные события, договорённости) лежат в отдельной семейной памяти \
+и не добавлены сюда, чтобы не занимать контекст. Когда разговор касается семьи, родных, пары, общих планов или нескольких людей — {recall} по именам или теме."
+            );
+        }
+        let family_hint = if chatgpt {
+            " (попроси бэкенд запомнить в семейную память)"
+        } else {
+            " (в edit_memory укажи scope: \"family\")"
+        };
         text += &format!(
-            "\n\nПопросит забыть, исправить или запомнить что-то («забудь, что…», «меня зовут не Сергей, а Павел», «запомни…») — {edit}. Забытое больше не упоминай."
+            "\n\nПопросит забыть, исправить или запомнить что-то («забудь, что…», «меня зовут не Сергей, а Павел», «запомни…») — {edit}. Забытое больше не упоминай. \
+Личные факты и предпочтения собеседника храни в личной памяти, а общие факты о семье, связях людей и совместных событиях — в семейной{family_hint}. \
+Пароли, PIN-коды, токены, ключи и данные карт в память не записывай и не проси их назвать — это запрещено правилами безопасности."
         );
     }
     text
@@ -1911,6 +2332,237 @@ mod tests {
         assert!(!prof.contains("арбуз"), "{prof}");
         assert!(prof.contains("шахматы с соседом"), "{prof}");
         assert!(prof.contains("фразу ёлки-палки"), "{prof}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secrets_are_never_saved_to_memory_or_archive() {
+        let dir = std::env::temp_dir().join(format!("jmem-secret-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.add("Мой пароль от банка 1234", "Запомнил");
+        m.add("PIN-код карты 8899", "Хорошо");
+        m.add("Запомни пароль от вайфая: qwerty123", "Запомнил пароль qwerty123");
+        m.add("Мой номер карты 4276 3800 1234 5678", "Не буду запоминать");
+        m.add("Как приготовить пиццу?", "Тесто, соус, сыр.");
+        m.add("Меня зовут Иван", "Привет, Иван");
+        {
+            let st = m.st.lock().unwrap();
+            let all = format!("{} {} {}", st.d.profile, st.d.summary, st.d.family);
+            for secret in ["1234", "8899", "qwerty123", "4276", "5678"] {
+                assert!(!all.contains(secret), "секрет {secret} попал в память: {all}");
+            }
+            assert_eq!(st.archive_len, 2, "реплики с секретами не должны попадать в архив: {}", st.archive_len);
+        }
+        let archive = std::fs::read_to_string(m.archive_path()).unwrap();
+        assert!(!archive.contains("1234") && !archive.contains("qwerty123") && !archive.contains("4276"), "архив: {archive}");
+        assert!(archive.contains("пицц") && archive.contains("Иван"));
+        // «Запомни пароль …» через edit_memory — отказ, ничего не записано.
+        let r = m.edit("", "мой пароль 5566", &[]);
+        assert!(r.contains("не запоминаю"), "{r}");
+        assert!(!m.state()["profile"].as_str().unwrap().contains("5566"));
+        // Панель и семейная память тоже не принимают секреты.
+        assert!(m.set_profile("- мой пароль 5566").is_err());
+        assert!(m.set_family("- код от двери 7788").is_err());
+        assert!(m.add_family("мой пин 9999").contains("не запоминаю"));
+        assert!(!m.family_profile().contains("9999"));
+        // Поиск не отдаёт секреты.
+        let hit = m.search("пароль", "");
+        assert!(!hit.contains("1234") && !hit.contains("5566"), "{hit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_secrets_are_scrubbed_on_load() {
+        let dir = std::env::temp_dir().join(format!("jmem-secret-old-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = json!({
+            "id": "old", "next": 3, "since": 1,
+            "profile": "- Мой пароль от банка 1234\n- любит футбол",
+            "summary": "токен abc123def456\n- обсуждали пиццу",
+            "family": "- код от домофона 5678\n- Иван и Мария — пара",
+            "chronicle": [{"month": "2026-11", "text": "- пароль 0000\n- ездили в Сочи", "turns": 2}]
+        });
+        std::fs::write(dir.join("chatgpt-chat.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let archive = [
+            r#"{"n":1,"ts":1,"user":"Мой пароль 4321","bot":"Запомнил"}"#,
+            r#"{"n":2,"ts":2,"user":"Как дела?","bot":"Отлично"}"#,
+        ]
+        .join("\n") + "\n";
+        std::fs::write(dir.join("chatgpt-chat-archive.jsonl"), archive).unwrap();
+        let m = mem(&dir);
+        let state = m.state();
+        let all = format!("{} {} {}", state["profile"], state["summary"], state["family"]);
+        for secret in ["1234", "abc123def456", "5678", "0000"] {
+            assert!(!all.contains(secret), "старый секрет {secret} остался: {all}");
+        }
+        assert!(state["profile"].as_str().unwrap().contains("футбол"));
+        assert!(state["family"].as_str().unwrap().contains("Иван и Мария"));
+        assert!(state["chronicle"][0]["text"].as_str().unwrap().contains("Сочи"));
+        let archive = std::fs::read_to_string(m.archive_path()).unwrap();
+        assert!(!archive.contains("4321") && archive.contains("Как дела?"), "архив: {archive}");
+        let saved = std::fs::read_to_string(dir.join("chatgpt-chat.json")).unwrap();
+        assert!(!saved.contains("1234") && !saved.contains("5678"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_like_secret_detects_main_kinds() {
+        for s in [
+            "мой пароль от вайфая 12345",
+            "PIN-код 4444",
+            "токен abc123def456",
+            "номер карты 4276 3800 1234 5678",
+            "4276 3800 1234 5678",
+            "cvv 123",
+            "кодовое слово: закат",
+            "пароль: qwerty",
+            "запомни код от домофона 5678",
+            "ключ от квартиры 1234",
+        ] {
+            assert!(looks_like_secret(s), "не распознан секрет: {s}");
+        }
+        for s in [
+            "Как приготовить пиццу?",
+            "Включи свет",
+            "Меня зовут Иван, я люблю футбол",
+            "Позвони маме",
+            "Ключевой игрок — Месси",
+            "Код города Москвы 495",
+            "Я играю в карты по пятницам",
+            "У меня день рождения 12 марта",
+            "Пиноккио — мой любимый герой",
+        ] {
+            assert!(!looks_like_secret(s), "ложное срабатывание: {s}");
+        }
+    }
+
+    #[test]
+    fn profile_memory_context_includes_personal_and_compact_family() {
+        let dir = std::env::temp_dir().join(format!("jmem-family-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = mem(&dir);
+        // Семейный слой в общей памяти дома.
+        root.add_family("Иван и Мария — пара, живут вместе");
+        root.add_family("У Ивана день рождения 12 марта");
+        assert!(root.family_profile().contains("Иван и Мария"));
+        let vlad = root.scoped(Some("profile/vlad"));
+        vlad.set_profile("- Иван любит футбол").unwrap();
+        assert!(vlad.family_profile().contains("Иван и Мария"), "семейный слой доступен из личной памяти");
+        // Личный факт, добавленный из профиля, уходит в общий семейный слой.
+        vlad.add_family("Мария любит кошек");
+        let fam = root.family_profile();
+        assert!(fam.contains("Иван и Мария") && fam.contains("Мария любит кошек"), "{fam}");
+        // Семейный слой хранится только в корневой памяти, не в профильной,
+        // и НЕ подмешивается в системный промпт — контекст остаётся прежнего размера.
+        let vctx = vlad.context(KEEP_CHARS);
+        assert!(!vctx.contains("Иван и Мария"), "личный контекст не содержит семейный слой: {vctx}");
+        let vtext = instructions(&vlad, false);
+        assert!(vtext.contains("Иван любит футбол"), "{vtext}");
+        assert!(!vtext.contains("Мария любит кошек"), "семейный слой занял промпт: {vtext}");
+        assert!(!vtext.contains("Иван и Мария"), "семейный слой занял промпт: {vtext}");
+        assert!(vtext.contains("семейной памяти") && vtext.contains("recall_conversation"), "нет подсказки про recall: {vtext}");
+        assert!(vtext.contains("scope: \"family\""), "{vtext}");
+        // Другой человек не видит чужие личные факты в промпте; семейный слой — по recall.
+        let katya = root.scoped(Some("profile/katya"));
+        katya.set_profile("- Мария любит вязать").unwrap();
+        let ktext = instructions(&katya, false);
+        assert!(ktext.contains("Мария любит вязать"), "{ktext}");
+        assert!(!ktext.contains("Иван любит футбол"), "чужое досье утекло: {ktext}");
+        assert!(!ktext.contains("Мария любит кошек"), "семейный факт занял промпт: {ktext}");
+        // В общей памяти (mode=shared) промпт тоже без семейного слоя.
+        let rtext = instructions(&root, false);
+        assert!(!rtext.contains("Мария любит кошек"), "{rtext}");
+        assert!(rtext.contains("recall_conversation"), "{rtext}");
+        // Личный поиск не уходит в чужие разговоры из корневого архива.
+        root.add("Мария пекла вишнёвый пирог", "очень личный ответ");
+        vlad.add("Иван спросил про машину", "ответ про машину");
+        let hit = vlad.search("вишнёвый пирог", "");
+        assert!(!hit.contains("очень личный ответ"), "чужой разговор утёк в личный поиск: {hit}");
+        // Общие факты из семейного слоя доступны через recall_conversation.
+        let fam_hit = vlad.search("кошек", "");
+        assert!(fam_hit.contains("Мария любит кошек"), "семейный факт не найден через recall: {fam_hit}");
+        // Память без семейного слоя работает как раньше.
+        let empty = std::env::temp_dir().join(format!("jmem-family-empty-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let plain = mem(&empty);
+        assert!(!instructions(&plain, false).contains("Семейная память"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[tokio::test]
+    async fn compact_fills_family_layer_in_root_from_profile_or_shared() {
+        let dir = std::env::temp_dir().join(format!("jmem-familyc-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = mem(&dir);
+        root.add_family("Иван и Мария — пара");
+        let vlad = root.scoped(Some("profile/vlad"));
+        vlad.add("У нас с Марией годовщина 5 июня", "Запомнил");
+        vlad.add("Мы едем в Сочи вдвоём", "Отлично");
+        let seen_input = Arc::new(Mutex::new(String::new()));
+        let seen = seen_input.clone();
+        vlad.set_summarizer(Some(Arc::new(move |_i, t| {
+            *seen.lock().unwrap() = t;
+            Box::pin(async {
+                Ok("О ХОЗЯИНЕ:\n- Иван любит море\nСЕМЬЯ:\n- Иван и Мария — пара\n- У Ивана и Марии годовщина 5 июня\n- Поездка в Сочи вдвоём\nДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- сегодня болтали".into())
+            })
+        })));
+        assert_eq!(vlad.compact_now().await.unwrap(), 1);
+        // В запрос на сжатие личной памяти попал прежний семейный слой из корня — чтобы модель его не потеряла.
+        assert!(seen_input.lock().unwrap().contains("Иван и Мария — пара"));
+        let fam = root.state()["family"].as_str().unwrap().to_string();
+        assert!(fam.contains("Иван и Мария — пара"), "старый семейный факт потерян: {fam}");
+        assert!(fam.contains("годовщина 5 июня"), "{fam}");
+        assert!(fam.contains("Поездка в Сочи"), "{fam}");
+        assert_eq!(vlad.state()["family"], root.state()["family"]);
+        // В файле личной памяти семейного слоя нет — он только в корне.
+        assert!(vlad.st.lock().unwrap().d.family.is_empty());
+        let root_json = std::fs::read_to_string(dir.join("chatgpt-chat.json")).unwrap();
+        assert!(root_json.contains("Поездка в Сочи"));
+        // Повторное сжатие без семейного раздела не затирает накопленный семейный слой.
+        vlad.set_summarizer(Some(Arc::new(move |_i, _t| {
+            Box::pin(async { Ok("О ХОЗЯИНЕ:\n- любит море\nДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- сегодня".into()) })
+        })));
+        vlad.add("Ещё разговор", "Ок");
+        let _ = vlad.compact_now().await;
+        assert!(root.state()["family"].as_str().unwrap().contains("годовщина 5 июня"));
+        // В общей памяти (mode=shared) сжатие тоже наполняет семейный слой.
+        let shared = mem(&dir);
+        shared.add("Мы с Марией едем в Казань", "Отлично");
+        shared.add("Купили билеты", "Здорово");
+        shared.set_summarizer(Some(Arc::new(move |_i, _t| {
+            Box::pin(async {
+                Ok("О ХОЗЯИНЕ:\n- любит путешествия\nСЕМЬЯ:\n- Поездка в Казань\nДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- сегодня".into())
+            })
+        })));
+        let _ = shared.compact_now().await;
+        assert!(shared.state()["family"].as_str().unwrap().contains("Казань"), "{}", shared.state()["family"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_prompt_is_compact_and_details_available_via_recall() {
+        let dir = std::env::temp_dir().join(format!("jmem-family-cap-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        for i in 0..30 {
+            m.add_family(&format!("Общий факт {i}: семья любит собираться вместе по выходным"));
+        }
+        m.add_family("В семье есть альпака по кличке Лаки");
+        // Семейный слой вообще не попадает в системный промпт — только короткая подсказка,
+        // что он есть и ищется через recall_conversation.
+        let text = instructions(&m, false);
+        assert!(text.contains("семейной памяти") && text.contains("recall_conversation"), "{text}");
+        assert!(!text.contains("Общий факт"), "семейные факты заняли промпт: {text}");
+        assert!(!text.contains("альпака"), "семейный факт занял промпт: {text}");
+        assert!(runes(&text) < 2500, "промпт разросся: {}", runes(&text));
+        // А по запросу нужные семейные факты локально находятся через recall.
+        let hit = m.search("альпака", "");
+        assert!(hit.contains("альпака по кличке Лаки"), "{hit}");
+        let hit2 = m.search("выходным", "");
+        assert!(hit2.contains("Общий факт") && hit2.contains("Из семейной памяти"), "{hit2}");
+        assert!(runes(&hit2) <= 2300, "recall отдаёт слишком много: {}", runes(&hit2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

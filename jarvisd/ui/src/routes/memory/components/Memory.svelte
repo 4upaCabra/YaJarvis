@@ -108,6 +108,17 @@
     save("/api/memory", { summary: draft }, "Конспект сохранён");
   }
 
+  function saveFamily(event) {
+    event.preventDefault();
+    if (busy || draft === editor.original) return;
+    save("/api/memory", { family: draft }, draft.trim() ? "Семейная память сохранена" : "Семейная память очищена");
+  }
+
+  function clearFamily() {
+    if (busy || !confirm("Очистить семейную память? Она общая для всех ассистентов.")) return;
+    save("/api/memory", { family: "" }, "Семейная память очищена");
+  }
+
   function saveMonth(event, month) {
     event.preventDefault();
     if (busy || draft.trim() === editor.original.trim()) return;
@@ -182,7 +193,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента." : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -275,6 +286,33 @@
           maxlength="300" bind:value={newFact} disabled={busy}>
         <span class="ctl"><button class="btn" type="submit" disabled={busy}>Добавить</button></span>
       </form>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2>Семейная память</h2><p>Общая для всех ассистентов и людей дома: связи, общие события и договорённости. Пополняется при сжатии разговоров; личные факты остаются в досье {settings.separate ? "выбранного ассистента" : "ассистентов"}.</p></div>
+    <div class="sec-b">
+      {#if editor?.kind === "family"}
+        <form class={styles.editText} onsubmit={saveFamily}>
+          <textarea rows="8" aria-label="Семейная память" bind:value={draft} use:focus disabled={busy}></textarea>
+          {@render editorActions()}
+        </form>
+      {:else if memory.family}
+        <div class={styles.text}>{memory.family}</div>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", memory.family)}>Изменить</button>
+            <button class="btn ghost danger" type="button" disabled={busy} onclick={clearFamily}>Очистить</button>
+          </span>
+        </div>
+      {:else}
+        <p class="muted">Пока пусто: общие факты о семье и связях появятся после сжатия разговоров — или добавьте сами.</p>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", "")}>Добавить</button>
+          </span>
+        </div>
+      {/if}
     </div>
   </section>
 

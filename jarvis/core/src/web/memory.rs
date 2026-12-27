@@ -37,6 +37,7 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
         profile: Option<String>,
         base_profile: Option<String>,
         summary: Option<String>,
+        family: Option<String>,
     }
     let (Some(m), Some(req)) = (mem(&app), body::<Req>(&b)) else { return bad("пустой запрос") };
     if let Some(p) = req.profile {
@@ -54,6 +55,12 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
             return bad(e);
         }
         log::info!("память: конспект изменён в панели");
+    }
+    if let Some(f) = req.family {
+        if let Err(e) = m.set_family(&f) {
+            return bad(e);
+        }
+        log::info!("память: семейный слой изменён в панели");
     }
     get(State(app)).await
 }
