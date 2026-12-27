@@ -831,6 +831,9 @@ pub struct Settings {
     /// Сторож: перезапускает jarvisd, если пропал микрофон или зависла панель. Выключен, пока хозяин не включит.
     #[serde(default)]
     pub watchdog: bool,
+    /// Класть ключи и токены в резервную копию открытым текстом. По умолчанию выключено.
+    #[serde(default)]
+    pub backup_include_sensitive: bool,
     /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
@@ -982,6 +985,7 @@ impl Default for Settings {
             alarm_repeat: false,
             maintenance: false,
             watchdog: false,
+            backup_include_sensitive: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,

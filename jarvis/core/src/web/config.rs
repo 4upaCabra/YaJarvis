@@ -88,6 +88,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "alarm_repeat",
         "maintenance",
         "watchdog",
+        "backup_include_sensitive",
         "music_source",
         "offline_home_commands",
         "bio_enabled",

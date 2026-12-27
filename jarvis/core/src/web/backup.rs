@@ -169,11 +169,40 @@ fn redact_for_backup(rel: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
-/// Подготовить файл из архива к записи: секреты из архива не импортируются, вместо них
-/// остаются значения с этой колонки; данные ядра снова шифруются.
-fn prepare_restore_file(data_dir: &Path, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+/// Подготовить файл для архива с включённой галкой: секреты остаются открытым текстом
+/// (как в старых копиях), а зашифрованные данные ядра расшифровываются.
+fn include_for_backup(data_dir: &Path, rel: &str, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    if is_plugin_payload(rel) || !rel.ends_with(".json") {
+        return Ok(Some(bytes));
+    }
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            if is_sensitive_json(rel) {
+                log::warn!("бэкап: {rel} пропущен: не JSON ({error})");
+                return Ok(None);
+            }
+            return Ok(Some(bytes));
+        }
+    };
+    let secrets = crate::secrets::SecretBox::open(data_dir).map_err(|e| e.to_string())?;
+    let failed = secrets.decrypt_json(&mut value);
+    if failed > 0 {
+        log::warn!("бэкап: {failed} значений не расшифровано в {rel}");
+    }
+    serde_json::to_vec(&value).map(Some).map_err(|e| e.to_string())
+}
+
+/// Подготовить файл из архива к записи: если ключи в архив не включали, секреты из него
+/// не импортируются, вместо них остаются значения с этой колонки; данные ядра снова шифруются.
+fn prepare_restore_file(
+    data_dir: &Path,
+    rel: &str,
+    bytes: &[u8],
+    import_secrets: bool,
+) -> Result<Option<Vec<u8>>, String> {
     if is_plugin_payload(rel) {
-        return Ok(None);
+        return Ok(if import_secrets { Some(bytes.to_vec()) } else { None });
     }
     if !rel.ends_with(".json") {
         return Ok(Some(bytes.to_vec()));
@@ -186,8 +215,10 @@ fn prepare_restore_file(data_dir: &Path, rel: &str, bytes: &[u8]) -> Result<Opti
         }
         Err(error) => return Err(format!("{rel}: {error}")),
     };
-    let local = crate::secrets::read_decrypted(data_dir, &data_dir.join(rel)).unwrap_or(Value::Null);
-    crate::secrets::preserve_secrets(&local, &mut incoming);
+    if !import_secrets {
+        let local = crate::secrets::read_decrypted(data_dir, &data_dir.join(rel)).unwrap_or(Value::Null);
+        crate::secrets::preserve_secrets(&local, &mut incoming);
+    }
     if is_core_secret_file(rel) {
         crate::secrets::encrypt_value(data_dir, &mut incoming).map_err(|e| e.to_string())?;
         return serde_json::to_vec_pretty(&incoming).map(Some).map_err(|e| e.to_string());
@@ -202,6 +233,7 @@ pub(crate) fn build_backup_archive(
     model: &str,
     arch: &str,
     created_at: &str,
+    include_secrets: bool,
 ) -> Result<Vec<u8>, String> {
     let mut paths = BTreeSet::new();
     collect_root_files(data_dir, &mut paths);
@@ -226,7 +258,12 @@ pub(crate) fn build_backup_archive(
         if bytes.len() > MAX_SINGLE_FILE {
             return Err(format!("Файл {rel} слишком большой для бэкапа"));
         }
-        let Some(bytes) = redact_for_backup(&rel, bytes) else { continue };
+        let prepared = if include_secrets {
+            include_for_backup(data_dir, &rel, bytes)?
+        } else {
+            redact_for_backup(&rel, bytes)
+        };
+        let Some(bytes) = prepared else { continue };
         total = total
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| "Превышен размер бэкапа".to_string())?;
@@ -250,6 +287,7 @@ pub(crate) fn build_backup_archive(
         arch: arch.into(),
         files: manifest_files,
         plugins,
+        secrets_included: include_secrets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
 
@@ -372,7 +410,7 @@ pub(crate) fn apply_verified_backup(
     };
     let mut prepared: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     for (name, data) in files {
-        if let Some(bytes) = prepare_restore_file(data_dir, name, data)? {
+        if let Some(bytes) = prepare_restore_file(data_dir, name, data, manifest.secrets_included)? {
             prepared.push((name.clone(), Some(bytes)));
         }
     }
@@ -404,9 +442,10 @@ pub async fn download(State(app): State<App>) -> Response {
     let arch = jarvis_station::arch().to_string();
     let created_at = jiff::Timestamp::now().to_string();
     let date = app.store.now().strftime("%Y-%m-%d").to_string();
+    let include_secrets = app.store.get().backup_include_sensitive;
 
     let result = tokio::task::spawn_blocking(move || {
-        build_backup_archive(&data_dir, plugins, crate::version(), &model, &arch, &created_at)
+        build_backup_archive(&data_dir, plugins, crate::version(), &model, &arch, &created_at, include_secrets)
     })
     .await
     .map_err(|e| e.to_string())
@@ -570,11 +609,13 @@ mod tests {
             "lite",
             "arm64",
             "2026-11-22T12:00:00Z",
+            false,
         )
         .unwrap();
 
         // В архиве нет открытых секретов ни из настроек, ни из плагинов.
-        let (_, verified) = parse_and_verify_backup(&archive).unwrap();
+        let (manifest, verified) = parse_and_verify_backup(&archive).unwrap();
+        assert!(!manifest.secrets_included);
         let unpacked: String = verified
             .iter()
             .map(|(name, bytes)| format!("{name}:{}", String::from_utf8_lossy(bytes)))
@@ -644,6 +685,86 @@ mod tests {
     }
 
     #[test]
+    fn backup_with_secrets_includes_keys_and_restores_them_encrypted() {
+        let src = std::env::temp_dir().join(format!("jarvis-bk-sec-src-{}", rand_hex(6)));
+        let dst = std::env::temp_dir().join(format!("jarvis-bk-sec-dst-{}", rand_hex(6)));
+        fs::create_dir_all(src.join("plugins-data")).unwrap();
+        fs::create_dir_all(src.join("plugins/youtube/data")).unwrap();
+        fs::write(
+            src.join("settings.json"),
+            r#"{"active":"default","city":"Москва","openai_key":"sk-include-secret"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins.json"),
+            r#"{"youtube":{"enabled":true,"settings":{"token":"plugin-include-secret"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins-data/weather.json"),
+            r#"{"last":"sunny","token":"lua-include-secret"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/youtube/plugin.json"),
+            r#"{"id":"youtube","name":"YouTube","version":"1.0.0","kind":"rust","main":"youtube","category":"media"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/youtube/data/account.json"),
+            r#"{"name":"me","access_token":"yt-include-secret"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("plugins/youtube/data/cookies.txt"), "cookie=abc").unwrap();
+
+        let archive = build_backup_archive(
+            &src,
+            vec![],
+            "0.10.15",
+            "lite",
+            "arm64",
+            "2026-11-22T12:00:00Z",
+            true,
+        )
+        .unwrap();
+        let (manifest, verified) = parse_and_verify_backup(&archive).unwrap();
+        assert!(manifest.secrets_included);
+        let unpacked: String = verified
+            .iter()
+            .map(|(name, bytes)| format!("{name}:{}", String::from_utf8_lossy(bytes)))
+            .collect();
+        for secret in [
+            "sk-include-secret",
+            "plugin-include-secret",
+            "lua-include-secret",
+            "yt-include-secret",
+            "cookie=abc",
+        ] {
+            assert!(unpacked.contains(secret), "секрета нет в архиве с включённой опцией: {secret}");
+        }
+
+        fs::create_dir_all(&dst).unwrap();
+        apply_backup_archive(&dst, &archive).unwrap();
+        let settings = crate::secrets::read_decrypted(&dst, &dst.join("settings.json")).unwrap();
+        assert_eq!(settings["city"], "Москва");
+        assert_eq!(settings["openai_key"], "sk-include-secret");
+        let raw_settings = fs::read_to_string(dst.join("settings.json")).unwrap();
+        assert!(!raw_settings.contains("sk-include-secret"));
+        let pjson = crate::secrets::read_decrypted(&dst, &dst.join("plugins.json")).unwrap();
+        assert_eq!(pjson["youtube"]["settings"]["token"], "plugin-include-secret");
+        let raw_plugins = fs::read_to_string(dst.join("plugins.json")).unwrap();
+        assert!(!raw_plugins.contains("plugin-include-secret"));
+        let weather = crate::secrets::read_decrypted(&dst, &dst.join("plugins-data/weather.json")).unwrap();
+        assert_eq!(weather["token"], "lua-include-secret");
+        let account: Value = serde_json::from_slice(&fs::read(dst.join("plugins/youtube/data/account.json")).unwrap()).unwrap();
+        assert_eq!(account["access_token"], "yt-include-secret");
+        assert_eq!(fs::read_to_string(dst.join("plugins/youtube/data/cookies.txt")).unwrap(), "cookie=abc");
+
+        let _ = fs::remove_dir_all(src);
+        let _ = fs::remove_dir_all(dst);
+    }
+
+    #[test]
     fn restore_rejects_corrupt_checksum_and_traversal() {
         let src = std::env::temp_dir().join(format!("jarvis-bk-bad-{}", rand_hex(6)));
         fs::create_dir_all(&src).unwrap();
@@ -655,6 +776,7 @@ mod tests {
             "lite",
             "arm64",
             "2026-11-22T12:00:00Z",
+            false,
         )
         .unwrap();
         // Flip one byte inside compressed zip stream -> parse/crc/sha must fail cleanly.
@@ -679,6 +801,7 @@ mod tests {
                 size: payload.len() as u64,
             }],
             plugins: vec![],
+            secrets_included: false,
         };
         bad_zip.start_file(MANIFEST_NAME, opts).unwrap();
         bad_zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();

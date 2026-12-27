@@ -42,6 +42,8 @@ pub struct BackupManifest {
     pub arch: String,
     pub files: Vec<BackupFile>,
     pub plugins: Vec<BackupPlugin>,
+    /// В архиве лежат ключи и токены открытым текстом (копия сделана с включённой опцией).
+    pub secrets_included: bool,
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
@@ -340,6 +342,7 @@ mod tests {
                     enabled: true,
                 },
             ],
+            secrets_included: false,
         };
         validate_manifest(&m).unwrap();
         let pending = pending_rust_plugins(&m);
