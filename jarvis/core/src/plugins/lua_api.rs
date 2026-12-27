@@ -613,13 +613,21 @@ pub fn install(
             let (h, id) = (host.clone(), m.id.clone());
             table.set(
                 "start",
-                lua.create_function(move |lua, text: mlua::Value| {
+                lua.create_function(move |lua, (text, prompt): (mlua::Value, mlua::Value)| {
                     let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
                     let text = match &text {
                         mlua::Value::String(s) => s.to_str().ok(),
                         _ => None,
                     };
-                    lua.to_value(&host.dialog_start(&id, text.as_deref()))
+                    let prompt = match &prompt {
+                        mlua::Value::Nil => None,
+                        mlua::Value::String(s) => match s.to_str() {
+                            Ok(s) => Some(s),
+                            Err(_) => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
+                        },
+                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
+                    };
+                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref()))
                 })?,
             )?;
         }

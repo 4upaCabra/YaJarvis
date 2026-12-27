@@ -2215,7 +2215,8 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text| {
+            dialog_start: Box::new(move |id, text, prompt| {
+                assert!(prompt.is_none());
                 log.lock().unwrap().push((id.into(), text.into()));
                 Ok(())
             }),
@@ -2232,6 +2233,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(src, vec!["tools", "dialog"]).await;
         assert_eq!(host.call_tool("start_test", "{}").await.unwrap(), "missing");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_prompt_requires_separate_grant() {
+        let src = r#"
+            return {tools = {{
+                name = 'prompt_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local r = jarvis.dialog.start('Как дела?', 'Говори с юмором.')
+                    return tostring(r.ok) .. ':' .. (r.reason or '')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, text, prompt| {
+                log.lock().unwrap().push((text.into(), prompt.unwrap().into()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("prompt_test", "{}").await.unwrap(), "false:permission_denied");
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("prompt_test", "{}").await.unwrap(), "true:");
+        assert_eq!(*calls.lock().unwrap(), vec![("Как дела?".into(), "Говори с юмором.".into())]);
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

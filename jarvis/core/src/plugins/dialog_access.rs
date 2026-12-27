@@ -13,6 +13,10 @@ fn declared(m: &Manifest) -> bool {
         && m.permissions.iter().any(|p| p == "dialog.start")
 }
 
+fn prompt_declared(m: &Manifest) -> bool {
+    declared(m) && m.permissions.iter().any(|p| p == "dialog.prompt")
+}
+
 impl Host {
     /// Проверяем и право в манифесте, и согласие владельца колонки.
     pub fn dialog_start_allowed(&self, id: &str) -> bool {
@@ -31,6 +35,24 @@ impl Host {
         state.dialog_start_allowed = allowed;
         self.save_voice_access(&mut g, id, state)
     }
+
+    /// Отдельное согласие на инструкции для голосового разговора.
+    pub fn dialog_prompt_allowed(&self, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.get(id).is_some_and(|p| prompt_declared(&p.manifest))
+            && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_start_allowed && s.dialog_prompt_allowed)
+    }
+
+    pub fn set_dialog_prompt_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id).ok_or("Плагин удалён")?;
+        let mut state = g.state.get(id).cloned().ok_or("Нет состояния плагина")?;
+        if allowed && (!prompt_declared(&plugin.manifest) || !state.enabled || state.removed) {
+            return Err("Включите плагин с разрешениями dialog.start и dialog.prompt".into());
+        }
+        state.dialog_prompt_allowed = allowed;
+        self.save_voice_access(&mut g, id, state)
+    }
 }
 
 #[cfg(all(test, feature = "lua"))]
@@ -46,7 +68,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("plugin.json"), json!({
             "id": "talker", "name": "talker", "kind": "lua", "category": "fun",
-            "main": "main.lua", "permissions": ["dialog.start"]
+            "main": "main.lua", "permissions": ["dialog.start", "dialog.prompt"]
         }).to_string()).unwrap();
         std::fs::write(path.join("main.lua"), "return {}").unwrap();
         let plain = dir.join("plugins").join("plain");
@@ -58,16 +80,22 @@ mod tests {
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
         assert!(!host.dialog_start_allowed("talker"));
+        assert!(!host.dialog_prompt_allowed("talker"));
         assert!(!host.dialog_start_allowed("missing"));
         assert!(!host.dialog_start_allowed("plain"));
         assert!(host.set_dialog_start_allowed("plain", true).is_err());
+        assert!(host.set_dialog_prompt_allowed("plain", true).is_err());
         assert!(host.set_dialog_start_allowed("missing", true).is_err());
         host.set_dialog_start_allowed("talker", true).unwrap();
+        host.set_dialog_prompt_allowed("talker", true).unwrap();
         assert!(host.dialog_start_allowed("talker"));
+        assert!(host.dialog_prompt_allowed("talker"));
         host.set_enabled("talker", false).await.unwrap();
         assert!(!host.dialog_start_allowed("talker"));
+        assert!(!host.dialog_prompt_allowed("talker"));
         host.set_enabled("talker", true).await.unwrap();
         assert!(host.dialog_start_allowed("talker"));
+        assert!(host.dialog_prompt_allowed("talker"));
         host.stop("talker").await;
         host.stop("plain").await;
         drop(host);
@@ -75,8 +103,12 @@ mod tests {
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
         assert!(host.dialog_start_allowed("talker"));
+        assert!(host.dialog_prompt_allowed("talker"));
         host.set_dialog_start_allowed("talker", false).unwrap();
+        assert!(!host.dialog_prompt_allowed("talker"));
+        host.set_dialog_prompt_allowed("talker", false).unwrap();
         assert!(!host.dialog_start_allowed("talker"));
+        assert!(!host.dialog_prompt_allowed("talker"));
         host.stop("talker").await;
         host.stop("plain").await;
         drop(host);

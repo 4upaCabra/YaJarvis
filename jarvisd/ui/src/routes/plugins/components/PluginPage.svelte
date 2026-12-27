@@ -33,10 +33,10 @@
     finally { toggling = false; }
   }
 
-  async function setDialogAccess(next) {
+  async function setDialogAccess(kind, next) {
     changingDialogAccess = true;
     try {
-      await api("POST", "/api/plugins/" + encodeURIComponent(installed.id) + "/dialog-start-access", { allowed: next });
+      await api("POST", "/api/plugins/" + encodeURIComponent(installed.id) + "/dialog-" + kind + "-access", { allowed: next });
       await plLoad();
       refreshRoute();
     } catch (error) {
@@ -89,10 +89,19 @@
       <div class="f">
         <label for="plugin-dialog-start">Начинать голосовой диалог</label>
         <SettingSelect id="plugin-dialog-start" label="Разрешить начинать голосовой диалог"
-          value={!!installed.dialog_start_allowed} onchange={setDialogAccess}
+          value={!!installed.dialog_start_allowed} onchange={(next) => setDialogAccess("start", next)}
           disabled={changingDialogAccess || (!installed.enabled && !installed.dialog_start_allowed)} />
         <small>Плагин сможет сам задать вопрос. Когда загорится индикатор, можно ответить без слова активации. Ответ услышит выбранный ассистент.</small>
       </div>
+      {#if installed.permissions.includes("dialog.prompt")}
+        <div class="f">
+          <label for="plugin-dialog-prompt">Задавать стиль разговора</label>
+          <SettingSelect id="plugin-dialog-prompt" label="Разрешить плагину задавать стиль разговора"
+            value={!!installed.dialog_prompt_allowed} onchange={(next) => setDialogAccess("prompt", next)}
+            disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed) && !installed.dialog_prompt_allowed)} />
+          <small>Плагин сможет передать GPT-Live по подписке инструкции на один разговор. В таком разговоре Джарвис не использует историю, память и инструменты.</small>
+        </div>
+      {/if}
     {/if}
     {#if plHasUpdate(installed, update)}
       {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}

@@ -460,9 +460,9 @@ async fn run(f: Flags, store: settings::Store) {
             },
             dialog_start: {
                 let cell = engine_cell.clone();
-                Box::new(move |plugin, text| {
+                Box::new(move |plugin, text, prompt| {
                     let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("unavailable")?;
-                    e.start_dialog_by_plugin(plugin, text)
+                    e.start_dialog_by_plugin(plugin, text, prompt)
                 })
             },
             info: Box::new(move || info(&st)),

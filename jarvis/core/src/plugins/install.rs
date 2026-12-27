@@ -504,6 +504,12 @@ impl Host {
                 || !m.permissions.iter().any(|p| p == "dialog.start")
             {
                 st.dialog_start_allowed = false;
+                st.dialog_prompt_allowed = false;
+            }
+            if !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.prompt"))
+                || !m.permissions.iter().any(|p| p == "dialog.prompt")
+            {
+                st.dialog_prompt_allowed = false;
             }
             st.source = source.into();
             st.official = official;
