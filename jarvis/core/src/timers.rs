@@ -1549,6 +1549,12 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
     if words.len() > 1 && matches!(words[0], "можешь" | "можно" | "давай") { words.remove(0); }
     if words.first() == Some(&"не") { return None; }
+    // Без длительности «начни отсчёт» запускает секундомер.
+    if let ["начни" | "запусти" | "включи", "отсчет", rest @ ..] = words.as_slice() {
+        if rest.is_empty() { return None; }
+        words[0] = "поставь";
+        words[1] = "таймер";
+    }
     let clean = words.join(" ");
     let create = matches!(words[0], "поставь" | "создай" | "добавь" | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "поставить" | "создать");
     let object = if create {
@@ -1903,7 +1909,8 @@ mod tests {
     fn spoken_durations_dates_and_partial_commands() {
         let z = test_now();
         let now = z.timestamp().as_second();
-        for phrase in ["таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
+        assert_eq!(parse_voice_command("начни отсчёт", &z), None);
+        for phrase in ["начни отсчёт на пять минут", "таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
             "можешь поставить мне таймер на 5мин", "Jarvis, поставь, пожалуйста, таймер минут на пять"] {
             let cmd = parse_voice_command(phrase, &z);
             assert_eq!(cmd, Some(TimerCmd::SetTimer { secs: 300, label: String::new() }), "{phrase}");

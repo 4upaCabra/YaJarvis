@@ -8380,6 +8380,16 @@ end}"#).unwrap();
         let eng = engine.clone();
         let s = sess.clone();
         tokio::task::spawn_blocking(move || {
+            for phrase in ["Джарвис Включи секундомер", "начни отсчёт"] {
+                s.dialog().on_streamed_user_final(phrase);
+                s.dialog().note_tool_call();
+                assert!(eng.tools.speaker_handles(phrase));
+                let res = eng.handle(&s, phrase, "модель");
+                assert_eq!(res, super::HandleResult::DoneSay("Секундомер запущен.".into()));
+                assert!(eng.timers.stopwatch.digits().is_some());
+                assert!(eng.timers.list().is_empty());
+                eng.timers.stopwatch.apply(crate::stopwatch::Action::Reset);
+            }
             eng.leds.set(super::Mode::Listening);
             s.dialog().on_user_final("поставь таймер на 5 секунд");
             let res = eng.handle(&s, "поставь таймер на 5 секунд", "модель");
