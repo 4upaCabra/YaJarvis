@@ -60,6 +60,8 @@
   let canVideo = $derived(active && isYoutube && /^[\w-]{11}$/.test(track?.ID || ""));
   let canMark = $derived(canVideo && state?.uncensored_enabled === true && !state?.loading);
   let replacementActive = $derived(canVideo && state?.censor_target && state.censor_target !== track.ID);
+  let suggestion = $derived(canMark && !replacementActive && state?.censored
+    && /^[\w-]{11}$/.test(state?.uncensored_suggestion || "") ? state.uncensored_suggestion : "");
   let markTarget = $derived(state?.censor_target || track.ID);
   let markLabel = $derived(state?.censored ? "Изменить отметку о цензуре" : "Пометить как зацензурированный");
   let isLiked = $derived(
@@ -95,11 +97,11 @@
     replacement = state?.uncensored_replacement || "";
   }
 
-  async function saveMark(marked) {
-    if (pending || !canMark || markTrackId !== markTarget) return;
+  async function saveMark(marked, id = markTrackId, url = replacement) {
+    if (pending || !canMark || id !== markTarget) return;
     pending = true;
     try {
-      if (await music({ action: "mark_censored", id: markTrackId, marked, replacement })) {
+      if (await music({ action: "mark_censored", id, marked, replacement: url })) {
         markTrackId = "";
         toast(marked ? "Отметка сохранена. Замена проверится при следующем запуске." : "Отметка снята");
       }
@@ -162,6 +164,13 @@
       {#if replacementActive}
         <a class={styles.replacement} href={`https://youtu.be/${encodeURIComponent(track.ID)}`}
           target="_blank" rel="noopener noreferrer">Заменено на версию без цензуры</a>
+      {:else if suggestion}
+        <div class={styles.suggestion}>
+          <a class={styles.replacement} href={`https://youtu.be/${encodeURIComponent(suggestion)}`}
+            target="_blank" rel="noopener noreferrer">Возможная замена</a>
+          <button class="btn sm" type="button" disabled={pending}
+            onclick={() => saveMark(true, markTarget, suggestion)}>Сохранить замену</button>
+        </div>
       {/if}
     </div>
   </div>

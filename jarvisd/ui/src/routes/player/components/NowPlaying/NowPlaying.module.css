@@ -101,6 +101,13 @@
   text-decoration: underline;
 }
 
+.suggestion {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
 .title,
 .artist {
   overflow: hidden;
