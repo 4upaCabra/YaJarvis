@@ -24,13 +24,8 @@ pub fn parse(text: &str) -> Option<Action> {
         | "включи отсчет"
         | "старт секундомера"
         | "секундомер старт" => Action::Start,
-        "останови секундомер"
-        | "выключи секундомер"
-        | "секундомер стоп"
-        | "стоп секундомер"
-        | "поставь секундомер на паузу"
+        "поставь секундомер на паузу"
         | "поставь на паузу секундомер"
-        | "останови отсчет"
         | "поставь отсчет на паузу"
         | "поставь на паузу отсчет"
         | "приостанови секундомер"
@@ -41,7 +36,12 @@ pub fn parse(text: &str) -> Option<Action> {
         | "продолжи отсчет"
         | "сними с паузы секундомер"
         | "сними секундомер с паузы" => Action::Resume,
-        "сбрось секундомер"
+        "останови секундомер"
+        | "выключи секундомер"
+        | "секундомер стоп"
+        | "стоп секундомер"
+        | "останови отсчет"
+        | "сбрось секундомер"
         | "сбрось отсчет"
         | "обнули отсчет"
         | "обнули секундомер"
@@ -101,7 +101,7 @@ impl State {
                 }
                 let time = crate::timers::format_duration_spoken_ru(elapsed.as_secs() as i64);
                 if self.paused.is_some() {
-                    format!("Секундомер остановлен. {time}.")
+                    format!("Секундомер на паузе. {time}.")
                 } else {
                     format!("На секундомере {time}.")
                 }
@@ -185,13 +185,15 @@ mod tests {
         assert_eq!(parse("Джарвис. Поставь на паузу секундомер"), Some(Action::Pause));
         assert_eq!(parse("Сбрось секундомер"), Some(Action::Reset));
         assert_eq!(parse("Сбрось отсчёт"), Some(Action::Reset));
+        assert_eq!(parse("стоп секундомер"), Some(Action::Reset));
+        assert_eq!(parse("секундомер стоп"), Some(Action::Reset));
         assert_eq!(parse("стоп"), None);
         assert_eq!(parse("не запускай секундомер"), None);
         assert_eq!(parse("останови таймер"), None);
         state.apply(parse("запусти секундомер").unwrap(), start);
         state.apply(Action::Start, at(10));
         assert_eq!(state.digits(at(65)), Some((1, 5)));
-        state.apply(parse("останови секундомер").unwrap(), at(65));
+        state.apply(parse("поставь секундомер на паузу").unwrap(), at(65));
         assert_eq!(state.digits(at(69)), Some((1, 5)));
         assert_eq!(state.digits(at(70)), None);
         assert!(
@@ -202,7 +204,7 @@ mod tests {
         state.apply(parse("продолжи секундомер").unwrap(), at(90));
         assert_eq!(state.digits(at(91)), Some((1, 6)));
         assert_eq!(state.digits(at(3625)), Some((1, 0)));
-        state.apply(parse("сбрось секундомер").unwrap(), at(3626));
+        state.apply(parse("останови секундомер").unwrap(), at(3626));
         assert_eq!(state.digits(at(3626)), None);
         assert_eq!(state.elapsed(at(3627)), Duration::ZERO);
     }

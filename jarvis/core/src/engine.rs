@@ -2633,7 +2633,8 @@ impl Engine {
             return None;
         }
         let answer = match fastcmd::norm_text(phrase).as_str() {
-            "стоп" | "stop" | "пауза" => self.timers.stopwatch.pause_running()?,
+            "стоп" | "stop" => self.timers.stopwatch.reset_active()?,
+            "пауза" => self.timers.stopwatch.pause_running()?,
             "продолжи" => self.timers.stopwatch.resume_paused()?,
             _ => return None,
         };
@@ -7586,13 +7587,24 @@ mod tests {
 
         engine.on_command("продолжи");
         assert!(!watch.active());
+        let reset = watch.snapshot();
         watch.apply(Action::Start);
-        engine.on_command("стоп");
+        engine.on_command("пауза");
         assert_eq!(watch.snapshot()["paused"], true);
         assert!(watch.active());
         engine.on_command("продолжи");
         assert_eq!(watch.snapshot()["running"], true);
+        engine.on_command("стоп");
+        assert_eq!(watch.snapshot(), reset);
+        engine.on_command("продолжи");
+        assert_eq!(watch.snapshot(), reset);
+
+        watch.apply(Action::Start);
         engine.on_command("пауза");
+        engine.on_command("стоп");
+        assert_eq!(watch.snapshot(), reset);
+
+        watch.apply(Action::Start);
         assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");
         assert!(watch.digits().is_none());
 
