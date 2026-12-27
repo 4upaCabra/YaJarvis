@@ -1661,15 +1661,48 @@ impl Host {
     }
 
     pub fn text_plugins(&self) -> Vec<Value> {
-        let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_chat))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        self.provider_plugins(Runtime::supports_chat, "model")
     }
 
     pub fn stt_plugins(&self) -> Vec<Value> {
-        let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_stt))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        self.provider_plugins(Runtime::supports_stt, "stt_model")
+    }
+
+    /// Плагины-провайдеры для выпадающих списков в профиле. Если в манифесте есть select-настройка
+    /// с ключом `model_key` (`model` для LLM, `stt_model` для STT), её варианты отдаются панели
+    /// как `models` и `default` (сохранённое значение, иначе из манифеста) — панель рисует список.
+    fn provider_plugins(&self, supports: fn(&Runtime) -> bool, model_key: &str) -> Vec<Value> {
+        let mut inner = self.inner.lock().unwrap();
+        let rows: Vec<(String, String)> = inner
+            .plugins
+            .values()
+            .filter(|plugin| plugin.rt.as_ref().is_some_and(supports))
+            .map(|plugin| (plugin.manifest.id.clone(), plugin.manifest.name.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name) in rows {
+            let mut item = json!({"id": id, "name": name});
+            let field = inner
+                .plugins
+                .get(&id)
+                .and_then(|p| p.manifest.settings.iter().find(|s| {
+                    s.key == model_key && s.kind == "select" && !s.options.is_empty()
+                }))
+                .cloned();
+            if let Some(field) = field {
+                let saved = inner.settings_of(&id).get(model_key).and_then(Value::as_str).map(str::to_owned);
+                let default = saved
+                    .filter(|v| field.options.iter().any(|o| o == v))
+                    .or_else(|| field.default.as_ref().and_then(Value::as_str)
+                        .filter(|v| field.options.iter().any(|o| o == v))
+                        .map(str::to_owned))
+                    .unwrap_or_else(|| field.options[0].clone());
+                item["models"] = json!(field.options);
+                item["default"] = json!(default);
+            }
+            out.push(item);
+        }
+        out
     }
 
     pub fn tts_plugins(&self) -> Vec<Value> {
