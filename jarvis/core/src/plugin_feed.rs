@@ -93,13 +93,9 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn spectrum_model_supported(linux: bool, model: &str) -> bool {
-    linux && matches!(model, "midi" | "lite2")
-}
-
-/// Спектр есть только там, где ядро умеет читать микс колонки.
+/// Спектр есть на всех моделях с проверенной раскладкой буфера ALSA dmix.
 pub fn available() -> bool {
-    spectrum_model_supported(cfg!(target_os = "linux"), crate::hardware::station_model().id)
+    crate::music_meter::model_supported()
 }
 
 /// Снимок для `jarvis.music.spectrum()` и `music.spectrum` у Rust-плагинов.
@@ -110,9 +106,10 @@ pub fn snapshot() -> Value {
         f.wanted_at = Some(now);
         let playing = f.track.as_ref().is_some_and(|t| t["playing"].as_bool() == Some(true));
         let fresh = f.sound.filter(|(_, at)| now.duration_since(*at) < FRESH).map(|(s, _)| s);
+        let mix_active = available && (playing || crate::music_meter::playback_active());
         let sound = match fresh {
             Some(s) => Some(s),
-            None if available && playing => {
+            None if mix_active => {
                 let own = f.own.get_or_insert_with(|| (Meter::default(), None));
                 if own.1.is_none_or(|at| now.duration_since(at) >= OWN_FRAME) {
                     own.1 = Some(now);
@@ -155,17 +152,6 @@ pub fn snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn spectrum_is_enabled_for_midi_and_lite2_only_on_linux() {
-        for model in ["midi", "lite2"] {
-            assert!(spectrum_model_supported(true, model));
-            assert!(!spectrum_model_supported(false, model));
-        }
-        for model in ["mini3pro", "station3", "lite", "unknown"] {
-            assert!(!spectrum_model_supported(true, model));
-        }
-    }
 
     #[test]
     fn snapshot_has_stable_shape_and_marks_interest() {
