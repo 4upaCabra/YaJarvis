@@ -9,6 +9,7 @@ pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
+    onset:tokio::sync::Notify,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -109,7 +110,7 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
@@ -121,6 +122,15 @@ impl Classic {
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
+                _=actor.onset.notified()=>{
+                    // Детектор перебивания в engine.rs (AEC3+NS double-talk) подтвердил голос человека поверх ответа.
+                    if barge && (actor.sounding.load(Ordering::SeqCst) || (answered > 0 && tasks.is_empty())) {
+                        tasks.abort_all();
+                        actor.generation.fetch_add(1,Ordering::SeqCst);
+                        actor.interrupted.store(true,Ordering::SeqCst);
+                        vad.begin_barge_capture();
+                    }
+                },
                 Some(text)=messages.recv()=>{
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
@@ -167,14 +177,22 @@ impl Classic {
                         continue;
                     }
                     vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
-                    let (started,finished)=vad.feed_chunks(&pcm);
+                    if actor.sounding.load(Ordering::SeqCst) {
+                        // Пока ответ льётся в плеер, тихое остаточное эхо после AEC3 не должно
+                        // обрывать потоковый TTS и слать пустые куски в STT. Перебивание срабатывает
+                        // либо по speech_onset() от double-talk детектора ядра, либо по устойчивой громкой речи.
+                        if vad.feed_during_playback(&pcm, barge) {
+                            tasks.abort_all();
+                            actor.generation.fetch_add(1,Ordering::SeqCst);
+                            actor.interrupted.store(true,Ordering::SeqCst);
+                            actor.dialog.confirmed_speech(std::time::Instant::now());
+                        }
+                        continue;
+                    }
+                    vad.clear_playback_barge();
+                    let (_started,finished)=vad.feed_chunks(&pcm);
                     if vad.speaking {
                         actor.dialog.confirmed_speech(std::time::Instant::now());
-                    }
-                    if started && barge && actor.sounding.load(Ordering::SeqCst) {
-                        tasks.abort_all();
-                        actor.generation.fetch_add(1,Ordering::SeqCst);
-                        actor.interrupted.store(true,Ordering::SeqCst);
                     }
                     for utt in finished {
                         crate::lat::mark("конец фразы (VAD)");
@@ -447,9 +465,120 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
-                        Ok(r) => r,
-                        Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
+                    // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
+                    // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
+                    let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");
+                    let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+                    let llm_tx = stream_llm_to_tts.then_some(delta_tx);
+
+                    enum StreamTurnErr { Llm(String), Tts(String) }
+                    let streamed_any = AtomicBool::new(false);
+                    let announced = AtomicBool::new(false);
+
+                    let llm_fut = async {
+                        let reply = crate::llm::ask_with_history_detail_pool_stream(
+                            &context.host,
+                            &context.settings,
+                            &context.profile,
+                            &instructions,
+                            &history,
+                            text,
+                            &context.tools,
+                            defs,
+                            context.gemini_pool.as_deref(),
+                            llm_tx,
+                        )
+                        .await
+                        .map_err(StreamTurnErr::Llm)?;
+                        if self.generation.load(Ordering::SeqCst) == generation
+                            && !self.dialog.stop_requested()
+                            && !self.dialog.close_requested()
+                            && !reply.text.is_empty()
+                        {
+                            self.dialog.on_bot(&reply.text);
+                            announced.store(true, Ordering::SeqCst);
+                        }
+                        Ok::<crate::llm::AskReply, StreamTurnErr>(reply)
+                    };
+
+                    let tts_fut = async {
+                        if !stream_llm_to_tts {
+                            return Ok::<(), StreamTurnErr>(());
+                        }
+                        let mut sounding: Option<Sounding<'_>> = None;
+                        let mut frames_sent = 0usize;
+                        let mut chunker = crate::tts_stream::SentenceChunker::default();
+                        let mut first = true;
+                        let mut saw_first_delta = false;
+                        loop {
+                            let mut closed = false;
+                            loop {
+                                match delta_rx.try_recv() {
+                                    Ok(d) => {
+                                        if !saw_first_delta {
+                                            saw_first_delta = true;
+                                            crate::lat::mark("LLM: первый токен");
+                                        }
+                                        chunker.push(&d);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+                                return Ok(());
+                            }
+                            if closed {
+                                for seg in chunker.finish() {
+                                    streamed_any.store(true, Ordering::SeqCst);
+                                    if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                        return Ok(());
+                                    }
+                                    first = false;
+                                }
+                                return Ok(());
+                            }
+                            if let Some(seg) = chunker.take_ready() {
+                                streamed_any.store(true, Ordering::SeqCst);
+                                if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                    return Ok(());
+                                }
+                                first = false;
+                                continue;
+                            }
+                            match delta_rx.recv().await {
+                                Some(d) => {
+                                    if !saw_first_delta {
+                                        saw_first_delta = true;
+                                        crate::lat::mark("LLM: первый токен");
+                                    }
+                                    chunker.push(&d);
+                                }
+                                None => {
+                                    for seg in chunker.finish() {
+                                        streamed_any.store(true, Ordering::SeqCst);
+                                        if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                            return Ok(());
+                                        }
+                                        first = false;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    };
+
+                    let reply = match tokio::try_join!(llm_fut, tts_fut) {
+                        Ok((r, ())) => r,
+                        Err(StreamTurnErr::Llm(e)) => {
+                            self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e);
+                            return Err(e);
+                        }
+                        Err(StreamTurnErr::Tts(e)) => return Err(e),
                     };
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
@@ -463,7 +592,18 @@ impl Classic {
                         h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
                         if h.len()>12{let drop_n=h.len()-12;h.drain(..drop_n);}
                     }
-                    reply.text
+                    if self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
+                    if !announced.load(Ordering::SeqCst) {
+                        self.dialog.on_bot(&reply.text);
+                    }
+                    if !streamed_any.load(Ordering::SeqCst) {
+                        self.speak(context,&reply.text,generation).await?;
+                    }
+                    self.dialog.finish_turn("");
+                    if close_after {
+                        self.dialog.request_close();
+                    }
+                    return Ok(());
                 }
             }
         };
@@ -525,9 +665,348 @@ impl Classic {
         }
         Ok(())
     }
-    async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+    async fn send_pcm_frame<'a>(
+        &'a self,
+        mut pcm: Vec<i16>,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<bool, String> {
+        if pcm.is_empty() {
+            return Ok(true);
+        }
+        if sounding.is_none() {
+            crate::lat::mark("TTS: первый звук в плеере");
+            *sounding = Some(Sounding::new(&self.sounding));
+        }
+        loop {
+            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(false);
+            }
+            let tx = self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
+            match tx.try_send(pcm) {
+                Ok(()) => {
+                    *frames_sent += 1;
+                    return Ok(true);
+                }
+                Err(std::sync::mpsc::TrySendError::Full(data)) => pcm = data,
+                Err(_) => return Ok(false),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn play_pcm_http_stream<'a>(
+        &'a self,
+        mut response: reqwest::Response,
+        rate: usize,
+        format: crate::tts_stream::PcmFormat,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let mut streamer = crate::tts_stream::PcmStreamer::new(rate, format)?;
+        loop {
+            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            let chunk = match tokio::time::timeout(Duration::from_secs(15), response.chunk()).await {
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(format!("Обрыв потока TTS: {}", crate::net::short(&e))),
+                Err(_) => return Err("Поток TTS не отвечает".into()),
+            };
+            for frame in streamer.push_bytes(&chunk)? {
+                if !self.send_pcm_frame(frame, generation, sounding, frames_sent).await? {
+                    return Ok(());
+                }
+            }
+        }
+        if !streamer.received_audio() {
+            return Err("Поток TTS вернул пустой звук".into());
+        }
+        for frame in streamer.finish()? {
+            if !self.send_pcm_frame(frame, generation, sounding, frames_sent).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_tts_pcm(result: &Value) -> Result<Vec<i16>, String> {
+        let b64 = result["audio"].as_str().or_else(|| result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
+        let bytes = B64.decode(b64).map_err(|_| "Неверный голос TTS")?;
+        let rate = result["rate"].as_u64().unwrap_or(24000) as usize;
+        if !matches!(rate, 16000 | 24000 | 48000) || bytes.len() % 2 != 0 {
+            return Err("Неверный формат TTS".into());
+        }
+        let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        Ok(resample_pcm(&samples, rate, 24000))
+    }
+
+    async fn send_buffered_tts<'a>(
+        &'a self,
+        result: &Value,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let samples = Self::decode_tts_pcm(result)?;
+        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+        for chunk in samples.chunks(1200) {
+            if !self.send_pcm_frame(chunk.to_vec(), generation, sounding, frames_sent).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn tts_voice<'a>(context: &'a Context, provider: &str) -> &'a str {
+        if !context.profile.tts_voice.is_empty() {
+            context.profile.tts_voice.as_str()
+        } else if provider == "gemini" {
+            crate::settings::GEMINI_TTS_DEFAULT_VOICE
+        } else if !context.profile.voice.is_empty() {
+            context.profile.voice.as_str()
+        } else if provider == "openai" {
+            "alloy"
+        } else {
+            ""
+        }
+    }
+
+    /// Озвучивает очередной сегмент из потока LLM; если начало ответа уже прозвучало,
+    /// повторяет неначатый сегмент один раз и не закрывает разговор при сбое хвоста.
+    async fn speak_stream_part<'a>(
+        &'a self,
+        context: &Context,
+        seg: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+        first: bool,
+    ) -> Result<bool, String> {
+        let before = *frames_sent;
+        match self.speak_segment(context, seg, generation, sounding, frames_sent, first).await {
+            Ok(()) => Ok(true),
+            Err(err) if *frames_sent == 0 => Err(err),
+            Err(mut err) => {
+                if *frames_sent == before
+                    && !self.closed.load(Ordering::SeqCst)
+                    && self.generation.load(Ordering::SeqCst) == generation
+                {
+                    *self.last_failure.lock().unwrap() = None;
+                    match self.speak_segment(context, seg, generation, sounding, frames_sent, false).await {
+                        Ok(()) => return Ok(true),
+                        Err(retry_err) => err = retry_err,
+                    }
+                }
+                *self.last_failure.lock().unwrap() = None;
+                log::warn!("озвучка: конец ответа не прозвучал ({err})");
+                Ok(false)
+            }
+        }
+    }
+
+    async fn finish_plugin_stream_response<'a>(
+        &'a self,
+        context: &Context,
+        id: &str,
+        voice: &str,
+        text: &str,
+        first_res: &Value,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        match context.host.open_plugin_tts_stream(id, &first_res["stream"]).await {
+            Ok(stream) => match self
+                .play_pcm_http_stream(stream.response, stream.rate, stream.format, generation, sounding, frames_sent)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.record_failure(context, id, crate::voice_error::Stage::Connect, &e);
+                    Err(e)
+                }
+            },
+            Err(crate::plugins::PluginTtsOpenError::HttpStatus { status, message })
+                if first_res["fallback_on_error"] == true =>
+            {
+                log::warn!("TTS ({id}): {message}, переключаюсь на резервный путь плагина");
+                let fb_req = json!({"text": text, "voice": voice, "model": context.profile.tts_model, "language": context.settings.language, "stream": false, "stream_error_status": status});
+                let result = match context.host.plugin_tts(id, fb_req).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.record_failure(context, id, crate::voice_error::Stage::Connect, &e);
+                        return Err(e);
+                    }
+                };
+                self.send_buffered_tts(&result, generation, sounding, frames_sent).await
+            }
+            Err(err) => {
+                let msg = err.into_message();
+                self.record_failure(context, id, crate::voice_error::Stage::Connect, &msg);
+                Err(msg)
+            }
+        }
+    }
+
+    async fn speak(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+        let provider = context.profile.effective_tts_engine();
+        if provider == "none" {
+            crate::lat::mark("TTS: старт");
+            let ok = !text.starts_with("Не ")
+                && !text.starts_with("Локальный режим")
+                && !text.starts_with("Ошибка");
+            return self
+                .play_sound(
+                    if ok {
+                        crate::sounds::Sound::TurnOn
+                    } else {
+                        crate::sounds::Sound::Error
+                    },
+                    generation,
+                )
+                .await;
+        }
+        // Потоковые провайдеры (встроенные OpenAI/ElevenLabs и подтверждённые потоковые плагины)
+        // отдают первый звук сразу и без разрыва интонации в одном запросе.
+        // У Gemini лимит считается по запросам, и он небольшой: там ответ тоже просим целиком.
+        let single_request = matches!(provider, "openai" | "elevenlabs" | "gemini")
+            || context.host.plugin_supports_tts_stream(provider);
+        let parts = if single_request {
+            vec![text.to_owned()]
+        } else {
+            crate::speech_parts::split(text)
+        };
+        if parts.len() <= 1 {
+            let mut sounding = None;
+            let mut frames_sent = 0usize;
+            let single = parts.first().map(String::as_str).unwrap_or(text);
+            return self.speak_segment(context, single, generation, &mut sounding, &mut frames_sent, true).await;
+        }
+        // Плагин озвучки, чья поддержка `stream` ещё не подтверждена (или буферный плагин):
+        // первую часть запрашиваем с `stream = true`. Если плагин вернул поток — запоминаем это
+        // и склеиваем остаток в один потоковый запрос; иначе идём конвейером `speech_parts`.
         crate::lat::mark("TTS: старт");
-        let provider=context.profile.effective_tts_engine();
+        let voice = Self::tts_voice(context, provider);
+        let first_req = json!({"text": &parts[0], "voice": voice, "model": context.profile.tts_model, "language": context.settings.language, "stream": true});
+        let first_res = match context.host.plugin_tts(provider, first_req).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_failure(context, provider, crate::voice_error::Stage::Connect, &e);
+                return Err(e);
+            }
+        };
+        if first_res["stream"].is_object() {
+            context.host.mark_plugin_tts_stream(provider);
+            let mut sounding = None;
+            let mut frames_sent = 0usize;
+            self.finish_plugin_stream_response(
+                context,
+                provider,
+                voice,
+                &parts[0],
+                &first_res,
+                generation,
+                &mut sounding,
+                &mut frames_sent,
+            )
+            .await?;
+            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            let rest = parts[1..].join(" ");
+            if !rest.is_empty() {
+                let _ = self.speak_stream_part(context, &rest, generation, &mut sounding, &mut frames_sent, false).await?;
+            }
+            return Ok(());
+        }
+        let first_pcm = match Self::decode_tts_pcm(&first_res) {
+            Ok(pcm) => pcm,
+            Err(e) => {
+                self.record_failure(context, provider, crate::voice_error::Stage::Connect, &e);
+                return Err(e);
+            }
+        };
+        let first_slot = Mutex::new(Some(first_pcm));
+        // Ответ считается звучащим и между частями: перебить его можно в любой момент.
+        let (asked, sounding) = (AtomicU64::new(0), std::sync::OnceLock::new());
+        crate::speech_parts::speak(
+            parts,
+            |part| {
+                let start = asked.fetch_add(1, Ordering::SeqCst) == 0;
+                let cached = if start { first_slot.lock().unwrap().take() } else { None };
+                async move {
+                    if let Some(pcm) = cached {
+                        return Ok(pcm);
+                    }
+                    let sound = self.synthesize_plugin(context, provider, voice, &part).await;
+                    // Начало ответа уже звучит: это не сбой, из-за которого закрывают разговор.
+                    if sound.is_err() && !start {
+                        *self.last_failure.lock().unwrap() = None;
+                    }
+                    sound
+                }
+            },
+            |samples| {
+                sounding.get_or_init(|| {
+                    crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+                    Sounding::new(&self.sounding)
+                });
+                self.play_samples(samples, generation)
+            },
+        )
+        .await
+    }
+
+    /// Озвучить очередную часть буферным плагином: 24 кГц моно (для конвейера `speech_parts`).
+    async fn synthesize_plugin(&self, context: &Context, id: &str, voice: &str, text: &str) -> Result<Vec<i16>, String> {
+        let req = json!({"text": text, "voice": voice, "model": context.profile.tts_model, "language": context.settings.language});
+        let result = match context.host.plugin_tts(id, req).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_failure(context, id, crate::voice_error::Stage::Connect, &e);
+                return Err(e);
+            }
+        };
+        Self::decode_tts_pcm(&result)
+    }
+
+    /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
+    async fn play_samples(&self, samples: Vec<i16>, generation: u64) -> Result<Option<Duration>, String> {
+        for chunk in samples.chunks(1200) {
+            let mut pcm = chunk.to_vec();
+            loop {
+                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+                    return Ok(None);
+                }
+                let tx = self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
+                match tx.try_send(pcm) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(data)) => pcm = data,
+                    Err(_) => return Ok(None),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Ok(Some(Duration::from_secs_f64(samples.len() as f64 / 24000.0)))
+    }
+
+    async fn speak_segment<'a>(
+        &'a self,
+        context: &Context,
+        text: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+        first_segment: bool,
+    ) -> Result<(), String> {
+        if first_segment {
+            crate::lat::mark("TTS: старт");
+        }
+        let provider = context.profile.effective_tts_engine();
         if provider == "none" {
             let ok = !text.starts_with("Не ")
                 && !text.starts_with("Локальный режим")
@@ -543,76 +1022,71 @@ impl Classic {
                 )
                 .await;
         }
-        // У Gemini лимит считается по запросам, и он небольшой: там ответ просим целиком.
-        let parts=if provider=="gemini"{vec![text.to_owned()]}else{crate::speech_parts::split(text)};
-        // Ответ считается звучащим и между частями: перебить его можно в любой момент.
-        let (asked,sounding)=(AtomicU64::new(0),std::sync::OnceLock::new());
-        crate::speech_parts::speak(parts,|part|{
-            let start=asked.fetch_add(1,Ordering::SeqCst)==0;
-            async move{
-                let sound=self.synthesize(context,&part).await;
-                // Начало ответа уже звучит: это не сбой, из-за которого закрывают разговор.
-                if sound.is_err()&&!start{*self.last_failure.lock().unwrap()=None;}
-                sound
-            }
-        },|samples|{
-            sounding.get_or_init(||{crate::lat::mark("TTS: синтез готов, отдаю в плеер");Sounding::new(&self.sounding)});
-            self.play_samples(samples,generation)
-        }).await
-    }
-    /// Озвучить текст выбранным синтезом: 24 кГц моно.
-    async fn synthesize(&self,context:&Context,text:&str)->Result<Vec<i16>,String>{
-        let provider=context.profile.effective_tts_engine();
-        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
-        let result=match provider {
-            "openai"=>{
-                let model=if context.profile.tts_model.is_empty(){"gpt-4o-mini-tts"}else{&context.profile.tts_model};
-                let body=json!({"model":model,"voice":voice,"input":text});
-                match context.host.provider("openai")?.request("openai",json!({"op":"tts","key":&context.settings.openai_key,"voice":voice,"body":body}),Duration::from_secs(60)).await {
-                    Ok(v) => v,
+        let voice = Self::tts_voice(context, provider);
+        let result = match provider {
+            "openai" => {
+                let model = if context.profile.tts_model.is_empty() { "gpt-4o-mini-tts" } else { &context.profile.tts_model };
+                let body = json!({"model": model, "voice": voice, "input": text});
+                let params = json!({"op": "tts", "key": &context.settings.openai_key, "voice": voice, "body": body});
+                let rt = context.host.provider("openai")?;
+                match rt.tts_stream(params.clone(), Duration::from_secs(30)).await {
+                    Ok(Some((resp, rate))) => {
+                        return match self.play_pcm_http_stream(resp, rate, crate::tts_stream::PcmFormat::RawPcm, generation, sounding, frames_sent).await {
+                            Ok(()) => Ok(()),
+                            Err(e) => { self.record_failure(context, "openai", crate::voice_error::Stage::Connect, &e); Err(e) }
+                        };
+                    }
+                    Ok(None) => match rt.request("openai", params, Duration::from_secs(60)).await {
+                        Ok(v) => v,
+                        Err(e) => { self.record_failure(context, "openai", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    },
                     Err(e) => { self.record_failure(context, "openai", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
-            },
-            "elevenlabs"=>{
-                let model=if context.profile.tts_model.is_empty(){crate::settings::ELEVEN_DEFAULT_MODEL}else{&context.profile.tts_model};
-                let body=json!({"text":text,"model_id":model});
-                match context.host.provider("elevenlabs")?.request("elevenlabs",json!({"op":"tts","key":&context.settings.elevenlabs_key,"voice":voice,"body":body}),Duration::from_secs(60)).await {
-                    Ok(v) => v,
+            }
+            "elevenlabs" => {
+                let model = if context.profile.tts_model.is_empty() { crate::settings::ELEVEN_DEFAULT_MODEL } else { &context.profile.tts_model };
+                let body = json!({"text": text, "model_id": model});
+                let params = json!({"op": "tts", "key": &context.settings.elevenlabs_key, "voice": voice, "body": body});
+                let rt = context.host.provider("elevenlabs")?;
+                match rt.tts_stream(params.clone(), Duration::from_secs(30)).await {
+                    Ok(Some((resp, rate))) => {
+                        return match self.play_pcm_http_stream(resp, rate, crate::tts_stream::PcmFormat::RawPcm, generation, sounding, frames_sent).await {
+                            Ok(()) => Ok(()),
+                            Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); Err(e) }
+                        };
+                    }
+                    Ok(None) => match rt.request("elevenlabs", params, Duration::from_secs(60)).await {
+                        Ok(v) => v,
+                        Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    },
                     Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
-            },
-            "gemini"=>{
-                let model=if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model};
-                let body=gemini_tts_body(text,voice);
-                match gemini_voice_request(context,"tts",model,body,Duration::from_secs(60)).await {
+            }
+            "gemini" => {
+                let model = if context.profile.tts_model.is_empty() { crate::settings::GEMINI_TTS_DEFAULT_MODEL } else { &context.profile.tts_model };
+                let body = gemini_tts_body(text, voice);
+                match gemini_voice_request(context, "tts", model, body, Duration::from_secs(60)).await {
                     Ok(v) => v,
                     Err(e) => { self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
-            },
-            id=>match context.host.plugin_tts(id,json!({"text":text,"voice":voice,"model":context.profile.tts_model,"language":context.settings.language})).await {
-                Ok(v) => v,
-                Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
-            },
-        };
-        let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
-        let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
-        let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
-        if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
-        let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
-        Ok(resample_pcm(&samples,rate,24000))
-    }
-    /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
-    async fn play_samples(&self,samples:Vec<i16>,generation:u64)->Result<Option<Duration>,String>{
-        for chunk in samples.chunks(1200){
-            let mut pcm=chunk.to_vec();
-            loop {
-                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(None);}
-                let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
-                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(None)}
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }
-        Ok(Some(Duration::from_secs_f64(samples.len() as f64/24000.0)))
+            id => {
+                let base_req = json!({"text": text, "voice": voice, "model": context.profile.tts_model, "language": context.settings.language, "stream": true});
+                let first_res = match context.host.plugin_tts(id, base_req).await {
+                    Ok(v) => v,
+                    Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                };
+                if first_res["stream"].is_object() {
+                    context.host.mark_plugin_tts_stream(id);
+                    return self
+                        .finish_plugin_stream_response(context, id, voice, text, &first_res, generation, sounding, frames_sent)
+                        .await;
+                } else {
+                    first_res
+                }
+            }
+        };
+        self.send_buffered_tts(&result, generation, sounding, frames_sent).await
     }
 }
 impl Session for Classic {
@@ -625,6 +1099,7 @@ impl Session for Classic {
     fn say(&self,text:&str)->Result<(),String>{self.say.try_send(text.to_string()).map_err(|e|e.to_string())}
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
+    fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }
@@ -647,6 +1122,7 @@ pub(crate) struct Capture {
     activity: crate::engine::InputActivity,
     echo: usize,   // ещё столько отсчётов может звучать отклик
     quiet: usize,  // тишина подряд перед речью: по ней видно, что поверх отклика никто не говорит
+    playback_loud_frames: usize, // устойчивые громкие кадры поверх активного TTS для прямого перебивания
     levels: std::collections::VecDeque<f32>, // громкость последних кусков, только для местных команд
 }
 
@@ -677,8 +1153,62 @@ impl Capture {
             activity: crate::engine::InputActivity::with_background(initial_background),
             echo: 0,
             quiet: ECHO_GAP,
+            playback_loud_frames: 0,
             levels: Default::default(),
         }
+    }
+
+    fn clear_playback_barge(&mut self) {
+        self.playback_loud_frames = 0;
+    }
+
+    /// Начать захват новой фразы сразу после подтверждённого перебивания (`speech_onset`), сохранив preroll.
+    fn begin_barge_capture(&mut self) {
+        self.playback_loud_frames = 0;
+        if !self.speaking {
+            self.speaking = true;
+            self.voiced_frames = 2;
+            self.silence = 0;
+            self.speech = std::mem::take(&mut self.preroll);
+        }
+    }
+
+    /// Подача микрофона, пока динамик активно озвучивает потоковый ответ:
+    /// держит короткий `preroll` (0.3 с) для сохранения начала перебивания, но игнорирует тихое
+    /// остаточное эхо после AEC3 и не запускает STT на собственном голосе колонки.
+    fn feed_during_playback(&mut self, pcm: &[i16], barge: bool) -> bool {
+        const BARGE_MEAN_ABS: f32 = 450.0;
+        const BARGE_CONSECUTIVE_FRAMES: usize = 6; // 120 мс устойчивой громкой речи
+        self.speaking = false;
+        self.speech.clear();
+        self.silence = 0;
+        self.voiced_frames = 0;
+        if !barge {
+            self.playback_loud_frames = 0;
+            self.preroll.clear();
+            return false;
+        }
+        for chunk in pcm.chunks(320) {
+            self.preroll.extend_from_slice(chunk);
+            if self.preroll.len() > PREROLL {
+                let drop_n = self.preroll.len() - PREROLL;
+                self.preroll.drain(..drop_n);
+            }
+            if chunk.len() < 64 {
+                continue;
+            }
+            let mean_abs = chunk.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / chunk.len() as f32;
+            if mean_abs >= BARGE_MEAN_ABS {
+                self.playback_loud_frames += 1;
+                if self.playback_loud_frames >= BARGE_CONSECUTIVE_FRAMES {
+                    self.begin_barge_capture();
+                    return true;
+                }
+            } else {
+                self.playback_loud_frames = 0;
+            }
+        }
+        false
     }
 
     pub(crate) fn local(silence_s: f64, background: f32, boost_db: i64) -> Self {
@@ -1174,6 +1704,24 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         }
     }
 
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiet_playback_echo_never_cuts_a_sounding_answer_but_speech_onset_does() {
+        let (sess, rx, _journal, host, dir) = noisy_talk(&["погода", ""], 0, 240_000, true).await;
+        phrase(&sess).await;
+        assert!(heard_answer(&rx, Duration::from_secs(5)).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Остаточное эхо после AEC3 (уровень ~50–80) НЕ должно обрывать звучащий ответ!
+        sess.feed(&sine_wave(8000, 90));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!sess.interrupted(), "тихое остаточное эхо оборвало ответ");
+        // Реальное перебивание от double-talk детектора (`speech_onset`) обрывает ответ сразу!
+        sess.speech_onset();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(sess.interrupted(), "speech_onset не прервал звучащий ответ");
+        sess.close(); host.stop_all().await; let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn microphone_gain_is_counted_once() {
         // Тихий шум 3 с усилением 12 дБ приходит уже как 12: это не речь.
@@ -1183,5 +1731,308 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         capture.feed_chunks(&vec![0; 48000]);
         assert!(!capture.feed_chunks(&sine_wave(16000, 28)).0);
         assert!(capture.feed_chunks(&sine_wave(8000, 400)).0);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lua_streaming_tts_starts_audio_before_response_finishes_and_falls_back_on_http_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_tail = Arc::new(tokio::sync::Notify::new());
+        let server_release = release_tail.clone();
+        let server = tokio::spawn(async move {
+            // Запрос 1: chunked PCM — первый кусок сразу, второй ждёт release_tail.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let n = sock.read(&mut req).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                assert!(req_str.starts_with("POST /ok "), "{req_str}");
+                assert!(req_str.to_ascii_lowercase().contains("x-test: 1"), "{req_str}");
+                let chunk1: Vec<u8> = (0..1000i16).flat_map(|i| (i * 3).to_le_bytes()).collect();
+                let chunk2: Vec<u8> = (0..600i16).flat_map(|i| (i * 5).to_le_bytes()).collect();
+                sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+                sock.write_all(format!("{:x}\r\n", chunk1.len()).as_bytes()).await.unwrap();
+                sock.write_all(&chunk1).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+                // Ждём подтверждения, что клиент УЖЕ получил первый звук до окончания ответа!
+                server_release.notified().await;
+                sock.write_all(format!("{:x}\r\n", chunk2.len()).as_bytes()).await.unwrap();
+                sock.write_all(&chunk2).await.unwrap();
+                sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            }
+            // Запрос 2: HTTP 401 -> должен сработать fallback_on_error в Lua!
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await.unwrap();
+                sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-stream-tts-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("stream-tts");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({
+                "id": "stream-tts",
+                "name": "Stream TTS",
+                "version": "1",
+                "kind": "lua",
+                "category": "assistant",
+                "main": "main.lua",
+                "provides": ["tts"],
+                "permissions": ["network"],
+                "network_allow": ["127.0.0.1"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lua_src = format!(
+            r#"return {{
+                speak = function(req)
+                    if req.text == "evil" then
+                        return {{ stream = {{ url = "https://evil.example/tts", rate = 16000 }} }}
+                    end
+                    if req.stream then
+                        local path = (req.text == "fail401") and "/fail" or "/ok"
+                        return {{
+                            stream = {{
+                                url = "http://{addr}" .. path,
+                                method = "POST",
+                                headers = {{ ["X-Test"] = "1" }},
+                                body = req.text,
+                                rate = 16000,
+                                format = "pcm",
+                            }},
+                            fallback_on_error = true,
+                        }}
+                    end
+                    assert(req.stream_error_status == 401)
+                    return {{ audio = "AQABAA==", rate = 24000 }}
+                end
+            }}"#
+        );
+        std::fs::write(pdir.join("main.lua"), lua_src).unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let journal = Arc::new(Journal::default());
+        let profile = Profile {
+            mode: "classic".into(),
+            engine: "classic".into(),
+            tts_engine: "stream-tts".into(),
+            ..Default::default()
+        };
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools.clone(),
+            journal,
+            Settings::default(),
+            profile.clone(),
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        let rx = sess.take_audio().unwrap();
+        let ctx = Arc::new(Context {
+            host: host.clone(),
+            tools,
+            settings: Settings::default(),
+            profile,
+            instructions: "inst".into(),
+            phrase: "Джарвис".into(),
+            speaker: None,
+            history: Mutex::new(Vec::new()),
+            gemini_pool: None,
+            proxy: None,
+        });
+
+        // 1. Первый звук должен прийти в плеер ДО завершения HTTP-ответа!
+        let sess_run = sess.clone();
+        let ctx_run = ctx.clone();
+        let speak_task = tokio::spawn(async move { sess_run.speak(&ctx_run, "привет поток", 0).await });
+        let first_pcm = tokio::task::spawn_blocking(move || {
+            let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            (first, rx)
+        })
+        .await
+        .unwrap();
+        assert!(!first_pcm.0.is_empty());
+        assert!(!speak_task.is_finished(), "HTTP ответ ещё не завершён, но первый звук уже должен играть");
+        release_tail.notify_one();
+        speak_task.await.unwrap().unwrap();
+        let rx = first_pcm.1;
+        let mut total = first_pcm.0.len();
+        while let Ok(frame) = rx.try_recv() {
+            total += frame.len();
+        }
+        // 1600 сэмплов @ 16 кГц = ровно 2400 сэмплов @ 24 кГц!
+        assert_eq!(total, 2400);
+
+        // 2. HTTP 401 -> fallback_on_error вызывает speak(stream=false, stream_error_status=401).
+        sess.speak(&ctx, "fail401", 0).await.unwrap();
+        let fb = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(fb.len(), 2);
+
+        // 3. Домен вне network_allow строго блокируется!
+        let err = sess.speak(&ctx, "evil", 0).await.unwrap_err();
+        assert!(err.contains("network_allow"), "{err}");
+
+        server.await.unwrap();
+        sess.close();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streaming_lua_plugin_coalesces_long_answer_then_uses_single_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_bodies = received_bodies.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = None;
+                let mut header_end = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(end), Some(len)) = (header_end, content_len)
+                        && buf.len() >= end + len
+                    {
+                        break;
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[header_end.unwrap()..]).into_owned();
+                server_bodies.lock().unwrap().push(body);
+                let pcm: Vec<u8> = (0..480i16).flat_map(|i| i.to_le_bytes()).collect();
+                sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pcm.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                sock.write_all(&pcm).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-stream-long-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("stream-tts-long");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({
+                "id": "stream-tts-long",
+                "name": "Stream TTS Long",
+                "version": "1",
+                "kind": "lua",
+                "category": "assistant",
+                "main": "main.lua",
+                "provides": ["tts"],
+                "permissions": ["network"],
+                "network_allow": ["127.0.0.1"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            format!(
+                r#"return {{
+                    speak = function(req)
+                        assert(req.stream == true)
+                        return {{
+                            stream = {{
+                                url = "http://{addr}/tts",
+                                method = "POST",
+                                body = req.text,
+                                rate = 24000,
+                                format = "pcm",
+                            }},
+                        }}
+                    end
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let profile = Profile {
+            mode: "classic".into(),
+            engine: "classic".into(),
+            tts_engine: "stream-tts-long".into(),
+            ..Default::default()
+        };
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools.clone(),
+            Arc::new(Journal::default()),
+            Settings::default(),
+            profile.clone(),
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        let rx = sess.take_audio().unwrap();
+        let ctx = Context {
+            host: host.clone(),
+            tools,
+            settings: Settings::default(),
+            profile,
+            instructions: "inst".into(),
+            phrase: "Джарвис".into(),
+            speaker: None,
+            history: Mutex::new(Vec::new()),
+            gemini_pool: None,
+            proxy: None,
+        };
+        let long_text = "Завтра в Москве облачно и прохладно. Днём около минус пяти градусов, ветер слабый. К вечеру пойдёт небольшой снег, поэтому лучше надеть шапку. Ночью подморозит до минус десяти градусов.";
+        // Первый длинный ответ: пробуем 1-ю часть, узнаём что плагин потоковый, и склеиваем остаток в 1 запрос (итого 2 запроса).
+        sess.speak(&ctx, long_text, 0).await.unwrap();
+        // Второй длинный ответ: плагин уже отмечен как потоковый — весь текст идёт одним потоковым запросом без дробления!
+        sess.speak(&ctx, long_text, 0).await.unwrap();
+        while rx.try_recv().is_ok() {}
+
+        server.await.unwrap();
+        let bodies = received_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "2 запроса на первый длинный ответ + 1 на второй: {bodies:?}");
+        assert_eq!(bodies[0], "Завтра в Москве облачно и прохладно.");
+        assert!(bodies[1].starts_with("Днём около минус пяти") && bodies[1].ends_with("минус десяти градусов."));
+        assert_eq!(bodies[2], long_text);
+
+        sess.close();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

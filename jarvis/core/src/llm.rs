@@ -188,11 +188,40 @@ pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructi
 }
 
 pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
-    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool).await
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
+pub async fn ask_with_history_detail_pool_stream(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,on_delta:Option<tokio::sync::mpsc::UnboundedSender<String>>)->Result<AskReply,String>{
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, on_delta).await
+}
+
+async fn send_llm_request(
+    provider: &crate::plugins::Runtime,
+    id: &str,
+    params: Value,
+    timeout: Duration,
+    on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> (Result<Value, String>, bool) {
+    let Some(outer_tx) = on_delta else {
+        return (provider.request(id, params, timeout).await, false);
+    };
+    let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let outer = outer_tx.clone();
+    let fwd = async {
+        let mut any = false;
+        while let Some(d) = inner_rx.recv().await {
+            any = true;
+            let _ = outer.send(d);
+        }
+        any
+    };
+    let req = async move { provider.request_stream(id, params, timeout, inner_tx).await };
+    tokio::join!(req, fwd)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,on_delta:Option<tokio::sync::mpsc::UnboundedSender<String>>)->Result<AskReply,String>{
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
@@ -210,7 +239,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                 return Err("Войдите в ChatGPT в «Подключениях»".into());
             }
             let auth = host.provider("chatgpt")?.request("auth.token", Value::Null, Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host, auth, p, instructions, history, text, tools, defs)
+            return crate::chatgpt::ask_codex_with_history_detail_stream(host, auth, p, instructions, history, text, tools, defs, on_delta)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -227,7 +256,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         let preferred=if ["openai","live",""].contains(&p.engine.as_str()){"openai"}else{p.engine.as_str()};
         if preferred=="chatgpt" && crate::chatgpt::signed_in(&s.chatgpt){
             let auth=host.provider("chatgpt")?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
+            return crate::chatgpt::ask_codex_with_history_detail_stream(host,auth,p,instructions,history,text,tools,defs,on_delta)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -235,7 +264,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         if id=="chatgpt" {
             if !crate::chatgpt::signed_in(&s.chatgpt){return Err("Добавьте API-ключ или войдите в ChatGPT в «Подключениях»".into());}
             let auth=host.provider(id)?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
-            return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
+            return crate::chatgpt::ask_codex_with_history_detail_stream(host,auth,p,instructions,history,text,tools,defs,on_delta)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
         }
@@ -296,14 +325,15 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                         continue;
                     }
                     let wait = gemini_text_timeout(cands[i + 1..].iter().any(|c| c.model != cand.model));
-                    let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait).await;
+                    let (mut sent, mut emitted) = send_llm_request(&provider, id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait, on_delta.as_ref()).await;
                     // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
-                    if let Err(err) = &sent
+                    if !emitted
+                        && let Err(err) = &sent
                         && crate::gemini::is_quota_error(err)
                         && crate::gemini::strip_search(&mut body)
                     {
                         crate::gemini::block_search(&cand.model);
-                        sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait).await;
+                        (sent, emitted) = send_llm_request(&provider, id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait, on_delta.as_ref()).await;
                     }
                     match sent {
                         Ok(val) => {
@@ -312,6 +342,9 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                             break;
                         }
                         Err(err) => {
+                            if emitted {
+                                return Err(err);
+                            }
                             let failure = crate::voice_error::classify("gemini", crate::voice_error::Stage::Connect, &err, None, false);
                             if let Some(ev) = pool.record_failure(&cand.key, cand.key_index, &cand.model, &failure, crate::gemini_pool::now_unix(), &tz) {
                                 if let Some(next) = cands.get(i + 1) {
@@ -340,12 +373,17 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     None => return Err("Все ключи Gemini в лимите".into()),
                 }
             } else {
-                gemini_text_without_pool(&provider, key, &gemini_models, &body).await?
+                gemini_text_without_pool(&provider, key, &gemini_models, &body, on_delta.as_ref()).await?
             }
         } else {
-            provider.request(id, json!({"op":"text","key":key,"model":model,"timeout":answer_limit().as_secs(),"body":body}), answer_limit()).await?
+            send_llm_request(&provider, id, json!({"op":"text","key":key,"model":model,"timeout":answer_limit().as_secs(),"body":body}), answer_limit(), on_delta.as_ref()).await.0?
         };
         let (answer,calls)=decode(id,&response)?;
+        if !calls.is_empty() && !answer.is_empty()
+            && let Some(tx) = on_delta.as_ref()
+        {
+            let _ = tx.send("\n".to_string());
+        }
         if response["candidates"][0].get("groundingMetadata").is_some()
             || response["output"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"))
         {
@@ -413,18 +451,18 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
 }
 
 /// Без пула ключей: один ключ, модели по порядку, на перегрузке переходим к следующей.
-async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value) -> Result<Value, String> {
+async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value, on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>) -> Result<Value, String> {
     let mut last = String::from("Нет текстовой модели Gemini");
     for (i, model) in models.iter().enumerate() {
         let wait = gemini_text_timeout(i + 1 < models.len());
-        match provider.request("gemini", json!({"op":"text","key":key,"model":model,"body":body}), wait).await {
-            Ok(value) => return Ok(value),
-            Err(err) if gemini_overloaded(&err) => {
+        match send_llm_request(provider, "gemini", json!({"op":"text","key":key,"model":model,"body":body}), wait, on_delta).await {
+            (Ok(value), _) => return Ok(value),
+            (Err(err), false) if gemini_overloaded(&err) => {
                 log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", err.chars().take(120).collect::<String>());
                 GEMINI_OVERLOADED.lock().unwrap().note(model, std::time::Instant::now());
                 last = err;
             }
-            Err(err) => return Err(err),
+            (Err(err), _) => return Err(err),
         }
     }
     Err(last)
@@ -550,6 +588,7 @@ pub async fn verify_user_stop_intent(
             None,
             vec![],
             gemini_pool,
+            None,
         ),
     )
     .await
