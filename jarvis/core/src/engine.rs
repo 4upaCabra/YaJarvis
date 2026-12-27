@@ -1902,12 +1902,7 @@ impl Engine {
                                 .or_else(|| spot_feed_input(&raw, e.store.mic_gain_db(), true));
                             for pcm in capture.feed_chunks(input.as_deref().unwrap_or(&raw)).1 {
                                 if pcm.len() > 2 * RATE { continue; }
-                                let me = e.clone();
-                                e.rt.spawn(async move {
-                                    if let Some(text) = crate::rnnt::recognize(&me.data, &pcm).await {
-                                        me.stopwatch_short_command(&text, Some(at));
-                                    }
-                                });
+                                e.rt.spawn(e.clone().recognize_stopwatch_resume(at, pcm));
                             }
                         }
                     }
@@ -2656,6 +2651,23 @@ impl Engine {
                 me.journal.note("музыка", &phrase_owned, &format!("Не получилось: {e}"));
             }
         });
+    }
+
+    async fn recognize_stopwatch_resume(self: Arc<Self>, at: Instant, mut pcm: Vec<i16>) {
+        if self.mic.is_muted() || self.timers.stopwatch.paused_at() != Some(at) {
+            return;
+        }
+        // Тихое «не» в «не продолжай» теряется у RNNT. Поднимаем уровень только
+        // готовой реплики, до четверти шкалы с ограничением усиления в 24 дБ.
+        let gain = (8192.0 / peak(&pcm).max(1.0)).min(16.0);
+        if gain > 1.0 {
+            for sample in &mut pcm {
+                *sample = (f64::from(*sample) * gain) as i16;
+            }
+        }
+        if let Some(text) = crate::rnnt::recognize(&self.data, &pcm).await {
+            self.stopwatch_short_command(&text, Some(at));
+        }
     }
 
     fn can_control_stopwatch(&self) -> bool {
