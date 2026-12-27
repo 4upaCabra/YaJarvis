@@ -729,7 +729,7 @@ fn parse_command_value(value: Value) -> CommandOutcome {
 
 /// Что ядро даёт плагинам.
 pub struct Hooks {
-    pub network: Box<dyn Fn() -> Value + Send + Sync>,
+    pub network: Box<dyn Fn(&str) -> Value + Send + Sync>,
     /// Сервисы ядра для плагина: (id, method, params) → ответ.
     pub request: Box<dyn Fn(String, String, Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     /// Событие плагина; "exit" — процесс завершился.
@@ -748,7 +748,7 @@ pub struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
-            network: Box::new(|| json!({})),
+            network: Box::new(|_| json!({})),
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
@@ -2200,6 +2200,23 @@ impl Host {
         let inst: Vec<&String> = g.plugins.keys().collect();
         let on: Vec<&String> = g.plugins.keys().filter(|id| g.state.get(*id).is_some_and(|s| s.enabled)).collect();
         json!({"installed": inst, "enabled": on, "builtin": modules::EMBEDDED_VOICE_IDS})
+    }
+
+    /// Сторонние плагины с правом `network` (для индивидуальных переключателей VPN).
+    pub fn network_plugins(&self) -> Vec<(String, String)> {
+        let g = self.inner.lock().unwrap();
+        let mut out: Vec<(String, String)> = g
+            .plugins
+            .values()
+            .filter(|p| {
+                !modules::official_lua_service(&p.manifest.id)
+                    && !matches!(p.manifest.id.as_str(), "youtube" | "chatgpt" | "openai" | "gemini" | "grok" | "elevenlabs" | "homeassistant" | "xiaomi" | "smartlife" | "yandexhome")
+                    && p.manifest.permissions.iter().any(|perm| perm == "network")
+            })
+            .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
 
