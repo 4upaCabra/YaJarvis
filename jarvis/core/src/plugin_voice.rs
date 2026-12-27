@@ -7,7 +7,7 @@
 
 use crate::{
     journal::Journal,
-    plugins::{Host, Runtime},
+    plugins::{Host, Runtime, dialog_access::PromptAccess},
     session::{Dialog, Session, queue_mic, take_mic},
     tools::Tools,
 };
@@ -42,6 +42,7 @@ pub struct Open {
     pub plugin: String,
     pub tools: Option<Arc<Tools>>,
     pub plugin_started: bool,
+    pub(crate) prompt_access: Option<PromptAccess>,
     pub journal: Arc<Journal>,
     pub instructions: String,
     pub voice: String,
@@ -56,6 +57,7 @@ pub struct PluginVoice {
     dialog: Dialog,
     rt: tokio::runtime::Handle,
     tools: Option<Arc<Tools>>,
+    prompt_access: Option<PromptAccess>,
     pending: Mutex<Vec<i16>>,
     out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
@@ -76,7 +78,7 @@ fn new_id() -> String {
 }
 
 impl PluginVoice {
-    pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<PluginVoice> {
+    pub fn open(rt: &tokio::runtime::Handle, mut o: Open) -> Arc<PluginVoice> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
         let name = o.host.inner.lock().unwrap().plugins.get(&o.plugin).map_or_else(|| o.plugin.clone(), |p| p.manifest.name.clone());
@@ -87,6 +89,7 @@ impl PluginVoice {
                 .with_plugin_opening(o.plugin_started),
             rt: rt.clone(),
             tools: o.tools.clone(),
+            prompt_access: o.prompt_access.take(),
             pending: Mutex::default(),
             out_tx: Mutex::new(Some(tx)),
             out_rx: Mutex::new(Some(rx)),
@@ -111,12 +114,19 @@ impl PluginVoice {
         self.wake.notify_one();
     }
 
-    fn fail(&self, stage: crate::voice_error::Stage, error: &str) {
-        *self.last_failure.lock().unwrap() =
-            Some(crate::voice_error::classify(&self.plugin, stage, error, None, false));
+    fn fail(&self, stage: crate::voice_error::Stage, error: &str) -> String {
+        let mut failure = crate::voice_error::classify(&self.plugin, stage, error, None, false);
+        let message = crate::plugins::dialog_access::provider_message(self.prompt_access.as_ref(), &mut failure, error);
+        *self.last_failure.lock().unwrap() = Some(failure);
+        message
     }
 
     async fn run(self: Arc<Self>, o: Open, started: SyncSender<Result<(), String>>) {
+        let revoked = || self.prompt_access.as_ref().is_some_and(PromptAccess::revoked);
+        if revoked() {
+            let _ = started.send(Err("Плагину запрещено задавать инструкции".into()));
+            return self.finish();
+        }
         let n = match o.host.realtime_provider(&self.plugin) {
             Ok(n) => n,
             Err(e) => {
@@ -125,13 +135,17 @@ impl PluginVoice {
             }
         };
         *self.provider.lock().unwrap() = Some(n.clone());
-        SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let (context, tools) = match &self.tools {
             Some(tools) => tools.prepare_except(Some(&self.plugin)).await,
             None => (String::new(), Vec::new()),
         };
         let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+        if revoked() || self.cancelled.load(Ordering::SeqCst) {
+            let _ = started.send(Err("разговор отменён".into()));
+            return self.finish();
+        }
+        SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let open = n.request(
             "realtime.open",
             json!({
@@ -149,6 +163,7 @@ impl PluginVoice {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),
         };
+        let res = if revoked() { Err("разговор отменён".into()) } else { res };
         let res = res.map(|reply| {
             if let Some(rate) = reply["rate"].as_u64().filter(|r| (8000..=48000).contains(r)) {
                 self.rate.store(rate as usize, Ordering::Relaxed);
@@ -157,11 +172,10 @@ impl PluginVoice {
                 self.dialog.set_model(model);
             }
         });
-        if let Err(e) = &res
-            && !self.cancelled.load(Ordering::SeqCst)
-        {
-            self.fail(crate::voice_error::Stage::Connect, e);
-        }
+        let res = res.map_err(|e| {
+            if self.cancelled.load(Ordering::SeqCst) { "разговор отменён".into() }
+            else { self.fail(crate::voice_error::Stage::Connect, &e) }
+        });
         let ok = res.is_ok();
         let _ = started.send(res);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -171,6 +185,9 @@ impl PluginVoice {
                 _ = self.wake.notified() => continue,
                 _ = tick.tick() => {}
             }
+            if revoked() || self.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
             let pcm = take_mic(&mut self.pending.lock().unwrap(), FEED_MAX);
             if pcm.is_empty() {
                 continue;
@@ -178,8 +195,8 @@ impl PluginVoice {
             self.dialog.sent_audio(&pcm);
             let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
             if let Err(e) = n.request("realtime.feed", json!({"id": self.id, "pcm": B64.encode(bytes)}), Duration::from_secs(3)).await {
+                let e = self.fail(crate::voice_error::Stage::Stream, &e);
                 log::info!("{}: realtime.feed: {e}", self.plugin);
-                self.fail(crate::voice_error::Stage::Stream, &e);
                 break;
             }
         }
@@ -259,9 +276,9 @@ pub fn on_event(plugin: &str, p: Value) {
             s.dialog.working(delta);
         }
         "error" => {
-            log::info!("{plugin}: ошибка Realtime: {}", crate::plugins::clip(text, 240));
-            s.fail(crate::voice_error::Stage::Stream, text);
-            s.dialog.finish_turn(text);
+            let message = s.fail(crate::voice_error::Stage::Stream, text);
+            log::info!("{plugin}: ошибка Realtime: {}", crate::plugins::clip(&message, 240));
+            s.dialog.finish_turn(&message);
         }
         "closed" => s.cancel(),
         _ => {}
@@ -313,6 +330,10 @@ impl Session for PluginVoice {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
+        if self.prompt_access.as_ref().is_some_and(PromptAccess::revoked) {
+            self.pending.lock().unwrap().clear();
+            return;
+        }
         queue_mic(&mut self.pending.lock().unwrap(), pcm);
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
@@ -326,6 +347,9 @@ impl Session for PluginVoice {
         rx.recv_timeout(timeout).unwrap_or_else(|_| Err("Realtime-плагин не ответил вовремя".into()))
     }
     fn say(&self, text: &str) -> Result<(), String> {
+        if self.prompt_access.is_some() {
+            return Err("Команды недоступны в разговоре плагина с инструкциями".into());
+        }
         let n = self.provider.lock().unwrap().clone().ok_or("Realtime-плагин не готов")?;
         let p = json!({"id": self.id, "text": text});
         self.rt.block_on(async move { n.request("realtime.say", p, Duration::from_secs(20)).await }).map(|_| ())
@@ -348,7 +372,7 @@ async fn opening_session_accepts_audio_but_never_tools() {
     let dir = std::env::temp_dir().join(format!("jarvis-realtime-{}", new_id()));
     let s = PluginVoice::open(&tokio::runtime::Handle::current(), Open {
         host: Host::new(dir.clone(), crate::plugins::Hooks::default()),
-        plugin: "voice".into(), tools: None, plugin_started: false,
+        plugin: "voice".into(), tools: None, plugin_started: false, prompt_access: None,
         journal: Arc::new(Journal::default()), instructions: String::new(),
         voice: String::new(), model: String::new(), language: "ru".into(), speaker: None,
     });
@@ -362,5 +386,29 @@ async fn opening_session_accepts_audio_but_never_tools() {
     assert!(s.last_failure().is_some());
     SESSIONS.lock().unwrap().remove(&s.id);
     s.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn revoked_prompt_does_not_open_a_realtime_provider() {
+    let dir = std::env::temp_dir().join(format!("jarvis-realtime-{}", new_id()));
+    let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+    let s = PluginVoice::open(&tokio::runtime::Handle::current(), Open {
+        prompt_access: Some(PromptAccess::new(&host, "talker")),
+        host, plugin: "voice".into(), tools: None, plugin_started: true,
+        journal: Arc::new(Journal::default()), instructions: "Отвечай кратко".into(),
+        voice: String::new(), model: String::new(), language: "ru".into(), speaker: None,
+    });
+    s.feed(&[1; 320]);
+    assert!(s.pending.lock().unwrap().is_empty());
+    assert!(s.say("команда").is_err());
+    let wait = s.clone();
+    let result = tokio::task::spawn_blocking(move || wait.ready(Duration::from_secs(3))).await.unwrap();
+    assert_eq!(result.unwrap_err(), "Плагину запрещено задавать инструкции");
+    assert!(s.provider.lock().unwrap().is_none());
+    assert!(!SESSIONS.lock().unwrap().contains_key(&s.id));
+    let message = s.fail(crate::voice_error::Stage::Connect, "bad instructions: test-private-prompt");
+    assert!(!message.contains("test-private-prompt"));
+    assert!(!s.last_failure().unwrap().log_line().contains("test-private-prompt"));
     let _ = std::fs::remove_dir_all(dir);
 }

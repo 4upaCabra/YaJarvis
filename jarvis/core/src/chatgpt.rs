@@ -3,7 +3,7 @@
 
 use crate::{
     journal::Journal,
-    plugins::{BoxFut, Host, Runtime},
+    plugins::{BoxFut, Host, Runtime, dialog_access::PromptAccess},
     session::{Dialog, Session, queue_mic, take_mic},
     settings::{BACKEND_MODELS, Profile},
     tools::Tools,
@@ -80,7 +80,7 @@ pub struct ChatGptSession {
     memory: Option<Arc<crate::memory::Memory>>,
     rt: tokio::runtime::Handle,
     brain: Option<Brain>,
-    prompt_access: Option<(Weak<Host>, String)>,
+    prompt_access: Option<PromptAccess>,
     pending: Mutex<Vec<i16>>,
     overflow_samples: AtomicUsize,
     output_overflow: AtomicUsize,
@@ -134,17 +134,18 @@ impl ChatGptSession {
 
     /// Инструкции плагина действуют только в новом разговоре без истории и инструментов.
     pub fn open_with_prompt(
-        rt: &tokio::runtime::Handle, host: Arc<Host>, plugin: String, voice: String,
+        rt: &tokio::runtime::Handle, host: Arc<Host>, plugin: &str, voice: String,
         instructions: String, proxy: Arc<crate::vpn::Proxy>,
     ) -> Arc<ChatGptSession> {
+        let access = PromptAccess::new(&host, plugin);
         Self::open_inner(rt, Open {
             plugin_started: true, dot_id: String::new(), speaker: None, host, voice,
             thread: Value::Null, instructions, brain: None, journal: Arc::new(Journal::default()),
             memory: None, proxy: Some(proxy),
-        }, Some(plugin))
+        }, Some(access))
     }
 
-    fn open_inner(rt: &tokio::runtime::Handle, o: Open, prompt_plugin: Option<String>) -> Arc<ChatGptSession> {
+    fn open_inner(rt: &tokio::runtime::Handle, o: Open, prompt_access: Option<PromptAccess>) -> Arc<ChatGptSession> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
         let s = Arc::new(ChatGptSession {
@@ -158,7 +159,7 @@ impl ChatGptSession {
             memory: o.memory,
             rt: rt.clone(),
             brain: o.brain,
-            prompt_access: prompt_plugin.map(|id| (Arc::downgrade(&o.host), id)),
+            prompt_access,
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
             output_overflow: AtomicUsize::default(),
@@ -180,9 +181,15 @@ impl ChatGptSession {
     }
 
     fn prompt_revoked(&self) -> bool {
-        self.prompt_access.as_ref().is_some_and(|(host, id)| {
-            self.cancelled.load(Ordering::SeqCst) || !host.upgrade().is_some_and(|h| h.dialog_prompt_allowed(id))
-        })
+        self.prompt_access.as_ref().is_some_and(|access| self.cancelled.load(Ordering::SeqCst) || access.revoked())
+    }
+
+    fn fail(&self, stage: crate::voice_error::Stage, error: &str) -> String {
+        let vpn_blocked = self.proxy.as_ref().is_some_and(|p| matches!(p.route("chatgpt"), crate::vpn::Route::Blocked(_)));
+        let mut failure = crate::voice_error::classify("chatgpt", stage, error, None, vpn_blocked);
+        let message = crate::plugins::dialog_access::provider_message(self.prompt_access.as_ref(), &mut failure, error);
+        *self.last_failure.lock().unwrap() = Some(failure);
+        message
     }
 
     // Пока устанавливалось соединение, владелец мог отозвать разрешение или обновить плагин.
@@ -225,7 +232,7 @@ impl ChatGptSession {
                 if !valid_dot_id(&dot_id) { return Err("Неверный ID Dot".into()); }
                 n.request("voice.dot.open", json!({"id": self.id, "profile": {"dot_id": dot_id}}), left).await?
             };
-            if let Some(model) = response["requested_model"].as_str() {
+            if self.prompt_access.is_none() && let Some(model) = response["requested_model"].as_str() {
                 log::info!("ChatGPT: запрошена модель {model} (фактическую подтверждает событие сессии)");
             }
             Ok(response)
@@ -237,14 +244,7 @@ impl ChatGptSession {
             res = Err("Разрешение на разговор отозвано".into());
         }
         if let Err(ref err) = res && !self.cancelled.load(Ordering::SeqCst) {
-            let vpn_blocked = self.proxy.as_ref().is_some_and(|p| matches!(p.route("chatgpt"), crate::vpn::Route::Blocked(_)));
-            *self.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
-                "chatgpt",
-                crate::voice_error::Stage::Connect,
-                err,
-                None,
-                vpn_blocked,
-            ));
+            res = Err(self.fail(crate::voice_error::Stage::Connect, err));
         }
         let ok = res.is_ok();
         if ok {
@@ -352,6 +352,10 @@ impl Session for ChatGptSession {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
+        if self.prompt_revoked() {
+            self.pending.lock().unwrap().clear();
+            return;
+        }
         if !self.first_audio.load(Ordering::Relaxed)
             && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)
         {
@@ -380,6 +384,9 @@ impl Session for ChatGptSession {
         }
     }
     fn say(&self, text: &str) -> Result<(), String> {
+        if self.prompt_access.is_some() {
+            return Err("Команды недоступны в разговоре плагина с инструкциями".into());
+        }
         let n = self.provider.lock().unwrap().clone().ok_or("ChatGPT not ready")?;
         let p = json!({"id": self.id, "text": text});
         self.rt.block_on(async move { n.request("voice.say", p, Duration::from_secs(20)).await }).map(|_| ())
@@ -470,7 +477,9 @@ pub fn module_voice_event(p: Value) {
         },
         "model" => {
             s.dialog.set_model(text);
-            log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
+            if s.prompt_access.is_none() {
+                log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
+            }
         },
         "working" => {
             let delta = value.as_i64().unwrap_or(0) as i32;
@@ -492,16 +501,9 @@ pub fn module_voice_event(p: Value) {
             ));
         }
         "error" => {
-            log::info!("ChatGPT: ошибка сессии: {}", clip_error(text));
-            let vpn_blocked = s.proxy.as_ref().is_some_and(|p| matches!(p.route("chatgpt"), crate::vpn::Route::Blocked(_)));
-            *s.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
-                "chatgpt",
-                crate::voice_error::Stage::Stream,
-                text,
-                None,
-                vpn_blocked,
-            ));
-            s.dialog.finish_turn(text);
+            let message = s.fail(crate::voice_error::Stage::Stream, text);
+            log::info!("ChatGPT: ошибка сессии: {}", clip_error(&message));
+            s.dialog.finish_turn(&message);
         },
         "closed" => s.cancel(),
         "audio" => {
@@ -890,14 +892,19 @@ mod tests {
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
         let s = ChatGptSession::open_with_prompt(
-            &tokio::runtime::Handle::current(), host, "removed".into(), "cove".into(),
+            &tokio::runtime::Handle::current(), host, "removed", "cove".into(),
             "Говори коротко".into(), crate::vpn::Proxy::new(store),
         );
         assert!(s.brain.is_none() && s.memory.is_none());
         s.feed(&[1234; 320]);
+        assert!(s.pending.lock().unwrap().is_empty());
+        assert!(s.say("команда").is_err());
         assert!(s.next_mic_frame().is_none());
         assert_eq!(s.ready(Duration::from_secs(3)).unwrap_err(), "Разрешение на разговор отозвано");
         assert!(s.provider.lock().unwrap().is_none());
+        let message = s.fail(crate::voice_error::Stage::Stream, "rejected instructions: test-private-prompt");
+        assert!(!message.contains("test-private-prompt"));
+        assert!(!s.last_failure().unwrap().log_line().contains("test-private-prompt"));
         s.close();
         let _ = std::fs::remove_dir_all(dir);
     }

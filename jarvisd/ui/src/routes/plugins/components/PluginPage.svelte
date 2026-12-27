@@ -99,7 +99,7 @@
           <SettingSelect id="plugin-dialog-prompt" label="Разрешить плагину задавать стиль разговора"
             value={!!installed.dialog_prompt_allowed} onchange={(next) => setDialogAccess("prompt", next)}
             disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed) && !installed.dialog_prompt_allowed)} />
-          <small>Плагин сможет передать GPT-Live по подписке инструкции на один разговор. В таком разговоре Джарвис не использует историю, память и инструменты.</small>
+          <small>Плагин сможет задать роль и манеру речи на один разговор. Джарвис не передаст модели историю прошлых разговоров, память и инструменты.</small>
         </div>
       {/if}
     {/if}

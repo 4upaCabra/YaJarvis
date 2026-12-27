@@ -1,6 +1,35 @@
 //! Разрешение плагину первым начать разговор. Хранится отдельно от настроек самого плагина.
 use super::{Host, Manifest};
 use serde::Deserialize;
+use std::sync::{Arc, Weak};
+
+/// Голосовая сессия может подключаться дольше, чем обновляется плагин.
+/// Разрешения проверяем и перед отправкой уже накопленного звука.
+#[derive(Clone)]
+pub(crate) struct PromptAccess {
+    host: Weak<Host>,
+    plugin: String,
+}
+
+impl PromptAccess {
+    pub(crate) fn new(host: &Arc<Host>, plugin: &str) -> Self {
+        Self { host: Arc::downgrade(host), plugin: plugin.into() }
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        !self.host.upgrade().is_some_and(|host| host.dialog_prompt_allowed(&self.plugin))
+    }
+}
+
+/// Провайдер может вернуть в ошибке отклонённые инструкции. Для диагностики
+/// оставляем тип ошибки и рекомендацию, но не текст ответа сервера.
+pub(crate) fn provider_message(
+    access: Option<&PromptAccess>, failure: &mut crate::voice_error::VoiceFailure, raw: &str,
+) -> String {
+    if access.is_none() { return raw.to_owned(); }
+    failure.detail = format!("Голосовой движок вернул ошибку ({})", failure.code());
+    failure.detail.clone()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +108,8 @@ mod tests {
         std::fs::write(plain.join("main.lua"), "return {}").unwrap();
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
+        let access = PromptAccess::new(&host, "talker");
+        assert!(access.revoked());
         assert!(!host.dialog_start_allowed("talker"));
         assert!(!host.dialog_prompt_allowed("talker"));
         assert!(!host.dialog_start_allowed("missing"));
@@ -88,9 +119,11 @@ mod tests {
         assert!(host.set_dialog_start_allowed("missing", true).is_err());
         host.set_dialog_start_allowed("talker", true).unwrap();
         host.set_dialog_prompt_allowed("talker", true).unwrap();
+        assert!(!access.revoked());
         assert!(host.dialog_start_allowed("talker"));
         assert!(host.dialog_prompt_allowed("talker"));
         host.set_enabled("talker", false).await.unwrap();
+        assert!(access.revoked());
         assert!(!host.dialog_start_allowed("talker"));
         assert!(!host.dialog_prompt_allowed("talker"));
         host.set_enabled("talker", true).await.unwrap();

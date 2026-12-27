@@ -61,7 +61,8 @@ struct PluginOpening {
 
 impl PluginOpening {
     fn supports_prompt(p: &Profile) -> bool {
-        !p.is_classic() && p.engine == "chatgpt" && p.chatgpt_dot_id.is_empty()
+        // В локальном режиме есть только команды, передать инструкции некому.
+        Self::supported(p) && !(p.is_classic() && p.effective_llm_engine() == "local")
     }
 
     fn supported(p: &Profile) -> bool {
@@ -84,8 +85,8 @@ impl PluginOpening {
     }
 
     /// Отдельная сессия без профиля, памяти и делегирования инструментам.
-    fn isolated_context(&self) -> String {
-        let mut instructions = self.context(crate::settings::DEFAULT_PROMPT.into());
+    fn isolated_instructions(&self) -> String {
+        let mut instructions = crate::settings::DEFAULT_PROMPT.to_owned();
         if let Some(prompt) = &self.prompt {
             let prompt = serde_json::to_string(prompt).expect("сериализация строки");
             instructions.push_str(&format!(
@@ -96,6 +97,10 @@ impl PluginOpening {
             ));
         }
         instructions
+    }
+
+    fn isolated_context(&self) -> String {
+        self.context(self.isolated_instructions())
     }
 }
 
@@ -3528,7 +3533,17 @@ impl Engine {
             Some(o) => o.context(instructions),
             None => instructions,
         };
+        let isolated = opening.filter(|o| o.prompt.is_some());
         if p.is_classic() {
+            if let Some(o) = isolated {
+                // В Classic вопрос уже есть в истории как реплика ассистента.
+                return crate::classic_voice::Classic::open_with_prompt(
+                    &self.rt, self.host.clone(), self.tools.clone(), s.clone(), p.clone(),
+                    o.isolated_instructions(), phrase.to_owned(), Some(self.gemini_pool.clone()),
+                    Some(self.proxy.clone()), f32::from_bits(self.input_bg_bits.load(Ordering::Relaxed)),
+                    &o.text, &o.plugin,
+                );
+            }
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
                 self.host.clone(),
@@ -3546,6 +3561,12 @@ impl Engine {
             );
         }
         if ["", "live", "openai", "gemini", "grok", "eleven_realtime"].contains(&p.engine.as_str()) {
+            if let Some(o) = isolated {
+                return crate::cloud_voice::Voice::open_isolated(
+                    &self.rt, self.host.clone(), s.clone(), p.clone(), o.isolated_context(), &o.plugin,
+                    self.proxy.clone(), self.gemini_pool.clone(),
+                );
+            }
             let eleven_fallbacks = if p.engine == "eleven_realtime" {
                 vec![
                     (
@@ -3585,20 +3606,23 @@ impl Engine {
                 crate::plugin_voice::Open {
                     host: self.host.clone(),
                     plugin: p.engine.clone(),
-                    tools: Some(self.tools.clone()),
+                    tools: isolated.is_none().then(|| self.tools.clone()),
                     plugin_started: opening.is_some(),
-                    journal: self.journal.clone(),
-                    instructions: context(self.instructions_with_wake(s, p, phrase)),
+                    prompt_access: isolated.map(|o| crate::plugins::dialog_access::PromptAccess::new(&self.host, &o.plugin)),
+                    journal: if isolated.is_some() { Arc::new(Journal::default()) } else { self.journal.clone() },
+                    instructions: isolated.map_or_else(
+                        || context(self.instructions_with_wake(s, p, phrase)), PluginOpening::isolated_context,
+                    ),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
-                    speaker,
+                    speaker: if isolated.is_some() { None } else { speaker },
                 },
             );
         }
-        if let Some(o) = opening.filter(|o| o.prompt.is_some()) {
+        if let Some(o) = isolated {
             return chatgpt::ChatGptSession::open_with_prompt(
-                &self.rt, self.host.clone(), o.plugin.clone(), p.voice.clone(), o.isolated_context(), self.proxy.clone(),
+                &self.rt, self.host.clone(), &o.plugin, p.voice.clone(), o.isolated_context(), self.proxy.clone(),
             );
         }
         let dot = p.engine == "chatgpt" && !p.chatgpt_dot_id.is_empty();
@@ -5859,6 +5883,7 @@ impl Engine {
                 plugin: profile.engine.clone(),
                 tools: None,
                 plugin_started: false,
+                prompt_access: None,
                 journal: Arc::new(Journal::default()),
                 instructions: READ_ALOUD.into(),
                 voice: profile.voice.clone(),
@@ -8480,17 +8505,30 @@ end}"#).unwrap();
     }
 
     #[test]
-    fn plugin_prompt_is_limited_to_subscription_live_and_separate_from_the_opening() {
-        let mut p = super::Profile { engine: "chatgpt".into(), mode: "live".into(), ..Default::default() };
-        assert!(super::PluginOpening::supports_prompt(&p));
+    fn plugin_prompt_requires_a_voice_and_a_model_that_accepts_instructions() {
+        let mut p = super::Profile { mode: "live".into(), ..Default::default() };
+        for engine in ["", "live", "openai", "gemini", "grok", "eleven_realtime", "my-realtime", "chatgpt"] {
+            p.engine = engine.into();
+            assert!(super::PluginOpening::supports_prompt(&p), "{engine}");
+        }
         p.chatgpt_dot_id = "custom".into();
         assert!(!super::PluginOpening::supports_prompt(&p));
-        p.chatgpt_dot_id.clear();
         p.mode = "classic".into();
+        p.tts_engine = "openai".into();
+        for engine in ["", "openai", "chatgpt", "gemini", "grok", "my-llm"] {
+            p.llm_engine = engine.into();
+            assert!(super::PluginOpening::supports_prompt(&p), "{engine}");
+        }
+        p.llm_engine = "local".into();
+        assert!(super::PluginOpening::supported(&p));
         assert!(!super::PluginOpening::supports_prompt(&p));
-        p.mode = "live".into();
-        p.engine = "gemini".into();
+        p.llm_engine = "gemini".into();
+        p.tts_engine = "none".into();
         assert!(!super::PluginOpening::supports_prompt(&p));
+    }
+
+    #[test]
+    fn plugin_prompt_is_separate_from_the_opening() {
 
         let opening = super::PluginOpening {
             plugin: "talker".into(),
@@ -8498,6 +8536,7 @@ end}"#).unwrap();
             prompt: Some("Говори коротко и с юмором.".into()),
         };
         let context = opening.isolated_context();
+        assert!(!opening.isolated_instructions().contains(&opening.text));
         assert!(context.contains(&serde_json::to_string(&opening.text).unwrap()));
         assert!(context.contains(&serde_json::to_string(opening.prompt.as_ref().unwrap()).unwrap()));
         assert_eq!(opening.text, "Как прошёл день?");
