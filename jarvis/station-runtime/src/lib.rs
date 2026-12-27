@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod model;
 pub mod quasar;
+pub mod secrets;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

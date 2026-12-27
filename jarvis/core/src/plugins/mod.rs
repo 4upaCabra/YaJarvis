@@ -1304,9 +1304,14 @@ impl Host {
     /// Прочитать установленные плагины; вернуть те, что пора запустить.
     fn scan(self: &Arc<Self>) -> Vec<String> {
         let state: BTreeMap<String, Option<PluginState>> =
-            crate::secrets::read_decrypted(&self.data_dir, &self.state_path())
+            crate::secrets::read_decrypted_migrating(&self.data_dir, &self.state_path())
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default();
+        for entry in std::fs::read_dir(self.data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                crate::secrets::migrate_file_if_plaintext(&self.data_dir, &entry.path());
+            }
+        }
         let builtins = modules::manifests();
         let mut to_start = vec![];
         {

@@ -1,13 +1,13 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import { api, toast, upload, waitRestart } from "#helpers/core.js";
-  import { S, showGate } from "#state/panelState.js";
+  import { reload, showGate, speaker } from "#state/panelState.js";
 
   const controller = new AbortController();
   const { signal } = controller;
   let busy = $state("");
   let picker = $state();
-  let includeSecrets = $state(!!S.settings.backup_include_sensitive);
+  let includeSecrets = $derived(!!$speaker?.settings?.backup_include_sensitive);
   let savingInclude = $state(false);
 
   async function toggleInclude(next) {
@@ -18,8 +18,7 @@
     savingInclude = true;
     try {
       await api("PUT", "/api/settings", { backup_include_sensitive: next }, { signal });
-      includeSecrets = next;
-      S.settings.backup_include_sensitive = next;
+      await reload(signal);
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {

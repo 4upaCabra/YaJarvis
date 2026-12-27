@@ -375,4 +375,13 @@ mod tests {
         assert_eq!(plugins["vpn"]["enabled"], true);
         assert_eq!(plugins["weather"]["enabled"], true);
     }
+
+    #[test]
+    fn legacy_manifest_without_secrets_flag_defaults_to_false() {
+        let manifest: BackupManifest = serde_json::from_str(
+            r#"{"format":"yajarvis-backup","schema_version":1,"app_version":"0.10.15","files":[]}"#,
+        )
+        .unwrap();
+        assert!(!manifest.secrets_included);
+    }
 }

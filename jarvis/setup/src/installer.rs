@@ -619,6 +619,13 @@ fi"#).await?;
             .await?;
         Ok(())
     }
+
+    async fn pull(&self, target: SocketAddrV4, remote_path: &str, path: &Path) -> Result<(), String> {
+        let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
+        self.adb(&["-s", &target.to_string(), "pull", remote_path, path], 60)
+            .await?;
+        Ok(())
+    }
 }
 
 fn adb_device_targets(devices: &str) -> (BTreeSet<Ipv4Addr>, Vec<SocketAddrV4>) {
@@ -783,6 +790,7 @@ async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {
         "model": manifest.model,
         "files": files.len(),
         "plugins": manifest.plugins.len(),
+        "secrets_included": manifest.secrets_included,
     });
     *app.staged_backup.lock().unwrap() = Some(StagedBackup {
         id,
@@ -1414,6 +1422,7 @@ async fn stage_backup_files(
         backup.manifest.app_version
     ));
     let local_root = temp.join("backup");
+    let old_root = temp.join("backup-old");
     std::fs::create_dir_all(&local_root).map_err(|e| e.to_string())?;
     let mut dirs = BTreeSet::new();
     let mut files_to_push: Vec<(String, PathBuf)> = Vec::with_capacity(backup.files.len() + 1);
@@ -1422,7 +1431,17 @@ async fn stage_backup_files(
         if let Some(parent) = local.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&local, data).map_err(|e| e.to_string())?;
+        let data = prepare_restore_bytes(
+            app,
+            target,
+            rel,
+            data,
+            backup.manifest.secrets_included,
+            &old_root,
+        )
+        .await;
+        let Some(data) = data else { continue };
+        std::fs::write(&local, &data).map_err(|e| e.to_string())?;
         if let Some((parent_rel, _)) = rel.rsplit_once('/') {
             dirs.insert(format!("{stage}/backup/{parent_rel}"));
         }
@@ -1467,6 +1486,64 @@ async fn restore_on(
     let result = stage_restore(app, target, &stage, &temp.0, &backup).await;
     let _ = app.shell(target, &format!("rm -rf {stage}")).await;
     result
+}
+
+fn is_sensitive_restore_json(rel: &str) -> bool {
+    matches!(rel, "settings.json" | "plugins.json" | "chatgpt-chat.json")
+        || (rel.starts_with("plugins-data/") && rel.ends_with(".json"))
+        || (rel.starts_with("plugins/") && rel.ends_with(".json"))
+}
+
+async fn prepare_restore_bytes(
+    app: &Setup,
+    target: SocketAddrV4,
+    rel: &str,
+    data: &[u8],
+    secrets_included: bool,
+    old_root: &Path,
+) -> Option<Vec<u8>> {
+    if !rel.ends_with(".json") {
+        return Some(data.to_vec());
+    }
+    let mut incoming: Value = match serde_json::from_slice(data) {
+        Ok(value) => value,
+        Err(_) if is_sensitive_restore_json(rel) => {
+            app.log(&format!("Бэкап: {rel} пропущен: не JSON"));
+            return None;
+        }
+        Err(_) => return Some(data.to_vec()),
+    };
+    let old_local = old_root.join(rel);
+    if let Some(parent) = old_local.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let local = if app
+        .pull(target, &format!("/data/opt/jarvisd/{rel}"), &old_local)
+        .await
+        .is_ok()
+    {
+        std::fs::read(&old_local)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    if secrets_included {
+        jarvis_station::secrets::keep_local_when_secrets_empty(&local, &mut incoming);
+    } else {
+        jarvis_station::secrets::preserve_secrets(&local, &mut incoming);
+    }
+    if rel == "settings.json" {
+        jarvis_station::secrets::keep_local_backup_setting(&local, &mut incoming);
+    }
+    match serde_json::to_vec_pretty(&incoming) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            app.log(&format!("Бэкап: {rel} пропущен: {error}"));
+            None
+        }
+    }
 }
 
 async fn stage_restore(

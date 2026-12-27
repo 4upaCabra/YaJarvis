@@ -893,8 +893,15 @@ fn read_store(path: &std::path::Path, data_dir: &std::path::Path) -> mlua::Resul
         return Err(fail("хранилище больше 256 КБ"));
     }
     let mut value: Value = serde_json::from_slice(&bytes).map_err(fail)?;
+    let dirty = crate::secrets::SecretBox::needs_encryption(&value);
     let secrets = crate::secrets::SecretBox::open(data_dir).map_err(fail)?;
-    secrets.decrypt_json(&mut value);
+    let failed = secrets.decrypt_json(&mut value);
+    if failed > 0 {
+        log::warn!("секреты: {} значений не расшифровано в {}", failed, path.display());
+    }
+    if dirty || failed > 0 {
+        crate::secrets::write_encrypted(data_dir, path, &value, true).map_err(fail)?;
+    }
     serde_json::from_value(value).map_err(fail)
 }
 

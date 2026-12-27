@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use jarvis_station::secrets::{
+    is_secret_key, keep_local_backup_setting, keep_local_when_secrets_empty, preserve_secrets, redact_json,
+};
+
 pub const KEY_FILE: &str = "secrets.key";
 const PREFIX: &str = "enc:v1:";
 const TAG_LEN: usize = 16;
@@ -43,6 +47,19 @@ impl SecretBox {
         fs::create_dir_all(data_dir)?;
         crate::settings::write_atomic(&path, text.as_bytes(), 0o600)?;
         Ok(Self { key })
+    }
+
+    /// Прочитать существующий ключ без создания и переименования файлов.
+    /// `None` — ключа нет; ошибка — ключ повреждён.
+    pub fn open_existing(data_dir: &Path) -> io::Result<Option<Self>> {
+        let path = data_dir.join(KEY_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => decode_key(text.trim())
+                .map(|key| Some(Self { key }))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "повреждён secrets.key")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn aead(&self) -> LessSafeKey {
@@ -151,153 +168,67 @@ fn needs_encryption(value: &Value, inside: bool) -> bool {
     }
 }
 
-/// Ключ (или объект/массив целиком) содержит секреты.
-pub fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "chatgpt" | "chatgpt_accounts" | "vpn_subscriptions" | "vless" | "ssecurity" | "passtoken"
-    ) {
-        return true;
-    }
-    if lower == "auth" || lower == "oauth" || lower == "authorization" {
-        return true;
-    }
-    // camelCase: passToken → pass, token; apiKey → api, key.
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for ch in key.chars() {
-        if !ch.is_ascii_alphanumeric() {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
-            cur.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            cur.push(ch.to_ascii_lowercase());
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "key"
-                | "keys"
-                | "token"
-                | "tokens"
-                | "secret"
-                | "secrets"
-                | "password"
-                | "passwd"
-                | "pass"
-                | "pwd"
-                | "auth"
-                | "authorization"
-                | "credential"
-                | "credentials"
-                | "cookie"
-                | "cookies"
-                | "apikey"
-                | "apitoken"
-                | "accesstoken"
-                | "refreshtoken"
-                | "idtoken"
-                | "clientsecret"
-                | "privatekey"
-                | "sessionkey"
-        )
-    })
-}
-
-fn redact_node(value: &mut Value, inside: bool) {
-    match value {
-        Value::String(s) if inside => s.clear(),
-        Value::Array(items) => items.iter_mut().for_each(|item| redact_node(item, inside)),
-        Value::Object(map) => {
-            for (key, child) in map {
-                redact_node(child, inside || is_secret_key(key));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Убрать все секреты из JSON перед записью в резервную копию.
-pub fn redact_json(value: &mut Value) {
-    redact_node(value, false);
-}
-
-fn preserve_node(local: &Value, incoming: &mut Value) {
-    match incoming {
-        Value::Object(map) => {
-            let local_map = local.as_object();
-            for (key, child) in map.iter_mut() {
-                if is_secret_key(key) {
-                    match local_map.and_then(|m| m.get(key)) {
-                        Some(saved) => *child = saved.clone(),
-                        None => redact_node(child, true),
-                    }
-                } else {
-                    match local_map.and_then(|m| m.get(key)) {
-                        Some(saved) => preserve_node(saved, child),
-                        None => redact_node(child, false),
-                    }
-                }
-            }
-            // Секреты, которых в архиве нет совсем (например, ключ сессии), тоже остаются локальными.
-            if let Some(saved_map) = local_map {
-                for (key, saved) in saved_map {
-                    if is_secret_key(key) && !map.contains_key(key) {
-                        map.insert(key.clone(), saved.clone());
-                    }
-                }
-            }
-        }
-        Value::Array(items) => {
-            let local_items = local.as_array();
-            for (index, item) in items.iter_mut().enumerate() {
-                let matched = local_items.and_then(|saved| {
-                    let id = item.get("id").and_then(Value::as_str);
-                    id.and_then(|id| {
-                        saved
-                            .iter()
-                            .find(|x| x.get("id").and_then(Value::as_str) == Some(id))
-                    })
-                    .or_else(|| saved.get(index))
-                });
-                match matched {
-                    Some(saved) => preserve_node(saved, item),
-                    None => redact_node(item, false),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Подставить в восстановленный JSON секреты с этой колонки. Секреты из архива
-/// (в том числе из старых архивов с открытым текстом) не импортируются никогда.
-pub fn preserve_secrets(local: &Value, incoming: &mut Value) {
-    preserve_node(local, incoming);
-}
-
 /// Прочитать JSON с диска, расшифровав секреты. `None` — файла нет или он не JSON.
 pub fn read_decrypted(data_dir: &Path, path: &Path) -> Option<Value> {
     let bytes = fs::read(path).ok()?;
     let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    match SecretBox::open_existing(data_dir) {
+        Ok(Some(sb)) => {
+            let failed = sb.decrypt_json(&mut value);
+            if failed > 0 {
+                log::warn!("секреты: {} значений не расшифровано в {}", failed, path.display());
+            }
+        }
+        Ok(None) => {
+            if has_encrypted(&value) {
+                return None;
+            }
+        }
+        Err(error) => {
+            log::warn!("секреты: ключ не прочитан для {}: {error}", path.display());
+            return None;
+        }
+    }
+    Some(value)
+}
+
+pub fn has_encrypted(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.starts_with(PREFIX),
+        Value::Array(items) => items.iter().any(has_encrypted),
+        Value::Object(map) => map.values().any(has_encrypted),
+        _ => false,
+    }
+}
+
+/// Прочитать JSON и сразу зашифровать открытые секреты на диске (миграция после старых копий).
+pub fn read_decrypted_migrating(data_dir: &Path, path: &Path) -> Option<Value> {
+    let bytes = fs::read(path).ok()?;
+    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    let dirty = SecretBox::needs_encryption(&value);
     let sb = SecretBox::open(data_dir).ok()?;
     let failed = sb.decrypt_json(&mut value);
     if failed > 0 {
         log::warn!("секреты: {} значений не расшифровано в {}", failed, path.display());
     }
+    if dirty || failed > 0 {
+        if let Err(error) = write_encrypted_with(&sb, path, &value, false) {
+            log::warn!("секреты: не удалось перешифровать {}: {error}", path.display());
+        }
+    }
     Some(value)
+}
+
+/// Зашифровать открытые секреты в уже существующем файле, если они там остались.
+pub fn migrate_file_if_plaintext(data_dir: &Path, path: &Path) {
+    let Ok(bytes) = fs::read(path) else { return };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return };
+    if !SecretBox::needs_encryption(&value) {
+        return;
+    }
+    if let Err(error) = write_encrypted(data_dir, path, &value, false) {
+        log::warn!("секреты: не удалось зашифровать {}: {error}", path.display());
+    }
 }
 
 /// Зашифровать JSON для записи на диск (настройки, plugins.json, хранилища плагинов).
@@ -308,8 +239,13 @@ pub fn encrypt_value(data_dir: &Path, value: &mut Value) -> io::Result<()> {
 
 /// Записать JSON с зашифрованными секретами атомарно.
 pub fn write_encrypted(data_dir: &Path, path: &Path, value: &Value, compact: bool) -> io::Result<()> {
+    let sb = SecretBox::open(data_dir)?;
+    write_encrypted_with(&sb, path, value, compact)
+}
+
+fn write_encrypted_with(sb: &SecretBox, path: &Path, value: &Value, compact: bool) -> io::Result<()> {
     let mut value = value.clone();
-    encrypt_value(data_dir, &mut value)?;
+    sb.encrypt_json(&mut value);
     let bytes = if compact {
         serde_json::to_vec(&value).map_err(io::Error::other)?
     } else {
