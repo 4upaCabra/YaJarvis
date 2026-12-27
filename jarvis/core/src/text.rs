@@ -26,6 +26,9 @@ impl Engine {
             fastcmd::command_for_phrase(text, &phrase)
         };
         let command = command.as_str();
+        if let Some(answer) = self.pause_stopwatch_if_idle(command) {
+            return Ok(answer);
+        }
         if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
             let all = fastcmd::is_stop_all(command);

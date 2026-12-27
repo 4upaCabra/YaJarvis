@@ -1890,6 +1890,7 @@ impl Engine {
                             || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire))
                             || offline_home
                             || e.timers.is_ringing()
+                            || e.timers.stopwatch.running()
                             || e.saying.load(Ordering::Relaxed)
                             || e.player.playing()
                         {
@@ -2627,7 +2628,19 @@ impl Engine {
         });
     }
 
-    /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
+    fn pause_stopwatch_if_idle(&self, phrase: &str) -> Option<String> {
+        if self.talking() || self.player.playing() || self.music_playing() || self.timers.is_ringing() {
+            return None;
+        }
+        if !matches!(fastcmd::norm_text(phrase).as_str(), "стоп" | "stop" | "пауза") {
+            return None;
+        }
+        let answer = self.timers.stopwatch.pause_running()?;
+        self.journal.note("секундомер", phrase, &answer);
+        Some(answer)
+    }
+
+    /// Короткие команды встроенного распознавателя без слова активации.
     fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>) {
         if self.mic.is_muted() { return; }
         if self.alarm_requires_button() {
@@ -2656,6 +2669,9 @@ impl Engine {
                 "команды: распознаватель услышал «{phrase}» (разговор={talking}, музыка={music_playing}, пауза={})",
                 self.music.paused_recently()
             );
+        }
+        if self.pause_stopwatch_if_idle(phrase).is_some() {
+            return;
         }
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
         match classify_spot_command_with(
@@ -7555,6 +7571,37 @@ mod tests {
         assert!(!super::session_stuck_silent(true, true, true, 0, 2, s(60), Some(s(50))));
         assert!(!super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(44))));
         assert!(super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(45))));
+    }
+
+    #[tokio::test]
+    async fn stopwatch_stops_without_wake_and_respects_countdown() {
+        use crate::stopwatch::Action;
+        let dir = std::env::temp_dir().join(format!("jarvis-stopwatch-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let timers = &engine.timers;
+        let watch = &timers.stopwatch;
+        let now = engine.store.get().now();
+
+        watch.apply(Action::Start);
+        engine.on_command("стоп");
+        assert_eq!(watch.snapshot()["paused"], true);
+        assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");
+        assert!(watch.digits().is_none());
+
+        watch.apply(Action::Start);
+        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() + 60, 60, "".into(), vec![]);
+        timers.handle_voice("сбрось таймер", &now).unwrap();
+        assert!(timers.list().is_empty());
+        assert!(watch.running());
+        timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        timers.check_due(now.timestamp().as_second(), &now).unwrap();
+        engine.on_command("стоп");
+        assert!(!timers.is_ringing());
+        assert!(watch.running());
+        engine.on_command("пауза");
+        assert_eq!(watch.snapshot()["paused"], true);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

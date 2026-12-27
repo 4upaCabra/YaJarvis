@@ -692,7 +692,19 @@ impl Timers {
     }
 
     fn control(&self, action: &str, query: &str, now: i64) -> String {
-        let mut items: Vec<_> = self.list().into_iter()
+        let items = self.list();
+        // «Сбрось таймер» относится к секундомеру только при отсутствии обычных таймеров.
+        if action == "cancel" && !items.iter().any(|i| i.kind == Kind::Timer) && !self.is_ringing() {
+            let cmd = norm(query);
+            let cmd = cmd.trim_start_matches("джарвис ").trim_end_matches(" пожалуйста");
+            let reply = match cmd {
+                "сбрось таймер" => self.stopwatch.reset_active(),
+                "останови таймер" => self.stopwatch.pause_running(),
+                _ => None,
+            };
+            if let Some(reply) = reply { return reply; }
+        }
+        let mut items: Vec<_> = items.into_iter()
             .filter(|i| i.kind == Kind::Timer && match action {
                 "pause" => i.enabled, "resume" => i.paused_s.is_some(), _ => true,
             }).collect();

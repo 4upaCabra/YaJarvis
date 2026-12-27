@@ -29,15 +29,24 @@ pub fn parse(text: &str) -> Option<Action> {
         | "секундомер стоп"
         | "стоп секундомер"
         | "поставь секундомер на паузу"
+        | "поставь на паузу секундомер"
+        | "останови отсчет"
+        | "поставь отсчет на паузу"
+        | "поставь на паузу отсчет"
         | "приостанови секундомер"
         | "секундомер пауза" => Action::Pause,
         "продолжи секундомер"
         | "возобнови секундомер"
         | "продолжай секундомер"
+        | "продолжи отсчет"
+        | "сними с паузы секундомер"
         | "сними секундомер с паузы" => Action::Resume,
-        "сбрось секундомер" | "обнули секундомер" | "сброс секундомера" => {
-            Action::Reset
-        }
+        "сбрось секундомер"
+        | "сбрось отсчет"
+        | "обнули отсчет"
+        | "обнули секундомер"
+        | "сброс секундомера"
+        | "секундомер сброс" => Action::Reset,
         "секундомер"
         | "покажи секундомер"
         | "сколько на секундомере"
@@ -119,6 +128,22 @@ impl State {
 pub struct Stopwatch(Mutex<State>);
 
 impl Stopwatch {
+    pub fn running(&self) -> bool {
+        self.0.lock().unwrap().started.is_some()
+    }
+
+    pub fn pause_running(&self) -> Option<String> {
+        let mut state = self.0.lock().unwrap();
+        state.started?;
+        Some(state.apply(Action::Pause, Instant::now()))
+    }
+
+    pub fn reset_active(&self) -> Option<String> {
+        let mut state = self.0.lock().unwrap();
+        state.started.or(state.paused)?;
+        Some(state.apply(Action::Reset, Instant::now()))
+    }
+
     pub fn apply(&self, action: Action) -> String {
         self.0.lock().unwrap().apply(action, Instant::now())
     }
@@ -150,6 +175,9 @@ mod tests {
         assert_eq!(parse("Джарвис, начни отсчёт"), Some(Action::Start));
         assert_eq!(parse("начни отсчет"), Some(Action::Start));
         assert_eq!(parse("начни отсчёт на пять минут"), None);
+        assert_eq!(parse("Джарвис. Поставь на паузу секундомер"), Some(Action::Pause));
+        assert_eq!(parse("Сбрось секундомер"), Some(Action::Reset));
+        assert_eq!(parse("Сбрось отсчёт"), Some(Action::Reset));
         assert_eq!(parse("стоп"), None);
         assert_eq!(parse("не запускай секундомер"), None);
         assert_eq!(parse("останови таймер"), None);
