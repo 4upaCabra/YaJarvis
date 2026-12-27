@@ -1,5 +1,5 @@
 import { S, classicEnabled, voiceEnabled } from "#state/panelState.js";
-import { usesOpenAiModel } from "../profileDraft.js";
+import { pluginModels, usesOpenAiModel } from "../profileDraft.js";
 
 const engines = [
   { id: "classic", name: "Свой пайплайн (STT → LLM → TTS)", description: "Соберите цепочку из разных провайдеров и плагинов: распознавание речи, текстовая модель (включая OpenRouter / плагины) и озвучка" },
@@ -113,6 +113,12 @@ export function brainOptions(state, profile) {
   const gemini = geminiInfo.map(({ id, name, note }) => [id, note ? `${name} — ${note}` : name]);
   const backend = state.backend_models.map((id) => [id, id]);
   const stt = modelOptions(sttModels, defaultStt, profile.stt_engine, profile.stt_model);
+  const sttPlugin = pluginModels(state.stt_plugins, profile.stt_engine);
+  if (sttPlugin && !sttPlugin.models.includes(stt.values.custom)) stt.values.custom = "";
+  const llmPlugin = pluginModels(state.text_plugins, profile.llm_engine);
+  const customLlm = llmPlugin
+    ? (llmPlugin.models.includes(profile.llm_model) ? profile.llm_model : "")
+    : (usesOpenAiModel(profile.llm_engine) ? "" : profile.llm_model);
   const tts = modelOptions(ttsModels, defaultTts, profile.tts_engine, profile.tts_model);
   const defaultGemini = chosen(gemini, profile.live_model);
   const knownGemini = new Set(geminiInfo.map(({ id }) => id));
@@ -137,7 +143,7 @@ export function brainOptions(state, profile) {
       live: (profile.engine === "openai" && profile.live_model) || liveModels[0][0],
       stt: stt.values,
       tts: tts.values,
-      customLlm: usesOpenAiModel(profile.llm_engine) ? "" : profile.llm_model,
+      customLlm,
     },
   };
 }

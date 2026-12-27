@@ -425,8 +425,11 @@ impl Profile {
     pub fn effective_llm_model(&self) -> &str {
         if !self.llm_model.is_empty() {
             &self.llm_model
-        } else {
+        } else if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt" | "gemini" | "grok" | "local") {
             &self.backend_model
+        } else {
+            // Текстовая модель плагина: пусто — плагин берёт модель из своих настроек.
+            ""
         }
     }
 
@@ -467,17 +470,18 @@ impl Profile {
         if self.llm_engine.is_empty() && !self.llm_plugin.is_empty() {
             self.llm_engine = self.llm_plugin.clone();
         }
-        if self.effective_llm_engine() != "local" {
+        // Модель OpenAI подставляем только встроенным движкам. Текстовому плагину пустая
+        // llm_model означает «модель из настроек плагина», а не backend_model.
+        let engine = self.effective_llm_engine().to_string();
+        if matches!(engine.as_str(), "" | "openai" | "chatgpt") {
             if self.llm_model.is_empty() {
                 self.llm_model = self.backend_model.clone();
             }
-            if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt") {
-                if self.llm_model.is_empty() {
-                    self.llm_model = BACKEND_MODELS[0].into();
-                }
-                if !self.llm_model.is_empty() {
-                    self.backend_model = self.llm_model.clone();
-                }
+            if self.llm_model.is_empty() {
+                self.llm_model = BACKEND_MODELS[0].into();
+            }
+            if !self.llm_model.is_empty() {
+                self.backend_model = self.llm_model.clone();
             }
         }
         if self.stt_model.is_empty() && self.effective_stt_engine() == "gemini" {
@@ -1821,7 +1825,8 @@ mod tests {
         assert_eq!(lp.effective_stt_engine(), "elevenlabs");
         assert_eq!(lp.effective_tts_engine(), "elevenlabs");
         assert_eq!(lp.effective_llm_engine(), "openrouter-lua");
-        assert_eq!(lp.effective_llm_model(), "gpt-6-sol");
+        // Плагин сам выбирает модель: backend_model (OpenAI) ему не подставляется.
+        assert_eq!(lp.effective_llm_model(), "");
         assert_eq!(lp.tts_model, ELEVEN_DEFAULT_MODEL);
 
         let mut custom: Settings = serde_json::from_str(

@@ -119,7 +119,10 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         return Err("Локальный режим: текстовая модель отключена".into());
     }
     if !explicit.is_empty() && !matches!(explicit, "openai" | "live" | "chatgpt" | "gemini" | "grok") {
-        return ask_plugin(host, explicit, p.effective_llm_model(), instructions, history, text, tools, &defs).await;
+        // В классическом профиле модель выбирает панель (пусто — модель из настроек плагина).
+        // В живом режиме llm_model — это модель OpenAI для разговора, плагину её не передаём.
+        let model = if p.is_classic() { p.llm_model.as_str() } else { "" };
+        return ask_plugin(host, explicit, model, instructions, history, text, tools, &defs).await;
     }
     let id = if !explicit.is_empty() {
         let id = if explicit == "live" { "openai" } else { explicit };
