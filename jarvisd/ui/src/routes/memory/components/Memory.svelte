@@ -133,7 +133,7 @@
   }
 
   function changeSettings(changes, message = "Сохранено") {
-    const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
+    const next = { off: !!settings.off, separate: !!settings.separate, people: !!settings.people, provider, model: settings.model || "", ...changes };
     void run(async () => {
       await api("PUT", "/api/settings", { memory: next });
       if (signal.aborted) return;
@@ -193,7 +193,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1><p class="sub">{settings.people ? "Своя память у каждого узнанного человека и общая семейная." : settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -214,10 +214,12 @@
     <div class="sec-b">
       <div class="f">
         <label for="mem-mode">Запоминать разговоры</label>
-        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
-          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["off", "Не запоминать"]]}
+        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.people ? "people" : settings.separate ? "separate" : "shared"}
+          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["people", "Своя у каждого человека (по голосу)"], ["off", "Не запоминать"]]}
           disabled={busy || !!editor} onchange={(mode) => changeSettings({
-            off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
+            off: mode === "off",
+            separate: mode === "separate" || (mode === "off" ? !!settings.separate : false),
+            people: mode === "people" || (mode === "off" ? !!settings.people : false)
           })} />
         <small>
           {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.

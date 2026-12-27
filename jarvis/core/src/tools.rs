@@ -1286,8 +1286,9 @@ impl Tools {
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
             let dialog = self.store.dialog_profile_id();
-            let separate = self.store.with(|s| s.memory.separate);
-            let scope = separate.then(|| dialog.clone().unwrap_or_else(|| self.store.with(|s| s.active_profile().id)));
+            let s = self.store.get();
+            let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
+            let scope = crate::memory::memory_scope(&self.store, &s, &pid);
             let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
@@ -1304,6 +1305,15 @@ impl Tools {
                 // «Запомни в семейную память …» (scope: "family") — пишем в общий семейный слой дома.
                 if field("scope") == "family" && !remember.is_empty() && forget.is_empty() {
                     return m.add_family(&remember);
+                }
+                // В голосовом разговоре не даём неузнанному/неуверенному голосу переписывать имя хозяина.
+                let voice_dialog = self.store.dialog_profile_id().is_some();
+                let confident_speaker = self.store.dialog_speaker().is_some_and(|m| m.confident);
+                let r = remember.to_lowercase().replace('ё', "е");
+                let owner_name_edit = ["имя хозяина", "хозяина зовут", "хозяин по имени", "меня зовут"].iter().any(|p| r.contains(p));
+                if voice_dialog && !confident_speaker && owner_name_edit && !remember.is_empty() {
+                    log::info!("память: отказ менять имя хозяина — голос не узнан уверенно");
+                    return "Голос сейчас не узнан уверенно, поэтому имя хозяина менять не буду. Уточни, кто говорит, или попроси запомнить без имени хозяина.".into();
                 }
                 return m.edit(&forget, &remember, &words);
             }

@@ -2165,11 +2165,8 @@ impl Engine {
                                 e.interrupt(&live, wake_prob);
                             } else if !e.player.playing() && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
                                 det.reset();
-                                live.dialog().unmute();
-                                live.dialog().touch();
-                                e.leds.set(Mode::Listening);
-                                e.leds.keep_alive();
-                                log::info!("Джарвис: повторное слово «{}» в тихой сессии (уверенность {wake_prob:.2}) — слушаю", h.phrase);
+                                let ring = e.st.lock().unwrap().ring.make_contiguous().to_vec();
+                                e.repeat_wake_identify(&live, "слово".into(), h.phrase.clone(), wake_prob, target_id.clone(), ring);
                             }
                         }
                         continue;
@@ -2316,17 +2313,72 @@ impl Engine {
             ) {
                 self.interrupt(&live, wake_prob);
             } else if !self.player.playing() && !recent {
-                live.dialog().unmute();
-                live.dialog().touch();
-                self.leds.set(Mode::Listening);
-                self.leds.keep_alive();
-                log::info!("Джарвис: повторное слово «{phrase}» в тихой сессии — слушаю");
+                let ring = self.st.lock().unwrap().ring.make_contiguous().to_vec();
+                self.repeat_wake_identify(&live, source.into(), phrase.into(), wake_prob, resolved_target.clone(), ring);
             }
             return;
         }
         if !busy {
             self.begin_wake_profile(source, phrase, wake_prob, None, target_profile_id, None);
         }
+    }
+
+    /// Повторное слово активации в открытом разговоре: проверяем по свежему аудио, кто говорит.
+    /// Если это уверенно другой человек — закрываем текущую сессию и начинаем новый разговор:
+    /// в новой сессии Gemini получит его имя, а личная память возьмётся из его области.
+    fn repeat_wake_identify(
+        self: &Arc<Self>,
+        live: &Arc<dyn Session>,
+        source: String,
+        phrase: String,
+        prob: f32,
+        target_id: String,
+        ring: Vec<i16>,
+    ) {
+        let e = self.clone();
+        let live = live.clone();
+        std::thread::spawn(move || {
+            let still = || e.st.lock().unwrap().live.as_ref().is_some_and(|l| same(l, &live));
+            if !still() {
+                return;
+            }
+            let quiet_resume = |e: &Arc<Self>, live: &Arc<dyn Session>, phrase: &str| {
+                if still() {
+                    live.dialog().unmute();
+                    live.dialog().touch();
+                    e.leds.set(Mode::Listening);
+                    e.leds.keep_alive();
+                    log::info!("Джарвис: повторное слово «{phrase}» в тихой сессии — слушаю");
+                }
+            };
+            if !e.bio.available() || !e.bio.has_prints() {
+                quiet_resume(&e, &live, &phrase);
+                return;
+            }
+            let Some(a) = e.bio.analyze(&ring) else {
+                log::info!("биометрия: повторное слово — не удалось разобрать голос ({} сэмплов)", ring.len());
+                quiet_resume(&e, &live, &phrase);
+                return;
+            };
+            let s = e.store.get();
+            let threshold = crate::bio::profile_threshold(&s, &target_id);
+            let (found, _) = e.bio.hear(&a.emb, threshold);
+            let current = e.store.dialog_speaker();
+            let changed = match (&found, &current) {
+                (Some(m), Some(c)) => m.confident && m.id != c.id,
+                (Some(m), None) => m.confident,
+                _ => false,
+            };
+            if changed {
+                let m = found.unwrap();
+                log::info!("биометрия: теперь говорит «{}» (сходство {:.2}) — начинаю новый разговор", m.name, m.score);
+                if still() {
+                    e.switch_live_dialog(&live, PendingWake { source, phrase, prob, profile_id: Some(target_id) });
+                }
+            } else {
+                quiet_resume(&e, &live, &phrase);
+            }
+        });
     }
 
     fn local_reply_profile(&self) -> Option<Profile> {
@@ -3231,8 +3283,10 @@ impl Engine {
         }
         if include_memory {
             match &self.tools.memory {
-                Some(m) => text += &crate::memory::instructions(
-                    &m.scoped(s.memory.separate.then_some(p.id.as_str())), p.engine == "chatgpt"),
+                Some(m) => {
+                    let scope = crate::memory::memory_scope(&self.store, s, &p.id);
+                    text += &crate::memory::instructions(&m.scoped(scope.as_deref()), p.engine == "chatgpt");
+                }
                 None => {
                     let h = self.journal.history();
                     if !h.is_empty() {
@@ -4082,6 +4136,15 @@ impl Engine {
             return None;
         }
         let mut speaker = None;
+        if by_word && s.bio_enabled {
+            if !self.bio.available() {
+                log::info!("биометрия: пропуск — jarvis-bio не найден");
+            } else if !self.bio.has_prints() {
+                log::info!("биометрия: пропуск — нет сохранённых голосов");
+            } else if clip.len() < 16000 {
+                log::info!("биометрия: пропуск — короткий стартовый клип ({} сэмплов)", clip.len());
+            }
+        }
         let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
@@ -4094,6 +4157,7 @@ impl Engine {
             }
             std::thread::spawn(move || {
                 let Some(a) = bio.analyze(&bio_clip) else {
+                    log::info!("биометрия: не удалось разобрать стартовый клип ({} сэмплов)", bio_clip.len());
                     slot_tx.finish(None);
                     return;
                 };
@@ -4108,10 +4172,19 @@ impl Engine {
         } else {
             crate::bio::SpeakerSlot::ready(None)
         };
+        // Голос узнаём один раз в начале разговора. Результат нужен и для выбора ассистента,
+        // и для личной памяти по человеку (режим memory.people), поэтому ждём его всегда,
+        // когда включено узнавание по голосу.
+        let matched = if by_word && s.bio_enabled {
+            let wait = if s.memory.people { Duration::from_millis(800) } else { crate::bio::NAME_WAIT };
+            self.rt.block_on(speaker_slot.wait(wait))
+        } else {
+            None
+        };
+        self.store.set_dialog_speaker(if by_word && s.bio_enabled { matched.clone() } else { None });
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
         // или не успел, остаётся исходный профиль.
         if allow_voice_switch && s.bio_auto_profile && s.bio_enabled {
-            let matched = self.rt.block_on(speaker_slot.wait(crate::bio::NAME_WAIT));
             if profile.switch_by_voice(&s, matched.as_ref()) {
                 let next = profile.current.clone();
                 log::info!("биометрия: по голосу выбран ассистент «{}»", next.name);

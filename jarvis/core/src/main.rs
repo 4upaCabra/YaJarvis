@@ -703,7 +703,10 @@ async fn run(f: Flags, store: settings::Store) {
         let scope_store = store.clone();
         *journal.scope.lock().unwrap() = Some(Box::new(move || {
             let dialog = scope_store.dialog_profile_id();
-            scope_store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)))
+            scope_store.with(|s| {
+                let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
+                memory::memory_scope(&scope_store, s, &pid)
+            })
         }));
         let who_store = store.clone();
         *journal.speaker.lock().unwrap() = Some(Box::new(move || {

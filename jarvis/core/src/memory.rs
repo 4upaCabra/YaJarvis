@@ -666,6 +666,19 @@ fn is_secret_turn(t: &ChatTurn) -> bool {
     looks_like_secret(&t.user) || looks_like_secret(&t.bot)
 }
 
+/// Область личной памяти для текущего разговора.
+/// В режиме «по людям» — по уверенно узнанному голосовому слепку (один ассистент на всех),
+/// иначе — как раньше: отдельная память профиля при `separate`, иначе общая корневая.
+pub fn memory_scope(store: &crate::settings::Store, s: &crate::settings::Settings, profile_id: &str) -> Option<String> {
+    if s.memory.people {
+        if let Some(sp) = store.dialog_speaker().filter(|m| m.confident && !m.id.trim().is_empty()) {
+            return Some(format!("person/{}", sp.id));
+        }
+        return None;
+    }
+    s.memory.separate.then(|| profile_id.to_string())
+}
+
 impl St {
     fn from_n(&self, n: i64) -> &[ChatTurn] {
         let i = self.recent.partition_point(|t| t.n < n);
@@ -2563,6 +2576,42 @@ mod tests {
         let hit2 = m.search("выходным", "");
         assert!(hit2.contains("Общий факт") && hit2.contains("Из семейной памяти"), "{hit2}");
         assert!(runes(&hit2) <= 2300, "recall отдаёт слишком много: {}", runes(&hit2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn people_memory_scope_uses_confident_voiceprint_and_keeps_old_modes() {
+        let dir = std::env::temp_dir().join(format!("jmem-people-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let mut s = crate::settings::Settings::default();
+        let matched = crate::bio::SpeakerMatch {
+            id: "vp1".into(),
+            name: "Иван".into(),
+            profile_id: "p1".into(),
+            score: 0.9,
+            confident: true,
+        };
+        // По умолчанию — старое поведение: общая память.
+        assert_eq!(memory_scope(&store, &s, "p1"), None);
+        s.memory.separate = true;
+        assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some("p1"));
+        // Режим «по людям»: уверенно узнанный человек получает свою область памяти.
+        s.memory.people = true;
+        s.memory.separate = false;
+        store.set_dialog_speaker(Some(matched.clone()));
+        assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some("person/vp1"));
+        // Неуверенное совпадение не даёт писать в чужую личную память — остаётся общая.
+        store.set_dialog_speaker(Some(crate::bio::SpeakerMatch { confident: false, ..matched.clone() }));
+        assert_eq!(memory_scope(&store, &s, "p1"), None);
+        store.set_dialog_speaker(None);
+        assert_eq!(memory_scope(&store, &s, "p1"), None);
+        // Конец разговора (профиль сброшен) очищает и говорящего.
+        store.set_dialog_speaker(Some(matched));
+        store.set_dialog_profile(Some("p1".into()));
+        assert!(store.dialog_speaker().is_some());
+        store.set_dialog_profile(None);
+        assert!(store.dialog_speaker().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
