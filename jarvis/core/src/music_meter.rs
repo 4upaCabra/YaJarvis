@@ -21,9 +21,78 @@ struct Mixer {
 
 const MIDI: Mixer = Mixer { rate: 96_000.0, frames: 15_360, channels: 4 };
 const PICKLE: Mixer = Mixer { rate: 48_000.0, frames: 7_680, channels: 2 };
+const KNOWN_MIXERS: [Mixer; 2] = [MIDI, PICKLE];
 
-fn mixer() -> Mixer {
-    if crate::hardware::station_model().id == "mini3pro" { PICKLE } else { MIDI }
+impl Mixer {
+    const fn bytes(self) -> usize {
+        self.frames * self.channels * std::mem::size_of::<i32>()
+    }
+}
+
+fn known_model_mixer() -> Option<Mixer> {
+    match crate::hardware::station_model().id {
+        "midi" => Some(MIDI),
+        "mini3pro" | "lite" => Some(PICKLE),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn match_hw_params(hw: &str, m: Mixer) -> bool {
+    let rate_ok = hw.lines().find_map(|l| l.strip_prefix("rate:")).is_none_or(|v| {
+        v.trim().split_whitespace().next().and_then(|n| n.parse::<u32>().ok()) == Some(m.rate as u32)
+    });
+    let ch_ok = hw.lines().find_map(|l| l.strip_prefix("channels:")).is_none_or(|v| {
+        v.trim().parse::<usize>().ok() == Some(m.channels)
+    });
+    rate_ok && ch_ok
+}
+
+/// Определяет раскладку ALSA dmix (shm key 1025, только чтение) без жёсткой привязки к модели.
+#[cfg(target_os = "linux")]
+fn detect_mixer() -> Option<Mixer> {
+    static DETECTED: std::sync::Mutex<Option<Mixer>> = std::sync::Mutex::new(None);
+    if let Some(m) = *DETECTED.lock().unwrap() {
+        return Some(m);
+    }
+    let id = unsafe { libc::shmget(1025, 0, 0) };
+    if id < 0 {
+        return None;
+    }
+    let mut info = unsafe { std::mem::zeroed::<libc::shmid_ds>() };
+    if unsafe { libc::shmctl(id, libc::IPC_STAT, &mut info) } != 0 {
+        return None;
+    }
+    let hw = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/hw_params").unwrap_or_default();
+    let matched = known_model_mixer()
+        .filter(|m| m.bytes() == info.shm_segsz)
+        .or_else(|| KNOWN_MIXERS.iter().copied().find(|m| m.bytes() == info.shm_segsz && match_hw_params(&hw, *m)));
+    if let Some(m) = matched {
+        *DETECTED.lock().unwrap() = Some(m);
+    }
+    matched
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_mixer() -> Option<Mixer> {
+    None
+}
+
+/// Спектр доступен на всех моделях с проверенным буфером ALSA dmix (read-only).
+pub fn model_supported() -> bool {
+    cfg!(target_os = "linux") && (known_model_mixer().is_some() || detect_mixer().is_some())
+}
+
+/// Идёт ли сейчас воспроизведение в ALSA dmix (работает для любых источников, включая Алису и BT).
+#[cfg(target_os = "linux")]
+pub fn playback_active() -> bool {
+    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+        .is_ok_and(|s| s.starts_with("state: RUNNING"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn playback_active() -> bool {
+    false
 }
 const LOW_HZ: f64 = 45.0;
 const HIGH_HZ: f64 = 16_000.0;
@@ -64,9 +133,18 @@ struct Tables {
     bins: [(usize, usize); BANDS],
 }
 
+fn tables_for(rate: f64) -> &'static Tables {
+    static T48: OnceLock<Tables> = OnceLock::new();
+    static T96: OnceLock<Tables> = OnceLock::new();
+    if rate <= 64_000.0 {
+        T48.get_or_init(|| build_tables(PICKLE.rate))
+    } else {
+        T96.get_or_init(|| build_tables(MIDI.rate))
+    }
+}
+
 fn tables() -> &'static Tables {
-    static T: OnceLock<Tables> = OnceLock::new();
-    T.get_or_init(|| build_tables(mixer().rate))
+    tables_for(MIDI.rate)
 }
 
 fn build_tables(rate: f64) -> Tables {
@@ -118,7 +196,11 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 
 /// Мощность полос (полная синусоида ≈ 1) из N моно-отсчётов в диапазоне −1..1.
 pub fn band_power(samples: &[f32]) -> [f64; BANDS] {
-    let t = tables();
+    band_power_at(samples, MIDI.rate)
+}
+
+fn band_power_at(samples: &[f32], rate: f64) -> [f64; BANDS] {
+    let t = tables_for(rate);
     let mut re: Vec<f32> = samples.iter().zip(&t.window).map(|(s, w)| s * w).collect();
     re.resize(N, 0.0);
     let mut im = vec![0.0f32; N];
@@ -189,7 +271,7 @@ impl Meter {
         let dt = self.last.replace(now).map_or(1.0 / 60.0, |last| {
             now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1)
         });
-        let power = capture(&mut self.samples).map(|()| band_power(&self.samples));
+        let power = capture(&mut self.samples).map(|m| band_power_at(&self.samples, m.rate));
         self.step(power, dt)
     }
 
@@ -302,12 +384,13 @@ impl Meter {
     }
 }
 
-/// Cucumber and Pickle share the ALSA dmix key, but not the buffer layout.
+/// Cucumber, Pickle, Lite and other stations may share the ALSA dmix key.
 /// The plugin keeps the signed sample sums in key + 1. Read a short window just
 /// behind the playback cursor, without opening the PCM or sampling the mic.
 #[cfg(target_os = "linux")]
-fn capture(out: &mut [f32]) -> Option<()> {
-    let Mixer { frames, channels, .. } = mixer();
+fn capture(out: &mut [f32]) -> Option<Mixer> {
+    let m = detect_mixer()?;
+    let Mixer { frames, channels, .. } = m;
     let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").ok()?;
     if !status.starts_with("state: RUNNING") {
         return None;
@@ -316,7 +399,7 @@ fn capture(out: &mut [f32]) -> Option<()> {
         .find_map(|line| line.strip_prefix("hw_ptr").and_then(|line| line.split_once(':')))
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())?;
     let start = end.checked_sub(out.len() as u64)?;
-    let bytes = frames * channels * std::mem::size_of::<i32>();
+    let bytes = m.bytes();
     // SHM_RDONLY and no IPC_CREAT: this sampler never initializes or writes the mixer.
     unsafe {
         let id = libc::shmget(1025, bytes, 0);
@@ -342,11 +425,11 @@ fn capture(out: &mut [f32]) -> Option<()> {
         }
         libc::shmdt(shared);
     }
-    Some(())
+    Some(m)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn capture(_: &mut [f32]) -> Option<()> {
+fn capture(_: &mut [f32]) -> Option<Mixer> {
     None
 }
 
@@ -387,12 +470,12 @@ pub async fn measure_room(engine:&crate::engine::Engine)->Option<[i64;3]> {
     for _ in 0..65 {
         tokio::time::sleep(Duration::from_millis(130)).await;
         if engine.mic.is_muted() || engine.talking() || !engine.music_playing() || engine.timers.is_ringing() { return None; }
-        capture(&mut mix)?;
+        let m = capture(&mut mix)?;
         let mic=engine.raw_mic.recent(N);
         if mic.len()!=N || mic==previous {continue;}
         let pcm:Vec<_>=mic.iter().map(|&v|f32::from(v)/32768.).collect();
         previous=mic;
-        let source=room_bands(&mix,mixer().rate);
+        let source=room_bands(&mix,m.rate);
         let heard=room_bands(&pcm,16000.);
         if source.iter().chain(&heard).all(|&x| x>1e-10) {
             levels.push(std::array::from_fn(|b|db(heard[b])-db(source[b])));
