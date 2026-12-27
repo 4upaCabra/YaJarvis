@@ -253,6 +253,14 @@ impl Classic {
             return Ok(());
         }
         if crate::fastcmd::is_stop(command){
+            if self.dialog.user_turns() == 1 && let Some(timers) = &context.tools.timers
+                && !timers.is_ringing() && let Some(reply) = timers.stopwatch.short_stop(command)
+            {
+                self.dialog.annotate("секундомер", &reply);
+                self.dialog.finish_turn("");
+                self.dialog.request_close();
+                return Ok(());
+            }
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();
             }

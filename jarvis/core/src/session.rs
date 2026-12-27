@@ -376,6 +376,13 @@ impl Dialog {
     fn finish_transcript(&self, d: &str, streamed: bool) {
         let mut st = self.st.lock().unwrap();
         let now = Instant::now();
+        // Запоздалое подтверждение GPT-Live во время озвучки уже обработанной команды.
+        if streamed && st.reading_saved_answer && st.turn == 0 && !st.user_finalized
+            && crate::fastcmd::norm_text(d) == crate::fastcmd::norm_text(&st.turn_user)
+        {
+            st.user_finalized = true;
+            return;
+        }
         let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
@@ -874,6 +881,7 @@ mod tests {
         d.on_user("какая погода");
         d.annotate("погода", "−2 градуса, снег 60%");
         d.finish_for_readback();
+        d.on_streamed_user_final("Какая погода?");
         d.on_bot("Минус два");
         d.on_bot(" градуса");
         d.finish_turn("");

@@ -1560,6 +1560,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
     if words.len() > 1 && matches!(words[0], "можешь" | "можно" | "давай") { words.remove(0); }
     if words.first() == Some(&"не") { return None; }
+    if matches!(words.as_slice(), ["засеки"] | ["засеки", "время"]) { return None; }
     // Без длительности «начни отсчёт» запускает секундомер.
     if let ["начни" | "запусти" | "включи", "отсчет", rest @ ..] = words.as_slice() {
         if rest.is_empty() { return None; }
@@ -1921,6 +1922,7 @@ mod tests {
         let z = test_now();
         let now = z.timestamp().as_second();
         assert_eq!(parse_voice_command("начни отсчёт", &z), None);
+        assert_eq!(parse_voice_command("засеки время", &z), None);
         for phrase in ["начни отсчёт на пять минут", "таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
             "можешь поставить мне таймер на 5мин", "Jarvis, поставь, пожалуйста, таймер минут на пять"] {
             let cmd = parse_voice_command(phrase, &z);

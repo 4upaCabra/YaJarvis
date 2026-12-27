@@ -2604,7 +2604,13 @@ impl Engine {
         }
         if fastcmd::is_stop(&cmd) {
             if self.alarm_blocks_voice() { return true; }
-            if !self.dismiss_timer("локальная команда") { self.stop_voice("стоп"); }
+            if !self.dismiss_timer("локальная команда") {
+                if !self.music_playing() && let Some(reply) = self.timers.stopwatch.short_stop(&cmd) {
+                    self.journal.note("секундомер", &text, &reply);
+                } else {
+                    self.stop_voice("стоп");
+                }
+            }
             return true;
         }
         let (local,now,button_only)=self.store.with(|s|(s.native_timers||s.standalone_no_alice,s.now(),s.alarm_button_only));
@@ -2682,9 +2688,8 @@ impl Engine {
             "продолжи" | "продолжай" => self.timers.stopwatch.resume_paused(resume_at)?,
             // Запоздалый результат RNNT может только возобновить ту же паузу.
             _ if resume_at.is_some() => return None,
-            "стоп" | "stop" => self.timers.stopwatch.reset_active()?,
             "пауза" => self.timers.stopwatch.pause_running()?,
-            _ => return None,
+            _ => self.timers.stopwatch.short_stop(phrase)?,
         };
         self.journal.note("секундомер", phrase, &answer);
         Some(answer)
@@ -5059,6 +5064,13 @@ impl Engine {
                 log::info!("Джарвис: «{text}» — будильник выключается только кнопкой паузы на колонке");
                 note("таймер", crate::timers::ALARM_BUTTON_ONLY_REPLY);
                 return HandleResult::Done;
+            }
+            if x.dialog().user_turns() == 1 && !self.timers.is_ringing() && !self.music_playing()
+                && let Some(reply) = self.timers.stopwatch.short_stop(&cmd)
+            {
+                quiet();
+                note("секундомер", &reply);
+                return HandleResult::DoneSay(reply);
             }
             if fastcmd::is_stop_all(&cmd) {
                 self.stop_voice("голосовая команда «стоп»");
@@ -7634,23 +7646,25 @@ mod tests {
         let watch = &timers.stopwatch;
         let now = engine.store.get().now();
 
-        engine.on_command("продолжи");
+        engine.on_command("продолжи", None);
         assert!(!watch.active());
         let reset = watch.snapshot();
         watch.apply(Action::Start);
-        engine.on_command("пауза");
+        engine.on_command("стоп", Some(0.20));
+        assert_eq!(watch.snapshot()["running"], true);
+        engine.on_command("пауза", Some(0.95));
         assert_eq!(watch.snapshot()["paused"], true);
         assert!(watch.active());
-        engine.on_command("продолжи");
+        engine.on_command("продолжи", None);
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("стоп");
+        engine.on_command("стоп", None);
         assert_eq!(watch.snapshot(), reset);
-        engine.on_command("продолжи");
-        engine.on_command("продолжай");
+        engine.on_command("продолжи", None);
+        engine.on_command("продолжай", None);
         assert_eq!(watch.snapshot(), reset);
 
         watch.apply(Action::Start);
-        engine.on_command("пауза");
+        engine.on_command("пауза", None);
         let pause = watch.paused_at().unwrap();
         for other in ["не продолжай", "продолжай музыку", "стоп"] {
             assert!(engine.stopwatch_short_command(other, Some(pause)).is_none());
@@ -7658,17 +7672,17 @@ mod tests {
         assert_eq!(watch.paused_at(), Some(pause));
         assert!(engine.stopwatch_short_command("Продолжай!", Some(pause)).is_some());
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("пауза");
-        engine.on_command("стоп");
+        engine.on_command("пауза", None);
+        engine.on_command("стоп", None);
         assert_eq!(watch.snapshot(), reset);
 
         watch.apply(Action::Start);
-        engine.on_command("пауза");
+        engine.on_command("пауза", None);
         assert!(engine.stopwatch_short_command("продолжай", Some(pause)).is_none());
         assert_eq!(watch.snapshot()["paused"], true);
-        engine.on_command("продолжай");
+        engine.on_command("продолжай", None);
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("стоп");
+        engine.on_command("стоп", None);
 
         watch.apply(Action::Start);
         assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");
@@ -7681,10 +7695,10 @@ mod tests {
         assert_eq!(watch.snapshot()["running"], true);
         timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
         timers.check_due(now.timestamp().as_second(), &now).unwrap();
-        engine.on_command("стоп");
+        engine.on_command("стоп", None);
         assert!(!timers.is_ringing());
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("пауза");
+        engine.on_command("пауза", None);
         assert_eq!(watch.snapshot()["paused"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8514,7 +8528,11 @@ end}"#).unwrap();
         let eng = engine.clone();
         let s = sess.clone();
         tokio::task::spawn_blocking(move || {
-            for phrase in ["Джарвис Включи секундомер", "начни отсчёт"] {
+            eng.timers.stopwatch.apply(crate::stopwatch::Action::Start);
+            s.dialog().on_streamed_user_final("Остановись");
+            assert_eq!(eng.handle(&s, "Остановись", "модель"), super::HandleResult::DoneSay("Секундомер сброшен.".into()));
+            assert!(!eng.timers.stopwatch.active());
+            for phrase in ["Джарвис Включи секундомер", "начни отсчёт", "Засеки время"] {
                 s.dialog().on_streamed_user_final(phrase);
                 s.dialog().note_tool_call();
                 assert!(eng.tools.speaker_handles(phrase));

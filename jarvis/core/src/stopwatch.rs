@@ -19,6 +19,8 @@ pub fn parse(text: &str, watch: Option<&Stopwatch>) -> Option<Action> {
     Some(match cmd {
         "запусти секундомер"
         | "включи секундомер"
+        | "засеки время"
+        | "засеки"
         | "начни отсчет"
         | "запусти отсчет"
         | "включи отсчет"
@@ -183,6 +185,14 @@ impl Stopwatch {
         Some(state.apply(Action::Pause, Instant::now()))
     }
 
+    pub fn short_stop(&self, phrase: &str) -> Option<String> {
+        let cmd = crate::fastcmd::canon_name(phrase);
+        match cmd.strip_prefix("джарвис ").unwrap_or(&cmd) {
+            "стоп" | "stop" | "остановись" => self.reset_active(),
+            _ => None,
+        }
+    }
+
     pub fn reset_active(&self) -> Option<String> {
         let mut state = self.0.lock().unwrap();
         state.started.or(state.paused)?;
@@ -253,6 +263,8 @@ mod tests {
         assert_eq!(parse("Джарвис, запусти секундомер!"), Some(Action::Start));
         assert_eq!(parse("Джарвис, начни отсчёт"), Some(Action::Start));
         assert_eq!(parse("начни отсчет"), Some(Action::Start));
+        assert_eq!(parse("Засеки время"), Some(Action::Start));
+        assert_eq!(parse("засеки пять минут"), None);
         assert_eq!(parse("начни отсчёт на пять минут"), None);
         assert_eq!(
             parse("Джарвис. Поставь на паузу секундомер"),
