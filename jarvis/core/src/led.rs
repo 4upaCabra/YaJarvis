@@ -4697,7 +4697,7 @@ mod tests {
         let mut st=leds.inner.st.lock().unwrap();
         let look=crate::led_midi::MusicLook {
             colors:[[1.,0.,0.],[0.,0.15,1.],[0.,0.15,1.]], count:2, brightness:100, ring_enabled:true,
-            mode:MusicLedMode::CoverTwo,display:crate::settings::MusicDisplayStyle::Off,
+            mode:MusicLedMode::CoverTwo,display:crate::settings::MusicDisplayStyle::Off.into(),
             alice_preset:Default::default(),
         };
         st.midi.music=Some(look);
@@ -4770,7 +4770,7 @@ mod tests {
         {let st=leds.inner.st.lock().unwrap();assert_eq!(st.mode,Mode::Alarm);assert!(!st.midi.plum_owned);}
         leds.set(Mode::Off);reset_triggers();
         {let mut st=leds.inner.st.lock().unwrap();
-            st.midi.music=Some(crate::led_midi::MusicLook{colors:[[1.,0.,0.];3],count:1,brightness:100,ring_enabled:true,mode:MusicLedMode::CoverOne,display:crate::settings::MusicDisplayStyle::Off,alice_preset:Default::default()});
+            st.midi.music=Some(crate::led_midi::MusicLook{colors:[[1.,0.,0.];3],count:1,brightness:100,ring_enabled:true,mode:MusicLedMode::CoverOne,display:crate::settings::MusicDisplayStyle::Off.into(),alice_preset:Default::default()});
             for _ in 0..100 { let sound=st.midi.meter.step(None,0.032);st.midi_music_frame(&sound); }
             assert!(st.idle_overlay.is_none() && !st.midi.plum_owned,"silence must not capture RGB triggers");
         }
