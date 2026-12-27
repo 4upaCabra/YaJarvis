@@ -1033,12 +1033,29 @@ impl Tools {
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
         }
-        if name.ends_with("telegram_send") && crate::multiroom::house::linked()
-            && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c|{
-                let turn=(c.user_turn)();
-                !turn.user_finalized || !crate::multiroom::house::explicit_messenger(&turn.text)
-            }) {
-            return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
+        if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
+            let ctx = self.session_ctx.lock().unwrap().clone();
+            if let Some(c) = ctx {
+                let mut turn = (c.user_turn)();
+                for _ in 0..32 {
+                    let settled = !turn.text.is_empty()
+                        && (turn.user_finalized
+                            || turn.turn_complete
+                            || turn.since_last_user_chunk >= Duration::from_millis(750));
+                    if settled {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    turn = (c.user_turn)();
+                }
+                let settled = turn.user_finalized
+                    || turn.turn_complete
+                    || (!turn.text.is_empty()
+                        && turn.since_last_user_chunk >= Duration::from_millis(750));
+                if !settled || !crate::multiroom::house::explicit_messenger(&turn.text) {
+                    return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
+                }
+            }
         }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         if name == "get_battery_status" && crate::hardware::has_battery() {
