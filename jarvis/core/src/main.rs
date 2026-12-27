@@ -412,7 +412,16 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let svc = svc.clone();
         plugins::Hooks {
-            network: {let proxy=proxy.clone();Box::new(move ||proxy.network_reply("plugins"))},
+            network: {
+                let proxy = proxy.clone();
+                Box::new(move |id| {
+                    if id.is_empty() {
+                        proxy.network_reply("plugins")
+                    } else {
+                        proxy.network_reply(&format!("plugin:{id}"))
+                    }
+                })
+            },
             request: Box::new(move |id, method, params| {
                 let svc = svc.clone();
                 Box::pin(async move {

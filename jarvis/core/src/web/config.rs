@@ -152,7 +152,10 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 {
                     return Err(invalid("Неизвестный способ управления домом"));
                 }
-                if k == "vpn" && !super::state::NET_SERVICES.iter().any(|n| n.0 == name) {
+                if k == "vpn"
+                    && !super::state::NET_SERVICES.iter().any(|n| n.0 == name)
+                    && !name.strip_prefix("plugin:").is_some_and(crate::plugins::valid_id)
+                {
                     return Err(invalid("Неизвестное сетевое подключение"));
                 }
                 out[k][name] = on.clone();

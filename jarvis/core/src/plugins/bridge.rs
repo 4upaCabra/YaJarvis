@@ -289,7 +289,7 @@ impl Host {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
             "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
-            "network" if has("network") => Ok((self.hooks.network)()),
+            "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)
@@ -415,7 +415,7 @@ mod tests {
     async fn network_requires_permission_and_returns_plugins_route() {
         let dir = std::env::temp_dir().join(format!("jarvis-net-perm-{}", crate::settings::rand_hex(6)));
         let hooks = super::super::Hooks {
-            network: Box::new(|| json!({"socks": "127.0.0.1:1080", "user": "u", "pass": "p"})),
+            network: Box::new(|id| json!({"plugin": id, "socks": "127.0.0.1:1080", "user": "u", "pass": "p"})),
             ..Default::default()
         };
         let host = Host::new(dir.clone(), hooks);
@@ -436,6 +436,7 @@ mod tests {
             ..Default::default()
         };
         let route = host.plugin_rpc(&allowed, "network", json!({})).await.unwrap();
+        assert_eq!(route["plugin"], "rt-ok");
         assert_eq!(route["socks"], "127.0.0.1:1080");
         assert_eq!(route["user"], "u");
         assert_eq!(route["pass"], "p");
