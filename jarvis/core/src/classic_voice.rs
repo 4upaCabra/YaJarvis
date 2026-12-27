@@ -302,8 +302,8 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some(action) = crate::stopwatch::parse(command)
-            && let Some(timers) = &context.tools.timers
+        if let Some(timers) = &context.tools.timers
+            && let Some(action) = timers.stopwatch.command(command)
         {
             let answer = timers.stopwatch.apply(action);
             self.dialog.annotate("секундомер", &answer);

@@ -11,7 +11,7 @@ pub enum Action {
     Status,
 }
 
-pub fn parse(text: &str) -> Option<Action> {
+pub fn parse(text: &str, watch: Option<&Stopwatch>) -> Option<Action> {
     let cmd = crate::fastcmd::canon_name(text);
     let cmd = cmd.strip_prefix("джарвис ").unwrap_or(&cmd);
     let cmd = cmd.strip_suffix(" пожалуйста").unwrap_or(cmd);
@@ -47,15 +47,42 @@ pub fn parse(text: &str) -> Option<Action> {
         | "обнули секундомер"
         | "сброс секундомера"
         | "секундомер сброс" => Action::Reset,
-        "секундомер"
-        | "покажи секундомер"
-        | "сколько на секундомере"
-        | "сколько времени на секундомере"
-        | "сколько прошло на секундомере"
-        | "сколько времени прошло на секундомере"
-        | "что на секундомере" => Action::Status,
+        "секундомер" | "покажи секундомер" => Action::Status,
+        _ if asks_elapsed(cmd, watch) => Action::Status,
         _ => return None,
     })
+}
+
+fn asks_elapsed(cmd: &str, watch: Option<&Stopwatch>) -> bool {
+    let question = cmd
+        .strip_prefix("скажи ")
+        .or_else(|| cmd.strip_prefix("а "))
+        .unwrap_or(cmd);
+    let explicit = question
+        .strip_suffix(" на секундомере")
+        .or_else(|| question.strip_suffix(" по секундомеру"))
+        .or_else(|| question.strip_suffix(" с запуска секундомера"));
+    if matches!(
+        question,
+        "сколько на секундомере"
+            | "сколько времени на секундомере"
+            | "что на секундомере"
+            | "что показывает секундомер"
+    ) {
+        return true;
+    }
+    matches!(
+        explicit.unwrap_or(question),
+        "сколько прошло"
+            | "сколько уже прошло"
+            | "сколько времени прошло"
+            | "сколько прошло времени"
+            | "сколько времени уже прошло"
+            | "сколько уже времени прошло"
+            | "сколько уже прошло времени"
+            | "сколько секунд прошло"
+            | "сколько минут прошло"
+    ) && (explicit.is_some() || watch.is_some_and(Stopwatch::active))
 }
 
 #[derive(Default)]
@@ -128,6 +155,10 @@ impl State {
 pub struct Stopwatch(Mutex<State>);
 
 impl Stopwatch {
+    pub fn command(&self, text: &str) -> Option<Action> {
+        parse(text, Some(self))
+    }
+
     pub fn active(&self) -> bool {
         let state = self.0.lock().unwrap();
         state.started.is_some() || state.paused.is_some()
@@ -181,7 +212,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn elapsed_question_uses_only_an_active_stopwatch() {
+        let watch = Stopwatch::default();
+        assert_eq!(watch.command("Сколько уже прошло?"), None);
+        assert_eq!(
+            watch.command("Сколько уже прошло на секундомере?"),
+            Some(Action::Status)
+        );
+        watch.apply(Action::Start);
+        for text in [
+            "Скажи, сколько времени на секундомере?",
+            "Сколько уже прошло",
+            "Джарвис, сколько времени прошло?",
+            "Скажи, сколько прошло времени",
+            "А сколько уже прошло времени?",
+            "Сколько времени уже прошло по секундомеру?",
+        ] {
+            assert_eq!(watch.command(text), Some(Action::Status), "{text}");
+        }
+        for text in [
+            "Сколько времени?",
+            "Сколько осталось на таймере?",
+            "Сколько уже прошло с понедельника?",
+            "Сколько прошло времени с начала фильма?",
+        ] {
+            assert_eq!(watch.command(text), None, "{text}");
+        }
+        watch.apply(Action::Pause);
+        assert_eq!(watch.command("Сколько прошло?"), Some(Action::Status));
+        watch.apply(Action::Reset);
+        assert_eq!(watch.command("Сколько прошло?"), None);
+    }
+
+    #[test]
     fn stopwatch_voice_and_display() {
+        let parse = |text| super::parse(text, None);
         let mut state = State::default();
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
@@ -189,7 +254,10 @@ mod tests {
         assert_eq!(parse("Джарвис, начни отсчёт"), Some(Action::Start));
         assert_eq!(parse("начни отсчет"), Some(Action::Start));
         assert_eq!(parse("начни отсчёт на пять минут"), None);
-        assert_eq!(parse("Джарвис. Поставь на паузу секундомер"), Some(Action::Pause));
+        assert_eq!(
+            parse("Джарвис. Поставь на паузу секундомер"),
+            Some(Action::Pause)
+        );
         assert_eq!(parse("Сбрось секундомер"), Some(Action::Reset));
         assert_eq!(parse("Сбрось отсчёт"), Some(Action::Reset));
         assert_eq!(parse("стоп секундомер"), Some(Action::Reset));
@@ -199,6 +267,9 @@ mod tests {
         assert_eq!(parse("останови таймер"), None);
         state.apply(parse("запусти секундомер").unwrap(), start);
         state.apply(Action::Start, at(10));
+        let reply = state.apply(Action::Status, at(13));
+        assert_eq!(reply, "На секундомере 13 секунд.");
+        assert!(!crate::offline_voice::confirmed_action(&reply));
         assert_eq!(state.digits(at(65)), Some((1, 5)));
         state.apply(parse("поставь секундомер на паузу").unwrap(), at(65));
         assert_eq!(state.digits(at(69)), Some((1, 5)));

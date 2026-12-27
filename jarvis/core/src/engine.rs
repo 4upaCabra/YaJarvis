@@ -2588,7 +2588,7 @@ impl Engine {
             self.execute_ha_phrase(&crate::phrasespot::norm(&cmd), epoch);
             return true;
         }
-        if !alarm && let Some(action) = crate::stopwatch::parse(&cmd) {
+        if !alarm && let Some(action) = self.timers.stopwatch.command(&cmd) {
             let reply = self.timers.stopwatch.apply(action);
             self.journal.note("секундомер", &text, &reply);
             self.speak_local(&reply);
@@ -3463,6 +3463,7 @@ impl Engine {
                 thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
                 instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
                 brain: (!dot).then(|| self.brain(p)),
+                timers: Some(self.timers.clone()),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
                 proxy: Some(self.proxy.clone()),
@@ -4781,7 +4782,7 @@ impl Engine {
                     pre_checked_text.clone_from(&text);
                     let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = crate::stopwatch::parse(&command).is_some()
+                    let should_pre_mute = self.timers.stopwatch.command(&command).is_some()
                         || crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
@@ -5016,7 +5017,7 @@ impl Engine {
             note("аккумулятор", &reply);
             return HandleResult::DoneSay(reply);
         }
-        if let Some(action) = crate::stopwatch::parse(&cmd) {
+        if let Some(action) = self.timers.stopwatch.command(&cmd) {
             if !x.dialog().claim_local_schedule() {
                 return HandleResult::Pass;
             }
@@ -5441,6 +5442,7 @@ impl Engine {
                     thread: serde_json::Value::Null,
                     instructions: instructions.into(),
                     brain: None,
+                    timers: None,
                     journal: Arc::new(Journal::default()),
                     memory: None,
                     proxy: Some(self.proxy.clone()),
@@ -8217,10 +8219,12 @@ end}"#).unwrap();
         let player = super::Player::new(std::path::Path::new(""), Box::new(|| 40), Box::new(|| 1.0));
         let leds = super::Leds::new(Box::new(crate::settings::default_led));
         let journal = std::sync::Arc::new(super::Journal::default());
-        let tools = std::sync::Arc::new(super::Tools::new(host.clone(), store.clone()));
+        let timers = crate::timers::Timers::open(dir.join("timers.json"));
+        let mut tools = super::Tools::new(host.clone(), store.clone());
+        tools.timers = Some(timers.clone());
+        let tools = std::sync::Arc::new(tools);
         let (listener, _) = super::Listener::new(dir, &store, false);
         let music = std::sync::Arc::new(crate::music::Music::default());
-        let timers = crate::timers::Timers::open(dir.join("timers.json"));
         let bio = std::sync::Arc::new(crate::bio::BioStore::open(dir));
         let raw_mic = crate::audio::RawMicBuf::new(16000 * 3);
         super::Engine::new(
@@ -8517,8 +8521,15 @@ end}"#).unwrap();
                 let res = eng.handle(&s, phrase, "модель");
                 assert_eq!(res, super::HandleResult::DoneSay("Секундомер запущен.".into()));
                 assert!(eng.timers.stopwatch.digits().is_some());
+                let question = "Сколько уже прошло";
+                s.dialog().on_streamed_user_final(question);
+                s.dialog().note_tool_call();
+                assert!(eng.tools.speaker_handles(question));
+                let reply = eng.handle(&s, question, "модель");
+                assert!(matches!(reply, super::HandleResult::DoneSay(ref text) if text.starts_with("На секундомере ")));
                 assert!(eng.timers.list().is_empty());
                 eng.timers.stopwatch.apply(crate::stopwatch::Action::Reset);
+                assert!(!eng.tools.speaker_handles(question));
             }
             eng.leds.set(super::Mode::Listening);
             s.dialog().on_user_final("поставь таймер на 5 секунд");
