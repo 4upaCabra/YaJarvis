@@ -18,6 +18,8 @@ pub fn parse(text: &str, watch: Option<&Stopwatch>) -> Option<Action> {
     let cmd = cmd.strip_prefix("пожалуйста ").unwrap_or(cmd);
     Some(match cmd {
         "запусти секундомер"
+        | "запускай секундомер"
+        | "поставь секундомер"
         | "включи секундомер"
         | "засеки время"
         | "засеки"
@@ -331,7 +333,13 @@ mod tests {
         let mut state = State::default();
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        assert_eq!(parse("Джарвис, запусти секундомер!"), Some(Action::Start));
+        for text in [
+            "Джарвис, запусти секундомер!",
+            "Джарвис , запускай секундомер",
+            "Джарвис , поставь секундомер",
+        ] {
+            assert_eq!(parse(text), Some(Action::Start), "{text}");
+        }
         assert_eq!(parse("Джарвис, начни отсчёт"), Some(Action::Start));
         assert_eq!(parse("начни отсчет"), Some(Action::Start));
         assert_eq!(parse("Засеки время"), Some(Action::Start));
