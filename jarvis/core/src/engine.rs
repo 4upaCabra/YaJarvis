@@ -887,13 +887,16 @@ impl<'a> DialogEvents<'a> {
         Self { host, profile, started: false, speaking: false, ended: false }
     }
 
-    fn listening(&mut self, source: &str, prob: Option<f32>) {
+    fn listening(&mut self, source: &str, prob: Option<f32>, wake_phrase: Option<&str>) {
         if self.ended {
             return;
         }
         self.started = true;
         let mut extra = serde_json::Map::new();
         extra.insert("source".into(), serde_json::json!(source));
+        if let Some(phrase) = wake_phrase.filter(|s| !s.is_empty()) {
+            extra.insert("wake_phrase".into(), serde_json::json!(phrase));
+        }
         if let Some(p) = prob {
             extra.insert("prob".into(), serde_json::json!((p * 100.0).round() / 100.0));
         }
@@ -4162,8 +4165,9 @@ impl Engine {
         }
         let idle = p.effective_idle_s();
         let mut events = DialogEvents::new(&self.host, &p);
+        let activation = (source == "слово").then_some(wake_phrase.as_str());
         if sure {
-            events.listening(&source, by_word.then_some(wake_prob));
+            events.listening(&source, by_word.then_some(wake_prob), activation);
         }
         let mut sess: Option<Arc<dyn Session>> = None;
         let mut out = None;
@@ -4399,7 +4403,7 @@ impl Engine {
             return failure;
         }
         if !sure || by_word {
-            events.listening("ready", None);
+            events.listening("ready", None, if sure { None } else { activation });
         }
         let x = sess.clone().unwrap();
         let out = out.unwrap();
@@ -4529,7 +4533,7 @@ impl Engine {
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
                                     self.leds.set(Mode::Listening);
-                                    events.listening("after_reply", None);
+                                    events.listening("after_reply", None, None);
                                 }
                             }
                         }
@@ -4556,7 +4560,7 @@ impl Engine {
                     events.speaking_end(true);
                 }
                 self.leds.set(Mode::Listening);
-                events.listening("interrupt", None);
+                events.listening("interrupt", None, None);
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
@@ -4613,7 +4617,7 @@ impl Engine {
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
                     self.leds.set(Mode::Listening);
-                    events.listening("after_reply", None);
+                    events.listening("after_reply", None, None);
                 }
             }
             if x.dialog().heard_input_since(opening_at) || x.dialog().user_turns() > 0 {
@@ -4642,7 +4646,7 @@ impl Engine {
                 }
             } else if !working && was_working && !speaking && self.leds.phase() == Mode::Thinking {
                 self.leds.set(Mode::Listening);
-                events.listening("resume", None);
+                events.listening("resume", None, None);
             }
             was_working = working;
             if !speaking {
@@ -8448,6 +8452,7 @@ end}"#).unwrap();
             return {
                 on_event = function(ev)
                     local v = ev.reason or ev.source or ev.text
+                    if ev.wake_phrase then v = v .. ':' .. ev.wake_phrase end
                     if v == nil and ev.interrupted ~= nil then v = tostring(ev.interrupted) end
                     table.insert(out, ev.type .. ':' .. tostring(v or ''))
                 end,
@@ -8464,7 +8469,8 @@ end}"#).unwrap();
         let profile = crate::settings::Settings::default().active_profile();
         {
             let mut events = super::DialogEvents::new(&host, &profile);
-            events.listening("слово", Some(0.95));
+            events.listening("слово", Some(0.95), Some("Орион"));
+            events.listening("ready", None, None);
             events.thinking(Some("привет"));
             events.speaking_start();
             events.speaking_end(false);
@@ -8473,7 +8479,7 @@ end}"#).unwrap();
         let log = host.call_tool("read_events", "{}").await.unwrap();
         assert_eq!(
             log,
-            "dialog.listening:слово|dialog.thinking:привет|dialog.speaking_start:|dialog.speaking_end:false|dialog.ended:stop"
+            "dialog.listening:слово:Орион|dialog.listening:ready|dialog.thinking:привет|dialog.speaking_start:|dialog.speaking_end:false|dialog.ended:stop"
         );
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);

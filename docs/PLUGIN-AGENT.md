@@ -185,7 +185,7 @@
 - По правам в `permissions`:
   - `"station_diagnostics"`: `jarvis.station_diagnostics(section, source?, limit?)` возвращает `{ observed_at, data }` или `{ error }`. Разделы `status`, `settings`, `logs`. Для `logs` источники `jarvis` (по умолчанию), `alice`, `media`, лимит 1–25. Доступны состояние, выбранные настройки и коды событий, без исходных строк журнала. Проверяй наличие функции на сборках без этого API.
   - `"events"`: подписка на события жизненного цикла диалога через экспорт `on_event(ev)` (лимит 500 мс CPU / 3 с wall). Таблица `ev`: `{ type, ts, profile, engine, ... }`:
-    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"`, опц. `prob`)
+    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"`, опц. `prob`). При активации обученным словом первое событие (`слово` или `ready` после проверки) содержит `wake_phrase` — фразу, сработавшую на колонке. При запуске кнопкой, плагином и при продолжении разговора поля нет. Это не выдаёт плагину исключительного права на слово.
     - `"dialog.thinking"` (опц. `text`)
     - `"dialog.speaking_start"`
     - `"dialog.speaking_end"` (`interrupted`: boolean)
