@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { api, toast } from "#helpers/core.js";
+  import { api, tip, toast } from "#helpers/core.js";
 
   let { personId } = $props();
   let data = $state(null);
@@ -231,7 +231,7 @@
     <div class="sec-h"><h2>Основное</h2><p>Запись голоса — с явного согласия человека</p></div>
     <div class="sec-b">
       <form class="f" onsubmit={(event) => { event.preventDefault(); if (newName.trim()) void record(newName.trim()); }}>
-        <label for="new-person-name">Имя</label>
+        <label for="new-person-name">Имя {@html tip("Как человек называется в списке слева и в разговоре.")}</label>
         <span class="ctl">
           <input id="new-person-name" type="text" bind:value={newName} maxlength="40" autocomplete="off" placeholder="Например, Женя" disabled={!!busy} />
           <button type="submit" class="btn primary" disabled={!!busy || !newName.trim()}>
@@ -269,12 +269,12 @@
       <div class="sec-h"><h2>Основное</h2><p>Имя, ассистент и запоминание</p></div>
       <div class="sec-b">
         <div class="f">
-          <label for="person-name">Имя</label>
+          <label for="person-name">Имя {@html tip("Как человек называется в списке слева и в разговоре.")}</label>
           <input id="person-name" type="text" value={person.name} maxlength="40" disabled={!!busy}
             onchange={(event) => rename(event.currentTarget.value)} />
         </div>
         <div class="f">
-          <label for="person-profile">Ассистент</label>
+          <label for="person-profile">Ассистент {@html tip("Кто отвечает этому человеку. «Общий» — активный ассистент колонки.")}</label>
           <select id="person-profile" value={person.profile_id || ""} disabled={!!busy} onchange={(event) => setProfile(event.currentTarget.value)}>
             <option value="">Общий</option>
             {#each assistants as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
@@ -282,15 +282,15 @@
           </select>
         </div>
         <div class="f">
-          <label for="person-auto-assistant">Выбирать ассистента по голосу</label>
+          <label for="person-auto-assistant">Выбирать ассистента по голосу {@html tip("При уверенном узнавании голоса в начале разговора включится выбранный ассистент. При неуверенном совпадении останется текущий.")}</label>
           <SettingSelect id="person-auto-assistant" label="Выбирать ассистента по голосу" value={!!person.auto_assistant} disabled={!!busy || !person.profile_id} onchange={setAutoAssistant} />
         </div>
         <div class="f">
-          <label for="person-recognize">Узнавать по голосу</label>
+          <label for="person-recognize">Узнавать по голосу {@html tip("Если выключить, голос этого человека не узнаётся, пока не включите снова. Образцы сохраняются.")}</label>
           <SettingSelect id="person-recognize" label="Узнавать по голосу" value={person.recognize !== false} disabled={!!busy} onchange={setRecognize} />
         </div>
         <div class="f">
-          <label for="person-memory-toggle">Помнить разговоры</label>
+          <label for="person-memory-toggle">Помнить разговоры {@html tip("Если выключить, разговоры этого человека не записываются — как у гостя. Семейная память общая.")}</label>
           <SettingSelect id="person-memory-toggle" label="Помнить разговоры" value={!!person.memory} disabled={!!busy} onchange={toggleMemory} />
         </div>
       </div>
@@ -302,7 +302,7 @@
       <div class="sec-h"><h2>Голос</h2><p>Образцы для узнавания. Лучше 3–5 с разного расстояния</p></div>
       <div class="sec-b">
         <div class="f voice-field">
-          <label>Образцы голоса</label>
+          <label>Образцы голоса {@html tip("Числовые слепки для узнавания. Звук не хранится; лучше 3–5 образцов с разного расстояния.")}</label>
           <div class="voice-list">
             {#each person.sample_ids as id, i (id)}
               <div class="voice-row">
@@ -324,7 +324,7 @@
           {/if}
         </div>
         <div class="f voice-field">
-          <label for="person-check">Проверка</label>
+          <label for="person-check">Проверка {@html tip("Скажите 2–3 секунды: колонка покажет, кого узнала, и сходство. Запись не сохраняется.")}</label>
           <div class="check-row">
             <button id="person-check" type="button" class="btn" disabled={!!busy || person.samples === 0} onclick={check}>{busy === "check" ? "Говорите…" : "Проверить"}</button>
             <span class="muted" aria-live="polite">
@@ -352,7 +352,7 @@
             <p class="muted">Память выключена — новые разговоры не записываются.</p>
           {/if}
           <div class="f memory-field">
-            <label>Личные факты</label>
+            <label>Личные факты {@html tip("Что Джарвис знает об этом человеке. Факты пополняются при сжатии разговоров; можно править вручную.")}</label>
             <div class="fact-list">
               {#each facts as fact, index}
                 <div class="fact-row">
@@ -369,7 +369,7 @@
             </form>
           </div>
           <div class="f memory-field">
-            <label for="person-summary">Конспект недавних разговоров</label>
+            <label for="person-summary">Конспект недавних разговоров {@html tip("Краткое содержание недавних разговоров этого человека. Обновляется автоматически при сжатии.")}</label>
             {#if editingSummary}
               <form class="summary-edit" onsubmit={(event) => { event.preventDefault(); void saveSummary(); }}>
                 <textarea id="person-summary" rows="10" aria-label="Конспект" bind:value={summaryDraft} disabled={!!busy}></textarea>
