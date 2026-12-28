@@ -1825,6 +1825,7 @@ impl Engine {
                     }
                     if (live.is_some() || holding) && !mic_muted {
                         let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
+                        vp.set_echo_probe(e.store.voice_barge_in());
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
                         playing_voice = is_playing;
                         if rgen != last_render_gen {
@@ -2095,8 +2096,8 @@ impl Engine {
                             if closing {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}, эхосовпадений {} (спектр {})",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
@@ -2105,16 +2106,37 @@ impl Engine {
                                 feed_silence(&*live, clean.len());
                             } else if playback_active && barge_enabled {
                                 if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
-                                    log::info!(
-                                        "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
-                                        proc_stats.erle_db,
-                                        proc_stats.delay_ms,
-                                        proc_stats.in_rms,
-                                        proc_stats.out_rms,
-                                        if e.human_speaking() { ", детектор речи" } else { "" }
-                                    );
-                                    live.dialog().confirmed_speech(Instant::now());
-                                    live.speech_onset();
+                                    let weak_cancellation = !proc_stats.converged
+                                        || !proc_stats.erle_db.is_finite()
+                                        || proc_stats.erle_db < 10.0;
+                                    if let Some(evidence) = voice_proc
+                                        .as_mut()
+                                        .and_then(|vp| vp.residual_echo_evidence(proc_stats.delay_ms, weak_cancellation))
+                                    {
+                                        let spectral = evidence == jarvis_dsp::echo::EchoEvidence::SpectralTrajectory;
+                                        let veto_count = double_talk.reject_coherent_echo(spectral);
+                                        if veto_count == 1 {
+                                            log::info!(
+                                                "перебивание: остаточный звук согласован с референсом ответа ({}; ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0})",
+                                                if spectral { "спектр" } else { "волна" },
+                                                proc_stats.erle_db,
+                                                proc_stats.delay_ms,
+                                                proc_stats.in_rms,
+                                                proc_stats.out_rms
+                                            );
+                                        }
+                                    } else {
+                                        log::info!(
+                                            "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
+                                            proc_stats.erle_db,
+                                            proc_stats.delay_ms,
+                                            proc_stats.in_rms,
+                                            proc_stats.out_rms,
+                                            if e.human_speaking() { ", детектор речи" } else { "" }
+                                        );
+                                        live.dialog().confirmed_speech(Instant::now());
+                                        live.speech_onset();
+                                    }
                                 }
                                 // The detector can interrupt playback, but waiting for it
                                 // must not erase the first consonant of a short command.
@@ -2122,8 +2144,8 @@ impl Engine {
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}, эхосовпадений {} (спектр {})",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
                                     );
                                 }
                                 feed_voice(&*live, &clean, boost_db);
