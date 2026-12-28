@@ -70,6 +70,9 @@ fn asks_elapsed(cmd: &str, watch: Option<&Stopwatch>) -> bool {
             | "сколько времени на секундомере"
             | "что на секундомере"
             | "что показывает секундомер"
+            | "сколько идет секундомер"
+            | "сколько уже идет секундомер"
+            | "сколько времени идет секундомер"
     ) {
         return true;
     }
@@ -255,6 +258,10 @@ mod tests {
     fn elapsed_question_uses_only_an_active_stopwatch() {
         let watch = Stopwatch::default();
         assert_eq!(watch.command("Сколько уже прошло?"), None);
+        assert_eq!(
+            watch.command("Джарвис, сколько идёт секундомер?"),
+            Some(Action::Status)
+        );
         assert_eq!(
             watch.command("Сколько уже прошло на секундомере?"),
             Some(Action::Status)
