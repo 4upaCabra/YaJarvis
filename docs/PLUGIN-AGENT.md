@@ -355,6 +355,8 @@ strip = true
   - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
   - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
   - `host.call("dialog.close", json!({"now": false}), dur)` и `host.call("dialog.active", json!({}), dur)` -> `true|false` (право `dialog`, `0.11.6+`);
+  - Если `init.info["dialog_prompt"] == true`, плагин может задать вопрос и начать разговор без слова активации. Сначала вызовите `host.call("dialog.announce", json!({"text": "Продолжить?"}), dur)` (права `say` и `dialog`, 1–600 символов). Вызов ждёт окончания озвучки, поэтому дайте ему 45 секунд. В ночном режиме возвращает `false`, при занятой колонке — ошибку. Необязательные параметры: `profile`, `volume` (1–10), `respect_night` (по умолчанию `true`).
+  - Только после успешной озвучки (`true`) вызовите `host.call("dialog.listen", json!({}), dur)` (права `dialog` и `dialog.listen`). Это запрос на запуск обычного разговора, не текст ответа. Дождитесь события `dialog.listening` с `source` равным `plugin:<id>`; при отказе, таймауте или `dialog.ended` не принимайте следующую произвольную команду за ответ.
   - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
 - **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).
   - Ядро -> плагин:

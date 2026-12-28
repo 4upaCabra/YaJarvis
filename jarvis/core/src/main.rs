@@ -371,7 +371,7 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name})
+               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true})
     })
 }
 
@@ -446,6 +446,43 @@ async fn run(f: Flags, store: settings::Store) {
                     if let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) {
                         let _ = std::thread::Builder::new().name("say".into()).stack_size(512 * 1024).spawn(move || e.say_text(&text));
                     }
+                })
+            },
+            announce: {
+                let cell = engine_cell.clone();
+                Box::new(move |params| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        tokio::task::spawn_blocking(move || {
+                            if e.talking() || crate::multiroom::house::in_call() {
+                                return Err("Колонка занята".to_string());
+                            }
+                            if params["respect_night"] != false && e.store.is_night() {
+                                return Ok(json!(false));
+                            }
+                            let volume = params["volume"].as_i64().filter(|v| (1..=10).contains(v));
+                            let old = volume.and_then(|_| speakervol::speaker_volume());
+                            if let (Some(v), Some(_)) = (volume, old) {
+                                speakervol::set_alice_volume(v)?;
+                            }
+                            let result = e.say_aloud_with_profile(
+                                params["text"].as_str().unwrap_or_default(), std::time::Duration::from_secs(30),
+                                params["profile"].as_str(), false,
+                            );
+                            if let Some(v) = old { let _ = speakervol::set_alice_volume(v); }
+                            result.map(|_| json!(true))
+                        }).await.map_err(|e| e.to_string())?
+                    })
+                })
+            },
+            listen: {
+                let cell = engine_cell.clone();
+                Box::new(move |id| {
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else { return false };
+                    if e.talking() || e.timers.is_ringing() { return false; }
+                    e.trigger(&format!("plugin:{id}"), 1.0);
+                    e.talking()
                 })
             },
             dialog_close: {

@@ -289,6 +289,16 @@ impl Host {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
             "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
+            "dialog.announce" if has("say") && has("dialog") => {
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if text.is_empty() || text.chars().count() > 600 {
+                    return Err("Нужна фраза длиной до 600 символов".into());
+                }
+                (self.hooks.announce)(params).await
+            }
+            "dialog.listen" if has("dialog") && has("dialog.listen") => {
+                Ok(json!((self.hooks.listen)(&m.id)))
+            }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -357,6 +367,20 @@ mod tests {
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
         assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn speaking_does_not_grant_permission_to_start_a_conversation() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            listen: Box::new(|id| id == "bb"),
+            ..Default::default()
+        });
+        let mut plugin = Manifest { id: "bb".into(), permissions: vec!["say".into(), "dialog".into()], ..Default::default() };
+        assert!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await.is_err());
+        plugin.permissions.push("dialog.listen".into());
+        assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
