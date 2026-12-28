@@ -8573,25 +8573,30 @@ end}"#).unwrap();
             s.native_timers = true;
             Ok::<(), std::io::Error>(())
         }).unwrap();
-        let sess: Arc<dyn crate::session::Session> = Arc::new(DummySession {
-            dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "chatgpt", "gpt-live"),
-        });
+        let session = || -> Arc<dyn crate::session::Session> {
+            Arc::new(DummySession {
+                dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "chatgpt", "gpt-live"),
+            })
+        };
 
         let eng = engine.clone();
-        let s = sess.clone();
         tokio::task::spawn_blocking(move || {
+            let s = session();
             eng.timers.stopwatch.apply(crate::stopwatch::Action::Start);
             s.dialog().on_streamed_user_final("Остановись");
-            assert_eq!(eng.handle(&s, "Остановись", "модель"), super::HandleResult::DoneSayIsolated("Секундомер сброшен.".into()));
+            assert_eq!(eng.handle(&s, "Остановись", "модель"), super::HandleResult::DoneSay("Секундомер сброшен.".into()));
             assert!(!eng.timers.stopwatch.active());
             for phrase in ["Джарвис Включи секундомер", "начни отсчёт", "Засеки время"] {
+                let s = session();
                 s.dialog().on_streamed_user_final(phrase);
                 s.dialog().note_tool_call();
                 assert!(eng.tools.speaker_handles(phrase));
                 let res = eng.handle(&s, phrase, "модель");
                 assert_eq!(res, super::HandleResult::DoneSayIsolated("Секундомер запущен.".into()));
+                assert!(s.dialog().followups_blocked());
                 assert!(eng.timers.stopwatch.digits().is_some());
                 let question = "Сколько уже прошло";
+                let s = session();
                 s.dialog().on_streamed_user_final(question);
                 s.dialog().note_tool_call();
                 assert!(eng.tools.speaker_handles(question));
@@ -8601,6 +8606,7 @@ end}"#).unwrap();
                 eng.timers.stopwatch.apply(crate::stopwatch::Action::Reset);
                 assert!(!eng.tools.speaker_handles(question));
             }
+            let s = session();
             eng.leds.set(super::Mode::Listening);
             s.dialog().on_user_final("поставь таймер на 5 секунд");
             let res = eng.handle(&s, "поставь таймер на 5 секунд", "модель");
