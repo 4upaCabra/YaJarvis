@@ -56,38 +56,68 @@ pub fn parse(text: &str, watch: Option<&Stopwatch>) -> Option<Action> {
 }
 
 fn asks_elapsed(cmd: &str, watch: Option<&Stopwatch>) -> bool {
-    let question = cmd
-        .strip_prefix("скажи ")
-        .or_else(|| cmd.strip_prefix("а "))
-        .unwrap_or(cmd);
-    let explicit = question
-        .strip_suffix(" на секундомере")
-        .or_else(|| question.strip_suffix(" по секундомеру"))
-        .or_else(|| question.strip_suffix(" с запуска секундомера"));
-    if matches!(
-        question,
-        "сколько на секундомере"
-            | "сколько времени на секундомере"
-            | "что на секундомере"
-            | "что показывает секундомер"
-            | "сколько идет секундомер"
-            | "сколько уже идет секундомер"
-            | "сколько времени идет секундомер"
-    ) {
+    let mut question = cmd;
+    while let Some((word, rest)) = question.split_once(' ') {
+        if !matches!(
+            word,
+            "а" | "ну" | "так" | "скажи" | "посмотри" | "проверь" | "покажи" | "пожалуйста"
+        ) {
+            break;
+        }
+        question = rest;
+    }
+    if matches!(question, "что на секундомере" | "что показывает секундомер")
+    {
         return true;
     }
-    matches!(
-        explicit.unwrap_or(question),
-        "сколько прошло"
-            | "сколько уже прошло"
-            | "сколько времени прошло"
-            | "сколько прошло времени"
-            | "сколько времени уже прошло"
-            | "сколько уже времени прошло"
-            | "сколько уже прошло времени"
-            | "сколько секунд прошло"
-            | "сколько минут прошло"
-    ) && (explicit.is_some() || watch.is_some_and(Stopwatch::active))
+    if let Some(rest) = question.strip_prefix("сколько ") {
+        for subject in [
+            "на секундомере",
+            "по секундомеру",
+            "с запуска секундомера",
+            "секундомер",
+        ] {
+            if let Some((before, after)) = rest.split_once(subject)
+                && (before.is_empty() || before.ends_with(' '))
+                && (after.is_empty() || after.starts_with(' '))
+                && before
+                    .split_whitespace()
+                    .chain(after.split_whitespace())
+                    .all(|word| {
+                        matches!(
+                            word,
+                            "сейчас"
+                                | "уже"
+                                | "времени"
+                                | "секунд"
+                                | "минут"
+                                | "часов"
+                                | "прошло"
+                                | "прошла"
+                                | "прошли"
+                                | "идет"
+                                | "натикало"
+                                | "показывает"
+                        )
+                    })
+            {
+                return true;
+            }
+        }
+    }
+    watch.is_some_and(Stopwatch::active)
+        && matches!(
+            question,
+            "сколько прошло"
+                | "сколько уже прошло"
+                | "сколько времени прошло"
+                | "сколько прошло времени"
+                | "сколько времени уже прошло"
+                | "сколько уже времени прошло"
+                | "сколько уже прошло времени"
+                | "сколько секунд прошло"
+                | "сколько минут прошло"
+        )
 }
 
 #[derive(Default)]
@@ -258,14 +288,15 @@ mod tests {
     fn elapsed_question_uses_only_an_active_stopwatch() {
         let watch = Stopwatch::default();
         assert_eq!(watch.command("Сколько уже прошло?"), None);
-        assert_eq!(
-            watch.command("Джарвис, сколько идёт секундомер?"),
-            Some(Action::Status)
-        );
-        assert_eq!(
-            watch.command("Сколько уже прошло на секундомере?"),
-            Some(Action::Status)
-        );
+        for text in [
+            "Джарвис, сколько идёт секундомер?",
+            "Джарвис, сколько уже секундомер идёт",
+            "Джарвис, посмотри, сколько сейчас времени на секундомере прошло",
+            "А проверь, сколько секундомер сейчас показывает",
+            "Сколько уже прошло на секундомере?",
+        ] {
+            assert_eq!(watch.command(text), Some(Action::Status), "{text}");
+        }
         watch.apply(Action::Start);
         for text in [
             "Скажи, сколько времени на секундомере?",
@@ -280,6 +311,9 @@ mod tests {
         for text in [
             "Сколько времени?",
             "Сколько осталось на таймере?",
+            "Сколько было на секундомере в прошлый раз?",
+            "Сколько стоит секундомер?",
+            "Сколько секундомер измеряет максимум?",
             "Сколько уже прошло с понедельника?",
             "Сколько прошло времени с начала фильма?",
         ] {
