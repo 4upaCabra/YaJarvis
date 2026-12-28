@@ -325,3 +325,166 @@ async fn classic_native_external_provider() {
     s.close();
     f.close().await;
 }
+
+async fn drained(s: &Classic) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while s.frames.capacity() != s.frames.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_settled(s: &Classic) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while s.dialog().delegations() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Classic did not release its hearing and reply tasks");
+}
+
+async fn false_start_during_final(release_before_rejection: bool) {
+    use super::super::Capture;
+    let mut vad = Capture::new(0.4, 24.0, 0);
+    assert_eq!(vad.feed_chunks(&[3000; 320]), (true, vec![]));
+    assert!(vad.in_speech());
+    assert_eq!(vad.feed_chunks(&[0; 6400]), (false, vec![]));
+    assert!(!vad.in_speech());
+
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+    s.feed(&[3000; 320]);
+    drained(&s).await;
+    if !release_before_rejection {
+        s.feed(&[0; 6400]);
+        drained(&s).await;
+    }
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    if release_before_rejection {
+        s.feed(&[0; 6400]);
+        drained(&s).await;
+    }
+    let trace = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(
+        trace.lines().filter(|line| *line == "open_attempt").count(),
+        1,
+        "{trace}"
+    );
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.starts_with("end "))
+            .count(),
+        1,
+        "{trace}"
+    );
+    assert_eq!(s.dialog().user_turns(), 1);
+    assert_settled(&s).await;
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled classic_stream_probe example"]
+async fn classic_native_false_start_rejected_after_previous_final() {
+    false_start_during_final(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled classic_stream_probe example"]
+async fn classic_native_false_start_rejected_before_previous_final() {
+    false_start_during_final(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled classic_stream_probe example"]
+async fn classic_native_single_reply_ignores_input_while_waiting_for_final() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", true);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+    s.feed(&vec![
+        0;
+        jarvis_plugin_sdk::streaming_stt::MAX_SAMPLES as usize
+            + 1
+    ]);
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    assert_eq!(s.dialog().user_turns(), 1);
+    assert_settled(&s).await;
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled classic_stream_probe example"]
+async fn classic_native_confirmed_successor_replaces_pending_final() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+    s.feed(&[125; 320]); // pre-roll for the successor
+    s.feed(&[4000; 640]);
+    let trace = wait_for(&f.trace, |log| {
+        let Some(second) = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("open "))
+            .nth(1)
+        else {
+            return false;
+        };
+        log.lines()
+            .filter_map(|line| line.strip_prefix("feed "))
+            .any(|feed| feed.split_whitespace().next() == Some(second))
+    })
+    .await;
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.starts_with("open "))
+            .count(),
+        2,
+        "{trace}"
+    );
+    assert!(trace.contains("cancel "));
+    assert!(!trace.lines().any(|line| line.starts_with("end ")));
+    assert_eq!(s.dialog().user_turns(), 0);
+
+    s.feed(&[0; 6400]);
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    let trace = std::fs::read_to_string(&f.trace).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.starts_with("end ") && line.ends_with(" 7360 2600000")),
+        "{trace}"
+    );
+    assert_eq!(s.dialog().user_turns(), 1);
+    assert_settled(&s).await;
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled classic_stream_probe example"]
+async fn classic_native_unsupported_negotiation_uses_one_wav() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("unsupported", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    f.answer().await;
+    assert_eq!(std::fs::read_to_string(&f.trace).unwrap().trim(), "wav");
+    assert_eq!(s.dialog().user_turns(), 1);
+    s.close();
+    f.close().await;
+}

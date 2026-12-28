@@ -10,7 +10,7 @@ The optional extension is versioned independently of process RPC v2. An older ho
 
 ## Requests and responses
 
-| RPC | Input and successful result | Deadline |
+| RPC | Input and successful result | RPC limit |
 |---|---|---:|
 | `stt.stream.open` | `Open` → `OpenReply` | 2 s |
 | `stt.stream.feed` | `Audio` → `Ack` | 2 s |
@@ -33,21 +33,27 @@ fn decode_frame(params: Value, offer: &stt::Open, received: u32) -> Result<Vec<i
 }
 ```
 
-The provider owns its decoder state. Feed should quickly admit audio to a bounded worker queue. Do not wait for decoding or I/O in a mutex shared by sessions. An RPC error should contain a small diagnostic string such as `busy`, `invalid_frame_length` or `unexpected_offset_or_session`. Treat timeout and process shutdown as terminal for affected sessions and release resources. The host does not replay audio after the first feed. Recoverable unsupported negotiation and runtime transport failure are distinct.
+The provider owns its decoder state. Feed should quickly admit audio to a bounded worker queue. Do not wait for decoding or I/O in a mutex shared by sessions. An RPC error should contain a small diagnostic string such as `busy`, `invalid_frame_length` or `unexpected_offset_or_session`. Treat a timeout or process shutdown as terminal for the affected session. Release its resources. Only an explicit Unsupported reply to Open selects WAV. After Ready, Classic sends each admitted PCM block once.
 
 ## Lifetime
 
+Classic can open the first stream at VAD onset and send the retained pre-roll immediately. If an earlier final is pending, Classic holds a new candidate in the VAD buffer. A second voiced frame confirms the candidate. A rejected candidate leaves the earlier stream intact. A confirmed candidate invalidates an earlier final that Classic still has not accepted and sends its own pre-roll once.
+
 | Current state | Input | Host behavior |
 |---|---|---|
-| Negotiating | Ready with matching ID and version | Send ordered audio starting at offset zero |
-| Negotiating | Unsupported | Use one complete WAV on the same configured provider |
-| Receiving | Host VAD completes | Drain admitted audio, then send End |
-| Receiving | Overflow, bad ACK or capture gap | Fail closed and send Cancel |
-| Finalizing | Matching final | Pass its text once to Classic |
-| Receiving or finalizing | Close or newer utterance | Invalidate the old result and request Cancel |
-| Terminal | Late or duplicate response | Discard it |
+| Negotiating | Ready with matching ID and version | Send PCM in order from offset zero |
+| Negotiating | Unsupported | Use WAV once with the existing WAV timeout |
+| Receiving | VAD accepts the end of speech | Start the five-second finalization budget, drain admitted PCM, and send End |
+| Receiving or finalizing | Overflow, bad ACK, or missed deadline | Report an error and request Cancel |
+| Finalizing | Matching final before the deadline | Pass its text once to Classic |
+| Receiving or finalizing | Close, explicit interruption, or confirmed new speech | Discard the invalidated result and request Cancel |
+| Terminal | Late or duplicate reply | Discard it |
 
-The transport connection is pinned for the lifetime of a turn. A supervisor restart creates a new connection. It does not resume pending PCM. The host buffers at most 48 blocks at the IPC boundary, plus the in-flight block. The initial audio includes the pre-roll already retained by Classic. The extension does not request additional microphone access or log PCM or transcript contents. Neither this queue nor the protocol can recover audio lost before the Classic input.
+The five-second budget starts at VAD End. It covers outstanding Open or Feed calls, queued PCM, and End. The four-second End limit leaves one second of headroom for queued work. Use this budget as the failure limit after speech ends. Once a turn has failed or been cancelled, Classic allows up to 500 ms for cleanup on the original connection. The next Open in that dialogue waits for cleanup. The failed request returns without waiting for cleanup.
+
+The transport stays on one connection per turn. A process restart creates a new connection and pending PCM expires with the old turn. Each turn can queue at most 48 PCM blocks. It can hold one block in flight and one for the next RPC. The first block goes out immediately. After that, the host can combine audio already in the queue into blocks of up to 1600 samples. An ACK confirms receipt of samples, while End returns the final transcript.
+
+Debug logs include capture queue samples, admitted and acknowledged PCM samples, RPC count, time to the first ACK, and the unacknowledged audio at VAD End. Queue durations show the amount of PCM at 16 kHz. Use provider telemetry to measure decoder time. Logs omit PCM, transcripts, session IDs, and provider error payloads.
 
 ## Verify without a device
 

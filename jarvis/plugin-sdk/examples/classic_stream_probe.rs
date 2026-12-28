@@ -28,14 +28,33 @@ impl Plugin for Probe {
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         let method = method.to_owned();
         Box::pin(async move {
+            // Keep the provider single-session while a test holds End.
+            if method == stt::END
+                && self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.offer.model == "hold_end")
+            {
+                trace("end_wait")?;
+                while !std::path::Path::new("release-end").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let session = params["session"].as_u64();
+                    if self.0.lock().unwrap().as_ref().map(|s| s.offer.session) != session {
+                        return Err("cancelled".into());
+                    }
+                }
+            }
             let mut state = self.0.lock().unwrap();
             match method.as_str() {
                 stt::OPEN => {
                     let offer: stt::Open = read(params)?;
-                    if !offer.supported() {
+                    if !offer.supported() || offer.model == "unsupported" {
                         return Ok(json!(stt::OpenReply::Unsupported));
                     }
                     let session = offer.session;
+                    trace("open_attempt")?;
                     if state.is_some() {
                         return Err("busy".into());
                     }
