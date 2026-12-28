@@ -3,12 +3,16 @@ use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Jou
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
+mod streaming;
+
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
 pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
+    streaming_stt: bool,
+    lost_pcm: AtomicBool,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -109,7 +113,8 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let streaming_stt = host.stt_stream_peer(profile.effective_stt_engine()).is_some();
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false), reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
@@ -118,10 +123,21 @@ impl Classic {
             let mut tasks=tokio::task::JoinSet::new();
             let mut hearing=tokio::task::JoinSet::<(u64,Result<String,String>)>::new();
             let (mut phrases,mut answered)=(0u64,0u64);
+            let mut stream: Option<streaming::Turn> = None;
+            let mut oldest_stream_phrase = 0;
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
                 Some(text)=messages.recv()=>{
+                    if actor.streaming_stt {
+                        stream.take();
+                        oldest_stream_phrase = phrases + 1;
+                        vad.preroll.clear();
+                        vad.speech.clear();
+                        vad.speaking = false;
+                        vad.echo = 0;
+                        vad.quiet = ECHO_GAP;
+                    }
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
                 },
@@ -137,9 +153,16 @@ impl Classic {
                         }
                     }
                 },
-                heard=hearing.join_next(),if !hearing.is_empty()=>{
+                heard=hearing.join_next(),if !hearing.is_empty() && (!actor.streaming_stt || input.is_empty())=>{
                     actor.dialog.working(-1);
                     let Some(Ok((phrase,heard)))=heard else { continue };
+                    if actor.streaming_stt && (phrase < oldest_stream_phrase || actor.closed.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    if actor.streaming_stt && actor.lost_pcm.load(Ordering::Acquire) {
+                        actor.dialog.finish_turn("stream_capture_overflow");
+                        break;
+                    }
                     match heard {
                         // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
                         Ok(_) if phrase<answered => {},
@@ -167,29 +190,74 @@ impl Classic {
                         continue;
                     }
                     vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
-                    let (started,finished)=vad.feed_chunks(&pcm);
-                    if vad.speaking {
-                        actor.dialog.confirmed_speech(std::time::Instant::now());
+                    if actor.streaming_stt && actor.lost_pcm.load(Ordering::Acquire) {
+                        actor.dialog.finish_turn("stream_capture_overflow");
+                        break;
                     }
-                    if started && barge && actor.sounding.load(Ordering::SeqCst) {
-                        tasks.abort_all();
-                        actor.generation.fetch_add(1,Ordering::SeqCst);
-                        actor.interrupted.store(true,Ordering::SeqCst);
+                    let chunk_size = if actor.streaming_stt { 320 } else { pcm.len().max(1) };
+                    let mut pending_stream_pcm = Vec::new();
+                    'input: for chunk in pcm.chunks(chunk_size) {
+                        let was_speaking = vad.speaking;
+                        let (started, finished) = vad.feed_chunks(chunk);
+                        if actor.streaming_stt {
+                            if started {
+                                hearing.abort_all();
+                                oldest_stream_phrase = phrases + 1;
+                                stream = context.host.stt_stream_peer(context.profile.effective_stt_engine())
+                                    .map(|peer| streaming::Turn::new(peer, context.profile.stt_model.clone(), context.settings.language.clone()));
+                                if let Some(turn) = stream.as_mut() {
+                                    turn.push(&vad.speech);
+                                }
+                            } else if was_speaking && let Some(turn) = stream.as_mut() {
+                                pending_stream_pcm.extend_from_slice(chunk);
+                                if pending_stream_pcm.len() >= jarvis_plugin_sdk::streaming_stt::MAX_FRAME_SAMPLES as usize || !vad.speaking {
+                                    turn.push(&pending_stream_pcm);
+                                    pending_stream_pcm.clear();
+                                }
+                            }
+                            if !vad.speaking && finished.is_empty() {
+                                stream.take(); // Classic rejected a false start.
+                            }
+                        }
+                        if vad.speaking {
+                            actor.dialog.confirmed_speech(std::time::Instant::now());
+                        }
+                        if started && barge && actor.sounding.load(Ordering::SeqCst) {
+                            tasks.abort_all();
+                            actor.generation.fetch_add(1,Ordering::SeqCst);
+                            actor.interrupted.store(true,Ordering::SeqCst);
+                        }
+                        for utt in finished {
+                            crate::lat::mark("конец фразы (VAD)");
+                            if single_reply {
+                                actor.dialog.block_followups();
+                            }
+                            phrases+=1;
+                            let me=actor.clone();let context=context.clone();let phrase=phrases;
+                            let turn = stream.take();
+                            actor.dialog.working(1);
+                            hearing.spawn(async move {
+                                let result = match turn {
+                                    Some(turn) => match turn.finish().await {
+                                        Ok(streaming::Outcome::Final(text)) => Ok(text),
+                                        Ok(streaming::Outcome::Wav) => me.recognize(&context, utt).await,
+                                        Err(error) => Err(error),
+                                    },
+                                    None => me.recognize(&context, utt).await,
+                                };
+                                (phrase, result)
+                            });
+                            if single_reply {
+                                break 'input;
+                            }
+                        }
                     }
-                    for utt in finished {
-                        crate::lat::mark("конец фразы (VAD)");
-                        if single_reply {
-                            actor.dialog.block_followups();
-                        }
-                        phrases+=1;
-                        let me=actor.clone();let context=context.clone();let phrase=phrases;
-                        actor.dialog.working(1);hearing.spawn(async move{(phrase,me.recognize(&context,utt).await)});
-                        if single_reply {
-                            break;
-                        }
+                    if let Some(turn) = stream.as_mut() {
+                        turn.push(&pending_stream_pcm);
                     }
                 },
             }}
+            drop(stream);
             hearing.shutdown().await;tasks.shutdown().await;actor.out.lock().unwrap().take();
         });me
     }
@@ -617,7 +685,16 @@ impl Classic {
 }
 impl Session for Classic {
     fn handles_commands(&self)->bool{true}
-    fn feed(&self,pcm:&[i16]){if !self.closed.load(Ordering::SeqCst){let _=self.frames.try_send(pcm.to_vec());}}
+    fn feed(&self,pcm:&[i16]){
+        if self.closed.load(Ordering::SeqCst) { return; }
+        if self.streaming_stt && pcm.len() > jarvis_plugin_sdk::streaming_stt::MAX_SAMPLES as usize {
+            self.lost_pcm.store(true, Ordering::Release);
+            return;
+        }
+        if self.frames.try_send(pcm.to_vec()).is_err() && self.streaming_stt {
+            self.lost_pcm.store(true, Ordering::Release);
+        }
+    }
     fn expect_reply_echo(&self,samples:usize){self.reply_echo.store(samples,Ordering::SeqCst);}
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}

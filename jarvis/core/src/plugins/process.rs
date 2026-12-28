@@ -499,7 +499,7 @@ impl Process {
         }))
     }
 
-    fn peer(&self) -> Option<Peer> {
+    pub(super) fn peer(&self) -> Option<Peer> {
         self.rpc.as_ref()?.lock().unwrap().clone()
     }
 

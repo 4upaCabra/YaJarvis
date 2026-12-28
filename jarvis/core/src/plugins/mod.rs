@@ -630,6 +630,11 @@ impl Manifest {
         {
             return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
         }
+        if self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
+            && (self.kind != "rust" || self.api != 2 || !self.provides("stt"))
+        {
+            return Err("Streaming STT requires a Rust API 2 provider with stt".into());
+        }
         if self.provides("realtime")
             && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
         {
@@ -1771,6 +1776,18 @@ impl Host {
             _ => return Err("Плагин не поддерживает текстовые запросы".into()),
         };
         result.map_err(|error| clip(&error, 300))
+    }
+
+    pub(crate) fn stt_stream_peer(&self, id: &str) -> Option<jarvis_plugin_sdk::process::rpc::Peer> {
+        let installed = self.inner.lock().unwrap();
+        let plugin = installed.plugins.get(id)?;
+        if plugin.manifest.api != 2 || !plugin.manifest.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY) {
+            return None;
+        }
+        match plugin.rt.as_ref()? {
+            Runtime::Process(process) if process.supports_stt() => process.peer().filter(|peer| peer.running()),
+            _ => None,
+        }
     }
 
     pub async fn plugin_stt(&self, id: &str, request: Value) -> Result<Value, String> {
