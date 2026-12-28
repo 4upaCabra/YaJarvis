@@ -37,7 +37,10 @@ pub async fn permit(State(_app): State<App>, Json(input): Json<Value>) -> Respon
         Ok(h) => h,
         Err(r) => return r,
     };
-    let seconds = input["seconds"].as_u64().unwrap_or(180).min(254) as u16;
+    let seconds = match home::zigbee::permit_seconds(&input, home::zigbee::is_station2()) {
+        Ok(seconds) => seconds,
+        Err(e) => return bad(e),
+    };
     match blocking(move || h.permit(seconds).map(|_| h.snapshot())).await {
         Ok(Ok(v)) => reply(StatusCode::OK, v),
         Ok(Err(e)) => bad(e),

@@ -8,6 +8,7 @@
   let room = $state("all");
   let openedId = $state("");
   let busy = $state("");
+  let removingId = $state("");
   let permitBusy = $state(false);
   let zigbeeBusy = $state(false);
   let showLog = $state(false);
@@ -15,11 +16,24 @@
   let draftRoom = $state("");
 
   let zigbee = $derived(data.zigbee || {});
+  let ezsp = $derived(zigbee.driver === "ezsp");
   let devices = $derived([...(data.devices || [])].sort((a, b) => (a.room || "яя").localeCompare(b.room || "яя", "ru") || a.name.localeCompare(b.name, "ru")));
   let rooms = $derived([...new Set(devices.map((d) => d.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")));
   let shown = $derived(room === "all" ? devices : devices.filter((d) => (d.room || "") === (room === "__none__" ? "" : room)));
   let opened = $derived(devices.find((d) => d.id === openedId) || null);
   let searching = $derived((zigbee.permit_left || 0) > 0);
+
+  function deviceStatus(d) {
+    if (d.interviewed) return brief(d) || KINDS[d.kind] || "Устройство";
+    if (!ezsp) return "Подключается…";
+    if (!zigbee.running) return "Zigbee не запущен";
+    const reading = brief(d);
+    if (reading) return reading;
+    const poll = zigbee.polls?.[d.id];
+    if (poll === "active") return "Идёт опрос…";
+    if (poll === "queued") return "Опрос запланирован";
+    return "Ждём сообщения устройства";
+  }
 
   function open(d) {
     openedId = d.id;
@@ -28,6 +42,7 @@
   }
 
   async function permit(seconds) {
+    if (ezsp && seconds && !confirm(`Открыть сеть Zigbee на ${seconds} секунд? Для сопряжения используется стандартный ключ. Могут подключиться соседние устройства.`)) return;
     permitBusy = true;
     try {
       await api("POST", "/api/home/zigbee/permit", { seconds });
@@ -88,13 +103,19 @@
   }
 
   async function remove() {
-    if (!opened || !confirm(`Удалить «${opened.name}» из сети? Чтобы вернуть, его придётся подключить заново.`)) return;
+    if (!opened || removingId) return;
+    const { id, name, kind } = opened;
+    const hint = ezsp && kind === "sensor" ? "\n\nЕсли датчик спит, коротко нажмите его кнопку перед подтверждением." : "";
+    if (!confirm(`Удалить «${name}» из сети? Чтобы вернуть, его придётся подключить заново.${hint}`)) return;
+    if (ezsp) removingId = id;
     try {
-      await api("DELETE", `/api/home/devices/${encodeURIComponent(opened.id)}`);
-      openedId = "";
+      await api("DELETE", `/api/home/devices/${encodeURIComponent(id)}`);
+      if (!ezsp || openedId === id) openedId = "";
       await reload();
     } catch (e) {
       toast(e.message, true);
+    } finally {
+      removingId = "";
     }
   }
 
@@ -106,7 +127,7 @@
   <div class="zb-b">
     {#if zigbee.running}
       <b>Zigbee на колонке</b>
-      <p>Канал {zigbee.channel || "—"} · сеть {zigbee.pan}. Устройства работают без Алисы, облака и Home Assistant.</p>
+      <p>Канал {zigbee.channel || "—"}{zigbee.pan ? ` · сеть ${zigbee.pan}` : ""}. Устройства работают без Алисы, облака и Home Assistant.</p>
     {:else if zigbee.available}
       <b>Zigbee не запущен</b>
       <p>{zigbee.note || "Запускается…"}</p>
@@ -134,7 +155,7 @@
       {#if searching}
         <button type="button" class="btn sm" disabled={permitBusy} onclick={() => permit(0)}>Остановить поиск</button>
       {:else}
-        <button type="button" class="btn primary sm" disabled={permitBusy} onclick={() => permit(180)}>{@html svg("plus", "ti")} Добавить устройство</button>
+        <button type="button" class="btn primary sm" disabled={permitBusy} onclick={() => permit(ezsp ? 90 : 180)}>{@html svg("plus", "ti")} Добавить устройство</button>
       {/if}
     </div>
   {/if}
@@ -173,7 +194,7 @@
           {/if}
         </div>
         <b class="name">{d.name}</b>
-        <span class="st-line">{d.interviewed ? (brief(d) || KINDS[d.kind] || "Устройство") : "Подключается…"}{room === "all" && d.room ? " · " + d.room : ""}</span>
+        <span class="st-line">{deviceStatus(d)}{room === "all" && d.room ? " · " + d.room : ""}</span>
         {#if d.kind === "light" && on && d.endpoints?.some((e) => e.inputs.includes(8))}
           <input class="rng" type="range" min="1" max="100" value={d.state?.brightness ?? 100} aria-label={"Яркость: " + d.name}
             onchange={(ev) => control(d, { brightness: Number(ev.currentTarget.value) })}>
@@ -249,7 +270,7 @@
     </label>
 
     <div class="row end">
-      <button type="button" class="btn ghost sm danger" onclick={remove}>{@html svg("trash", "ti")} Удалить</button>
+      <button type="button" class="btn ghost sm danger" disabled={!!removingId} onclick={remove}>{@html svg("trash", "ti")} {removingId === opened.id ? "Удаление…" : "Удалить"}</button>
       <button type="button" class="btn primary sm" onclick={save}>Сохранить</button>
     </div>
     <p class="tech">IEEE {opened.ieee} · адрес {opened.nwk?.toString(16).padStart(4, "0")}{opened.lqi != null ? " · сигнал " + opened.lqi : ""}{opened.last_seen ? " · на связи " + ago(opened.last_seen) : ""}</p>

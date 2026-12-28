@@ -179,6 +179,7 @@ pub(crate) enum Signal {
 }
 
 pub struct Home {
+    station2: bool,
     dir: PathBuf,
     library: Arc<library::Library>,
     devices: Mutex<BTreeMap<String, Device>>,
@@ -197,6 +198,13 @@ static HOME: OnceLock<Arc<Home>> = OnceLock::new();
 
 pub fn get() -> Option<Arc<Home>> {
     HOME.get().cloned()
+}
+
+pub(crate) async fn stop_station2() {
+    let coordinator = get().and_then(|h| h.zigbee.lock().unwrap().clone());
+    if let Some(c) = coordinator {
+        c.stop_station2().await;
+    }
 }
 
 fn now_s() -> i64 {
@@ -221,6 +229,10 @@ fn zigbee_start_block_note(hardware: bool, no_alice: bool, enabled: bool) -> Opt
 
 impl Home {
     pub fn open(dir: PathBuf) -> Arc<Self> {
+        Self::open_for_model(dir, zigbee::is_station2())
+    }
+
+    fn open_for_model(dir: PathBuf, station2: bool) -> Arc<Self> {
         let library = Arc::new(library::Library::load(&dir));
         let mut store: Store = std::fs::read(dir.join("home-devices.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         for d in store.devices.values_mut() {
@@ -234,6 +246,7 @@ impl Home {
         }
         let scenarios: Vec<Scenario> = std::fs::read(dir.join("home-scenarios.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let h = Arc::new(Self {
+            station2,
             dir,
             library,
             devices: Mutex::new(store.devices),
@@ -291,8 +304,11 @@ impl Home {
                         *h.zigbee_note.lock().unwrap() = String::new();
                         *h.zigbee.lock().unwrap() = Some(c.clone());
                         // устройства, которые не успели опросить
-                        let todo: Vec<(String, u16)> =
-                            h.devices.lock().unwrap().values().filter(|d| !d.interviewed && d.nwk != 0 && d.key.is_none()).map(|d| (d.ieee.clone(), d.nwk)).collect();
+                        let station2 = h.station2;
+                        let todo: Vec<_> = h.devices.lock().unwrap().values()
+                            .filter(|d| d.nwk != 0 && d.key.is_none() && d.poll_kind(station2).is_some())
+                            .map(|d| (d.ieee.clone(), d.nwk))
+                            .collect();
                         for (ieee, nwk) in todo {
                             c.spawn_interview(ieee, nwk);
                         }
@@ -314,6 +330,10 @@ impl Home {
                     Err(e) => {
                         log::warn!("zigbee: запуск не удался ({attempt}): {e}");
                         *h.zigbee_note.lock().unwrap() = format!("Zigbee не запустился: {e}");
+                        // Один сеанс ASH начинается со сброса NCP. Не повторяем его в цикле.
+                        if h.station2 {
+                            return;
+                        }
                     }
                 }
                 drop(h);
@@ -381,7 +401,13 @@ impl Home {
 
     pub fn snapshot(&self) -> Value {
         let z = self.zigbee.lock().unwrap().clone();
-        let zigbee = match &z {
+        let mut zigbee = match &z {
+            Some(c) if self.station2 => {
+                let i = c.info.lock().unwrap().clone();
+                json!({"available":true, "running":i.formed, "channel":i.channel, "permit_left":c.permit_left(),
+                    "polls": c.poll_statuses(),
+                    "note": if i.formed { "" } else { "Связь с Zigbee прервана. Проверьте журнал и перезапустите Джарвиса." }})
+            }
             Some(c) => {
                 let i = c.info.lock().unwrap().clone();
                 json!({"available": true, "running": true, "channel": i.channel, "pan": format!("{:04X}", i.pan),
@@ -389,6 +415,9 @@ impl Home {
             }
             None => json!({"available": zigbee::hardware_present(), "running": false, "permit_left": 0, "note": self.zigbee_note.lock().unwrap().clone()}),
         };
+        if self.station2 {
+            zigbee["driver"] = json!("ezsp");
+        }
         let log: Vec<Value> = self.log.lock().unwrap().iter().rev().take(30).map(|(t, s)| json!({"at": t, "text": s})).collect();
         json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": self.scenarios(), "log": log})
     }
@@ -444,10 +473,16 @@ impl Home {
                 let main = ds.get(&format!("zb:{}", d.ieee)).map_or("", |m| m.name.as_str());
                 return Err(format!("Это клавиша выключателя «{main}». Удалите его, и она уйдёт вместе с ним."));
             }
-            ds.retain(|_, x| x.id != d.id && (x.key.is_none() || x.ieee != d.ieee));
+            if !self.station2 {
+                ds.retain(|_, x| x.id != d.id && (x.key.is_none() || x.ieee != d.ieee));
+            }
             d
         };
-        if let Some(c) = self.zigbee.lock().unwrap().clone() {
+        if self.station2 {
+            let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
+            c.leave(&d.ieee, d.nwk)?;
+            self.devices.lock().unwrap().retain(|_, x| x.ieee != d.ieee);
+        } else if let Some(c) = self.zigbee.lock().unwrap().clone() {
             let _ = c.leave(&d.ieee, d.nwk);
         }
         self.save_devices();
@@ -467,6 +502,12 @@ impl Home {
             // яркость и цвет включают лампу сами (move to level with on/off), но не всякая лампа так умеет
             if d.state.get("on") == Some(&json!(false)) && cmd.get("on").is_none() {
                 cmd["on"] = json!(true);
+            }
+        }
+        if self.station2 {
+            c.verify(d.nwk, &d.ieee)?;
+            if cmd == json!({"refresh": true}) {
+                return c.read_device(d.nwk, &d.endpoints);
             }
         }
         zigbee::control(&c, d.nwk, &d.endpoints, &d.model, &d.manufacturer, Some(&self.library), &cmd)?;
@@ -598,13 +639,38 @@ impl Home {
     }
 }
 
+impl Device {
+    fn climate_ready(&self) -> bool {
+        self.model == "TS0201" && ["temperature", "humidity"].iter().all(|key| self.state.get(*key).is_some_and(Value::is_number))
+    }
+
+    fn poll_kind(&self, station2: bool) -> Option<zigbee::PollKind> {
+        if !self.interviewed {
+            return Some(zigbee::PollKind::Interview);
+        }
+        if station2 && self.model == "TS0201" && !self.climate_ready() {
+            return Some(zigbee::PollKind::Readings);
+        }
+        None
+    }
+}
+
 impl zigbee::Sink for Home {
+    fn poll_kind(&self, ieee: &str, nwk: u16) -> Option<zigbee::PollKind> {
+        self.devices.lock().unwrap().get(&format!("zb:{ieee}")).filter(|d| d.nwk == nwk).and_then(|d| d.poll_kind(self.station2))
+    }
+
     fn zigbee(&self, ev: Event) {
         match ev {
             Event::Joined { ieee, nwk } => {
                 let id = format!("zb:{ieee}");
                 let fresh = {
                     let mut ds = self.devices.lock().unwrap();
+                    if self.station2 {
+                        for old in ds.values_mut().filter(|d| d.nwk == nwk && d.ieee != ieee) {
+                            old.nwk = 0;
+                        }
+                    }
                     let fresh = !ds.contains_key(&id);
                     let d = ds.entry(id.clone()).or_insert_with(|| Device {
                         id: id.clone(),
@@ -666,7 +732,7 @@ impl zigbee::Sink for Home {
                             d.name = base;
                         }
                     }
-                    if interviewed {
+                    if interviewed && (!self.station2 || !d.interviewed) {
                         d.interviewed = true;
                         done_name = Some(d.name.clone());
                     }
@@ -691,6 +757,9 @@ impl zigbee::Sink for Home {
                         self.merge_state(&id, Map::new(), lqi, false); // выключатель на связи
                     } else {
                         self.merge_state(&id, state, lqi, false);
+                    }
+                    if self.station2 && self.devices.lock().unwrap().get(&id).is_some_and(|d| !d.interviewed && d.climate_ready()) {
+                        self.zigbee(Event::Info { ieee, manufacturer: None, model: None, endpoints: None, zone_type: None, interviewed: true });
                     }
                 }
             }
@@ -891,9 +960,14 @@ mod tests {
 
     #[test]
     fn every_key_of_a_wall_switch_is_a_device() {
+        check_wall_switch(false);
+        check_wall_switch(true);
+    }
+
+    fn check_wall_switch(station2: bool) {
         let dir = std::env::temp_dir().join(format!("jarvis-home-{}", crate::settings::rand_hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
-        let h = Home::open(dir.clone());
+        let h = Home::open_for_model(dir.clone(), station2);
         use zigbee::Sink;
         let ieee = "00124b0000000532";
         let info = || Event::Info { ieee: ieee.into(), manufacturer: Some("Yandex".into()), model: Some("YNDX-00532".into()), endpoints: Some(two_keys()), zone_type: None, interviewed: true };
@@ -923,7 +997,14 @@ mod tests {
         assert_eq!(h.lookup_nwk(0x4444).unwrap().1.len(), 7);
         // Клавишу отдельно не удалить, выключатель уходит целиком.
         assert!(h.remove_device(&second).unwrap_err().contains("Лампа"));
-        h.remove_device(&first).unwrap();
+        if station2 {
+            // До подтверждения выхода обе клавиши должны остаться в списке.
+            assert!(h.remove_device(&first).is_err());
+            assert_eq!(h.devices().len(), 2);
+            h.zigbee(Event::Left { ieee: ieee.into() });
+        } else {
+            h.remove_device(&first).unwrap();
+        }
         assert!(h.devices().is_empty());
         h.zigbee(Event::Joined { ieee: ieee.into(), nwk: 0x3987 });
         h.zigbee(info());

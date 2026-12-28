@@ -1,6 +1,9 @@
 //! Свой координатор Zigbee на модуле Telink колонки Midi. Работает, только когда Алиса выключена:
 //! тогда maind остановлен и порт модуля свободен. Сеть (ключ, PAN) живёт в самом модуле — не трогаем её,
 //! если она уже собрана.
+//! На Станции 2 для связи с модулем Zigbee используется ASH/EZSP.
+
+mod station2;
 
 use super::{
     hci::{Frame, Hci, Port},
@@ -20,8 +23,15 @@ use std::{
 pub const TTY: &str = "/dev/ttyS2";
 const GPIO_RESET: &str = "/sys/devices/platform/zigbee/zb-reset/value";
 
+pub fn is_station2() -> bool {
+    crate::hardware::station_model().id == "station2"
+}
+
 /// Модуль Zigbee есть на этой колонке.
 pub fn hardware_present() -> bool {
+    if is_station2() {
+        return cfg!(target_os = "linux") && std::path::Path::new(station2::TTY).exists();
+    }
     std::path::Path::new(GPIO_RESET).exists() && std::path::Path::new(TTY).exists()
 }
 
@@ -174,7 +184,14 @@ pub enum Event {
     Log(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PollKind {
+    Interview,
+    Readings,
+}
+
 pub trait Sink: Send + Sync {
+    fn poll_kind(&self, ieee: &str, nwk: u16) -> Option<PollKind>;
     fn zigbee(&self, ev: Event);
     /// ieee, эндпоинты, тип зоны, модель, производитель
     fn lookup_nwk(&self, nwk: u16) -> Option<(String, Vec<Endpoint>, Option<u16>, String, String)>;
@@ -184,16 +201,51 @@ pub trait Sink: Send + Sync {
     }
 }
 
+enum Radio {
+    Telink(Arc<Hci>),
+    Station2(Box<station2::Radio>),
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum ResponseKey {
+    Telink(u16, u8),
+    Station2 { nwk: u16, ep: u8, cluster: u16, seq: u8, command: u8 },
+}
+
+impl ResponseKey {
+    fn new(station2: bool, nwk: u16, ep: u8, cluster: u16, seq: u8, command: u8) -> Self {
+        if station2 {
+            Self::Station2 { nwk, ep, cluster, seq, command }
+        } else {
+            Self::Telink(nwk, seq)
+        }
+    }
+}
+
+pub fn permit_seconds(input: &Value, station2: bool) -> Result<u16, &'static str> {
+    if !station2 {
+        return Ok(input["seconds"].as_u64().unwrap_or(180).min(254) as u16);
+    }
+    if input.get("retry_device").is_some() {
+        return Err("Адресный поиск не поддерживается");
+    }
+    match input["seconds"].as_u64() {
+        Some(seconds @ 0..=90) => Ok(seconds as u16),
+        _ => Err("Укажите длительность поиска от 0 до 90 секунд"),
+    }
+}
+
 pub struct Coordinator {
-    hci: Arc<Hci>,
+    radio: Radio,
     sink: Weak<dyn Sink>,
     pub info: Mutex<NetInfo>,
     seq: AtomicU8,
-    pending: Mutex<HashMap<(u16, u8), mpsc::Sender<Vec<u8>>>>,
+    pending: Mutex<HashMap<ResponseKey, mpsc::Sender<Vec<u8>>>>,
     permit_until: Mutex<Option<Instant>>,
     interviewing: Mutex<HashSet<u16>>,
     /// Устройства, у которых дочитываем тип зоны IAS (сонные датчики отвечают не сразу).
     learning: Mutex<HashSet<String>>,
+    paired: Mutex<HashSet<String>>,
     pub unknown: Mutex<VecDeque<String>>,
     stop: AtomicBool,
 }
@@ -209,8 +261,41 @@ fn ieee_le(hex: &str) -> Vec<u8> {
 }
 
 impl Coordinator {
+    fn new(radio: Radio, sink: Weak<dyn Sink>, info: NetInfo) -> Arc<Self> {
+        Arc::new(Self {
+            radio,
+            sink,
+            info: Mutex::new(info),
+            seq: AtomicU8::new(1),
+            pending: Mutex::new(HashMap::new()),
+            permit_until: Mutex::new(None),
+            interviewing: Mutex::new(HashSet::new()),
+            learning: Mutex::new(HashSet::new()),
+            paired: Mutex::new(HashSet::new()),
+            unknown: Mutex::new(VecDeque::new()),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn telink(&self) -> Result<&Hci, String> {
+        match &self.radio {
+            Radio::Telink(hci) => Ok(hci),
+            _ => Err("Запрос предназначен для Миди".into()),
+        }
+    }
+
+    pub fn verify(&self, nwk: u16, ieee: &str) -> Result<(), String> {
+        if let Radio::Station2(radio) = &self.radio {
+            radio.verify(nwk, ieee)?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub fn open(sink: Weak<dyn Sink>) -> Result<Arc<Self>, String> {
+        if is_station2() {
+            return station2::open(sink);
+        }
         let port = super::hci::serial::Serial::open(TTY).map_err(|e| format!("{TTY}: {e}"))?;
         Self::start(Arc::new(port), sink, true)
     }
@@ -233,29 +318,18 @@ impl Coordinator {
                 }
             }
         }
-        let c = Arc::new(Self {
-            hci,
-            sink,
-            info: Mutex::new(NetInfo::default()),
-            seq: AtomicU8::new(1),
-            pending: Mutex::new(HashMap::new()),
-            permit_until: Mutex::new(None),
-            interviewing: Mutex::new(HashSet::new()),
-            learning: Mutex::new(HashSet::new()),
-            unknown: Mutex::new(VecDeque::new()),
-            stop: AtomicBool::new(false),
-        });
+        let c = Self::new(Radio::Telink(hci.clone()), sink, NetInfo::default());
         let mut info = c.nwk_info()?;
         if !info.formed {
             c.log("Zigbee: сети нет — создаю новую");
-            c.hci.request(0x0001, &[], None, Duration::from_secs(5))?;
+            hci.request(0x0001, &[], None, Duration::from_secs(5))?;
             std::thread::sleep(Duration::from_secs(6));
             info = c.nwk_info()?;
             if !info.formed {
                 return Err("модуль Zigbee не смог создать сеть".into());
             }
         }
-        if let Ok(Some(f)) = c.hci.request(0x0905, &[], Some((0x8905, Box::new(|_| true))), Duration::from_secs(3)) {
+        if let Ok(Some(f)) = hci.request(0x0905, &[], Some((0x8905, Box::new(|_| true))), Duration::from_secs(3)) {
             info.channel = f.data.first().copied().unwrap_or(0);
         }
         log::info!("zigbee: сеть PAN {:04x}, канал {}", info.pan, info.channel);
@@ -270,7 +344,6 @@ impl Coordinator {
                     if c.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let hci = c.hci.clone();
                     drop(c);
                     let Some(f) = hci.next_event(Duration::from_secs(1)) else { continue };
                     let Some(c) = w.upgrade() else { return };
@@ -283,7 +356,9 @@ impl Coordinator {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.hci.shutdown();
+        if let Radio::Telink(hci) = &self.radio {
+            hci.shutdown();
+        }
     }
 
     fn log(&self, s: &str) {
@@ -300,19 +375,33 @@ impl Coordinator {
     }
 
     fn nwk_info(&self) -> Result<NetInfo, String> {
-        let f = self.hci.request(0x0045, &[], Some((0x8045, Box::new(|_| true))), Duration::from_secs(4))?.ok_or("нет ответа")?;
+        let f = self.telink()?.request(0x0045, &[], Some((0x8045, Box::new(|_| true))), Duration::from_secs(4))?.ok_or("нет ответа")?;
         parse_nwk_info(&f.data).ok_or_else(|| "непонятный ответ модуля о сети".into())
     }
 
     pub fn permit_join(&self, seconds: u16) -> Result<(), String> {
-        let s = seconds.min(254) as u8;
-        self.hci.request(0x0034, &[0xFF, 0xFC, s, 0x00], None, Duration::from_secs(3))?;
-        *self.permit_until.lock().unwrap() = (s > 0).then(|| Instant::now() + Duration::from_secs(s as u64));
+        match &self.radio {
+            Radio::Station2(radio) => {
+                let mut until = self.permit_until.lock().unwrap();
+                let s = seconds.min(90) as u8;
+                radio.permit(s)?;
+                *until = (s > 0).then(|| Instant::now() + Duration::from_secs(s as u64));
+            }
+            Radio::Telink(hci) => {
+                let s = seconds.min(254) as u8;
+                hci.request(0x0034, &[0xFF, 0xFC, s, 0x00], None, Duration::from_secs(3))?;
+                *self.permit_until.lock().unwrap() = (s > 0).then(|| Instant::now() + Duration::from_secs(s as u64));
+            }
+        }
         Ok(())
     }
 
     pub fn permit_left(&self) -> u64 {
-        self.permit_until.lock().unwrap().map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs())
+        let remaining = self.permit_until.lock().unwrap().map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+        match self.radio {
+            Radio::Station2(_) => station2::permit_seconds_left(remaining),
+            Radio::Telink(_) => remaining.as_secs(),
+        }
     }
 
     fn next_seq(&self) -> u8 {
@@ -321,6 +410,10 @@ impl Coordinator {
 
     /// Сырой AF-кадр через команду Яндекса 0x0901: [2][адрес][эп отпр.][эп получ.][профиль][кластер][длина][данные].
     pub fn send_af(&self, nwk: u16, dst_ep: u8, profile: u16, cluster: u16, data: &[u8]) -> Result<(), String> {
+        if let Radio::Station2(radio) = &self.radio {
+            let payload = data.to_vec();
+            return radio.call(move |s| s.send(nwk, dst_ep, profile, cluster, &payload));
+        }
         let src_ep = if profile == 0 { 0 } else { 1 };
         let mut p = vec![0x02];
         p.extend_from_slice(&nwk.to_be_bytes());
@@ -330,7 +423,7 @@ impl Coordinator {
         p.extend_from_slice(&cluster.to_be_bytes());
         p.extend_from_slice(&(data.len() as u16).to_be_bytes());
         p.extend_from_slice(data);
-        let f = self.hci.request(0x0901, &p, Some((0x8901, Box::new(|_| true))), Duration::from_secs(4))?;
+        let f = self.telink()?.request(0x0901, &p, Some((0x8901, Box::new(|_| true))), Duration::from_secs(4))?;
         match f.and_then(|f| f.data.first().copied()) {
             Some(0) | None => Ok(()),
             Some(s) => Err(format!("устройство недоступно (статус {s:#04x})")),
@@ -341,9 +434,12 @@ impl Coordinator {
     #[allow(clippy::too_many_arguments)]
     pub fn zcl(&self, nwk: u16, ep: u8, cl: u16, specific: bool, manuf: Option<u16>, cmd: u8, payload: &[u8], wait: bool) -> Result<Option<Vec<u8>>, String> {
         let seq = self.next_seq();
+        let response = if cmd == 0x02 { 0x04 } else { 0x01 };
+        let station2 = matches!(self.radio, Radio::Station2(_));
+        let key = ResponseKey::new(station2, nwk, ep, cl, seq, response);
         let rx = wait.then(|| {
             let (tx, rx) = mpsc::channel();
-            self.pending.lock().unwrap().insert((nwk, seq), tx);
+            self.pending.lock().unwrap().insert(key, tx);
             rx
         });
         let res = self.send_af(nwk, ep, zcl::HA_PROFILE, cl, &zcl::frame(specific, manuf, seq, cmd, payload));
@@ -352,7 +448,9 @@ impl Coordinator {
             (Ok(()), None) => Ok(None),
             (Ok(()), Some(rx)) => rx.recv_timeout(Duration::from_secs(4)).map(Some).map_err(|_| "устройство не ответило".to_string()),
         };
-        self.pending.lock().unwrap().remove(&(nwk, seq));
+        if wait || !station2 {
+            self.pending.lock().unwrap().remove(&key);
+        }
         out
     }
 
@@ -391,14 +489,34 @@ impl Coordinator {
     }
 
     fn joined(self: &Arc<Self>, ieee: String, nwk: u16) {
+        self.register(ieee, nwk, true);
+    }
+
+    fn register(self: &Arc<Self>, ieee: String, nwk: u16, configure: bool) {
         self.emit(Event::Joined { ieee: ieee.clone(), nwk });
-        let known = self.sink.upgrade().and_then(|s| s.lookup_ieee(&ieee)).is_some_and(|(_, eps, _)| !eps.is_empty());
-        if !known {
-            self.spawn_interview(ieee, nwk);
+        if matches!(self.radio, Radio::Telink(_))
+            && self.sink.upgrade().and_then(|s| s.lookup_ieee(&ieee)).is_some_and(|(_, eps, _)| !eps.is_empty())
+        {
+            return;
         }
+        self.interview_async(ieee, nwk, configure);
     }
 
     pub fn spawn_interview(self: &Arc<Self>, ieee: String, nwk: u16) {
+        self.interview_async(ieee, nwk, matches!(self.radio, Radio::Telink(_)));
+    }
+
+    fn interview_async(self: &Arc<Self>, ieee: String, nwk: u16, configure: bool) {
+        if let Radio::Station2(radio) = &self.radio {
+            // Подтверждение TrustCenterJoin может прийти во время опроса.
+            if configure {
+                self.paired.lock().unwrap().insert(ieee.clone());
+            }
+            if configure || self.sink.upgrade().is_some_and(|s| s.poll_kind(&ieee, nwk).is_some()) {
+                radio.schedule(ieee, nwk, configure);
+            }
+            return;
+        }
         if !self.interviewing.lock().unwrap().insert(nwk) {
             return;
         }
@@ -409,6 +527,14 @@ impl Coordinator {
             }
             c.interviewing.lock().unwrap().remove(&nwk);
         });
+    }
+
+    fn read_zone_attributes(&self, ieee: &str, nwk: u16, ep: u8, cluster: u16, attrs: &[u16]) -> Result<Option<Vec<u8>>, String> {
+        self.verify(nwk, ieee)?;
+        let response = self.zcl(nwk, ep, cluster, false, None, 0x00, &zcl::read_attrs(attrs), true)?;
+        // Пока ждали ответ, короткий адрес мог перейти другому устройству.
+        self.verify(nwk, ieee)?;
+        Ok(response)
     }
 
     /// Дочитать тип зоны IAS (0x0001) и имя/модель у сонного датчика, когда он проснулся.
@@ -426,7 +552,7 @@ impl Coordinator {
                     std::thread::sleep(Duration::from_millis(700 * attempt as u64));
                 }
                 for e in endpoints.iter().filter(|e| e.inputs.contains(&cluster::IAS_ZONE)) {
-                    if let Ok(Some(r)) = c.zcl(nwk, e.id, cluster::IAS_ZONE, false, None, 0x00, &zcl::read_attrs(&[0x0001]), true) {
+                    if let Ok(Some(r)) = c.read_zone_attributes(&ieee, nwk, e.id, cluster::IAS_ZONE, &[0x0001]) {
                         let p = zcl::parse(&r).map(|x| x.1).unwrap_or(&[]);
                         for (a, _, v) in zcl::parse_read_rsp(p) {
                             if a == 0x0001
@@ -445,7 +571,7 @@ impl Coordinator {
                             }
                         }
                     }
-                    if let Ok(Some(r)) = c.zcl(nwk, e.id, cluster::BASIC, false, None, 0x00, &zcl::read_attrs(&[0x0004, 0x0005]), true) {
+                    if let Ok(Some(r)) = c.read_zone_attributes(&ieee, nwk, e.id, cluster::BASIC, &[0x0004, 0x0005]) {
                         let p = zcl::parse(&r).map(|x| x.1).unwrap_or(&[]);
                         let (mut mf, mut md) = (None, None);
                         for (a, _, v) in zcl::parse_read_rsp(p) {
@@ -477,14 +603,19 @@ impl Coordinator {
                 Ok(v) => return Ok(v),
                 Err(e) => last = e,
             }
-            std::thread::sleep(Duration::from_millis(400 * (i as u64 + 1)));
+            if i + 1 < n || matches!(self.radio, Radio::Telink(_)) {
+                std::thread::sleep(Duration::from_millis(400 * (i as u64 + 1)));
+            }
         }
         Err(last)
     }
 
     fn active_eps(&self, nwk: u16) -> Result<Vec<u8>, String> {
+        if let Radio::Station2(radio) = &self.radio {
+            return station2::active(&radio.call(move |s| s.describe(nwk, None))?);
+        }
         let b = nwk.to_be_bytes();
-        let f = self.hci.request(
+        let f = self.telink()?.request(
             0x0015,
             &[b[0], b[1], b[0], b[1]],
             Some((0x8015, Box::new(move |d| d.windows(2).any(|w| w == b) || d.windows(2).any(|w| w == [b[1], b[0]])))),
@@ -495,20 +626,34 @@ impl Coordinator {
     }
 
     fn simple_desc(&self, nwk: u16, ep: u8) -> Result<Endpoint, String> {
+        if let Radio::Station2(radio) = &self.radio {
+            return station2::descriptor(&radio.call(move |s| s.describe(nwk, Some(ep)))?, ep);
+        }
         let b = nwk.to_be_bytes();
-        let f = self.hci.request(0x0013, &[b[0], b[1], b[0], b[1], ep], Some((0x8013, Box::new(move |d| d.contains(&ep)))), Duration::from_secs(6))?;
+        let f = self.telink()?.request(0x0013, &[b[0], b[1], b[0], b[1], ep], Some((0x8013, Box::new(move |d| d.contains(&ep)))), Duration::from_secs(6))?;
         let d = f.ok_or("нет ответа")?.data;
         parse_simple_desc(&d, ep).ok_or_else(|| format!("непонятное описание эндпоинта {}", zcl::hex(&d)))
     }
 
     fn interview(self: &Arc<Self>, ieee: &str, nwk: u16) -> Result<(), String> {
-        self.log(&format!("Zigbee: новое устройство {ieee}, опрашиваю"));
-        let eps = self.retry(3, || self.active_eps(nwk))?;
+        self.verify(nwk, ieee)?;
+        let attempts = match self.radio {
+            Radio::Telink(_) => {
+                self.log(&format!("Zigbee: новое устройство {ieee}, опрашиваю"));
+                3
+            }
+            Radio::Station2(_) => {
+                self.log("Zigbee: опрашиваю устройство");
+                1
+            }
+        };
+        let eps = self.retry(attempts, || self.active_eps(nwk))?;
         let mut endpoints = vec![];
         for ep in eps {
-            match self.retry(3, || self.simple_desc(nwk, ep)) {
+            match self.retry(attempts, || self.simple_desc(nwk, ep)) {
                 Ok(e) => endpoints.push(e),
-                Err(e) => log::warn!("zigbee: {ieee} эп {ep}: {e}"),
+                Err(e) if matches!(self.radio, Radio::Telink(_)) => log::warn!("zigbee: {ieee} эп {ep}: {e}"),
+                Err(e) => log::warn!("zigbee: конечная точка {ep}: {e}"),
             }
         }
         if endpoints.is_empty() {
@@ -526,6 +671,20 @@ impl Coordinator {
                     }
                 }
             }
+        }
+        let interviewed = matches!(self.radio, Radio::Telink(_)) || model.as_ref().is_some_and(|m| !m.is_empty());
+        let configure = match self.radio {
+            Radio::Telink(_) => true,
+            Radio::Station2(_) => {
+                self.verify(nwk, ieee)?;
+                self.paired.lock().unwrap().remove(ieee)
+            }
+        };
+        if !configure {
+            // Восстановленные устройства сохраняют привязки и настройки отчётов Алисы.
+            self.emit(Event::Info { ieee: ieee.into(), manufacturer, model, endpoints: Some(endpoints.clone()), zone_type: None, interviewed });
+            self.refresh(nwk, &endpoints);
+            return Ok(());
         }
         let mut zone_type = None;
         self.emit(Event::Info { ieee: ieee.into(), manufacturer: manufacturer.clone(), model: model.clone(), endpoints: Some(endpoints.clone()), zone_type: None, interviewed: false });
@@ -604,9 +763,13 @@ impl Coordinator {
                 }
             }
         }
-        self.emit(Event::Info { ieee: ieee.into(), manufacturer, model, endpoints: Some(endpoints.clone()), zone_type, interviewed: true });
+        self.emit(Event::Info { ieee: ieee.into(), manufacturer, model, endpoints: Some(endpoints.clone()), zone_type, interviewed });
         self.refresh(nwk, &endpoints);
-        self.log(&format!("Zigbee: устройство {ieee} подключено"));
+        if matches!(self.radio, Radio::Telink(_)) {
+            self.log(&format!("Zigbee: устройство {ieee} подключено"));
+        } else if interviewed {
+            self.log("Zigbee: устройство подключено");
+        }
         Ok(())
     }
 
@@ -650,7 +813,9 @@ impl Coordinator {
             self.spawn_zone_learn(ieee.clone(), m.src, eps);
         }
         let Some((h, p)) = zcl::parse(&m.data) else { return };
-        if let Some(tx) = self.pending.lock().unwrap().remove(&(m.src, h.seq)) {
+        let station2 = matches!(self.radio, Radio::Station2(_));
+        let key = ResponseKey::new(station2, m.src, m.src_ep, m.cluster, h.seq, h.cmd);
+        if (!station2 || (h.from_server && !h.specific)) && let Some(tx) = self.pending.lock().unwrap().remove(&key) {
             let _ = tx.send(m.data.clone());
         }
         let mut state = Map::new();
@@ -685,7 +850,7 @@ impl Coordinator {
         } else if m.cluster == cluster::IAS_ZONE && h.from_server {
             match h.cmd {
                 0x00 if p.len() >= 2 => zcl::zone_state(u16::from_le_bytes([p[0], p[1]]), zone_type, &mut state),
-                0x01 => {
+                0x01 if matches!(self.radio, Radio::Telink(_)) || self.permit_left() > 0 => {
                     let _ = self.zcl(m.src, m.src_ep, cluster::IAS_ZONE, true, None, 0x00, &[0x00, 0x01], false);
                 }
                 _ => {}
@@ -720,6 +885,14 @@ impl Coordinator {
     }
 
     pub fn leave(&self, ieee: &str, nwk: u16) -> Result<(), String> {
+        self.verify(nwk, ieee)?;
+        if let Radio::Station2(radio) = &self.radio {
+            let id = u64::from_str_radix(ieee, 16).map_err(|_| "Неверный адрес Zigbee")?;
+            radio.call(move |s| s.leave(nwk, id))?;
+            radio.forget(id);
+            self.paired.lock().unwrap().remove(ieee);
+            return Ok(());
+        }
         let mut p = ieee_le(ieee);
         p.push(0x00);
         self.zdo(nwk, 0x0034, &p)
@@ -812,6 +985,27 @@ mod tests {
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn telink_matches_only_address_and_sequence() {
+        let key = |nwk, seq, ep, cluster, cmd| ResponseKey::new(false, nwk, ep, cluster, seq, cmd);
+        let sent = key(1, 7, 1, 6, 1);
+        assert!(sent == key(1, 7, 2, 0, 0x0b));
+        assert!(sent != key(2, 7, 1, 6, 1));
+        assert!(sent != key(1, 8, 1, 6, 1));
+        assert!(sent != ResponseKey::new(true, 1, 1, 6, 7, 1));
+    }
+
+    #[test]
+    fn permit_duration_depends_on_driver() {
+        assert_eq!(permit_seconds(&json!({}), false), Ok(180));
+        assert_eq!(permit_seconds(&json!({"seconds": 300}), false), Ok(254));
+        assert_eq!(permit_seconds(&json!({"seconds": 90}), true), Ok(90));
+        assert_eq!(permit_seconds(&json!({"seconds": 0}), true), Ok(0));
+        assert!(permit_seconds(&json!({}), true).is_err());
+        assert!(permit_seconds(&json!({"seconds": 91}), true).is_err());
+        assert!(permit_seconds(&json!({"seconds": 90, "retry_device": "zb:01"}), true).is_err());
     }
 
     #[test]
