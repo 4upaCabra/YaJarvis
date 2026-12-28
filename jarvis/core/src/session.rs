@@ -60,6 +60,7 @@ struct DState {
     delegations: i32,
     turn: i64,
     turn_user: String,
+    recent: Vec<String>,
     turn_bot: String,
     /// Итог инструментов («Включил …») — в конце ответа, даже если голос модели ещё дописывается.
     turn_note: String,
@@ -92,6 +93,7 @@ pub struct UserTurnSnapshot {
     pub turn_id: i64,
     pub text: String,
     pub user_turns: usize,
+    pub recent: Vec<String>,
     pub turn_complete: bool,
     pub user_finalized: bool,
     pub since_last_user_chunk: Duration,
@@ -307,6 +309,10 @@ impl Dialog {
         if st.turn != 0 {
             self.journal.update(st.turn, |t| t.live = false);
             self.journal.remember(st.turn);
+            if !st.turn_user.trim().is_empty() {
+                if st.recent.len() == 4 { st.recent.remove(0); }
+                st.recent.push(st.turn_user.chars().take(500).collect());
+            }
         }
         st.turn = 0;
     }
@@ -514,6 +520,7 @@ impl Dialog {
             turn_id: st.turn,
             text: st.turn_user.trim().to_string(),
             user_turns: st.user_turns,
+            recent: st.recent.clone(),
             turn_complete: st.turn_complete,
             user_finalized: st.user_finalized,
             since_last_user_chunk: st
@@ -622,6 +629,10 @@ impl Dialog {
         let mut st = self.st.lock().unwrap();
         st.last_input = Some(at);
         st.last_speech = Some(at);
+    }
+
+    pub(crate) fn speech_confirmed(&self) -> bool {
+        self.st.lock().unwrap().last_speech.is_some()
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -793,6 +804,9 @@ mod tests {
         let input = start + Duration::from_secs(7);
         dialog.heard_input(input);
         assert!(dialog.heard_input_since(start));
+        assert!(!dialog.speech_confirmed());
+        dialog.confirmed_speech(input);
+        assert!(dialog.speech_confirmed());
         assert!(!dialog.heard_input_since(input + Duration::from_millis(1)));
         assert!(!dialog.idle_at(8.0, start + Duration::from_secs(9)));
         assert!(dialog.idle_at(8.0, start + Duration::from_secs(16)));
@@ -1007,6 +1021,7 @@ mod tests {
         let turn2 = d.utterance().0;
         assert_ne!(turn1, turn2);
         assert!(d.acted(), "действие помнится до конца разговора");
+        assert_eq!(d.user_turn_snapshot().recent, ["переключи на аниме тян"]);
         assert!(!d.tool_called_on_turn(turn2));
 
         // Tool call BEFORE user transcript (immediately after previous turn completed)

@@ -3315,11 +3315,11 @@ impl Engine {
     /// Открыть разговор с моделью тем движком, который выбран у ассистента.
     #[allow(dead_code)]
     fn new_session(&self, s: &Settings, p: &Profile) -> Arc<dyn Session> {
-        self.new_session_with_wake(s, p, &self.listener.phrase(), None)
+        self.new_session_with_wake(s, p, &self.listener.phrase(), None, false)
     }
 
     /// Открыть разговор с моделью с явным словом активации.
-    fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
+    fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>, direct_answer: bool) -> Arc<dyn Session> {
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -3393,9 +3393,9 @@ impl Engine {
                 speaker,
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
-                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
-                brain: (!dot).then(|| self.brain(p)),
+                thread: if dot || direct_answer { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                instructions: if direct_answer { "Только распознай реплику. Не отвечай и не делегируй задачи.".into() } else if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
+                brain: (!dot && !direct_answer).then(|| self.brain(p)),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
                 proxy: Some(self.proxy.clone()),
@@ -4166,6 +4166,10 @@ impl Engine {
             self.rt.spawn(async move { t.prewarm().await });
         }
         let idle = p.effective_idle_s();
+        let recipient = if p.engine == "chatgpt" && !p.is_classic() && p.chatgpt_dot_id.is_empty() {
+            self.host.dialog_recipient(&source)
+        } else { None };
+        let mut speech_notified = false;
         let mut events = DialogEvents::new(&self.host, &p);
         let activation = (source == "слово").then_some(wake_phrase.as_str());
         if sure {
@@ -4243,6 +4247,7 @@ impl Engine {
                         .and_then(std::sync::Weak::upgrade)
                         .map_or_else(
                             || crate::session::UserTurnSnapshot {
+                                recent: Vec::new(),
                                 turn_id: 0,
                                 text: String::new(),
                                 user_turns: 0,
@@ -4283,7 +4288,7 @@ impl Engine {
                 emit_dialog_event_for(&self.host, "dialog.thinking", &p, serde_json::json!({}));
             }
             let session_from = opening_at.elapsed();
-            let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone());
+            let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), recipient.is_some());
             let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
@@ -4470,7 +4475,7 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
-                    if !x.dialog().muted() {
+                    if recipient.is_none() && !x.dialog().muted() {
                         let is_loud = loud(&pcm);
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
@@ -4637,6 +4642,10 @@ impl Engine {
                 close(&sess);
                 return None;
             }
+            if let Some(rt) = &recipient && !speech_notified && x.dialog().speech_confirmed() {
+                speech_notified = true;
+                rt.emit_event(&serde_json::json!({"type":"dialog.speech_started", "source":source}));
+            }
             let working = x.dialog().delegations() > 0;
             if working && !was_working && !speaking {
                 if self.leds.phase() == Mode::Listening {
@@ -4747,7 +4756,34 @@ impl Engine {
                     command_settled_stop(schedule, is_stop, urgent_stop, finalized, since, quiet_for)
                 };
                 x.dialog().hold_dictation(id, dictating && !settled);
-                if settled {
+                if let Some(crate::plugins::Runtime::Process(owner)) = &recipient && !is_stop
+                    && (finalized || note_settled(false, since, quiet_for)) {
+                    // Only the requesting plugin gets this transcript. Never retry as a generic command.
+                    self.leds.set(Mode::Thinking);
+                    x.dialog().mute();
+                    let reply = self.rt.block_on(owner.request("dialog.answer", serde_json::json!({"text":text}), Duration::from_secs(12)));
+                    log::info!("dialog.answer: {}", if reply.as_ref().is_ok_and(|v| v.is_string()) { "handled" } else { "unconfirmed" });
+                    let answer = match &reply {
+                        Ok(v) => v.as_str().unwrap_or("Окно ответа закрыто."),
+                        Err(_) => "Не удалось подтвердить отправку. Проверьте ответ на экране.",
+                    };
+                    x.dialog().annotate("плагин", answer);
+                    x.dialog().finish_turn("");
+                    close(&sess);
+                    let aborted = {
+                        let mut st = self.st.lock().unwrap();
+                        st.live = None;
+                        st.aborted || self.speech_epoch.load(Ordering::SeqCst) != converse_epoch
+                    };
+                    if !aborted && !answer.is_empty() {
+                        if let Err(err) = self.say_aloud_with_profile(answer, Duration::from_secs(18), Some(&p.id), false) {
+                            log::info!("озвучка подтверждения: {err}");
+                        }
+                    }
+                    events.ended(if aborted { "stop" } else { "command" });
+                    return None;
+                }
+                if settled && (recipient.is_none() || is_stop) {
                     checked = id;
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);

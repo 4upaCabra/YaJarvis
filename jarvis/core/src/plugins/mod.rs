@@ -799,10 +799,10 @@ impl Runtime {
             Runtime::Lua(n) => n.tools(),
         }
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    async fn call_tool(&self, name: &str, args: &str, turn: Option<&(crate::session::UserTurnSnapshot, bool)>) -> Option<String> {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.call_tool(name, args).await,
+            Runtime::Process(n) => n.call_tool(name, args, turn).await,
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.call_tool(name, args).await,
             #[cfg(feature = "lua")]
@@ -1874,8 +1874,12 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+        self.call_tool_on_turn(name, args, None).await
+    }
+
+    pub async fn call_tool_on_turn(&self, name: &str, args: &str, turn: Option<&(crate::session::UserTurnSnapshot, bool)>) -> Option<String> {
         for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args).await {
+            if let Some(r) = rt.call_tool(name, args, turn).await {
                 return Some(r);
             }
         }
@@ -1938,6 +1942,16 @@ impl Host {
         } else {
             (CommandOutcome::None, None)
         }
+    }
+
+    pub(crate) fn dialog_recipient(&self, source: &str) -> Option<Runtime> {
+        let inner = self.inner.lock().unwrap();
+        let p = inner.plugins.get(source.strip_prefix("plugin:")?)?;
+        if !p.manifest.provides("dialog_answer") || !["dialog", "dialog.listen"].iter()
+            .all(|right| p.manifest.permissions.iter().any(|v| v == *right)) {
+            return None;
+        }
+        Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
     /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.

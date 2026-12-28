@@ -1599,7 +1599,13 @@ impl Tools {
                 if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
                 weather_args.to_string()
             } else { args.to_owned() };
-            if let Some(res) = self.host.call_tool(name, &args).await {
+            // A tool can arrive before dialog.thinking, or without it in live voice mode.
+            let turn = self.session_ctx.lock().unwrap().as_ref().and_then(|ctx| {
+                let turn = (ctx.user_turn)();
+                let recognized = ctx.speaker.as_ref().and_then(|s| s.current()).is_some_and(|m| m.confident);
+                (turn.turn_id != 0 && !turn.text.is_empty()).then_some((turn, recognized))
+            });
+            if let Some(res) = self.host.call_tool_on_turn(name, &args, turn.as_ref()).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
@@ -1870,6 +1876,7 @@ mod tests {
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 0,
                 text: String::new(),
                 user_turns: 0,
@@ -2115,6 +2122,7 @@ mod tests {
         assert!(out_res.contains("только во время голосового"));
 
         let mk_snap = |turn_id: i64, text: &str| crate::session::UserTurnSnapshot {
+            recent: Vec::new(),
             turn_id,
             text: text.to_string(),
             user_turns: 1,
@@ -2438,6 +2446,7 @@ mod tests {
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 1,
                 text: "включи мою волну".into(),
                 user_turns: 1,

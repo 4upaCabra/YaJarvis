@@ -293,6 +293,7 @@ pub struct Process {
     tts: bool,
     music: bool,
     events: bool,
+    dialog_context: bool,
 }
 
 impl Process {
@@ -396,6 +397,7 @@ impl Process {
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
             music: manifest.provides("music"),
+            dialog_context: manifest.permissions.iter().any(|p| p == "dialog.context"),
             events: manifest.provides("events")
                 || manifest.permissions.iter().any(|p| p == "events"),
         }))
@@ -497,6 +499,7 @@ impl Process {
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
             music: manifest.provides("music"),
+            dialog_context: manifest.permissions.iter().any(|p| p == "dialog.context"),
             events: manifest.provides("events")
                 || manifest.permissions.iter().any(|p| p == "events"),
         }))
@@ -573,7 +576,7 @@ impl Process {
             .map_err(|_| "Rust-плагин не ответил вовремя")?
             .map_err(|_| "Rust-плагин остановлен")?
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, turn: Option<&(crate::session::UserTurnSnapshot, bool)>) -> Option<String> {
         if !self.running() || !self.tools.iter().any(|tool| tool["name"] == name) {
             return None;
         }
@@ -581,11 +584,20 @@ impl Process {
             Ok(value) => value,
             Err(_) => return Some("Неверные аргументы инструмента".into()),
         };
+        let mut params = json!({"name":name,"arguments":arguments});
+        if self.events && let Some((snapshot, recognized)) = turn {
+            params["user_turn_id"] = json!(snapshot.turn_id);
+            if self.dialog_context {
+                params["recognized"] = json!(recognized);
+                params["user_text"] = json!(snapshot.text);
+                params["recent"] = json!(snapshot.recent);
+            }
+        }
         Some(
             match self
                 .request(
                     "tool",
-                    json!({"name":name,"arguments":arguments}),
+                    params,
                     Duration::from_secs(15),
                 )
                 .await
