@@ -58,6 +58,9 @@ pub struct Device {
     /// Это вторая (третья…) клавиша выключателя: номер её канала Zigbee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<u8>,
+    // Разрешение забыть устройство действует только до следующего сообщения или перезапуска.
+    #[serde(skip)]
+    pub(crate) leave_failed: bool,
 }
 
 impl Device {
@@ -360,11 +363,17 @@ impl Home {
     }
 
     fn save_devices(&self) {
-        *self.dirty.lock().unwrap() = None;
+        let mut dirty = self.dirty.lock().unwrap();
         let store = Store { devices: self.devices.lock().unwrap().clone() };
-        if let Ok(b) = serde_json::to_vec_pretty(&store) {
-            let _ = write_atomic(&self.dir.join("home-devices.json"), &b, 0o600);
+        if self.write_devices(&store).is_ok() {
+            *dirty = None;
         }
+    }
+
+    fn write_devices(&self, store: &Store) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+        write_atomic(&self.dir.join("home-devices.json"), &data, 0o600)
+            .map_err(|e| format!("Не удалось сохранить список устройств: {e}"))
     }
 
     fn mark_dirty(&self) {
@@ -415,11 +424,13 @@ impl Home {
             }
             None => json!({"available": zigbee::hardware_present(), "running": false, "permit_left": 0, "note": self.zigbee_note.lock().unwrap().clone()}),
         };
+        let devices = self.devices();
         if self.station2 {
             zigbee["driver"] = json!("ezsp");
+            zigbee["can_forget"] = json!(devices.iter().filter(|d| d.leave_failed).map(|d| &d.id).collect::<Vec<_>>());
         }
         let log: Vec<Value> = self.log.lock().unwrap().iter().rev().take(30).map(|(t, s)| json!({"at": t, "text": s})).collect();
-        json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": self.scenarios(), "log": log})
+        json!({"zigbee": zigbee, "devices": devices, "scenarios": self.scenarios(), "log": log})
     }
 
     pub fn permit(&self, seconds: u16) -> Result<(), String> {
@@ -480,13 +491,48 @@ impl Home {
         };
         if self.station2 {
             let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
-            c.leave(&d.ieee, d.nwk)?;
+            if let Err(e) = c.leave(&d.ieee, d.nwk) {
+                if let Some(current) = self.devices.lock().unwrap().get_mut(id)
+                    && current.nwk == d.nwk && current.last_seen == d.last_seen
+                {
+                    current.leave_failed = true;
+                }
+                return Err(e);
+            }
             self.devices.lock().unwrap().retain(|_, x| x.ieee != d.ieee);
         } else if let Some(c) = self.zigbee.lock().unwrap().clone() {
             let _ = c.leave(&d.ieee, d.nwk);
         }
         self.save_devices();
         self.push_log(&format!("Удалено: {}", d.name));
+        Ok(())
+    }
+
+    /// Удаляет только локальные данные. Радиокоманд и изменений сценариев нет.
+    pub fn forget_device(&self, id: &str, nwk: u16, last_seen: i64) -> Result<(), String> {
+        if !self.station2 {
+            return Err("Локальное удаление доступно только на Станции 2".into());
+        }
+        let d = {
+            // Сериализуем запись с фоновым сохранением. При ошибке карточка остаётся в памяти.
+            let mut dirty = self.dirty.lock().unwrap();
+            let mut devices = self.devices.lock().unwrap();
+            let d = devices.get(id).ok_or("Устройство не найдено")?;
+            if d.key.is_some() || !d.leave_failed || d.nwk != nwk || d.last_seen != last_seen {
+                return Err("Состояние устройства изменилось. Повторите удаление.".into());
+            }
+            let d = d.clone();
+            let mut store = Store { devices: devices.clone() };
+            store.devices.retain(|_, other| other.ieee != d.ieee);
+            self.write_devices(&store)?;
+            *devices = store.devices;
+            *dirty = None;
+            d
+        };
+        if let Some(c) = self.zigbee.lock().unwrap().clone() {
+            c.forget_local(&d.ieee);
+        }
+        self.push_log(&format!("Удалено из YaJarvis: {}", d.name));
         Ok(())
     }
 
@@ -533,6 +579,7 @@ impl Home {
             let mut ds = self.devices.lock().unwrap();
             let Some(d) = ds.get_mut(id) else { return };
             if !local {
+                d.leave_failed = false;
                 d.last_seen = now_s();
                 if lqi.is_some() {
                     d.lqi = lqi;
@@ -669,6 +716,7 @@ impl zigbee::Sink for Home {
                     if self.station2 {
                         for old in ds.values_mut().filter(|d| d.nwk == nwk && d.ieee != ieee) {
                             old.nwk = 0;
+                            old.leave_failed = false;
                         }
                     }
                     let fresh = !ds.contains_key(&id);
@@ -680,6 +728,7 @@ impl zigbee::Sink for Home {
                         ..Default::default()
                     });
                     d.nwk = nwk;
+                    d.leave_failed = false;
                     d.last_seen = now_s();
                     for key in ds.values_mut().filter(|d| d.key.is_some() && d.ieee == ieee) {
                         key.nwk = nwk;

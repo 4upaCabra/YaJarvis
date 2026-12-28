@@ -1172,6 +1172,107 @@ mod tests {
     }
 
     #[test]
+    fn forget_after_failed_leave_only_removes_local_switch_and_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("station2-forget-{}", crate::settings::rand_hex(5)));
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::open_for_model(dir.clone(), true);
+        let sink: Arc<dyn Sink> = home.clone();
+        let (jobs, pending) = mpsc::sync_channel(2);
+        let radio = Radio {
+            jobs,
+            released: tokio::sync::watch::channel(false).1,
+            addresses: Mutex::default(),
+            polls: Mutex::default(),
+            joining: Mutex::default(),
+        };
+        // Короткий адрес уже занят другим устройством. Leave должен завершиться ошибкой.
+        let other = radio.remember(7, 2).unwrap();
+        let c = Coordinator::new(
+            super::super::Radio::Station2(Box::new(radio)),
+            Arc::downgrade(&sink),
+            NetInfo::default(),
+        );
+        *home.zigbee.lock().unwrap() = Some(c.clone());
+        let ieee = "0000000000000001";
+        let id = format!("zb:{ieee}");
+        let key = format!("{id}:2");
+        home.zigbee(Event::Joined {
+            ieee: ieee.into(),
+            nwk: 7,
+        });
+        home.zigbee(Event::Joined {
+            ieee: other.clone(),
+            nwk: 8,
+        });
+        let mut second = home.device(&id).unwrap();
+        second.id = key.clone();
+        second.key = Some(2);
+        home.devices.lock().unwrap().insert(key.clone(), second);
+        let forget = || home.forget_device(&id, 7, home.device(&id).unwrap().last_seen);
+        assert!(forget().is_err());
+        assert!(home.remove_device(&id).is_err());
+        assert_eq!(
+            home.snapshot()["zigbee"]["can_forget"],
+            serde_json::json!([id])
+        );
+        assert!(
+            home.forget_device(&key, 7, home.device(&key).unwrap().last_seen)
+                .is_err()
+        );
+        assert!(home.forget_device(&id, 7, -1).is_err());
+        assert!(
+            home.forget_device(&id, 8, home.device(&id).unwrap().last_seen)
+                .is_err()
+        );
+        home.zigbee(Event::Joined {
+            ieee: ieee.into(),
+            nwk: 7,
+        });
+        assert!(forget().is_err());
+        assert!(home.remove_device(&id).is_err());
+        home.zigbee(Event::State {
+            ieee: ieee.into(),
+            endpoint: 2,
+            state: Default::default(),
+            lqi: Some(100),
+        });
+        assert!(forget().is_err());
+        assert!(home.remove_device(&id).is_err());
+        let super::super::Radio::Station2(radio) = &c.radio else {
+            unreachable!()
+        };
+        radio.schedule(ieee.into(), 7, false);
+        c.paired.lock().unwrap().insert(ieee.into());
+
+        // Если список не удалось сохранить, можно повторить действие без нового Leave.
+        let moved = dir.with_extension("moved");
+        fs::rename(&dir, &moved).unwrap();
+        assert!(forget().is_err());
+        assert!(home.device(&id).is_some());
+        assert!(home.device(&key).is_some());
+        assert!(radio.polls.lock().unwrap().devices.contains_key(ieee));
+        fs::rename(moved, &dir).unwrap();
+
+        forget().unwrap();
+        assert!(home.device(&id).is_none());
+        assert!(home.device(&key).is_none());
+        assert!(radio.polls.lock().unwrap().devices.is_empty());
+        assert!(!c.paired.lock().unwrap().contains(ieee));
+        assert_eq!(radio.resolve(7).unwrap(), other);
+        assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let reopened = Home::open_for_model(dir.clone(), true);
+        assert_eq!(reopened.devices().len(), 1);
+        assert!(reopened.device(&format!("zb:{other}")).is_some());
+        reopened.zigbee(Event::Joined {
+            ieee: ieee.into(),
+            nwk: 9,
+        });
+        assert!(reopened.device(&id).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn permit_stays_open_until_the_deadline() {
         assert_eq!(permit_seconds_left(Duration::from_secs(90)), 90);
         assert_eq!(permit_seconds_left(Duration::from_millis(1001)), 2);

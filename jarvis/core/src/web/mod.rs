@@ -218,6 +218,7 @@ pub fn router(app: App) -> Router {
         .route("/api/home/zigbee/debug", get(home::debug))
         .route("/api/home/devices/{id}", put(home::update_device).delete(home::delete_device))
         .route("/api/home/devices/{id}/control", post(home::control))
+        .route("/api/home/devices/{id}/forget", post(home::forget_device))
         .route("/api/home/scenarios", post(home::save_scenario))
         .route("/api/home/scenarios/try", post(home::try_action))
         .route("/api/home/scenarios/{id}", delete(home::delete_scenario))

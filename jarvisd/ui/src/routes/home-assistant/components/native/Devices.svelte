@@ -21,6 +21,7 @@
   let rooms = $derived([...new Set(devices.map((d) => d.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")));
   let shown = $derived(room === "all" ? devices : devices.filter((d) => (d.room || "") === (room === "__none__" ? "" : room)));
   let opened = $derived(devices.find((d) => d.id === openedId) || null);
+  let canForget = $derived(ezsp && opened && opened.key == null && zigbee.can_forget?.includes(opened.id));
   let searching = $derived((zigbee.permit_left || 0) > 0);
 
   function deviceStatus(d) {
@@ -114,8 +115,28 @@
       await reload();
     } catch (e) {
       toast(e.message, true);
+      if (ezsp && !e.offline && openedId === id) await reload();
     } finally {
       removingId = "";
+    }
+  }
+
+  async function forget() {
+    if (!canForget || removingId) return;
+    const { id, name, nwk, last_seen } = opened;
+    const keys = devices.some((d) => d.ieee === opened.ieee && d.key != null);
+    const target = keys ? `«${name}» и все его клавиши` : `«${name}»`;
+    if (!confirm(`Забыть ${target} в YaJarvis?\n\nУстройство не получит команду выхода из сети. Если оно выйдет на связь, карточка может появиться снова. Сценарии останутся без изменений.`)) return;
+    removingId = id;
+    try {
+      await api("POST", `/api/home/devices/${encodeURIComponent(id)}/forget`, { confirm: true, nwk, last_seen });
+      if (openedId === id) openedId = "";
+      toast("Карточка удалена из YaJarvis");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      removingId = "";
+      await reload();
     }
   }
 
@@ -273,6 +294,12 @@
       <button type="button" class="btn ghost sm danger" disabled={!!removingId} onclick={remove}>{@html svg("trash", "ti")} {removingId === opened.id ? "Удаление…" : "Удалить"}</button>
       <button type="button" class="btn primary sm" onclick={save}>Сохранить</button>
     </div>
+    {#if canForget}
+      <div class="forget">
+        <p>Выход из сети не подтверждён. Можно удалить карточку только из YaJarvis.</p>
+        <button type="button" class="btn ghost sm danger" disabled={!!removingId} onclick={forget}>Забыть в YaJarvis</button>
+      </div>
+    {/if}
     <p class="tech">IEEE {opened.ieee} · адрес {opened.nwk?.toString(16).padStart(4, "0")}{opened.lqi != null ? " · сигнал " + opened.lqi : ""}{opened.last_seen ? " · на связи " + ago(opened.last_seen) : ""}</p>
   </div>
 {/if}
@@ -333,6 +360,8 @@
   .x:hover { background: var(--raise); color: var(--fg); }
   .x :global(.i) { width: 16px; height: 16px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .forget { border-top: 1px solid var(--line2); padding-top: 12px; }
+  .forget p { margin: 0 0 8px; color: var(--fg2); font-size: 13px; }
   .row.end { justify-content: space-between; }
   .row :global(.ti) { width: 14px; height: 14px; }
   .fld { display: grid; gap: 6px; font-size: 13px; color: var(--fg2); }

@@ -884,13 +884,21 @@ impl Coordinator {
         self.emit(Event::State { ieee, endpoint: m.src_ep, state, lqi: m.lqi });
     }
 
+    pub(super) fn forget_local(&self, ieee: &str) {
+        if let Radio::Station2(radio) = &self.radio
+            && let Ok(id) = u64::from_str_radix(ieee, 16)
+        {
+            radio.forget(id);
+            self.paired.lock().unwrap().remove(ieee);
+        }
+    }
+
     pub fn leave(&self, ieee: &str, nwk: u16) -> Result<(), String> {
         self.verify(nwk, ieee)?;
         if let Radio::Station2(radio) = &self.radio {
             let id = u64::from_str_radix(ieee, 16).map_err(|_| "Неверный адрес Zigbee")?;
             radio.call(move |s| s.leave(nwk, id))?;
-            radio.forget(id);
-            self.paired.lock().unwrap().remove(ieee);
+            self.forget_local(ieee);
             return Ok(());
         }
         let mut p = ieee_le(ieee);

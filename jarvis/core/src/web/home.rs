@@ -68,6 +68,28 @@ pub async fn delete_device(State(_app): State<App>, Path(id): Path<String>) -> R
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct ForgetDevice {
+    nwk: u16,
+    last_seen: i64,
+    confirm: bool,
+}
+
+pub async fn forget_device(Path(id): Path<String>, Json(input): Json<ForgetDevice>) -> Response {
+    if !input.confirm {
+        return bad("Подтвердите удаление из YaJarvis");
+    }
+    let h = match home() {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match blocking(move || h.forget_device(&id, input.nwk, input.last_seen)).await {
+        Ok(Ok(())) => super::ok(),
+        Ok(Err(e)) => bad(e),
+        Err(r) => r,
+    }
+}
+
 pub async fn control(State(_app): State<App>, Path(id): Path<String>, Json(input): Json<Value>) -> Response {
     let h = match home() {
         Ok(h) => h,
