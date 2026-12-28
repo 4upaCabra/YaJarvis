@@ -69,23 +69,25 @@ pub fn profile_threshold(s: &crate::settings::Settings, profile_id: &str) -> f32
 }
 
 /// Ассистент, которого нужно выбрать по голосу в начале разговора.
-/// Только при включённой настройке, уверенном совпадении и существующем привязанном профиле.
+/// Только если человеку включён выбор ассистента по голосу, совпадение уверенное
+/// и привязанный профиль существует.
 pub fn voice_profile_target<'a>(
     s: &'a crate::settings::Settings,
     current_profile_id: &str,
     matched: Option<&SpeakerMatch>,
 ) -> Option<&'a crate::settings::Profile> {
-    if !s.bio_auto_profile {
-        return None;
-    }
     let m = matched?;
-    if !m.confident || m.profile_id.is_empty() || m.profile_id == current_profile_id {
+    if !m.confident || !m.auto_assistant || m.profile_id.is_empty() || m.profile_id == current_profile_id {
         return None;
     }
     s.profiles.iter().find(|p| p.id == m.profile_id)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprint {
     pub id: String,
     pub name: String,
@@ -94,6 +96,30 @@ pub struct Voiceprint {
     /// Id образцов, по одному на `embeddings`. Сам звук не хранится.
     #[serde(default)]
     pub sample_ids: Vec<String>,
+    /// Не узнавать этого человека по голосу (его голосовые образцы игнорируются при совпадении).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Хранить личную память этого человека (если false — он как гость, разговоры не пишутся).
+    #[serde(default = "default_true")]
+    pub memory: bool,
+    /// Выбирать его ассистента по уверенно узнанному голосу в начале разговора.
+    #[serde(default)]
+    pub auto_assistant: bool,
+}
+
+impl Default for Voiceprint {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            profile_id: String::new(),
+            embeddings: Vec::new(),
+            sample_ids: Vec::new(),
+            disabled: false,
+            memory: true,
+            auto_assistant: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -103,13 +129,19 @@ pub struct BioAnalysis {
     pub gender: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SpeakerMatch {
     pub id: String,
     pub name: String,
     pub profile_id: String,
     pub score: f32,
     pub confident: bool,
+    /// У человека включена личная память (плагинам не отдаём — состав ctx.speaker не меняется).
+    #[serde(skip)]
+    pub memory: bool,
+    /// Человеку разрешено выбирать своего ассистента по голосу (тоже только внутреннее).
+    #[serde(skip)]
+    pub auto_assistant: bool,
 }
 
 #[derive(Debug)]
@@ -217,11 +249,25 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| !p.embeddings.is_empty())
     }
 
+    /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
+    pub fn has_recognizable(&self) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
+    }
+
     pub fn list_view(&self) -> Value {
         let prints = self.prints.lock().unwrap();
         let list: Vec<Value> = prints
             .iter()
-            .map(|p| json!({"id": p.id, "name": p.name, "profile_id": p.profile_id, "samples": p.embeddings.len(), "sample_ids": p.sample_ids}))
+            .map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "profile_id": p.profile_id,
+                "samples": p.embeddings.len(),
+                "sample_ids": p.sample_ids,
+                "recognize": !p.disabled,
+                "memory": p.memory,
+                "auto_assistant": p.auto_assistant,
+            }))
             .collect();
         json!({"available": self.available(), "max_samples": MAX_SAMPLES, "voiceprints": list})
     }
@@ -278,6 +324,56 @@ impl BioStore {
         Ok(view)
     }
 
+    /// Включать/выключать узнавание человека по голосу, не удаляя образцы.
+    pub fn set_recognize(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.update_person(id, |p| p.disabled = !enabled)
+    }
+
+    /// Включать/выключать личную память человека.
+    pub fn set_memory(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.update_person(id, |p| p.memory = enabled)
+    }
+
+    /// Включать/выключать персональный выбор ассистента по голосу.
+    pub fn set_auto_assistant(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.update_person(id, |p| p.auto_assistant = enabled)
+    }
+
+    fn update_person(&self, id: &str, f: impl FnOnce(&mut Voiceprint)) -> Result<(), String> {
+        let mut current = self.prints.lock().unwrap();
+        let mut next = current.clone();
+        let person = next.iter_mut().find(|p| p.id == id).ok_or("Человек не найден")?;
+        let before = person.clone();
+        f(person);
+        if *person == before {
+            return Ok(());
+        }
+        self.commit(&mut current, next)
+    }
+
+    /// Однократная миграция старых настроек (bio_enabled/bio_auto_profile/people_off/people_auto_assistant)
+    /// в поля людей. Возвращает true, если что-то изменилось.
+    pub fn migrate_legacy(&self, bio_enabled: bool, bio_auto_profile: bool, people_off: &[String], people_auto: &[String]) -> bool {
+        let mut current = self.prints.lock().unwrap();
+        let mut next = current.clone();
+        for p in &mut next {
+            if !bio_enabled {
+                p.disabled = true;
+            }
+            if (bio_auto_profile || people_auto.iter().any(|x| x == &p.id)) && !p.profile_id.is_empty() {
+                p.auto_assistant = true;
+            }
+            if people_off.iter().any(|x| x == &p.id) {
+                p.memory = false;
+            }
+        }
+        if next == *current {
+            return false;
+        }
+        let changed = self.commit(&mut current, next).is_ok();
+        changed
+    }
+
     /// Привязать голос к ассистенту или отвязать (пустая строка). Звук не перезаписывается.
     pub fn set_profile(&self, id: &str, profile_id: &str) -> Result<(), String> {
         let mut current = self.prints.lock().unwrap();
@@ -288,6 +384,25 @@ impl BioStore {
             return Ok(());
         }
         person.profile_id = profile_id.into();
+        self.commit(&mut current, next)
+    }
+
+    /// Переименовать человека, не трогая образцы голоса.
+    pub fn rename(&self, id: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if !valid_name(name) {
+            return Err("Имя: до 40 символов, только буквы, пробел и дефис".into());
+        }
+        let mut current = self.prints.lock().unwrap();
+        let mut next = current.clone();
+        if next.iter().any(|p| p.id != id && same_name(&p.name, name)) {
+            return Err("Человек с таким именем уже есть".into());
+        }
+        let person = next.iter_mut().find(|p| p.id == id).ok_or("Человек не найден")?;
+        if person.name == name {
+            return Ok(());
+        }
+        person.name = name.into();
         self.commit(&mut current, next)
     }
 
@@ -407,7 +522,7 @@ impl BioStore {
     pub fn check(&self, emb: &[f32], threshold: f32) -> Result<Value, String> {
         let prints = self.prints.lock().unwrap();
         let mut scores: Vec<(&str, f32)> =
-            prints.iter().filter(|p| !p.embeddings.is_empty()).map(|p| (p.name.as_str(), best_score(p, emb))).collect();
+            prints.iter().filter(|p| !p.disabled && !p.embeddings.is_empty()).map(|p| (p.name.as_str(), best_score(p, emb))).collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let Some(&(_, top)) = scores.first() else {
             return Err("Сначала запишите образец голоса".into());
@@ -455,6 +570,9 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
     let mut scored: Vec<(&Voiceprint, f32)> = prints
         .iter()
         .filter_map(|p| {
+            if p.disabled {
+                return None;
+            }
             let best = best_score(p, emb);
             (best >= GUEST_THRESHOLD).then_some((p, best))
         })
@@ -472,6 +590,8 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
         profile_id: best_vp.profile_id.clone(),
         score: best,
         confident,
+        memory: best_vp.memory,
+        auto_assistant: best_vp.auto_assistant,
     })
 }
 
@@ -658,12 +778,13 @@ mod tests {
             profile_id: "p1".into(),
             score: 0.95,
             confident: true,
+            memory: true,
+            auto_assistant: true,
         };
-        // По умолчанию автовыбор выключен — старые настройки ничего не меняют.
-        assert!(!s.bio_auto_profile);
-        assert!(voice_profile_target(&s, "main", Some(&matched)).is_none());
-        s.bio_auto_profile = true;
         assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
+        // Выключенный у человека выбор ассистента по голосу не переключает профиль.
+        let off = SpeakerMatch { auto_assistant: false, ..matched.clone() };
+        assert!(voice_profile_target(&s, "main", Some(&off)).is_none());
         // Неуверенное совпадение и двое похожих не переключают профиль.
         let unsure = SpeakerMatch { confident: false, ..matched.clone() };
         assert!(voice_profile_target(&s, "main", Some(&unsure)).is_none());
@@ -701,6 +822,7 @@ mod tests {
             profile_id: String::new(),
             score: 0.92,
             confident: true,
+            ..Default::default()
         }));
         let got = ready.wait(std::time::Duration::from_millis(20)).await.unwrap();
         assert_eq!(got.id, "vp1");
@@ -716,6 +838,7 @@ mod tests {
                 profile_id: String::new(),
                 score: 0.89,
                 confident: true,
+                ..Default::default()
             }));
         });
         let woken = pending.wait(std::time::Duration::from_millis(500)).await.unwrap();
@@ -723,5 +846,45 @@ mod tests {
 
         let never = SpeakerSlot::pending();
         assert!(never.wait(std::time::Duration::from_millis(20)).await.is_none());
+    }
+
+    #[test]
+    fn person_settings_persist_and_disabled_voice_is_ignored() {
+        let (dir, st) = store();
+        st.enroll("Иван", "p1", vec![1.0, 0.0], None).unwrap();
+        st.enroll("Анна", "p2", vec![0.0, 1.0], None).unwrap();
+        let id = st.list_view()["voiceprints"][0]["id"].as_str().unwrap().to_owned();
+        st.set_recognize(&id, true).unwrap();
+        st.set_memory(&id, false).unwrap();
+        st.set_auto_assistant(&id, true).unwrap();
+        let st2 = BioStore::open(&dir);
+        let v = &st2.list_view()["voiceprints"][0];
+        assert_eq!(v["recognize"], true);
+        assert_eq!(v["memory"], false);
+        assert_eq!(v["auto_assistant"], true);
+        // Выключенный голос игнорируется при совпадении.
+        st2.set_recognize(&id, false).unwrap();
+        assert!(st2.hear(&[1.0, 0.0], 0.7).0.is_none());
+        assert!(st2.has_recognizable());
+        st2.set_recognize("нет", true).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_recognition_settings_migrate_into_people() {
+        let (dir, st) = store();
+        st.enroll("Иван", "p1", vec![1.0, 0.0], None).unwrap();
+        st.enroll("Анна", "p2", vec![0.0, 1.0], None).unwrap();
+        let ids: Vec<String> = st.list_view()["voiceprints"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect();
+        st.migrate_legacy(true, true, &[ids[1].clone()], &[]);
+        let v = st.list_view();
+        let list = v["voiceprints"].as_array().unwrap();
+        assert_eq!(list[0]["auto_assistant"], true);
+        assert_eq!(list[0]["memory"], true);
+        assert_eq!(list[1]["memory"], false, "память, выключенная в старых настройках, переезжает в человека");
+        // Старый общий выключатель узнавания false отключает узнавание у мигрированных людей.
+        st.migrate_legacy(false, false, &[], &[]);
+        assert!(!st.has_recognizable());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

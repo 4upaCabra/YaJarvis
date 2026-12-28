@@ -691,6 +691,26 @@ async fn run(f: Flags, store: settings::Store) {
     vqe_ctl::ensure_station_helpers(&f.data);
     vqe_ctl::spawn_watchdog(store.clone(), f.data.clone(), mic.clone());
     let bio = Arc::new(bio::BioStore::open(&f.data));
+    {
+        let s = store.get();
+        if !s.people_migrated {
+            let changed = bio.migrate_legacy(s.bio_enabled || s.memory.people, s.bio_auto_profile, &s.memory.people_off, &s.people_auto_assistant);
+            let res = store.update(|st| -> Result<(), std::io::Error> {
+                st.people_migrated = true;
+                st.bio_enabled = false;
+                st.bio_auto_profile = false;
+                st.people_auto_assistant.clear();
+                st.memory.people_off.clear();
+                Ok(())
+            });
+            if changed {
+                log::info!("люди: старые настройки узнавания перенесены в профили людей");
+            }
+            if let Err(e) = res {
+                log::warn!("люди: не удалось сохранить миграцию настроек: {e}");
+            }
+        }
+    }
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
     let journal = Arc::new(journal::Journal::default());

@@ -1289,6 +1289,13 @@ impl Tools {
             let s = self.store.get();
             let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
             let scope = crate::memory::memory_scope(&self.store, &s, &pid);
+            if scope.as_deref() == Some(crate::memory::GUEST_SCOPE) {
+                return if name == "recall_conversation" {
+                    "Гостей и незнакомые голоса я не запоминаю — вспоминать о них нечего. Так и скажи.".into()
+                } else {
+                    "Гостей и незнакомые голоса я не запоминаю. Если хочешь, чтобы я тебя помнил, скажи: «запомни, это <имя>».".into()
+                };
+            }
             let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
@@ -2450,6 +2457,8 @@ mod tests {
             profile_id: String::new(),
             score: 0.92,
             confident: true,
+            memory: true,
+            auto_assistant: false,
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             close_after_reply: Arc::new(|| {}),

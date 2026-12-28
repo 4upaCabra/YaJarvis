@@ -193,7 +193,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.people ? "Своя память у каждого узнанного человека и общая семейная." : settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1><p class="sub">{settings.people ? "Общие настройки и семейная память." : settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -214,7 +214,8 @@
     <div class="sec-b">
       <div class="f">
         <label for="mem-mode">Запоминать разговоры</label>
-        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.people ? "people" : settings.separate ? "separate" : "shared"}
+        <SettingSelect id="mem-mode" label="Запоминать разговоры"
+          value={settings.off ? "off" : settings.people ? "people" : settings.separate ? "separate" : "shared"}
           options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["people", "Своя у каждого человека (по голосу)"], ["off", "Не запоминать"]]}
           disabled={busy || !!editor} onchange={(mode) => changeSettings({
             off: mode === "off",
@@ -223,6 +224,7 @@
           })} />
         <small>
           {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.
+          {:else if settings.people}Гости не запоминаются.
           {:else}{facts.length} {plural(facts.length, "факт", "факта", "фактов")} · {archiveCount} {plural(archiveCount, "реплика", "реплики", "реплик")} в архиве{memory.archive_since ? " с " + dateFormat.format(memory.archive_since * 1000) : ""} · {memory.turns || 0} в текущем чате{/if}
         </small>
       </div>
@@ -258,6 +260,7 @@
     </div>
   </section>
 
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Что Джарвис знает о вас</h2><p>Он видит это в начале каждого разговора. Пополняется само, когда разговор сжимается.</p></div>
     <div class="sec-b">
@@ -290,6 +293,7 @@
       </form>
     </div>
   </section>
+  {/if}
 
   <section class="sec">
     <div class="sec-h"><h2>Семейная память</h2><p>Общая для всех ассистентов и людей дома: связи, общие события и договорённости. Пополняется при сжатии разговоров; личные факты остаются в досье {settings.separate ? "выбранного ассистента" : "ассистентов"}.</p></div>
@@ -318,6 +322,7 @@
     </div>
   </section>
 
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Конспект недавних разговоров</h2><p>{memory.summary_at ? "Обновлён " + summaryFormat.format(memory.summary_at * 1000) + "." : "Кто что сказал и когда — сжато."}</p></div>
     <div class="sec-b">
@@ -346,8 +351,9 @@
       {/if}
     </div>
   </section>
+  {/if}
 
-  {#if chronicle.length}
+  {#if !settings.people && chronicle.length}
     <section class="sec">
       <div class="sec-h"><h2>Летопись</h2><p>Разговоры старше архива, сжатые по месяцам.</p></div>
       <div class="sec-b">
@@ -377,8 +383,11 @@
     </section>
   {/if}
 
+  {#if !settings.people}
   <Archive bind:this={archiveView} {busy} {run} onforget={loadMemory} />
+  {/if}
 
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Начать заново</h2></div>
     <div class="sec-b">
@@ -396,4 +405,5 @@
       </div>
     </div>
   </section>
+  {/if}
 {/if}

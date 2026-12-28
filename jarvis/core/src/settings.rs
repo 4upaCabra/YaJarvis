@@ -561,6 +561,9 @@ pub struct MemorySettings {
     /// Своя память у каждого уверенно узнанного по голосу человека (по слепку), а не по ассистенту.
     #[serde(skip_serializing_if = "is_false")]
     pub people: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_off: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub off: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -838,10 +841,18 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
-    /// Выбирать ассистента по уверенно узнанному голосу в начале разговора. По умолчанию выключено.
-    #[serde(default)]
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_auto_profile: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_auto_assistant: Vec<String>,
+    /// Старые настройки узнавания уже перенесены в профили людей.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub people_migrated: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -993,6 +1004,8 @@ impl Default for Settings {
             offline_home_commands: false,
             bio_enabled: false,
             bio_auto_profile: false,
+            people_auto_assistant: Vec::new(),
+            people_migrated: false,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
@@ -1340,6 +1353,8 @@ struct Hot {
     dialog_profile: RwLock<Option<String>>,
     /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
     dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
+    dialog_voice_active: AtomicBool,
 }
 
 impl Hot {
@@ -1363,6 +1378,7 @@ impl Hot {
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
             dialog_speaker: RwLock::new(None),
+            dialog_voice_active: AtomicBool::new(false),
         }
     }
 
@@ -1444,8 +1460,17 @@ impl Store {
     pub fn set_dialog_profile(&self, id: Option<String>) {
         if id.is_none() {
             *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_voice_active.store(false, Ordering::Release);
         }
         *self.hot.dialog_profile.write().unwrap() = id;
+    }
+
+    pub fn set_dialog_voice_active(&self, active: bool) {
+        self.hot.dialog_voice_active.store(active, Ordering::Release);
+    }
+
+    pub fn dialog_voice_active(&self) -> bool {
+        self.hot.dialog_voice_active.load(Ordering::Acquire)
     }
 
     pub fn dialog_profile_id(&self) -> Option<String> {

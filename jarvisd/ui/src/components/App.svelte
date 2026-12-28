@@ -16,7 +16,9 @@
   const lifetime = new AbortController();
   let sidebar = $derived($speaker ? readSidebar($speaker) : null);
   let navigation = $derived({
-    nav: page.params.id !== undefined ? "p:" + page.params.id : page.url.pathname.split("/")[1] || "home",
+    nav: page.url.pathname.startsWith("/people/")
+      ? "people:" + page.url.pathname.split("/")[2]
+      : page.params.id !== undefined ? "p:" + page.params.id : page.url.pathname.split("/")[1] || "home",
     path: page.url.pathname + page.url.search,
     revision: $routeRequests,
   });

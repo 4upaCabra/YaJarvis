@@ -10,7 +10,6 @@
   let ymAccounts = $derived(Array.isArray(ym.accounts) ? ym.accounts : []);
   let ymActiveId = $derived(ym.default_account_id || ym.active_id || ym.active_account_id || "");
   let voiceprints = $derived(Array.isArray(snapshot.bio?.voiceprints) ? snapshot.bio.voiceprints : []);
-  let bioEnabled = $derived(Boolean(snapshot.settings?.bio_enabled));
   const ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
   let login = $derived(account.login || {});
   let devices = $derived(account.devices || []);
@@ -109,17 +108,6 @@
     <section class="pref-group">
       <h3 class="pref-title">Добавить аккаунт</h3>
       {@render yandexSignIn()}
-    </section>
-    <section class="pref-group">
-      <h3 class="pref-title">Автовыбор по голосу</h3>
-      <div class="f">
-        <label for="ym-bio-enabled">Узнавать по голосу</label>
-        <select id="ym-bio-enabled" value={String(bioEnabled)} onchange={action}>
-          <option value="true">Включено</option>
-          <option value="false">Выключено</option>
-        </select>
-      </div>
-      <p class="note">Когда колонка уверенно узнает голос, она автоматически включит волну и лайки нужного аккаунта. Записать и проверить слепки можно в разделе <a href="/speaker#wake">Настройки, Микрофоны, Голоса</a>.</p>
     </section>
     <section class="pref-group">
       <h3 class="pref-title">Качество звука</h3>
