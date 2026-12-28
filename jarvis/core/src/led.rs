@@ -2295,7 +2295,7 @@ impl St {
         }
         // Один снимок спектра на кадр: экран и подсветка не должны дважды обновлять Meter.
         let orion_sound = (self.orion_music() && self.mode == Mode::Off)
-            .then(|| self.midi.meter.frame(Instant::now()));
+            .then(|| self.midi.meter.orion_frame(Instant::now()));
         self.draw_station3_clock(orion_sound.as_ref());
         if self.midi.ring.is_some() {
             self.midi_frame();
@@ -2924,6 +2924,7 @@ impl Leds {
     pub fn set_orion_playing(&self, playing: Option<crate::settings::MusicDisplayStyle>) {
         let mut st = self.inner.st.lock().unwrap();
         if st.station3.as_mut().is_some_and(|screen| screen.set_playing(playing)) {
+            st.midi.meter.clear_orion_delay();
             self.inner.wake.notify_one();
         }
     }
