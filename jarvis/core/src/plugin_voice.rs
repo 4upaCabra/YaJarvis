@@ -277,11 +277,16 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         "ask_gemini_agent" => 100,
         _ => 15,
     };
+    struct Working<'a>(&'a Dialog);
+    impl Drop for Working<'_> {
+        fn drop(&mut self) { self.0.working(-1); }
+    }
     s.dialog.note_tool_call();
     s.dialog.working(1);
+    let _working = Working(&s.dialog);
     let result = match s.tools.taken_by_speaker(&name, &arguments).await {
         Some(reply) => reply,
-        None => match tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments)).await {
+        None => match s.dialog.deferred.native(tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments))).await {
             Ok(result) => result,
             Err(_) => {
                 if name == "play_music" {
@@ -291,8 +296,10 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
             }
         },
     };
-    s.dialog.working(-1);
-    log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));
+    if s.cancelled.load(Ordering::Acquire) || s.dialog.stop_requested() {
+        return Err("Разговор закрыт".into());
+    }
+    log::info!("{plugin}: инструмент {name}, result_bytes={}", result.len());
     Ok(json!({"result": result}))
 }
 

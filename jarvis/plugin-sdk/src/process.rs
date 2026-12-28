@@ -124,6 +124,13 @@ impl HostLink {
     pub async fn network(&self) -> Result<Value, String> {
         self.call("network", Value::Null, std::time::Duration::from_secs(3)).await
     }
+    /// Отложенный ответ голосового инструмента по `continuation.ticket`. Право `dialog.complete`.
+    /// Успех подтверждает приём результата в очередь. Озвучивание зависит от состояния разговора.
+    pub async fn complete_dialog(&self, ticket: &str, result: &str) -> Result<(), String> {
+        self.call("dialog.complete", json!({"ticket":ticket, "result":result}), std::time::Duration::from_secs(5))
+            .await.map(|_| ())
+    }
+
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

@@ -500,7 +500,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     drop(s);
     let t0 = Instant::now();
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
-    let r = match tokio::time::timeout(Duration::from_secs(55), brain(full_task)).await {
+    let r = match tokio::time::timeout(Duration::from_secs(55), session.dialog.deferred.backend(task, brain(full_task))).await {
         Ok(Ok(reply)) => {
             if session.dialog.stop_requested() {
                 return Ok(Value::String(String::new()));
@@ -772,7 +772,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             if name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(BrainReply { text: String::new(), close_dialog: false });
             }
-            log::info!("подписка: {name}({args}) → {result}");
+            log::info!("подписка: {name}, args_bytes={} result_bytes={}", args.len(), result.len());
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
             input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": result}));
         }

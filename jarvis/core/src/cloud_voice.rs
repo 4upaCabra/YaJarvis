@@ -726,7 +726,7 @@ impl Voice {
         let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
+        let mut handles = std::collections::HashMap::<String, RunningTool>::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending_calls = Vec::<Value>::new();
         let mut backend = BackendWork::default();
@@ -739,10 +739,8 @@ impl Voice {
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
         let mut gemini_nudged_turn = 0i64;
-        // Gemini Live продолжает говорить после каждого ответа инструмента. Если модель вызвала
-        // несколько инструментов сразу (настроение + музыка), отдельные ответы дают два одинаковых
-        // ответа подряд — поэтому отдаём их одним сообщением, когда закончатся все.
-        let mut gemini_responses: Vec<Value> = Vec::new();
+        let mut gemini_calls = GeminiCalls::default();
+        let mut batch = ToolBatch::default();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -758,16 +756,26 @@ impl Voice {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
-                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) if e.is_cancelled() => {
+                            if tasks.is_empty() && !self.dialog.stop_requested()
+                                && let Some(message) = batch.finish() {
+                                send(&mut socket, message).await?;
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
-                    let id = value
-                        .pointer("/toolResponse/functionResponses/0/id")
-                        .or_else(|| value.pointer("/item/call_id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    handles.remove(&id);
+                    let id = if gemini { value.get("id") } else { value.pointer("/item/call_id") };
+                    let id = id.and_then(Value::as_str).unwrap_or_default();
+                    // abort() can race completion. Ignore an already finished result
+                    // when the provider withdrew its call before we joined it.
+                    let Some(running) = handles.remove(id) else {
+                        if tasks.is_empty() && !self.dialog.stop_requested()
+                            && let Some(message) = batch.finish() {
+                            send(&mut socket, message).await?;
+                        }
+                        continue;
+                    };
                     let turn_id = self.dialog.utterance().0;
                     if turn_id != music_turn_id {
                         music_turn = crate::music::MusicTurnTracker::default();
@@ -794,25 +802,28 @@ impl Voice {
                         let short_hint = format!(
                             "{outcome} Музыка уже играет, разговор сразу закроется после твоего ответа. Если перед запуском ты уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами (например: «Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
                         );
-                        if let Some(res_slot) = value.pointer_mut("/toolResponse/functionResponses/0/response/result") {
+                        if let Some(res_slot) = value.pointer_mut("/response/result") {
                             *res_slot = Value::String(short_hint);
                         } else if let Some(out_slot) = value.pointer_mut("/item/output") {
                             *out_slot = Value::String(short_hint);
                         }
                     }
-                    if self.id == "gemini" {
-                        if let Some(items) = value.pointer("/toolResponse/functionResponses").and_then(Value::as_array) {
-                            gemini_responses.extend(items.iter().cloned());
+                    match self.id.as_str() {
+                        "gemini" => {
+                            gemini_calls.complete(value);
+                            gemini_calls.flush(&socket).await?;
                         }
-                        if !tasks.is_empty() {
-                            continue;
+                        "openai" | "elevenlabs" => {
+                            send(&mut socket, value).await?;
+                            batch.resume.insert(running.response);
                         }
-                        value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
+                        _ => {
+                            send(&mut socket, value).await?;
+                            send(&mut socket, json!({"type":"response.create"})).await?;
+                        }
                     }
-                    send(&mut socket, value).await?;
-                    // GPT-Live и ElevenLabs продолжают ответ, только когда вернулись результаты всех вызовов.
-                    if self.id != "gemini" && (!matches!(self.id.as_str(), "elevenlabs" | "openai") || tasks.is_empty()) {
-                        send(&mut socket, json!({"type":"response.create"})).await?;
+                    if tasks.is_empty() && let Some(message) = batch.finish() {
+                        send(&mut socket, message).await?;
                     }
                 },
                 Some(text) = commands.recv(), if started => {
@@ -883,10 +894,22 @@ impl Voice {
                         return Ok(());
                     }
                     let event = message["event"].take();
-                    for id in event.pointer("/toolCallCancellation/ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                        if let Some(handle) = handles.remove(id) {
-                            handle.abort();
+                    if gemini && let Some(ids) = event.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
+                        for id in ids.iter().filter_map(Value::as_str) {
+                            if let Some(running) = handles.remove(id) {
+                                running.abort.abort();
+                            }
                         }
+                        // Withdraw all IDs before flushing, including already completed siblings.
+                        gemini_calls.cancel(ids);
+                        if !self.dialog.stop_requested() {
+                            gemini_calls.flush(&socket).await?;
+                        }
+                    }
+                    if let Some(id) = failed_response(&event) {
+                        handles.retain(|_, running| running.response != id);
+                        batch.resume.remove(id);
+                        pending_calls.retain(|call| call["response_id"] != id);
                     }
                     let kind = event["type"].as_str().unwrap_or("");
                     diag.note_event(kind);
@@ -1058,7 +1081,11 @@ impl Voice {
                     }
                     let mut calls = vec![];
                     if kind == "response.event" && event["event"]["type"] == "response.output_item.done" && event["event"]["item"]["type"] == "function_call" {
-                        calls.push(event["event"]["item"].clone());
+                        let mut item = event["event"]["item"].clone();
+                        if !item["response_id"].is_string() {
+                            item["response_id"] = event["event"]["response_id"].clone();
+                        }
+                        calls.push(item);
                     }
                     if kind == "response.function_call_arguments.done" {
                         if self.id == "elevenlabs" {
@@ -1073,9 +1100,10 @@ impl Voice {
                         }
                     }
                     if self.id == "elevenlabs" && kind == "response.done" {
-                        calls = std::mem::take(&mut pending_calls);
+                        calls = take_eleven_calls(&mut pending_calls, &event);
                     }
                     calls.extend(event.pointer("/toolCall/functionCalls").and_then(Value::as_array).cloned().unwrap_or_default());
+                    let mut group = Vec::new();
                     for call in calls {
                         if tasks.len() >= 16 {
                             return Err("Слишком много вызовов инструментов".into());
@@ -1100,11 +1128,13 @@ impl Voice {
                         }
                         self.dialog.working(1);
                         let music_loading = music_loading.clone();
+                        let response_id = call["response_id"].as_str().unwrap_or_default().to_owned();
+                        let (cancel, cancelled) = tokio::sync::oneshot::channel();
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
-                            log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
+                            log::info!("{id}: модель вызвала инструмент {name}, bytes={}", arguments.len());
                             let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
                             let music = declared && name == "play_music";
                             if music {
@@ -1141,7 +1171,10 @@ impl Voice {
                             } else if local {
                                 "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
                             } else if declared {
-                                match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
+                                match dialog.deferred.native_until(
+                                    tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)),
+                                    async move { let _ = cancelled.await; },
+                                ).await {
                                     Ok(result) => result,
                                     Err(_) => {
                                         if name == "play_music" {
@@ -1156,15 +1189,19 @@ impl Voice {
                             if music {
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
-                            log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
+                            log::info!("{id}: инструмент {name}, result_bytes={}", result.len());
                             let payload = match id.as_str() {
-                                "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
+                                "gemini" => json!({"id":call["id"],"name":name,"response":{"result":result}}),
                                 _ => tool_output(&id, &call["call_id"], &result),
                             };
                             (name, arguments, result, payload)
                         });
-                        handles.insert(call_id, handle);
+                        if gemini {
+                            group.push(call_id.clone());
+                        }
+                        handles.insert(call_id, RunningTool { response: response_id, abort: handle, _cancel: cancel });
                     }
+                    gemini_calls.register(group);
                     if speaking && ["session.output_audio.done", "response.done"].contains(&kind) {
                         speaking = false;
                     }
@@ -1212,6 +1249,103 @@ impl Voice {
         }
         Ok(())
     }
+}
+
+struct RunningTool {
+    response: String,
+    abort: tokio::task::AbortHandle,
+    // Removing the entry signals the deferred receiver without aborting tools.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+// Gemini speaks after a tool response. Reply once per server toolCall, keeping
+// siblings together but never blocking a later turn behind a slow earlier call.
+// Each nonempty pending group has at least one outstanding task (limit 16).
+#[derive(Default)]
+struct GeminiCalls {
+    groups: Vec<Vec<GeminiCall>>,
+}
+
+struct GeminiCall {
+    id: String,
+    reply: Option<Value>,
+}
+
+impl GeminiCalls {
+    fn register(&mut self, ids: Vec<String>) {
+        if !ids.is_empty() {
+            self.groups.push(ids.into_iter().map(|id| GeminiCall { id, reply: None }).collect());
+        }
+    }
+
+    fn complete(&mut self, reply: Value) {
+        if let Some(call) = self.groups.iter_mut().flatten().find(|call| reply["id"] == call.id) {
+            call.reply = Some(reply);
+        }
+    }
+
+    fn cancel(&mut self, ids: &[Value]) {
+        self.groups.retain_mut(|group| {
+            group.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
+            !group.is_empty()
+        });
+    }
+
+    fn take_ready(&mut self) -> Option<Value> {
+        let i = self.groups.iter().position(|g| g.iter().all(|c| c.reply.is_some()))?;
+        let replies: Vec<_> = self.groups.remove(i).into_iter().filter_map(|c| c.reply).collect();
+        Some(json!({"toolResponse":{"functionResponses":replies}}))
+    }
+
+    async fn flush(&mut self, socket: &Link) -> Result<(), String> {
+        while let Some(message) = self.take_ready() {
+            let count = message["toolResponse"]["functionResponses"].as_array().map_or(0, Vec::len);
+            send(socket, message).await?;
+            log::info!("gemini: tool_response sent={count} pending_groups={}", self.groups.len());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ToolBatch {
+    resume: std::collections::HashSet<String>,
+}
+
+impl ToolBatch {
+    fn finish(&mut self) -> Option<Value> {
+        if self.resume.is_empty() { return None; }
+        self.resume.clear();
+        Some(json!({"type":"response.create"}))
+    }
+}
+
+fn response_id(event: &Value) -> Option<&str> {
+    event["response"]["id"].as_str().or_else(|| event["response_id"].as_str()).filter(|id| !id.is_empty())
+}
+
+fn failed_response(event: &Value) -> Option<&str> {
+    let v = if event["type"] == "response.event" { &event["event"] } else { event };
+    match v["type"].as_str()? {
+        "response.cancelled" | "response.canceled" | "response.failed" | "response.incomplete" => response_id(v),
+        "response.done" if matches!(v["response"]["status"].as_str(),
+            Some("cancelled" | "canceled" | "failed" | "incomplete")) => response_id(v),
+        _ => None,
+    }
+}
+
+// Older ElevenLabs events may not include a response id. Keep the original
+// single-batch behaviour only for unassociated calls.
+fn take_eleven_calls(pending: &mut Vec<Value>, event: &Value) -> Vec<Value> {
+    let id = response_id(event);
+    let ok = matches!(event["response"]["status"].as_str(), None | Some("completed"));
+    let mut calls = Vec::new();
+    pending.retain(|call| {
+        if let (Some(a), Some(b)) = (id, response_id(call)) && a != b { return true; }
+        if ok { calls.push(call.clone()); }
+        false
+    });
+    calls
 }
 
 /// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
@@ -1520,6 +1654,86 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_independent_turn_can_finish_while_probe_is_pending() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec!["slow".into()]);
+        calls.register(vec!["mood".into()]);
+        let mood = json!({"id":"mood","name":"show_mood","response":{"result":"ok"}});
+        calls.complete(mood.clone());
+        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[mood]}})));
+        assert!(calls.take_ready().is_none());
+        let probe = json!({"id":"slow","name":"dialog_probe","response":{"result":"data"}});
+        calls.complete(probe.clone());
+        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[probe]}})));
+        assert!(calls.take_ready().is_none());
+    }
+
+    #[test]
+    fn gemini_parallel_siblings_reply_once_in_request_order() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec![]);
+        calls.register(vec!["a".into(), "b".into()]);
+        calls.complete(json!({"id":"b"}));
+        assert!(calls.take_ready().is_none());
+        calls.complete(json!({"id":"a"}));
+        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"a"},{"id":"b"}]));
+        assert!(calls.take_ready().is_none());
+    }
+
+    #[test]
+    fn cancelled_gemini_call_does_not_strand_or_replay_the_rest_of_the_batch() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec!["first".into(), "second".into(), "third".into()]);
+        calls.register(vec!["other".into()]);
+        calls.complete(json!({"id":"first"}));
+        calls.complete(json!({"id":"second"}));
+        calls.cancel(&[json!("third"),json!("second"),json!("unknown")]);
+        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"first"}]));
+        calls.cancel(&[json!("other")]);
+        calls.complete(json!({"id":"other"}));
+        assert!(calls.take_ready().is_none());
+        assert!(calls.groups.is_empty());
+    }
+
+    #[test]
+    fn eleven_waits_for_matching_success_and_drops_cancelled_calls() {
+        let mut pending = vec![json!({"response_id":"a","call_id":"1"}),json!({"response_id":"b","call_id":"2"})];
+        for id in ["a","b"] {
+            let event = json!({"type":"response.done","response":{"id":id,"status":if id=="a" {"cancelled"} else {"completed"}}});
+            let calls = take_eleven_calls(&mut pending, &event);
+            if id == "a" {
+                assert!(calls.is_empty());
+                assert_eq!(pending.len(),1);
+                assert_eq!(failed_response(&event),Some("a"));
+            } else {
+                assert!(pending.is_empty());
+                assert_eq!(calls[0]["call_id"],"2");
+                assert_eq!(failed_response(&event),None);
+            }
+        }
+        pending.push(json!({"call_id":"3"}));
+        assert!(take_eleven_calls(&mut pending,&json!({"type":"response.done","response":{"status":"failed"}})).is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn only_a_failed_response_cancels_its_own_continuation() {
+        let mut batch = ToolBatch::default();
+        batch.resume.extend(["a".to_owned(),"b".to_owned()]);
+        let event = json!({"type":"response.event","event":{"type":"response.cancelled","response":{"id":"a"}}});
+        batch.resume.remove(failed_response(&event).unwrap());
+        assert_eq!(batch.finish(),Some(json!({"type":"response.create"})));
+        assert!(batch.finish().is_none());
+        assert_eq!(failed_response(&json!({"type":"response.failed","response_id":"b"})),Some("b"));
+        assert_eq!(failed_response(&json!({"type":"response.completed","response_id":"c"})),None);
+        for id in ["grok", "elevenlabs"] {
+            let value = tool_output(id, &json!("abc"), "result");
+            assert_eq!(value["type"], "conversation.item.create");
+            assert_eq!(value["item"]["call_id"], "abc");
+        }
+    }
+
     #[test]
     fn live_tool_results_use_the_live_event() {
         let id = json!("call_1");

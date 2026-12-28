@@ -6,12 +6,13 @@ use serde_json::{Value,json};
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
 pub struct Classic {
-    dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
+    dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<Speech>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
+enum Speech { Say(String), Result(crate::deferred::Delivery) }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     speaker:Option<crate::bio::Speaker>,
@@ -121,9 +122,37 @@ impl Classic {
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
-                Some(text)=messages.recv()=>{
-                    hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
-                    let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
+                Some(message)=messages.recv()=>match message {
+                    Speech::Result(mut delivery) => {
+                        if vad.speaking || !hearing.is_empty() || !tasks.is_empty() || actor.dialog.muted()
+                            || actor.dialog.stop_requested() || actor.dialog.close_requested() || actor.dialog.close_after_reply_requested() {
+                            continue;
+                        }
+                        let seq = delivery.seq;
+                        let Some(reply) = delivery.claim() else { continue };
+                        let me=actor.clone();
+                        let context=context.clone();
+                        let generation=actor.generation.load(Ordering::SeqCst);
+                        actor.dialog.working(1);
+                        tasks.spawn(async move {
+                            let _delivery = delivery;
+                            if let Err(error) = me.speak(&context,&reply.speech,generation).await {
+                                log::warn!("deferred: seq={seq} stage=tts_failed");
+                                return Err(error);
+                            }
+                            if me.generation.load(Ordering::SeqCst)==generation {
+                                let mut h=context.history.lock().unwrap();
+                                h.push(crate::llm::Turn{role:"assistant",content:reply.context()});
+                                log::info!("deferred: seq={seq} stage=tts_finished");
+                                if h.len()>12 { h.remove(0); }
+                            }
+                            Ok(())
+                        });
+                    },
+                    Speech::Say(text)=>{
+                        hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
+                        let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
+                    },
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
@@ -154,7 +183,9 @@ impl Classic {
                                 actor.interrupted.store(true,Ordering::SeqCst);
                             }
                             let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
-                            actor.dialog.working(1);tasks.spawn(async move{me.answer(&context,&text,generation).await});
+                            actor.dialog.working(1);tasks.spawn(async move{
+                                me.dialog.deferred.backend(&text, me.answer(&context,&text,generation)).await
+                            });
                         },
                         Err(error) => {
                             actor.dialog.finish_turn(&error);
@@ -622,7 +653,10 @@ impl Session for Classic {
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
-    fn say(&self,text:&str)->Result<(),String>{self.say.try_send(text.to_string()).map_err(|e|e.to_string())}
+    fn say(&self,text:&str)->Result<(),String>{self.say.try_send(Speech::Say(text.to_string())).map_err(|e|e.to_string())}
+    fn submit_result(&self,delivery:crate::deferred::Delivery)->Result<(),String>{
+        self.say.try_send(Speech::Result(delivery)).map_err(|e|e.to_string())
+    }
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
@@ -1087,13 +1121,20 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     /// модель думает `llm_ms`, голос синтезируется плагином.
     #[cfg(feature="lua")]
     async fn noisy_talk(heard: &[&str], llm_ms: u64, reply_samples: usize, barge: bool) -> (Arc<Classic>, Receiver<Vec<i16>>, Arc<Journal>, Arc<Host>, std::path::PathBuf) {
+        let audio = reply_samples * 2 / 3; // столько раз «AQEB» (три байта 0x01)
+        let llm = format!("return {{chat=function(req) jarvis.test_sleep({llm_ms});return 'ответ на '..req.messages[#req.messages].content end}}");
+        let tts = format!("return {{speak=function() return {{audio=string.rep('AQEB',{audio}),rate=24000}} end}}");
+        mock_talk(heard, llm, tts, barge).await
+    }
+
+    #[cfg(feature="lua")]
+    async fn mock_talk(heard: &[&str], llm: String, tts: String, barge: bool) -> (Arc<Classic>, Receiver<Vec<i16>>, Arc<Journal>, Arc<Host>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("jarvis-classic-noise-{}", crate::settings::rand_hex(6)));
         let heard = heard.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
-        let audio = reply_samples * 2 / 3; // столько раз «AQEB» (три байта 0x01)
         for (id, provides, src) in [
             ("my-stt", "stt", format!("local n=0;local heard={{{heard}}};return {{transcribe=function() n=n+1;return {{text=heard[n] or ''}} end}}")),
-            ("my-llm", "llm", format!("return {{chat=function(req) jarvis.test_sleep({llm_ms});return 'ответ на '..req.messages[#req.messages].content end}}")),
-            ("my-tts", "tts", format!("return {{speak=function() return {{audio=string.rep('AQEB',{audio}),rate=24000}} end}}")),
+            ("my-llm", "llm", llm),
+            ("my-tts", "tts", tts),
         ] {
             let pdir = dir.join("plugins").join(id);
             std::fs::create_dir_all(&pdir).unwrap();
@@ -1110,6 +1151,47 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let sess = Classic::open(&tokio::runtime::Handle::current(), host.clone(), tools, journal.clone(), settings, profile, "inst".into(), "Джарвис".into());
         let rx = sess.take_audio().unwrap();
         (sess, rx, journal, host, dir)
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn deferred_classic_speaks_only_the_name_and_remembers_the_numbers() {
+        use crate::deferred::{Action, Port};
+        let llm = r#"return {chat=function(req)
+            local previous = req.messages[#req.messages - 1]
+            assert(previous.role == 'assistant' and not string.find(previous.content, '43'))
+            local used, total = string.match(previous.content, 'Кедр (%d+)/(%d+)')
+            return tostring(tonumber(total) - tonumber(used)) .. ' ГБ'
+        end}"#;
+        let tts = r#"local n=0; return {speak=function(req)
+            n=n+1
+            assert(req.text == (n == 1 and 'Кедр' or '43 ГБ'))
+            return {audio=string.rep('AQEB',80),rate=24000}
+        end}"#;
+        let (sess, rx, journal, host, dir) = mock_talk(&["Сколько свободно?"], llm.into(), tts.into(), true).await;
+        let inbox = &sess.dialog().deferred;
+        let _active = inbox.activate();
+        let port = Arc::new(Port::default());
+        inbox.backend("Назови диск", async {
+            let mut params = json!({});
+            let call = port.reserve(&mut params).unwrap();
+            call.finish(&mut json!({"deferred":true}));
+            port.complete(&json!({"ticket":params["continuation"]["ticket"],"result":"Кедр 37/80"})).unwrap();
+        }).await;
+        let Some(Action::Render { seq, .. }) = inbox.poll(true) else { panic!() };
+        inbox.rendered(seq, Some(json!({"speech":"Кедр","facts":"Кедр 37/80"}).to_string()));
+        let Some(Action::Speak(delivery)) = inbox.poll(true) else { panic!() };
+        sess.submit_result(delivery).unwrap();
+        assert!(heard_answer(&rx, Duration::from_secs(3)).await);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inbox.pending() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        phrase(&sess).await;
+        assert!(heard_answer(&rx, Duration::from_secs(3)).await);
+        assert!(journal.items(10).iter().any(|t| t.answer == "43 ГБ"));
+        sess.close();
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature="lua")]

@@ -19,6 +19,7 @@ mod speech_parts;
 mod speakervol;
 mod cmdspot;
 mod counter;
+mod deferred;
 mod delayed;
 mod dmix;
 mod memory;

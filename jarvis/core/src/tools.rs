@@ -1600,7 +1600,7 @@ impl Tools {
                 weather_args.to_string()
             } else { args.to_owned() };
             if let Some(res) = self.host.call_tool(name, &args).await {
-                log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
+                log::info!("инструмент плагина {name}, result_bytes={}", res.len());
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
                 }

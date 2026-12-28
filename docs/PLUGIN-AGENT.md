@@ -355,6 +355,7 @@ strip = true
   - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
   - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
   - `host.call("dialog.close", json!({"now": false}), dur)` и `host.call("dialog.active", json!({}), dur)` -> `true|false` (право `dialog`, `0.11.6+`);
+  - `host.complete_dialog(ticket, result)` для отложенных результатов голосового инструмента (экспериментальный API, право `dialog.complete`). [Контракт и ограничения](DIALOG-COMPLETE.md).
   - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
 - **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).
   - Ядро -> плагин:
