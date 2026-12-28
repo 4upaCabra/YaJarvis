@@ -1691,7 +1691,7 @@ impl St {
 
     fn can_show_mood(&self) -> bool {
         self.midi.ring.is_some() || self.midi.display.is_some()
-            || (self.station3.is_some() && self.eyes && !self.muted && self.clock_fn.is_some())
+            || (self.station3.is_some() && self.eyes && !self.muted && self.read_clock().is_some())
     }
 
     fn next_frame_wait(&self, usual: Duration) -> Duration {
@@ -4654,6 +4654,7 @@ mod tests {
         assert!(st.station3.as_ref().unwrap().face_active());
         st.mood.as_mut().unwrap().until = now;
         st.clock_fn = Some(Box::new(|| None));
+        assert!(!st.can_show_mood());
         std::fs::write(&fb, [42; 756]).unwrap();
         st.draw_station3_clock(None);
         assert!(st.mood.is_none());
