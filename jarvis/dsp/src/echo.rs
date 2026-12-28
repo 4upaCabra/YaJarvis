@@ -194,17 +194,7 @@ impl VoiceProcessor {
     }
 
     fn pop_render_frame(&mut self) -> Option<([f32; FRAME_SAMPLES], f32)> {
-        if self.render_q.len() < FRAME_SAMPLES {
-            return None;
-        }
-        let mut frame = [0.0f32; FRAME_SAMPLES];
-        let mut pow = 0.0f32;
-        for (dst, s) in frame.iter_mut().zip(self.render_q.drain(..FRAME_SAMPLES)) {
-            let v = f32::from(s);
-            pow += v * v;
-            *dst = v;
-        }
-        Some((frame, (pow / FRAME_SAMPLES as f32).sqrt()))
+        crate::render::take_render_frame(&mut self.render_q)
     }
 
     /// Обрабатывает очередной чанк с микрофона (любой длины), выдавая 0 или более 10 мс кадров в `out`.
@@ -232,7 +222,7 @@ impl VoiceProcessor {
                 self.hp_y = HPF_ALPHA * (self.hp_y + x - self.hp_last);
                 self.hp_last = x;
                 in_pow += self.hp_y * self.hp_y;
-                if self.hp_y.abs() >= 32700.0 {
+                if crate::render::capture_saturated(x, self.hp_y) {
                     saturated = true;
                 }
                 *dst = self.hp_y;
