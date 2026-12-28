@@ -1770,6 +1770,7 @@ impl Engine {
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
+                        batch.reset();
                         det = replacement;
                         det_bnr = None;
                         wake_trace = crate::wake::WakeTrace::default();
@@ -2011,7 +2012,8 @@ impl Engine {
                     let secondary = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.last_prob());
                     e.listener.secondary_prob.store(secondary.to_bits(), Ordering::Relaxed);
                     if training_enabled {
-                        let collect = e.store.train_mode() && e.listener.is_default_phrase();
+                        let target = det.training_score();
+                        let collect = e.store.train_mode() && target.is_some();
                         let background = if e.training_active.load(Ordering::Relaxed) {
                             let mut until = e.training_until.lock().unwrap();
                             match *until {
@@ -2025,14 +2027,22 @@ impl Engine {
                         } else {
                             false
                         };
-                        let hit_default = hit.as_ref().is_some_and(|h| h.is_default);
-                        let default_prob = det.default_prob();
-                        let wake_id = (!busy && live.is_none() && hit_default)
-                            .then(|| format!("w{}", crate::settings::rand_hex(6)));
+                        let (profile_id, key, score) = target.unwrap_or_default();
+                        let selected_hit = hit.as_ref().filter(|h| h.key == key);
+                        let wake_id = (!busy && live.is_none() && !mic_muted && selected_hit.is_some())
+                            .then(|| crate::training_io::WakeEvent {
+                                id: format!("w{}", crate::settings::rand_hex(6)),
+                                profile_id: profile_id.to_owned(),
+                            });
                         if collect || background {
                             let limit = e.store.train_limit_mb();
-                            let discard = busy || live.is_some() || e.saying.load(Ordering::Relaxed) || e.player.playing() || !ready || !enabled;
-                            if let Some(frame) = batch.push(&raw, hit_default, wake_id.as_deref(), discard, default_prob, collect, limit) {
+                            let discard = busy || live.is_some() || e.saying.load(Ordering::Relaxed)
+                                || e.player.playing() || !ready || !enabled || mic_muted
+                                || (hit.is_some() && selected_hit.is_none());
+                            if let Some(frame) = batch.push(
+                                &raw, selected_hit.is_some(), wake_id.as_ref().map(|w| w.id.as_str()),
+                                discard, selected_hit.map_or(score, |h| h.prob), profile_id, collect, limit,
+                            ) {
                                 let _ = training.try_send(frame);
                             }
                         } else {
@@ -2044,7 +2054,7 @@ impl Engine {
                                 "слово",
                                 &h.phrase,
                                 h.prob,
-                                if h.is_default { wake_id } else { None },
+                                wake_id,
                                 h.profile_id,
                                 None,
                             );
@@ -2900,7 +2910,7 @@ impl Engine {
         self.trigger_with_wake(source, prob, None);
     }
 
-    fn trigger_with_wake(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<String>) {
+    fn trigger_with_wake(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<crate::training_io::WakeEvent>) {
         self.begin_wake(source, prob, wake_id, None);
     }
 
@@ -2908,7 +2918,7 @@ impl Engine {
         self: &Arc<Self>,
         source: &str,
         prob: f32,
-        wake_id: Option<String>,
+        wake_id: Option<crate::training_io::WakeEvent>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
         let phrase = self.listener.phrase();
@@ -2920,7 +2930,7 @@ impl Engine {
         source: &str,
         wake_phrase: &str,
         prob: f32,
-        wake_id: Option<String>,
+        wake_id: Option<crate::training_io::WakeEvent>,
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
@@ -3098,7 +3108,7 @@ impl Engine {
                 } else {
                     // Распознаватель команд слушает параллельно: разговор и отклик не ждут его.
                     if by_word { e.spawn_local_turn(wake_phrase.clone(), epoch, wake_at, preroll.clone()); }
-                    let ask = |profile: &str, cue_played: bool, preroll: Vec<i16>, wake_id: Option<String>| e.converse(
+                    let ask = |profile: &str, cue_played: bool, preroll: Vec<i16>, wake_id: Option<crate::training_io::WakeEvent>| e.converse(
                         source_label.clone(),
                         by_word,
                         sure,
@@ -4059,7 +4069,7 @@ impl Engine {
         raw_clip: Vec<i16>,
         wake_at: Instant,
         wake_prob: f32,
-        wake_id: Option<String>,
+        wake_id: Option<crate::training_io::WakeEvent>,
         wake_phrase: String,
         target_profile_id: Option<String>,
         allow_voice_switch: bool,
@@ -4186,19 +4196,17 @@ impl Engine {
         let active_session: Arc<Mutex<Option<std::sync::Weak<dyn Session>>>> = Arc::default();
         let wake_ctx = (by_word
             && source == "слово"
-            && fastcmd::norm_text(&wake_phrase) == fastcmd::norm_text(crate::wake_profiles::DEFAULT_PHRASE)
             && self.store.train_voice_review()
             && self.host.provider("training").is_ok()
-            && self.listener.is_default_phrase()
             && !std::path::Path::new("/data/opt/jarvisd/no-mic").exists()
             && !clip.is_empty())
-        .then(|| {
-            let wid = wake_id.unwrap_or_else(|| format!("w{}", crate::settings::rand_hex(6)));
-            crate::tools::ActiveWake {
-                wake_id: wid,
-                clip: clip.clone(),
-                prob: wake_prob,
-            }
+        .then_some(wake_id)
+        .flatten()
+        .map(|event| crate::tools::ActiveWake {
+            wake_id: event.id,
+            profile_id: event.profile_id,
+            clip: clip.clone(),
+            prob: wake_prob,
         });
         let _session_guard = self.tools.enter_voice_session(crate::tools::VoiceSessionContext {
             close_after_reply: {

@@ -155,6 +155,7 @@ pub fn ok() -> Response {
 pub fn router(app: App) -> Router {
     let training = Router::new()
         .merge(training::routes())
+        .route("/api/train/wake/refine", post(wake_profiles::refine))
         .route("/api/train/wake/capture", post(wake_profiles::capture))
         .route("/api/train/wake/train", post(wake_profiles::train).layer(DefaultBodyLimit::max(crate::training_io::BODY_BYTES)))
         .route("/api/train/wake/test/{id}", post(wake_profiles::test))
