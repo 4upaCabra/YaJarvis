@@ -10,6 +10,7 @@
   import { CATS, HUB_CONTROLS, SCENARIO, buildUnits, catOrder, deviceControls, domain, isControl, isOn, isService, svg } from "./model.js";
   import Tile from "./Tile.svelte";
   import DeviceSheet from "./DeviceSheet.svelte";
+  import AssistVisibilityPreview from "./AssistVisibilityPreview.svelte";
   import Connect from "./Connect.svelte";
   import Scenarios from "./Scenarios.svelte";
 
@@ -248,27 +249,45 @@
     }
   }
 
+  let assistPlan = $state.raw(null);
+  let assistEntities = $state.raw(null);
+  let assistError = $state("");
+
   async function importAssistVisibility() {
     if (visibilityBusy) return;
     visibilityBusy = true;
     try {
-      const plan = await api("POST", "/api/home-assistant/assist/visibility", {});
-      const show = plan.show.length;
-      const hide = plan.hide.length;
-      if (!show && !hide) {
-        toast("Видимость уже соответствует доступу Assist");
-        return;
-      }
-      const warning = plan.exposed === 0
-        ? "\nДоступ Assist пуст. Все сущности, доступные для импорта, будут скрыты."
-        : "";
-      if (!confirm(`Импортировать доступ Assist?\nПоказать: ${show}. Скрыть: ${hide}.\nВключены устройства и сценарии Home Assistant.${warning}`)) return;
-      await api("POST", "/api/home-assistant/assist/visibility", { plan });
+      const [plan, panel] = await Promise.all([
+        api("POST", "/api/home-assistant/assist/visibility", {}),
+        api("GET", "/api/home-assistant/panel").catch(() => null),
+      ]);
+      assistEntities = Array.isArray(panel?.entities) && panel.entities.length
+        && panel.entities.every((e) => typeof e?.entity_id === "string" && e.entity_id.length)
+        ? panel.entities : null;
+      assistError = "";
+      assistPlan = plan;
+    } catch (err) {
+      if (assistPlan) assistError = err.message;
+      else toast(err.message, true);
+    } finally {
+      visibilityBusy = false;
+    }
+  }
+
+  async function applyAssistVisibility() {
+    if (visibilityBusy || !assistPlan || (!assistPlan.show.length && !assistPlan.hide.length)) return;
+    visibilityBusy = true;
+    assistError = "";
+    try {
+      await api("POST", "/api/home-assistant/assist/visibility", { plan: assistPlan });
+      assistPlan = null;
+      assistEntities = null;
       lastHidden = [];
       await loadPanel({ quiet: true });
       void reload().catch(() => {});
       toast("Доступ Assist импортирован");
     } catch (err) {
+      assistError = err.message;
       toast(err.message, true);
     } finally {
       visibilityBusy = false;
@@ -545,6 +564,16 @@
   {/if}
   {@render settingsExtra?.()}
 {/if}
+
+<AssistVisibilityPreview
+  plan={assistPlan}
+  entities={assistEntities}
+  busy={visibilityBusy}
+  error={assistError}
+  onclose={() => { assistPlan = null; assistEntities = null; assistError = ""; }}
+  onapply={applyAssistVisibility}
+  onrefresh={importAssistVisibility}
+/>
 
 <DeviceSheet
   e={openedEntity}
