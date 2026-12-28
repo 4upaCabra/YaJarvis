@@ -4115,6 +4115,8 @@ impl Engine {
             let bio = self.bio.clone();
             let bio_clip = clip.clone();
             let threshold = crate::bio::profile_threshold(&s, &profile.current.id);
+            let event_host = self.host.clone();
+            let event_profile = profile.current.clone();
             let (tx, rx) = tokio::sync::watch::channel(crate::bio::Heard::Pending);
             if bio.has_prints() {
                 speaker = Some(rx);
@@ -4122,17 +4124,35 @@ impl Engine {
             std::thread::spawn(move || {
                 let Some(a) = bio.analyze(&bio_clip) else {
                     slot_tx.finish(None);
+                    emit_dialog_event_for(
+                        &event_host,
+                        "dialog.speaker",
+                        &event_profile,
+                        serde_json::json!({ "speaker": serde_json::Value::Null }),
+                    );
                     return;
                 };
                 let (found, heard) = bio.hear(&a.emb, threshold);
                 if found.is_none() && crate::bio::is_child(a.age) {
                     log::info!("биометрия: детский голос (age {:.2})", a.age);
                 }
+                emit_dialog_event_for(
+                    &event_host,
+                    "dialog.speaker",
+                    &event_profile,
+                    serde_json::json!({ "speaker": found.clone() }),
+                );
                 slot_tx.finish(found);
                 let _ = tx.send(heard);
             });
             slot
         } else {
+            emit_dialog_event_for(
+                &self.host,
+                "dialog.speaker",
+                &profile.current,
+                serde_json::json!({ "speaker": serde_json::Value::Null }),
+            );
             crate::bio::SpeakerSlot::ready(None)
         };
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
