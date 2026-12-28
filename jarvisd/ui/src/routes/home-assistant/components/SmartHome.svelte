@@ -446,10 +446,6 @@
         {/if}
       </div>
 
-      <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={importAssistVisibility}>
-        {visibilityBusy ? "Подождите…" : "Импортировать из Assist"}
-      </button>
-
       {#if lastHidden.length > 0}
         <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={() => setDevicesHidden(false)}>Отменить скрытие</button>
       {/if}
@@ -543,7 +539,9 @@
   {#if pluginMissing || !ha.configured}
     {@render setup()}
   {:else}
-    <HomeAssistant state={snapshot} refresh={refreshAll} embedded={true} initialSection={section} onsaved={() => loadPanel()} />
+    <HomeAssistant state={snapshot} refresh={refreshAll} embedded={true} initialSection={section}
+      onImportAssistVisibility={importAssistVisibility} assistVisibilityBusy={visibilityBusy}
+      onsaved={() => loadPanel()} />
   {/if}
   {@render settingsExtra?.()}
 {/if}
