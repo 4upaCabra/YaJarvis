@@ -123,6 +123,8 @@ fn color_idx(name: &str) -> usize {
 const VOLUME_FRAME_INTERVAL: Duration = Duration::from_millis(20);
 /// Яркость цифр часов на дисплее Миди в процентах кадра (≈ gamma_brightness(0.6)).
 const CLOCK_PCT: u8 = 33;
+/// Яркость красной кнопки при выключенном микрофоне: заметно, но не слепит.
+const MUTED_LOGO: f64 = 0.6;
 const VOLUME_TRANSITION: Duration = Duration::from_millis(220);
 const VOLUME_FADE_START: Duration = Duration::from_millis(1200);
 const VOLUME_END: Duration = Duration::from_millis(1900);
@@ -1473,9 +1475,13 @@ impl St {
             if cover.is_some() { ring.cut(); }
             ring.paint(&pixels, brightness);
         }
+        let muted_logo = self.logo_muted().then(|| self.muted_logo());
         if let Some(logo) = &mut self.midi.logo {
             if cover.is_some() { logo.cut(); }
-            logo.paint(&logo_pixels, brightness);
+            match &muted_logo {
+                Some(red) => logo.paint(red, 1.0),
+                None => logo.paint(&logo_pixels, brightness),
+            }
         }
         self.publish_midi_leds();
     }
@@ -1681,6 +1687,22 @@ impl St {
             && !matches!(self.mode, Mode::Alarm | Mode::Error)
     }
 
+    /// Есть отдельная кнопка с логотипом (Миди, Мини 3 Про): выключенный микрофон показывает она,
+    /// а кольцо и дисплей остаются музыке, громкости и таймерам.
+    fn mute_on_logo(&self) -> bool {
+        self.midi.ring.is_some() && self.midi.logo.is_some()
+    }
+
+    /// Микрофон выключен, и об этом говорит красная кнопка: что бы ни рисовало кольцо, она остаётся красной.
+    fn logo_muted(&self) -> bool {
+        self.muted && !self.firmware && self.mute_on_logo()
+    }
+
+    fn muted_logo(&self) -> [crate::led_midi::Rgb; crate::led_midi::LOGO] {
+        let (r, g, b) = self.matrix.apply(1.0, 0.0, 0.0);
+        [[r * MUTED_LOGO, g * MUTED_LOGO, b * MUTED_LOGO]; crate::led_midi::LOGO]
+    }
+
     // У экрана и кольца отдельные выключатели. При отключённом кольце
     // состояние диалога по-прежнему приходит в phase.
     fn dialogue_face(&self) -> Option<Mode> {
@@ -1697,7 +1719,8 @@ impl St {
     /// Миди: кольцо и кнопка Алисы рисуются через их фреймбуферы (штатные триггеры ядра не трогаем,
     /// поэтому порядок точек честный), дисплей — глазки, эквалайзер или часы.
     /// Главнее всего громкость, потом выключенный микрофон, будильник и ошибка, потом настроение,
-    /// потом состояние Джарвиса, и только потом музыка.
+    /// потом состояние Джарвиса, и только потом музыка. Если у кнопки свой свет, выключенный
+    /// микрофон показывает только она, а кольцо и дисплей работают как обычно.
     fn midi_frame(&mut self) {
         use crate::led_face::Expression;
         let now = Instant::now();
@@ -1720,7 +1743,8 @@ impl St {
         let muted = self.muted && !self.firmware;
         // Пока Джарвис говорит, подсветка музыки на кольце не прерывается: ни речью, ни настроением.
         let ring_music_on = self.midi.music.is_some_and(|l| l.ring_enabled) || self.midi.brightness > 0.004;
-        let music_allowed = self.mode.keeps_music_lights() && self.vol_flash.is_none() && !self.muted;
+        let logo_muted = self.logo_muted();
+        let music_allowed = self.mode.keeps_music_lights() && self.vol_flash.is_none() && (!self.muted || logo_muted);
         let sound = (music_allowed && self.midi.music_active()).then(|| self.midi.meter.frame(now));
         if let Some(sound) = &sound {
             crate::plugin_feed::publish_sound(sound);
@@ -1740,7 +1764,7 @@ impl St {
         // Дисплей: клип события, глазки состояния или настроения, эквалайзер, часы.
         let expression = mood.filter(|_| self.eyes && !self.wave).map(|show| Expression::Mood(show.mood))
             .or_else(|| self.dialogue_face().map(Expression::Mode))
-            .or_else(|| self.midi.music.filter(|l| self.mode == Mode::Off && !self.muted
+            .or_else(|| self.midi.music.filter(|l| self.mode == Mode::Off && (!self.muted || logo_muted)
                 && l.display == crate::music::PluginDisplayMode::Eyes)
                 .map(|_| Expression::Mode(Mode::Off)));
         // Кольцо громкости при этом рисует сама Алиса.
@@ -1786,7 +1810,7 @@ impl St {
                 10 + self.mode as u8
             } else if let Some((clip_kind, _)) = clip {
                 20 + clip_kind as u8
-            } else if muted && self.mode == Mode::Off {
+            } else if muted && !logo_muted && self.mode == Mode::Off {
                 2
             } else if let Some(lamp) = lamp {
                 30 + lamp.lamp as u8
@@ -1796,6 +1820,8 @@ impl St {
                 3
             } else if self.mode != Mode::Off {
                 10 + self.mode as u8
+            } else if logo_muted {
+                2
             } else {
                 0
             };
@@ -1821,7 +1847,7 @@ impl St {
                 let (ring, logo) = (self.calibrate(ring), self.calibrate(logo));
                 self.midi_paint(&ring, &logo, 1.0);
                 true
-            } else if muted && self.mode == Mode::Off {
+            } else if muted && !logo_muted && self.mode == Mode::Off {
                 let (r, g, b) = self.matrix.apply(1.0, 0.0, 0.0);
                 let ring: [crate::led_midi::Rgb; crate::led_midi::RING] =
                     std::array::from_fn(|i| if i % 2 == 0 { [r * 0.35, g * 0.35, b * 0.35] } else { [0.0; 3] });
@@ -1857,6 +1883,9 @@ impl St {
                 true
             } else if self.mode != Mode::Off {
                 self.midi_mode_lights(t, dt, fresh);
+                true
+            } else if logo_muted {
+                self.midi_paint(&[[0.0; 3]; crate::led_midi::RING], &[[0.0; 3]; crate::led_midi::LOGO], 1.0);
                 true
             } else {
                 false
@@ -1894,8 +1923,12 @@ impl St {
         if let Some(strip) = &mut self.midi.ring {
             strip.paint(ring, brightness);
         }
+        let muted = self.logo_muted().then(|| self.muted_logo());
         if let Some(strip) = &mut self.midi.logo {
-            strip.paint(logo, brightness);
+            match &muted {
+                Some(red) => strip.paint(red, 1.0),
+                None => strip.paint(logo, brightness),
+            }
         }
         self.publish_midi_leds();
     }
@@ -2692,7 +2725,7 @@ impl Leds {
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
                             let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
-                            if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
+                            if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
                                 let wait = st.next_frame_wait(if st.plum_ring() { Duration::from_millis(32) } else { crate::music_meter::FRAME });
@@ -4776,6 +4809,68 @@ mod tests {
         }
         for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
         drop(leds);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn muted_mic_lights_only_the_logo_and_keeps_music_on_the_ring() {
+        use crate::led_midi::{LOGO, RING, Strip};
+        let dir = std::env::temp_dir().join(format!("jarvis-muted-logo-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let (ring, logo) = (dir.join("ring"), dir.join("logo"));
+        std::fs::write(&ring, [0u8; RING * 3]).unwrap();
+        std::fs::write(&logo, [0u8; LOGO * 3]).unwrap();
+        let leds = Leds::new_at(Box::new(crate::settings::default_led), &dir.join("no-sysfs"));
+        let mut st = leds.inner.st.lock().unwrap();
+        st.midi.ring = Some(Strip::for_test(&ring));
+        st.midi.logo = Some(Strip::for_test(&logo));
+        let lit = |p: &Path| std::fs::read(p).unwrap().iter().any(|&v| v > 0);
+        let red = |p: &Path| std::fs::read(p).unwrap().chunks(3).all(|px| px[0] > 0 && px[1] == 0 && px[2] == 0);
+        let settle = |st: &mut St| for _ in 0..3 {
+            st.frame();
+            std::thread::sleep(Duration::from_millis(250));
+            st.frame();
+        };
+
+        // Тишина: красная только кнопка.
+        st.muted = true;
+        settle(&mut st);
+        assert!(red(&logo) && !lit(&ring));
+
+        // Музыка: кольцо живёт, кнопка остаётся красной.
+        st.midi.music = Some(crate::led_midi::MusicLook { colors: [[0.0, 0.4, 1.0]; 3], count: 1, brightness: 100, ring_enabled: true,
+            mode: MusicLedMode::CoverOne, display: crate::settings::MusicDisplayStyle::Off.into(), alice_preset: Default::default() });
+        st.frame();
+        assert_eq!(st.midi.ring_kind, Some(5));
+        let sound = crate::music_meter::Sound { bands: [0.8; crate::music_meter::BANDS], loud: 0.9, kick: 1.0, dt: 0.033, ..Default::default() };
+        for _ in 0..60 { st.midi_music_frame(&sound); }
+        std::thread::sleep(Duration::from_millis(500));
+        st.midi_music_frame(&sound);
+        assert!(lit(&ring) && !red(&ring) && red(&logo));
+
+        // Громкость рисует кольцо, кнопка всё ещё красная.
+        st.midi_volume(0.8, 1.0);
+        assert!(lit(&ring) && red(&logo));
+
+        // Микрофон включили, музыки нет: гаснет всё.
+        st.midi.music = None;
+        st.midi.brightness = 0.0;
+        st.muted = false;
+        settle(&mut st);
+        assert!(!lit(&ring) && !lit(&logo));
+
+        // Без отдельной кнопки знак по-прежнему на кольце.
+        st.midi.logo = None;
+        st.muted = true;
+        settle(&mut st);
+        assert!(red_or_dark(&ring) && lit(&ring));
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn red_or_dark(p: &Path) -> bool {
+        std::fs::read(p).unwrap().chunks(3).all(|px| px[1] == 0 && px[2] == 0)
     }
 
     pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {
