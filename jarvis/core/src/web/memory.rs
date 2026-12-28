@@ -28,7 +28,15 @@ pub async fn get(State(app): State<App>) -> Response {
     if let Some(o) = st.as_object_mut() {
         o.remove("recent"); // реплики страница листает сама — через архив
     }
-    reply(StatusCode::OK, json!({"memory": st, "settings": super::state::memory_state(&app.store.get(), &app.plugins)}))
+    reply(StatusCode::OK, json!({
+        "memory": st,
+        "settings": super::state::memory_state(&app.store.get(), &app.plugins),
+        "context": app.store.with(|s| s.context.clone()),
+    }))
+}
+
+pub async fn context_preview(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, app.engine.preview_context().await)
 }
 
 pub async fn put(State(app): State<App>, b: Bytes) -> Response {

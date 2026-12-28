@@ -3214,9 +3214,11 @@ impl Engine {
         if !s.city.is_empty() {
             text += &format!("\n\nХозяин живёт в городе {} — погода, время и новости по умолчанию для него.", s.city);
         }
-        text += "\n\nЕсли пользователь явно просит замолчать, остановиться, уйти или завершить разговор (в любой разговорной или краткой форме), сразу вызови инструмент end_conversation и ничего не отвечай вслух. По собственной инициативе завершать разговор запрещено: без явной просьбы пользователя end_conversation не вызывай (сервер всё равно отклонит такой вызов). Останавливай музыку только по явной просьбе про музыку.\n\nЕсли нужные показатели (датчики Home Assistant, температуры, сеть, сервер, ПК, состояния устройств) уже даны в контексте — отвечай сразу числами и фактами без пауз и без фраз «секунду, гляну». Быстрые локальные инструменты (умный дом, ПК, таймеры) вызывай молча. Только для долгого инструмента (поиск в интернете, музыка, сложная задача) можно ОДИН раз за ответ коротко сказать вслух живую фразу — «Сейчас поищу», «Секунду, врубаю твои любимые треки» — и сразу вызвать инструмент в этом же ходе. Никогда не заканчивай ход одним обещанием «секунду, гляну/проверю» без реального вызова инструмента. \
+        if !s.context.compact_rules {
+            text += "\n\nЕсли пользователь явно просит замолчать, остановиться, уйти или завершить разговор (в любой разговорной или краткой форме), сразу вызови инструмент end_conversation и ничего не отвечай вслух. По собственной инициативе завершать разговор запрещено: без явной просьбы пользователя end_conversation не вызывай (сервер всё равно отклонит такой вызов). Останавливай музыку только по явной просьбе про музыку.\n\nЕсли нужные показатели (датчики Home Assistant, температуры, сеть, сервер, ПК, состояния устройств) уже даны в контексте — отвечай сразу числами и фактами без пауз и без фраз «секунду, гляну». Быстрые локальные инструменты (умный дом, ПК, таймеры) вызывай молча. Только для долгого инструмента (поиск в интернете, музыка, сложная задача) можно ОДИН раз за ответ коротко сказать вслух живую фразу — «Сейчас поищу», «Секунду, врубаю твои любимые треки» — и сразу вызвать инструмент в этом же ходе. Никогда не заканчивай ход одним обещанием «секунду, гляну/проверю» без реального вызова инструмента. \
 Если вызываешь несколько инструментов подряд или повторяешь вызов — больше никаких таких фраз: молча дождись результата и скажи итог, не повторяя уже сказанное в первой фразе (для запуска или переключения музыки достаточно 1–2 слов: «Включил», «Готово», «Всё, сделал»). \
 На простые вопросы и быстрые команды (включить свет, громкость) отвечай сразу, без таких фраз.";
+        }
         if s.is_night() {
             text += "\n\nСейчас ночь, в доме могут спать: отвечай коротко и спокойно, без длинных списков.";
         }
@@ -3231,8 +3233,8 @@ impl Engine {
         }
         if include_memory {
             match &self.tools.memory {
-                Some(m) => text += &crate::memory::instructions(
-                    &m.scoped(s.memory.separate.then_some(p.id.as_str())), p.engine == "chatgpt"),
+                Some(m) => text += &crate::memory::instructions_with(
+                    &m.scoped(s.memory.separate.then_some(p.id.as_str())), p.engine == "chatgpt", &s.context),
                 None => {
                     let h = self.journal.history();
                     if !h.is_empty() {
@@ -3257,7 +3259,43 @@ impl Engine {
 поиск, погода, таймеры, будильники, напоминания) — передаёшь бэкенду, он делает: {sched_hint}. Твой характер:\n{persona}"
             );
         }
-        text + rules::SPEAKER_CONTENT_RULES + rules::SPEAKER_WAIT_RULES + &rules::identity(phrase)
+        if s.context.include_video_rules {
+            text += rules::SPEAKER_CONTENT_RULES;
+        } else {
+            text += rules::COMPACT_CONTENT_RULES;
+        }
+        if s.context.compact_rules {
+            text += rules::COMPACT_WAIT_RULES;
+        } else {
+            text += rules::SPEAKER_WAIT_RULES;
+        }
+        if s.context.dynamic_via_tool {
+            text += "\n\nАктуальные дату/время (time), состояние умного дома (home) и память (memory) при необходимости запрашивай инструментом get_context.";
+        }
+        text + &rules::identity(phrase)
+    }
+
+    pub async fn preview_context(&self) -> serde_json::Value {
+        let s = self.store.get();
+        let p = s.active_profile();
+        let phrase = self.listener.phrase();
+        let base = self.voice_instructions_with_wake(&s, &p, &phrase);
+        let dynamic = self.tools.context().await;
+        let full = if dynamic.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}\n{dynamic}")
+        };
+        let total_chars = full.chars().count();
+        let approx_tokens = ((total_chars as f64) / 3.5).ceil() as usize;
+        serde_json::json!({
+            "text": full,
+            "total_chars": total_chars,
+            "approx_tokens": approx_tokens,
+            "base_chars": base.chars().count(),
+            "dynamic_chars": dynamic.chars().count(),
+            "cache_friendly": s.context.dynamic_via_tool && !s.context.include_recent,
+        })
     }
 
     fn voice_instructions(&self, s: &Settings, p: &Profile) -> String {
@@ -8776,6 +8814,33 @@ end}"#).unwrap();
         assert!(!engine.voice_instructions(&s, &chatgpt_classic).contains("через delegation"));
         assert!(!engine.voice_instructions(&s, &gemini_live).contains("через delegation"));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn instructions_respect_context_editor_flags() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ctx-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let gemini_live = crate::settings::Profile {
+            engine: "gemini".into(),
+            mode: "live".into(),
+            ..Default::default()
+        };
+
+        let s_default = engine.store.get();
+        let full = engine.instructions(&s_default, &gemini_live);
+        assert!(full.contains("Постоянное правило колонки"));
+        assert!(!full.contains("get_context"));
+
+        let mut s_compact = s_default.clone();
+        s_compact.context.compact_rules = true;
+        s_compact.context.include_video_rules = false;
+        s_compact.context.dynamic_via_tool = true;
+        let compact = engine.instructions(&s_compact, &gemini_live);
+        assert!(compact.len() < full.len());
+        assert!(!compact.contains("Постоянное правило колонки"));
+        assert!(compact.contains("get_context"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

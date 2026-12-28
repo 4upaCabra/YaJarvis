@@ -645,5 +645,23 @@
    "type": "object"
   },
   "type": "function"
+ },
+ "get_context": {
+  "description": "Получить актуальные динамические данные колонки: текущие дату и время (time), снимок устройств и датчиков умного дома (home), память о хозяине (memory) или всё сразу (all).",
+  "name": "get_context",
+  "parameters": {
+   "properties": {
+    "section": {
+     "enum": ["time", "home", "memory", "all"],
+     "type": "string",
+     "description": "Какой раздел контекста нужен."
+    }
+   },
+   "required": [
+    "section"
+   ],
+   "type": "object"
+  },
+  "type": "function"
  }
 }

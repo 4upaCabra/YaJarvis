@@ -743,17 +743,31 @@ impl Tools {
         false
     }
 
-    /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
-    pub async fn context(&self) -> String {
+    fn time_context(&self) -> String {
         let now = self.store.with(|s| s.now());
-        let mut b = format!("\n\nСейчас {}, {}.", now.strftime("%d.%m.%Y %H:%M"), DAYS[now.weekday().to_sunday_zero_offset() as usize]);
-        // Independent providers must not add their cold-start delays together.
-        // Definitions are still prepared after context, so their first catalog is ready.
+        format!("Сейчас {}, {}.", now.strftime("%d.%m.%Y %H:%M"), DAYS[now.weekday().to_sunday_zero_offset() as usize])
+    }
+
+    async fn smart_home_context(&self) -> String {
         let ha=async{if self.use_ch("homeassistant") && self.ha_alive().await{as_str(&self.vendor("homeassistant","context",Value::Null,Duration::from_secs(4)).await.unwrap_or_default())}else{String::new()}};
         let vendor=|ch|async move{if self.use_ch(ch) && self.ready(ch){as_str(&self.vendor(ch,"context",Value::Null,Duration::from_secs(5)).await.unwrap_or_default())}else{String::new()}};
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
-        b+=&ha;b+=&xiaomi;b+=&smartlife;
+        let mut b = String::new();
+        b += &ha;
+        b += &xiaomi;
+        b += &smartlife;
+        if let Some(home) = crate::home::get() {
+            b += &home.context();
+        }
+        if self.use_ch("yandex") {
+            b += &yandex;
+        }
+        b
+    }
+
+    async fn static_meta_context(&self, force_room: bool) -> String {
+        let mut b = String::new();
         if let crate::plugins::YandexAccounts::Known(list) = self.host.yandex_accounts(Duration::from_millis(250)).await
             && let Some(arr) = list["accounts"].as_array()
             && arr.len() > 1
@@ -799,12 +813,7 @@ impl Tools {
                 items.join(", ")
             );
         }
-        if let Some(home) = crate::home::get() {
-            b += &home.context();
-        }
-        if self.use_ch("yandex") {
-            b += &yandex;
-        } else {
+        if force_room || !self.use_ch("yandex") {
             let room = self.room();
             if !room.is_empty() {
                 b += &room_line(&room);
@@ -813,6 +822,24 @@ impl Tools {
         if self.store.with(|s| s.profiles.len() > 1) {
             b += "\nДругого ассистента вызывают его словом активации или выбирают в панели. Не обещай переключить ассистента по просьбе в разговоре.";
         }
+        b
+    }
+
+    /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
+    pub async fn context(&self) -> String {
+        let ctx_cfg = self.store.with(|s| s.context.clone());
+        if ctx_cfg.dynamic_via_tool {
+            return self.static_meta_context(true).await;
+        }
+        let mut b = String::new();
+        if ctx_cfg.include_time {
+            b += "\n\n";
+            b += &self.time_context();
+        }
+        if ctx_cfg.include_smart_home {
+            b += &self.smart_home_context().await;
+        }
+        b += &self.static_meta_context(!ctx_cfg.include_smart_home).await;
         b
     }
 
@@ -977,6 +1004,9 @@ impl Tools {
             defs.push(def("recall_conversation"));
             defs.push(def("edit_memory"));
         }
+        if self.store.with(|s| s.context.dynamic_via_tool) {
+            defs.push(def("get_context"));
+        }
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
@@ -1098,6 +1128,43 @@ impl Tools {
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name == "get_context" {
+            let section = field("section");
+            let time = self.time_context();
+            let home_out = async {
+                let h = self.smart_home_context().await;
+                let trimmed = h.trim();
+                if trimmed.is_empty() {
+                    "Устройства умного дома не подключены.".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let mem_out = || {
+                let dialog = self.store.dialog_profile_id();
+                let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
+                self.memory
+                    .as_ref()
+                    .filter(|m| m.enabled())
+                    .map(|m| m.scoped(scope.as_deref()).context(crate::memory::KEEP_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Память пуста или выключена.".to_string())
+            };
+            return match section.as_str() {
+                "time" => time,
+                "home" => home_out.await,
+                "memory" => mem_out(),
+                _ => {
+                    let h = home_out.await;
+                    let m = mem_out();
+                    [time, h, m]
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                }
+            };
+        }
         if name == "set_lamp" {
             let wanted = match field("lamp").as_str() {
                 "off" | "" => None,
@@ -1918,7 +1985,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
@@ -2496,6 +2563,32 @@ mod tests {
         assert!(calls[0].speaker.is_none());
         assert!(calls[1].account.is_none());
         assert_eq!(calls[1].speaker.as_ref().map(|s| s.id.as_str()), Some("vp-dima"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dynamic_via_tool_moves_time_to_get_context() {
+        let dir = std::env::temp_dir().join(format!("jarvis-getctx-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host.clone(), store.clone());
+
+        let default_ctx = tools.context().await;
+        assert!(default_ctx.contains("Сейчас "));
+        assert!(!tools.definitions().await.iter().any(|d| d["name"] == "get_context"));
+
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.context.dynamic_via_tool = true;
+                Ok(())
+            })
+            .unwrap();
+        let static_ctx = tools.context().await;
+        assert!(!static_ctx.contains("Сейчас "));
+        assert!(tools.definitions().await.iter().any(|d| d["name"] == "get_context"));
+        let reply = tools.call("get_context", r#"{"section":"time"}"#).await;
+        assert!(reply.starts_with("Сейчас "), "{reply}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

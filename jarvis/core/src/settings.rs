@@ -553,6 +553,56 @@ impl Default for AlarmPrep {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool { *v == 0 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextSettings {
+    /// Сжимать системные правила (убирать дубликаты правил ожидания).
+    #[serde(skip_serializing_if = "is_false")]
+    pub compact_rules: bool,
+    /// Выносить динамический контекст (время, снимок умного дома) в инструмент get_context для стабильного кэша промпта.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dynamic_via_tool: bool,
+    /// Включать снимок устройств и датчиков умного дома в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_smart_home: bool,
+    /// Включать текущие дату и время в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_time: bool,
+    /// Включать досье о хозяине в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_profile: bool,
+    /// Включать конспект недавних разговоров в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    /// Включать дословные прошлые реплики в системный промпт (выкл = история только в текущем диалоге).
+    #[serde(default = "default_true")]
+    pub include_recent: bool,
+    /// Включать подробные правила подбора видео YouTube в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_video_rules: bool,
+    /// Лимит символов памяти в системном промпте (0 = стандартный).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub memory_chars: u32,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            compact_rules: false,
+            dynamic_via_tool: false,
+            include_smart_home: true,
+            include_time: true,
+            include_profile: true,
+            include_summary: true,
+            include_recent: true,
+            include_video_rules: true,
+            memory_chars: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
@@ -754,6 +804,8 @@ pub struct Settings {
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
     pub memory: MemorySettings,
+    #[serde(default)]
+    pub context: ContextSettings,
     pub city: String,
     pub timezone: String,
     pub place_moved: bool,
@@ -949,6 +1001,7 @@ impl Default for Settings {
             room_eq: [0; 5],
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
+            context: ContextSettings::default(),
             city: String::new(),
             timezone: "UTC".into(),
             place_moved: false,

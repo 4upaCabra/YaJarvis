@@ -4,6 +4,7 @@
   import { api, icon, plural, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import Archive from "./Archive/Archive.svelte";
+  import ContextEditor from "./ContextEditor.svelte";
   import styles from "./Memory.module.css";
 
   const providers = [
@@ -27,6 +28,7 @@
   let newFact = $state("");
   let memory = $derived(data?.memory || {});
   let settings = $derived(data?.settings || {});
+  let context = $derived(data?.context || {});
   let facts = $derived((memory.profile || "").split("\n").map((line) => line.trim())
     .filter(Boolean).map((line) => line.replace(/^[-•*]\s*/, "")));
   let chronicle = $derived((memory.chronicle || []).slice().reverse());
@@ -125,6 +127,16 @@
     const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
     void run(async () => {
       await api("PUT", "/api/settings", { memory: next });
+      if (signal.aborted) return;
+      await reload();
+      await loadMemory();
+      toast(message);
+    });
+  }
+
+  function saveContext(next, message = "Настройки контекста сохранены") {
+    void run(async () => {
+      await api("PUT", "/api/settings", { context: next });
       if (signal.aborted) return;
       await reload();
       await loadMemory();
@@ -244,6 +256,8 @@
       {/if}
     </div>
   </section>
+
+  <ContextEditor {context} {busy} onsave={saveContext} />
 
   <section class="sec">
     <div class="sec-h"><h2>Что Джарвис знает о вас</h2><p>Он видит это в начале каждого разговора. Пополняется само, когда разговор сжимается.</p></div>

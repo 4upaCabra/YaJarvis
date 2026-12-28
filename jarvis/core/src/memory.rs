@@ -861,22 +861,32 @@ impl Memory {
 
     /// Память для начала звонка: досье, конспект и последние реплики дословно, всего около chars букв.
     pub fn context(&self, chars: usize) -> String {
+        self.context_with(chars, true, true, true)
+    }
+
+    /// Память для начала звонка с выборочным включением секций.
+    pub fn context_with(&self, chars: usize, include_profile: bool, include_summary: bool, include_recent: bool) -> String {
         if !self.enabled() {
             return String::new();
         }
         let now = self.now();
         let st = self.st.lock().unwrap();
         let mut parts = vec![];
-        if !st.d.profile.is_empty() {
+        let mut used = 0usize;
+        if include_profile && !st.d.profile.is_empty() {
+            used += runes(&st.d.profile);
             parts.push(format!("Что ты знаешь о хозяине (досье, копится всё время):\n{}", st.d.profile));
         }
-        if !st.d.summary.is_empty() {
+        if include_summary && !st.d.summary.is_empty() {
+            used += runes(&st.d.summary);
             parts.push(format!("Конспект недавних разговоров (когда, кто что сказал и сделал):\n{}", st.d.summary));
         }
-        let budget = chars.saturating_sub(runes(&st.d.profile) + runes(&st.d.summary)).max(chars / 3);
-        let recent = tail(st.pending(), budget);
-        if !recent.is_empty() {
-            parts.push(format!("Последние реплики дословно (время — у хозяина):\n{}", transcript(recent, &now, true)));
+        if include_recent {
+            let budget = chars.saturating_sub(used).max(chars / 3);
+            let recent = tail(st.pending(), budget);
+            if !recent.is_empty() {
+                parts.push(format!("Последние реплики дословно (время — у хозяина):\n{}", transcript(recent, &now, true)));
+            }
         }
         if let (Some(a), Some(b)) = (st.d.chronicle.first(), st.d.chronicle.last()) {
             parts.push(format!(
@@ -1600,8 +1610,14 @@ fn write_private(p: &std::path::Path, b: &[u8]) -> std::io::Result<()> {
 
 /// Инструкции для модели про память (в начало звонка).
 pub fn instructions(m: &Memory, chatgpt: bool) -> String {
+    instructions_with(m, chatgpt, &crate::settings::ContextSettings::default())
+}
+
+/// Инструкции для модели про память с учётом настроек редактора контекста.
+pub fn instructions_with(m: &Memory, chatgpt: bool, ctx: &crate::settings::ContextSettings) -> String {
     let mut text = String::new();
-    let mem = m.context(KEEP_CHARS);
+    let limit = if ctx.memory_chars > 0 { ctx.memory_chars as usize } else { KEEP_CHARS };
+    let mem = m.context_with(limit, ctx.include_profile, ctx.include_summary, ctx.include_recent);
     if !mem.is_empty() {
         text += "\n\nЭто продолжение одного вашего разговора: человек помнит, о чём вы говорили раньше, и может сослаться на это. \
 Не пересказывай историю и не здоровайся заново. В квадратных скобках — что ты уже сделал на колонке (включил видео, выполнил команду). \
@@ -1911,6 +1927,40 @@ mod tests {
         assert!(!prof.contains("арбуз"), "{prof}");
         assert!(prof.contains("шахматы с соседом"), "{prof}");
         assert!(prof.contains("фразу ёлки-палки"), "{prof}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_with_respects_section_flags_and_custom_limit() {
+        let dir = std::env::temp_dir().join(format!("jmem-ctx-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.set_profile("- Зовут Максим").unwrap();
+        m.set_summary("28.12: Обсуждали Tidal.").unwrap();
+        m.add("Привет, включи музыку пожалуйста сейчас на полную громкость", "Включаю плейлист с любимыми песнями для тебя.");
+        m.add("А какая погода завтра", "Будет солнечно.");
+
+        let full = m.context_with(KEEP_CHARS, true, true, true);
+        assert!(full.contains("Зовут Максим"));
+        assert!(full.contains("Обсуждали Tidal"));
+        assert!(full.contains("включи музыку"));
+
+        let no_recent = m.context_with(KEEP_CHARS, true, true, false);
+        assert!(no_recent.contains("Зовут Максим"));
+        assert!(no_recent.contains("Обсуждали Tidal"));
+        assert!(!no_recent.contains("включи музыку"));
+
+        let only_summary = m.context_with(KEEP_CHARS, false, true, false);
+        assert!(!only_summary.contains("Зовут Максим"));
+        assert!(only_summary.contains("Обсуждали Tidal"));
+        assert!(!only_summary.contains("включи музыку"));
+
+        let none = m.context_with(KEEP_CHARS, false, false, false);
+        assert!(none.is_empty());
+
+        let short = m.context_with(90, false, false, true);
+        assert!(short.contains("погода завтра") || short.contains("солнечно"));
+        assert!(!short.contains("Привет, включи музыку"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
