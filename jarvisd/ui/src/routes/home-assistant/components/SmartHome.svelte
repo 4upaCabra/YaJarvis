@@ -248,6 +248,33 @@
     }
   }
 
+  async function importAssistVisibility() {
+    if (visibilityBusy) return;
+    visibilityBusy = true;
+    try {
+      const plan = await api("POST", "/api/home-assistant/assist/visibility", {});
+      const show = plan.show.length;
+      const hide = plan.hide.length;
+      if (!show && !hide) {
+        toast("Видимость уже соответствует доступу Assist");
+        return;
+      }
+      const warning = plan.exposed === 0
+        ? "\nДоступ Assist пуст. Все сущности, доступные для импорта, будут скрыты."
+        : "";
+      if (!confirm(`Импортировать доступ Assist?\nПоказать: ${show}. Скрыть: ${hide}.\nВключены устройства и сценарии Home Assistant.${warning}`)) return;
+      await api("POST", "/api/home-assistant/assist/visibility", { plan });
+      lastHidden = [];
+      await loadPanel({ quiet: true });
+      void reload().catch(() => {});
+      toast("Доступ Assist импортирован");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      visibilityBusy = false;
+    }
+  }
+
   let openedEntity = $derived(entities.find((x) => x.entity_id === openedId) || null);
   let deviceEntities = $derived(entities.filter((e) => !SCENARIO.includes(domain(e))));
   let hiddenCount = $derived(
@@ -418,6 +445,10 @@
           <button type="button" class="clr" aria-label="Очистить поиск" onclick={() => query = ""}>{@html svg("x")}</button>
         {/if}
       </div>
+
+      <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={importAssistVisibility}>
+        {visibilityBusy ? "Подождите…" : "Импортировать из Assist"}
+      </button>
 
       {#if lastHidden.length > 0}
         <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={() => setDevicesHidden(false)}>Отменить скрытие</button>
