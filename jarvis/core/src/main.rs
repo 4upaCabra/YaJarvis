@@ -680,7 +680,7 @@ async fn run(f: Flags, store: settings::Store) {
                     let wanted = st.with(settings::Settings::alice_draws);
                     draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
                 }
-                l.set_firmware(draws, draws && m.alice_playing());
+                l.set_firmware(draws, m.alice_playing());
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
