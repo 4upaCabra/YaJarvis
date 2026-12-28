@@ -308,6 +308,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "vless": vless,
         "vpn_subscriptions": vpn_subscriptions,
         "vpn_auto_switch": s.vpn_auto_switch,
+        "chatgpt_voice_transport": s.chatgpt_voice_transport,
         "youtube": super::music::youtube_state(&app).await,
         "yandex_music": yandex_music,
         "bio": app.bio.list_view(),
