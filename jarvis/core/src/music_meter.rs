@@ -21,6 +21,16 @@ struct Mixer {
 
 const MIDI: Mixer = Mixer { rate: 96_000.0, frames: 15_360, channels: 4 };
 const PICKLE: Mixer = Mixer { rate: 48_000.0, frames: 7_680, channels: 2 };
+const ORION: Mixer = Mixer { rate: 48_000.0, frames: 15_360, channels: 6 };
+// Только на Станции 3 микс динамиков использует pcm1p и отдельный IPC-ключ.
+fn playback_source(model: &str) -> (i32, &'static str, &'static str) {
+    if model == "station3" {
+        (1029, "/proc/asound/card0/pcm1p/sub0/status", "/proc/asound/card0/pcm1p/sub0/hw_params")
+    } else {
+        (1025, "/proc/asound/card0/pcm0p/sub0/status", "/proc/asound/card0/pcm0p/sub0/hw_params")
+    }
+}
+
 const KNOWN_MIXERS: [Mixer; 2] = [MIDI, PICKLE];
 
 impl Mixer {
@@ -31,6 +41,7 @@ impl Mixer {
 
 fn mixer_for(model: &str) -> Option<Mixer> {
     match model {
+        "station3" => Some(ORION),
         "midi" => Some(MIDI),
         // Lite 2 (plum) was verified: pcm.dmix_spk uses 48 kHz, stereo, 7680
         // frames, S16_LE and IPC key 1024 (61440-byte sample sums at key+1).
@@ -54,14 +65,15 @@ fn match_hw_params(hw: &str, m: Mixer) -> bool {
     rate_ok && ch_ok
 }
 
-/// Определяет раскладку ALSA dmix (shm key 1025, только чтение) без жёсткой привязки к модели.
+/// Определяет раскладку ALSA dmix (только чтение) без жёсткой привязки к модели.
 #[cfg(target_os = "linux")]
 fn detect_mixer() -> Option<Mixer> {
     static DETECTED: std::sync::Mutex<Option<Mixer>> = std::sync::Mutex::new(None);
     if let Some(m) = *DETECTED.lock().unwrap() {
         return Some(m);
     }
-    let id = unsafe { libc::shmget(1025, 0, 0) };
+    let (key, _, params) = playback_source(crate::hardware::station_model().id);
+    let id = unsafe { libc::shmget(key, 0, 0) };
     if id < 0 {
         return None;
     }
@@ -69,7 +81,7 @@ fn detect_mixer() -> Option<Mixer> {
     if unsafe { libc::shmctl(id, libc::IPC_STAT, &mut info) } != 0 {
         return None;
     }
-    let hw = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/hw_params").unwrap_or_default();
+    let hw = std::fs::read_to_string(params).unwrap_or_default();
     let matched = known_model_mixer()
         .filter(|m| m.bytes() == info.shm_segsz)
         .or_else(|| KNOWN_MIXERS.iter().copied().find(|m| m.bytes() == info.shm_segsz && match_hw_params(&hw, *m)));
@@ -92,7 +104,7 @@ pub fn model_supported() -> bool {
 /// Идёт ли сейчас воспроизведение в ALSA dmix (работает для любых источников, включая Алису и BT).
 #[cfg(target_os = "linux")]
 pub fn playback_active() -> bool {
-    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+    std::fs::read_to_string(playback_source(crate::hardware::station_model().id).1)
         .is_ok_and(|s| s.starts_with("state: RUNNING"))
 }
 
@@ -435,7 +447,8 @@ pub(crate) fn lite2_fixture_power(samples: &[f32]) -> [f64; BANDS] {
 #[cfg(target_os = "linux")]
 fn capture(out: &mut [f32]) -> Option<Mixer> {
     let m = detect_mixer()?;
-    let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").ok()?;
+    let (key, path, _) = playback_source(crate::hardware::station_model().id);
+    let status = std::fs::read_to_string(path).ok()?;
     if !status.starts_with("state: RUNNING") {
         return None;
     }
@@ -446,7 +459,7 @@ fn capture(out: &mut [f32]) -> Option<Mixer> {
     let bytes = m.bytes();
     // SHM_RDONLY and no IPC_CREAT: this sampler never initializes or writes the mixer.
     unsafe {
-        let id = libc::shmget(1025, bytes, 0);
+        let id = libc::shmget(key, bytes, 0);
         if id < 0 {
             return None;
         }
@@ -533,6 +546,18 @@ fn room_measurement_rejects_spikes_and_caps_cuts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orion_playback_layout() {
+        assert_eq!(playback_source("station3").0, 1029);
+        assert!(playback_source("station3").1.contains("pcm1p"));
+        for model in ["midi", "mini3pro", "lite2", "station2", "unknown"] {
+            assert_eq!(playback_source(model).0, 1025);
+            assert!(playback_source(model).1.contains("pcm0p"));
+        }
+        let m = mixer_for("station3").expect("Orion dmix");
+        assert_eq!((m.rate, m.frames, m.channels, m.bytes()), (48000., 15360, 6, 368640));
+    }
 
     #[test]
     fn pickle_mixer_uses_stereo_and_48khz_bins() {

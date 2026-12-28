@@ -1684,9 +1684,14 @@ impl St {
     // У экрана и кольца отдельные выключатели. При отключённом кольце
     // состояние диалога по-прежнему приходит в phase.
     fn dialogue_face(&self) -> Option<Mode> {
-        if self.muted || !self.eyes || self.midi.display.is_none() { return None; }
+        if self.muted || !self.eyes || (self.midi.display.is_none() && self.station3.is_none()) { return None; }
         let mode = if self.off && self.mode == Mode::Off { self.phase } else { self.mode };
         (mode != Mode::Off).then_some(mode)
+    }
+
+    fn can_show_mood(&self) -> bool {
+        self.midi.ring.is_some() || self.midi.display.is_some()
+            || (self.station3.is_some() && self.eyes && !self.muted && self.clock_fn.is_some())
     }
 
     fn next_frame_wait(&self, usual: Duration) -> Duration {
@@ -2053,10 +2058,17 @@ impl St {
         }
     }
 
-    fn draw_station3_clock(&mut self) {
+    fn orion_music(&self) -> bool {
+        !self.muted
+            && self.station3.as_ref().is_some_and(|s| s.playing())
+    }
+
+    fn draw_station3_clock(&mut self, sound: Option<&crate::music_meter::Sound>) {
         if self.station3.is_none() { return; }
         let time = self.read_clock();
         let now = Instant::now();
+        // Настроение истекает и под шкалой, и когда матрица отдана Алисе.
+        if self.mood.is_some_and(|m| now >= m.until) { self.mood = None; }
         // Шкала громкости и анимации поверх часов важнее прогресса трека.
         if time.is_some()
             && let Some(screen) = self.station3.as_mut()
@@ -2067,6 +2079,26 @@ impl St {
         }
         let eff_style = self.midi.playback.effective_style();
         let has_custom = self.midi.playback.has_custom_text();
+        if let Some(t) = &time {
+            use crate::led_face::Expression;
+            let mode = self.dialogue_face();
+            let expression = match mode {
+                Some(m @ (Mode::Alarm | Mode::Error)) => Some(Expression::Mode(m)),
+                Some(m) => self.mood.map(|show| Expression::Mood(show.mood)).or(Some(Expression::Mode(m))),
+                None if self.eyes && !self.muted && !self.off => self.mood.map(|show| Expression::Mood(show.mood)),
+                None => None,
+            };
+            let screen = self.station3.as_mut().unwrap();
+            if t.timer || t.preview || t.timer_elapsed.is_some() || t.brightness == 0 || !self.eyes || self.muted {
+                screen.cancel_face();
+            } else if let Some(e) = expression {
+                let level = clock_brightness(f64::from(t.brightness) / 100.0, 255, self.dim) as u8;
+                screen.show_face(e, now, level);
+                return;
+            } else {
+                screen.finish_face(now);
+            }
+        }
         let progress_view = time.as_ref().and_then(|t| {
             (!t.timer && !t.preview && t.timer_elapsed.is_none() && (eff_style.is_progress() || has_custom))
                 .then(|| self.midi.playback.view(eff_style, now))
@@ -2077,6 +2109,13 @@ impl St {
         match time {
             Some(time) => {
                 let level = clock_brightness(f64::from(time.brightness) / 100.0, 255, dim) as u8;
+                if progress_view.is_none() && !time.timer && !time.preview && time.timer_elapsed.is_none()
+                    && time.brightness > 0 && self.mode == Mode::Off && !self.muted
+                    && let Some(sound) = sound
+                    && screen.show_eq(sound, now, level)
+                {
+                    return;
+                }
                 match progress_view {
                     Some(crate::led_midi::ClockView::Time(a, b)) => {
                         screen.clock(&clock_digits_mask(a, b), time.dot.is_some(), level);
@@ -2254,7 +2293,10 @@ impl St {
             // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
             self.midi.alice_timer &= alice;
         }
-        self.draw_station3_clock();
+        // Один снимок спектра на кадр: экран и подсветка не должны дважды обновлять Meter.
+        let orion_sound = (self.orion_music() && self.mode == Mode::Off)
+            .then(|| self.midi.meter.frame(Instant::now()));
+        self.draw_station3_clock(orion_sound.as_ref());
         if self.midi.ring.is_some() {
             self.midi_frame();
             return;
@@ -2275,7 +2317,8 @@ impl St {
         if !music_allowed {
             self.restore_midi();
         }
-        let sound = (music_allowed && self.midi.music_active()).then(|| self.midi.meter.frame(Instant::now()));
+        let sound = (music_allowed && self.midi.music_active())
+            .then(|| orion_sound.unwrap_or_else(|| self.midi.meter.frame(Instant::now())));
         let display_playing = self.render_display(sound.as_ref());
         let muted = self.muted && !self.firmware;
         if self.vol_flash.is_some() || muted { self.begin_idle_overlay(); }
@@ -2688,11 +2731,11 @@ impl Leds {
                                 continue;
                             }
                             let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending())
-                                || st.station3.as_ref().is_some_and(|s| s.animating());
+                                || st.station3.as_ref().is_some_and(|s| s.animating() || s.face_active());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
                             let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
-                            if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
+                            if station2_exit || clock_animation || st.orion_music() || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
                                 let wait = st.next_frame_wait(if st.plum_ring() { Duration::from_millis(32) } else { crate::music_meter::FRAME });
@@ -2726,7 +2769,7 @@ impl Leds {
                             Duration::from_millis(10)
                         } else if st.vol_flash.is_some() {
                             VOLUME_FRAME_INTERVAL
-                        } else if st.midi.ring.is_some() || st.station2.is_some() {
+                        } else if st.midi.ring.is_some() || st.station2.is_some() || st.station3.as_ref().is_some_and(|s| s.face_active()) {
                             // Миди и Станция 2 выводят кадр одной записью во фреймбуфер.
                             Duration::from_millis(20)
                         } else {
@@ -2775,7 +2818,7 @@ impl Leds {
             "eyes_enabled": st.eyes,
             "eye_style": if st.wave { "wave" } else if st.midi.face.small { "small" } else { "big" },
             "alice_animations": st.firmware,
-            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face),
+            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face) || st.station3.as_ref().is_some_and(|s| s.face_active()),
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
             "station2_panel": st.station2.is_some(),
@@ -2878,6 +2921,13 @@ impl Leds {
         }
     }
 
+    pub fn set_orion_playing(&self, playing: Option<crate::settings::MusicDisplayStyle>) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.station3.as_mut().is_some_and(|screen| screen.set_playing(playing)) {
+            self.inner.wake.notify_one();
+        }
+    }
+
     pub fn set_music(&self, effect: Option<crate::led_midi::MusicLook>) {
         let mut st = self.inner.st.lock().unwrap();
         let effect = effect.filter(|look| look.brightness > 0 && (look.ring_enabled || look.display != crate::music::PluginDisplayMode::Off));
@@ -2932,7 +2982,7 @@ impl Leds {
     /// Есть чем показывать настроения (Миди: кольцо через фреймбуфер или дисплей).
     pub fn moods_available(&self) -> bool {
         let st = self.inner.st.lock().unwrap();
-        st.midi.ring.is_some() || st.midi.display.is_some()
+        st.can_show_mood()
     }
 
     /// Регистрирует подсветку для событий из других частей Джарвиса (умный дом и т.п.).
@@ -3448,7 +3498,7 @@ pub fn show_mood(mood: crate::led_face::Mood, duration: Duration) -> Result<(), 
 pub fn moods_available() -> bool {
     GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
         let st = inner.st.lock().unwrap();
-        st.midi.ring.is_some() || st.midi.display.is_some()
+        st.can_show_mood()
     })
 }
 
@@ -3489,7 +3539,7 @@ impl Inner {
 
     fn mood(&self, mood: crate::led_face::Mood, duration: Duration) -> bool {
         let mut st = self.st.lock().unwrap();
-        if st.off || (st.midi.ring.is_none() && st.midi.display.is_none()) {
+        if st.off || !st.can_show_mood() {
             return false;
         }
         let now = Instant::now();
@@ -3517,7 +3567,7 @@ impl Inner {
         if !force {
             st.phase = mode;
             st.preview_style = None;
-            if st.off && st.midi.display.is_some() { self.wake.notify_one(); }
+            if st.off && (st.midi.display.is_some() || st.station3.is_some()) { self.wake.notify_one(); }
         }
         if st.mode == Mode::Off && mode != Mode::Off && !force {
             let s = (self.source)();
@@ -4568,6 +4618,96 @@ mod tests {
             last: -1,
             trig: String::new(),
         }
+    }
+
+    #[test]
+    fn station3_dialogue_respects_display_ownership_and_mood_expiry() {
+        let dir = std::env::temp_dir().join(format!("orion-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fb = dir.join("fb1");
+        for (attr, value) in [("name", "YNDX LED screen"), ("virtual_size", "21,12"), ("stride", "63"), ("fb1", "")] {
+            std::fs::write(dir.join(attr), value).unwrap();
+        }
+        let mut st = state_with_clock(vec![]);
+        st.station3 = station3::Screen::open("station3", &dir, &fb);
+        let source = |timer| -> ClockSource { Box::new(move || Some(ClockReading {
+            hh: 12, mm: 34, brightness: 80, auto_ceiling: 100, dot: None,
+            timer, preview: false, timer_elapsed: None,
+        })) };
+        st.clock_fn = Some(source(false));
+        assert!(st.can_show_mood());
+        st.draw_station3_clock(None);
+        let clock = std::fs::read(&fb).unwrap();
+        st.mode = Mode::Listening;
+        st.draw_station3_clock(None);
+        assert!(st.station3.as_ref().unwrap().face_active());
+        st.clock_fn = Some(source(true));
+        st.draw_station3_clock(None);
+        assert!(!st.station3.as_ref().unwrap().face_active());
+        assert_eq!(std::fs::read(&fb).unwrap(), clock);
+        st.clock_fn = Some(source(false));
+        st.mode = Mode::Off;
+        let now = Instant::now();
+        st.mood = Some(MoodShow { mood: crate::led_face::Mood::Love, start: now, until: now + Duration::from_secs(2) });
+        st.draw_station3_clock(None);
+        assert!(st.station3.as_ref().unwrap().face_active());
+        st.mood.as_mut().unwrap().until = now;
+        st.clock_fn = Some(Box::new(|| None));
+        std::fs::write(&fb, [42; 756]).unwrap();
+        st.draw_station3_clock(None);
+        assert!(st.mood.is_none());
+        assert_eq!(std::fs::read(&fb).unwrap(), [42; 756]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orion_eq_yields_to_volume_and_dialogue_then_returns_to_clock() {
+        use crate::settings::MusicDisplayStyle::OrionSpectrum;
+        let dir = std::env::temp_dir().join(format!("eq-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fb = dir.join("fb1");
+        for (attr, value) in [("name", "YNDX LED screen"), ("virtual_size", "21,12"), ("stride", "63"), ("fb1", "")] {
+            std::fs::write(dir.join(attr), value).unwrap();
+        }
+        let mut st = state_with_clock(vec![]);
+        st.station3 = station3::Screen::open("station3", &dir, &fb);
+        st.clock_fn = Some(Box::new(|| Some(ClockReading {
+            hh: 12, mm: 34, brightness: 80, auto_ceiling: 100, dot: None,
+            timer: false, preview: false, timer_elapsed: None,
+        })));
+        let sound = crate::music_meter::Sound { bands: [0.6; 12], ..Default::default() };
+        let pixels = || std::fs::read(&fb).unwrap();
+        st.draw_station3_clock(None);
+        let clock = pixels();
+        st.station3.as_mut().unwrap().set_playing(Some(OrionSpectrum));
+        st.draw_station3_clock(Some(&sound));
+        let spectrum = pixels();
+        st.draw_station3_clock(Some(&crate::music_meter::Sound::default()));
+        assert!(pixels().iter().all(|&v| v == 0), "silence during playback must not show the clock");
+        st.draw_station3_clock(Some(&sound));
+        assert_eq!(pixels(), spectrum);
+        assert_ne!(spectrum, clock);
+        assert!(spectrum[693..].iter().all(|&v| v > 0));
+        st.station3.as_mut().unwrap().test_volume_frames();
+        st.station3.as_mut().unwrap().show_volume(4.0, true);
+        st.draw_station3_clock(Some(&sound));
+        assert_ne!(pixels(), spectrum);
+        let screen = st.station3.as_mut().unwrap();
+        screen.release_volume();
+        screen.overlay(Instant::now() + Duration::from_secs(3));
+        st.draw_station3_clock(Some(&sound));
+        assert_eq!(pixels(), spectrum);
+        st.mode = Mode::Listening;
+        st.draw_station3_clock(Some(&sound));
+        assert!(st.station3.as_ref().unwrap().face_active());
+        st.mode = Mode::Off;
+        st.station3.as_mut().unwrap().cancel_face();
+        st.draw_station3_clock(Some(&sound));
+        assert_eq!(pixels(), spectrum);
+        st.station3.as_mut().unwrap().set_playing(None);
+        st.draw_station3_clock(Some(&sound));
+        assert_eq!(pixels(), clock);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn state_with_clock(clock: Vec<Chan>) -> St {

@@ -36,6 +36,10 @@ fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
 }
 
 fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
+    patch_settings_for(s, v, crate::hardware::station_model().id)
+}
+
+fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), std::io::Error> {
     let input = v
         .as_object()
         .ok_or_else(|| invalid("Нужен объект настроек"))?;
@@ -225,6 +229,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
+                if !value.supported_on(model) {
+                    return Err(invalid("Этот режим дисплея доступен только на Станции 3"));
+                }
                 out[k]["music_display"] = json!(value);
                 updated = true;
             }
@@ -700,6 +707,29 @@ mod tests {
         patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
         assert!(s.zigbee_enabled);
         assert_eq!(s.volume, 55);
+    }
+
+    #[test]
+    fn orion_tuning_rejects_foreign_style() {
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            let patch = json!({"led":{"music_display":"orion_wave"}});
+            assert!(patch_settings_for(&mut s, &patch, model).is_err());
+            assert_eq!(json!(s.led.music_display), "bars");
+        }
+    }
+
+    #[test]
+    fn orion_eq_settings_round_trip_without_changing_ring() {
+        let mut s = Settings::default();
+        let ring = s.led.music;
+        for style in ["orion_spectrum", "orion_columns", "orion_mirror", "orion_pulse", "orion_wave", "elapsed", "off"] {
+            patch_settings_for(&mut s, &json!({"led":{"music_display": style}}), "station3").unwrap();
+            assert_eq!(json!(s.led.music_display), style);
+            assert_eq!(s.led.music, ring);
+        }
+        assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
+        assert_eq!(json!(s.led.music_display), "off");
     }
 
     #[test]
