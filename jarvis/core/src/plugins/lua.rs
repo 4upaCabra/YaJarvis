@@ -1048,8 +1048,7 @@ mod tests {
         assert_active();
         host.stop_all().await;
         assert_restored();
-        drop(leds);
-        let _ = std::fs::remove_dir_all(led_dir);
+        crate::led::cleanup_plum_fixture(led_dir, leds);
         let _ = std::fs::remove_dir_all(dir);
     }
 

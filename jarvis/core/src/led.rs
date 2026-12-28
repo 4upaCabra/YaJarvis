@@ -60,7 +60,7 @@ impl Mode {
 mod plugin_ring;
 pub(crate) use plugin_ring::{MAX_TTL_MS, MIN_TTL_MS, plugin_ring_capabilities, plugin_ring_frame, plugin_ring_release};
 #[cfg(all(test, unix))]
-pub(crate) use tests::plum_fixture;
+pub(crate) use tests::{plum_fixture, cleanup_plum_fixture};
 
 struct Chan {
     path: PathBuf,
@@ -4707,6 +4707,24 @@ mod tests {
         (dir,leds)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn cleanup_plum_fixture(dir: PathBuf, leds: Arc<Leds>) {
+        // Leds::drop signals the detached renderer, but it may still be
+        // restoring fixture channels. The renderer owns an Arc<Inner> for
+        // its entire lifetime; wait for that reference to be dropped before
+        // deleting regular files that stand in for sysfs.
+        assert_eq!(Arc::strong_count(&leds), 1, "fixture still owns Leds references");
+        let inner = leds.inner.clone();
+        drop(leds);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&inner) != 1 {
+            assert!(Instant::now() < deadline, "fixture LED renderer did not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn plum_layout_and_all_virtual_pixels_project_to_only_three_zones() {
         assert_eq!(plum_channel("plum:blue:ring3"),Some((2,2)));
@@ -4746,7 +4764,7 @@ mod tests {
             assert_eq!(read_int(&c.path),if c.color_idx==0 {23} else {0});
         }
         assert_eq!(std::fs::read_to_string(node.join("trigger")).unwrap(),"none [timer]");
-        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        drop(st);cleanup_plum_fixture(dir,leds);
     }
 
     #[cfg(unix)]
@@ -4796,7 +4814,7 @@ mod tests {
         }
         for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
         eprintln!("Lite2 synthetic PCM: {beats} beats; red max {peak_red}, blue max {peak_blue}; intensity total {min_total}..{max_total}");
-        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        drop(st);cleanup_plum_fixture(dir,leds);
     }
 
     #[cfg(unix)]
@@ -4834,7 +4852,7 @@ mod tests {
             assert!(st.idle_overlay.is_none() && !st.midi.plum_owned,"silence must not capture RGB triggers");
         }
         for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
-        drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir,leds);
     }
 
     pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {

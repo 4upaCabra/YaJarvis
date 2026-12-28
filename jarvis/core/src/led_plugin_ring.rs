@@ -226,7 +226,10 @@ impl Leds {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::led::{ClockReading, tests::plum_fixture};
+    use crate::led::{
+        ClockReading,
+        tests::{cleanup_plum_fixture, plum_fixture},
+    };
     use std::{
         fs,
         path::Path,
@@ -291,8 +294,7 @@ mod tests {
         );
         original_values(&dir);
         drop(st);
-        drop(leds);
-        fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir, leds);
     }
 
     #[test]
@@ -323,8 +325,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         original_values(&dir);
-        drop(leds);
-        fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir, leds);
     }
 
     #[test]
@@ -387,8 +388,7 @@ mod tests {
             );
             original_values(&dir);
             drop(st);
-            drop(leds);
-            fs::remove_dir_all(dir).unwrap();
+            cleanup_plum_fixture(dir, leds);
         }
     }
 
@@ -426,8 +426,7 @@ mod tests {
             if matches!(action, "timer" | "stock" | "plugin-stop") {
                 original_values(&dir);
             }
-            drop(leds);
-            fs::remove_dir_all(dir).unwrap();
+            cleanup_plum_fixture(dir, leds);
         }
     }
 
@@ -453,8 +452,7 @@ mod tests {
         assert!(outcomes.contains(&Ok(())) && outcomes.contains(&Err("busy")));
         leds.release_plugin_on_playback_stop();
         original_values(&dir);
-        drop(leds);
-        fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir, leds);
     }
 
     #[test]
@@ -475,8 +473,7 @@ mod tests {
         assert_eq!(fs::read_to_string(bad).unwrap(), "none [unknown]");
         assert!(st.midi.plugin_ring.lease.is_none() && st.idle_overlay.is_none());
         drop(st);
-        drop(leds);
-        fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir, leds);
     }
 
     #[test]
@@ -511,8 +508,7 @@ mod tests {
                 "led_ring_fb"
             );
             drop(st);
-            drop(leds);
-            fs::remove_dir_all(dir).unwrap();
+            cleanup_plum_fixture(dir, leds);
         }
     }
 
@@ -536,7 +532,6 @@ mod tests {
             "led_ring_fb"
         );
         drop(st);
-        drop(leds);
-        fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir, leds);
     }
 }
