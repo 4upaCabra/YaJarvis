@@ -274,7 +274,9 @@
     />
   {:else if sub.type === "select"}
     <select {id} value={val ?? sub.options?.[0] ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
-      {#each sub.options || [] as option}<option value={option}>{option}</option>{/each}
+      {#each sub.options || [] as option}
+        <option value={option}>{Object.hasOwn(sub.option_labels ?? {}, option) ? sub.option_labels[option] : option}</option>
+      {/each}
     </select>
   {:else if sub.type === "bool"}
     <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />

@@ -382,6 +382,26 @@ fn save_profile_in_store(
     Ok(())
 }
 
+pub async fn bind_wake_word(State(app): State<App>, Json(input): Json<HashMap<String, String>>) -> Response {
+    let (Some(profile), Some(word)) = (input.get("profile"), input.get("word")) else {
+        return bad("Выберите ассистента и слово");
+    };
+    if !app.plugins.wake_training() {
+        return bad("Включите плагин «Обучение слова»");
+    }
+    let result = app.store.update(|s| {
+        let mut p = s.profiles.iter().find(|p| p.id == *profile)
+            .ok_or_else(|| invalid("Ассистент не найден"))?.clone();
+        p.wake_words.push(format!("profile:{word}"));
+        save_profile_in_store(s, &app.data_dir, &mut p)
+    });
+    if let Err(e) = result {
+        return bad(e.to_string());
+    }
+    app.engine.listener.request_reload();
+    ok()
+}
+
 pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Response {
     p.name = p.name.trim().into();
     if p.name.is_empty() || p.name.chars().count() > 40 {

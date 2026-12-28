@@ -113,8 +113,12 @@ pub struct Setting {
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub option_labels: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub options_source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub visible_if: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<SettingColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2067,6 +2071,9 @@ impl Host {
                 if s.kind == "range" {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
+                }
+                if s.kind == "text" && s.options_source == "time" && v.as_str().and_then(crate::settings::hhmm).is_none() {
+                    return Err(format!("«{}»: укажите время в формате ЧЧ:ММ", s.label));
                 }
                 if s.kind == "text" && s.options_source == "wake_profiles" {
                     let phrase = v.as_str().ok_or("Ожидается фраза активации")?;

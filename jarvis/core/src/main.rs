@@ -355,6 +355,16 @@ fn timer_digits(left_s: f64) -> (u8, u8) {
 }
 
 #[cfg(test)]
+#[test]
+fn plugin_quiet_hours_across_midnight() {
+    let hours = settings::StationModes { dnd: true, from: "23:00".into(), to: "08:00".into(), ..Default::default() };
+    for (time, quiet) in [("22:59", false), ("23:00", true), ("00:00", true), ("07:59", true), ("08:00", false)] {
+        let now = format!("2026-01-01T{time}:00Z[UTC]").parse().unwrap();
+        assert_eq!(hours.quiet(&now), quiet);
+    }
+}
+
+#[cfg(test)]
 mod timer_display_tests {
     #[test]
     fn timer_counts_down_as_minutes_and_seconds_then_hours() {
@@ -472,7 +482,17 @@ async fn run(f: Flags, store: settings::Store) {
                             if e.talking() || crate::multiroom::house::in_call() {
                                 return Err("Колонка занята".to_string());
                             }
-                            if params["respect_night"] != false && e.store.is_night() {
+                            if let Some(hours) = params.get("quiet_hours") {
+                                let schedule = settings::StationModes {
+                                    dnd: true,
+                                    from: hours["from"].as_str().unwrap_or_default().into(),
+                                    to: hours["to"].as_str().unwrap_or_default().into(),
+                                    ..Default::default()
+                                };
+                                if schedule.quiet(&e.store.now()) {
+                                    return Ok(json!(false));
+                                }
+                            } else if params["respect_night"] != false && e.store.is_night() {
                                 return Ok(json!(false));
                             }
                             let volume = params["volume"].as_i64().filter(|v| (1..=10).contains(v));

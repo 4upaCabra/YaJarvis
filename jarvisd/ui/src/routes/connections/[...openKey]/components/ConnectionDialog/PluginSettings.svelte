@@ -10,8 +10,8 @@
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
-  import { icon } from "#helpers/core.js";
-  import { speaker, profileWakeWords } from "#state/panelState.js";
+  import { api, icon, toast } from "#helpers/core.js";
+  import { reload, speaker, profileWakeWords } from "#state/panelState.js";
   import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
 
   let { plugin, services, training, inline = false } = $props();
@@ -19,11 +19,12 @@
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
   let fields = $derived(guidedYandex ? [] : installed?.settings || []);
-  let topFields = $derived(fields.filter((field) => !field.section));
+  let visibleFields = $derived(fields.filter(field => !field.visible_if || draft[field.visible_if] === true));
+  let topFields = $derived(visibleFields.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];
     const byName = new Map();
-    for (const field of fields) {
+    for (const field of visibleFields) {
       if (!field.section) continue;
       let group = byName.get(field.section);
       if (!group) {
@@ -48,16 +49,33 @@
   let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
   let wakeWords = $derived.by(() => {
     if (!fields.some((f) => f.options_source === "wake_profiles")) return [];
-    const active = new Set(($speaker?.profiles || []).flatMap(profileWakeWords));
-    const settings = $speaker?.settings;
+    const settings = $speaker.settings;
     const words = new Map();
-    for (const { id, phrase } of $speaker?.wake_profiles || []) {
+    for (const { id, phrase } of $speaker.wake_profiles || []) {
       if (!id) continue;
-      const enabled = settings?.wake_training && (settings.wake_profile === id || active.has("profile:" + id));
-      if (enabled || !words.has(phrase)) words.set(phrase, enabled);
+      const owner = $speaker.profiles.find(p => profileWakeWords(p).includes("profile:" + id));
+      const enabled = settings.wake_profile === id || !!owner;
+      if (owner || !words.get(phrase)?.enabled) words.set(phrase, { id, owner, enabled });
     }
     return [...words];
   });
+  let assistant = $derived($speaker?.profiles?.find(p => p.id === $speaker.active));
+  let binding = $state(false);
+
+  async function bindWord(word, phrase) {
+    const profile = assistant;
+    if (!confirm(`Добавить «${phrase}» ассистенту «${profile.name}»? Остальные слова активации сохранятся.`)) return;
+    binding = true;
+    try {
+      await api("PUT", "/api/profile/wake-word", { profile: profile.id, word: word.id });
+      await reload();
+      toast(`«${phrase}» добавлено`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      binding = false;
+    }
+  }
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
@@ -119,7 +137,7 @@
     return value;
   }
 
-  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+  let changes = $derived(Object.fromEntries(visibleFields.flatMap((field) => {
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
@@ -173,21 +191,58 @@
 
 {#snippet fieldControl(field, id)}
   {@const value = installed.values?.[field.key]}
-  {#if field.type === "text" && field.options_source === "wake_profiles"}
+  {#if field.type === "text" && field.options_source === "time"}
+    <input {id} type="time" required data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {:else if field.type === "text" && field.options_source === "assistant_profiles"}
+    {@const profiles = $speaker?.profiles || []}
+    {@const current = draft[field.key]}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      <option value="">Активный ассистент</option>
+      {#if current && !profiles.some(p => p.id === current)}
+        {@const named = profiles.find(p => p.name.toLowerCase() === current.trim().toLowerCase())}
+        <option value={current} disabled={!named}>{named ? `${named.name} — по имени` : `${current} — не найден`}</option>
+      {/if}
+      {#each profiles as profile (profile.id)}
+        <option value={profile.id}>{profile.name}</option>
+      {/each}
+    </select>
+  {:else if field.type === "text" && field.options_source === "wake_profiles"}
     {@const current = draft[field.key]}
     <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       <option value="">Выключено</option>
       {#if current && !wakeWords.some(([phrase]) => phrase === current)}
         <option value={current} disabled>{current} — не найдено</option>
       {/if}
-      {#each wakeWords as [phrase, enabled] (phrase)}
-        <option value={phrase}>{phrase}{enabled ? "" : " — не активно"}</option>
+      {#each wakeWords as [phrase, word] (phrase)}
+        <option value={phrase}>{phrase}</option>
       {/each}
     </select>
-    {#if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
+    {#if current}
+      {@const word = wakeWords.find(([phrase]) => phrase === current)?.[1]}
+      {#if !word}
+        <small role="status">Слово удалено. Выберите другое или выключите активацию.</small>
+      {:else if !$speaker.settings.wake_training}
+        <small role="status">Включите плагин «Обучение слова».</small>
+      {:else if !$speaker.settings.wake_enabled || !$speaker.speaker.wake_model}
+        <small role="status">Распознавание недоступно. Проверьте активацию голосом в настройках колонки.</small>
+      {:else}
+        {#if word.enabled}
+          <small role="status" style="color:var(--green, #26965a)">● Активно · {word.owner?.name || "для всей колонки"}</small>
+        {:else}
+          <small role="status">Слово не активно. Включите его для ассистента.</small>
+        {/if}
+        {#if !word.owner && assistant}
+          <button type="button" class="btn sm" disabled={binding || saving} onclick={() => bindWord(word, current)}>
+            {word.enabled ? "Закрепить за ассистентом" : "Включить для ассистента"} «{assistant.name}»
+          </button>
+        {/if}
+      {/if}
+    {:else if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
   {:else if field.type === "select"}
     <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-      {#each field.options || [] as option}<option>{option}</option>{/each}
+      {#each field.options || [] as option}
+        <option value={option}>{Object.hasOwn(field.option_labels ?? {}, option) ? field.option_labels[option] : option}</option>
+      {/each}
     </select>
   {:else if field.type === "textarea"}
     <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
