@@ -119,7 +119,12 @@ async fn say_summary(timers: Arc<Timers>, store: crate::settings::Store, plugins
         }
         if !engine.talking() {
             let text = summary(&store.with(|s| s.now()), &timers.list(), weather.as_deref());
-            engine.say_text(&text);
+            // Озвучка синхронно ждёт голосовую сессию, которая работает на Tokio.
+            tokio::task::spawn_blocking(move || {
+                if !timers.is_ringing() {
+                    engine.say_text(&text);
+                }
+            });
             return;
         }
     }
