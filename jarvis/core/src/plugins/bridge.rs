@@ -289,11 +289,26 @@ impl Host {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
             "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
-            "dialog.announce" if has("say") && has("dialog") => {
+            "dialog.rephrase" if has("dialog.rephrase") => {
+                let prompt = params["prompt"].as_str().unwrap_or_default().trim();
                 let text = params["text"].as_str().unwrap_or_default().trim();
-                if text.is_empty() || text.chars().count() > 600 {
+                if prompt.is_empty() || text.is_empty() || prompt.len() > 8192 || text.len() > 8192 {
+                    return Err("Нужны инструкция и текст до 8 КБ каждый".into());
+                }
+                (self.hooks.rephrase)(prompt.into(), text.into()).await.map(Value::String)
+            }
+            "dialog.announce" | "dialog.cancel_announcement" if has("say") && has("dialog") => {
+                let cancel = method == "dialog.cancel_announcement";
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if !cancel && (text.is_empty() || text.chars().count() > 600) {
                     return Err("Нужна фраза длиной до 600 символов".into());
                 }
+                if (cancel || params.get("id").is_some()) && !params["id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 160) {
+                    return Err("Нужен идентификатор объявления".into());
+                }
+                let mut params = params;
+                params["owner"] = json!(m.id);
+                params["cancel"] = json!(cancel);
                 (self.hooks.announce)(params).await
             }
             "dialog.listen" if has("dialog") && has("dialog.listen") => {
@@ -380,6 +395,8 @@ mod tests {
         let mut plugin = Manifest { id: "bb".into(), permissions: vec!["say".into(), "dialog".into()], ..Default::default() };
         assert!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await.is_err());
         plugin.permissions.push("dialog.listen".into());
+        let args = json!({"prompt":"Коротко", "text":"Второй вариант"});
+        assert!(host.plugin_rpc(&plugin, "dialog.rephrase", args).await.unwrap_err().contains("недоступен плагину"));
         assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
         let _ = std::fs::remove_dir_all(dir);
     }

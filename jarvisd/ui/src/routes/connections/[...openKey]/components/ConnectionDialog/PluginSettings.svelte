@@ -11,6 +11,7 @@
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
   import { icon } from "#helpers/core.js";
+  import { speaker, profileWakeWords } from "#state/panelState.js";
   import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
 
   let { plugin, services, training, inline = false } = $props();
@@ -45,6 +46,18 @@
   const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
 
   let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  let wakeWords = $derived.by(() => {
+    if (!fields.some((f) => f.options_source === "wake_profiles")) return [];
+    const active = new Set(($speaker?.profiles || []).flatMap(profileWakeWords));
+    const settings = $speaker?.settings;
+    const words = new Map();
+    for (const { id, phrase } of $speaker?.wake_profiles || []) {
+      if (!id) continue;
+      const enabled = settings?.wake_training && (settings.wake_profile === id || active.has("profile:" + id));
+      if (enabled || !words.has(phrase)) words.set(phrase, enabled);
+    }
+    return [...words];
+  });
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
@@ -160,7 +173,19 @@
 
 {#snippet fieldControl(field, id)}
   {@const value = installed.values?.[field.key]}
-  {#if field.type === "select"}
+  {#if field.type === "text" && field.options_source === "wake_profiles"}
+    {@const current = draft[field.key]}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      <option value="">Выключено</option>
+      {#if current && !wakeWords.some(([phrase]) => phrase === current)}
+        <option value={current} disabled>{current} — не найдено</option>
+      {/if}
+      {#each wakeWords as [phrase, enabled] (phrase)}
+        <option value={phrase}>{phrase}{enabled ? "" : " — не активно"}</option>
+      {/each}
+    </select>
+    {#if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
+  {:else if field.type === "select"}
     <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       {#each field.options || [] as option}<option>{option}</option>{/each}
     </select>
@@ -221,13 +246,7 @@
   {:else}
     <div class="f">
       <label for={id}>{@render label()}</label>
-      {#if field.type === "select"}
-        <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-          {#each field.options || [] as option}<option>{option}</option>{/each}
-        </select>
-      {:else if field.type === "textarea"}
-        <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
-      {:else if field.type === "password"}
+      {#if field.type === "password"}
         <div class="row">
           <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
             data-k={field.key} data-type={field.type}
@@ -236,16 +255,8 @@
             {shown[field.key] ? "Скрыть" : "Показать"}
           </button>
         </div>
-      {:else if isRangeField(field)}
-        {@const bounds = rangeBounds(field)}
-        <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
-          value={rangeValue(field, draft[field.key])}
-          format={(v) => `${v}${field.unit || ""}`}
-          onchange={(next) => { draft[field.key] = next; }} />
-      {:else if field.type === "number"}
-        <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       {:else}
-        <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+        {@render fieldControl(field, id)}
       {/if}
       {#if field.hint}<small class="muted">{field.hint}</small>{/if}
     </div>
@@ -295,7 +306,7 @@
       <div class="sec-h"><h2>Действия</h2></div>
       <div class="sec-b svc-inline">
         {#key installed.id + ":" + installed.version}
-          <CardActions id={installed.id} actions={installed.actions} />
+          <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
         {/key}
       </div>
     </section>
@@ -347,7 +358,7 @@
   {/if}
   {#if !guidedYandex && installed.running && installed.actions?.length}
     {#key installed.id + ":" + installed.version}
-      <CardActions id={installed.id} actions={installed.actions} />
+      <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
     {/key}
   {/if}
   <div class="cx-plug">

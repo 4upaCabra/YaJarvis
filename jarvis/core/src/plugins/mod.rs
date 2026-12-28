@@ -113,6 +113,8 @@ pub struct Setting {
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub options_source: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<SettingColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -742,6 +744,7 @@ pub struct Hooks {
     pub say: Box<dyn Fn(String) + Send + Sync>,
     pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     pub listen: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    pub rephrase: crate::memory::Summarizer,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
@@ -763,6 +766,7 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
             listen: Box::new(|_| false),
+            rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
             dialog_close: Box::new(|_, _| false),
             dialog_active: Box::new(|| false),
             alice: Box::new(|_, _| Box::pin(async { false })),
@@ -2049,6 +2053,14 @@ impl Host {
                 if s.kind == "range" {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
+                }
+                if s.kind == "text" && s.options_source == "wake_profiles" {
+                    let phrase = v.as_str().ok_or("Ожидается фраза активации")?;
+                    if !phrase.is_empty() && !crate::wake_profiles::list(&self.data_dir)
+                        .iter().any(|p| !p.id.is_empty() && p.phrase == phrase)
+                    {
+                        return Err(format!("«{}»: нет такого обученного слова", s.label));
+                    }
                 }
                 if s.kind == "select" && !s.options.is_empty() && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str()) {
                     return Err(format!("«{}»: нет такого варианта", s.label));

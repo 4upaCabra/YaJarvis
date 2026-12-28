@@ -280,6 +280,7 @@ pub const RPC_API: u64 = rpc::PROTOCOL;
 type Link = Arc<std::sync::Mutex<Option<Peer>>>;
 
 pub struct Process {
+    rephrase: bool,
     tx: mpsc::Sender<Call>,
     /// Есть у плагинов api 2: текущее соединение (меняется при перезапуске).
     rpc: Option<Link>,
@@ -387,6 +388,7 @@ impl Process {
             tx,
             rpc: None,
             runtime: tokio::runtime::Handle::current(),
+            rephrase: false,
             stop,
             running,
             tools,
@@ -487,6 +489,7 @@ impl Process {
             tx,
             rpc: Some(link),
             runtime: tokio::runtime::Handle::current(),
+            rephrase: manifest.permissions.iter().any(|p| p == "dialog.rephrase"),
             stop,
             running,
             tools,
@@ -551,6 +554,9 @@ impl Process {
     ) -> Result<Value, String> {
         if self.rpc.is_some() {
             let peer = self.peer().ok_or("Rust-плагин перезапускается")?;
+            let timeout = if method == "command" && self.rephrase {
+                timeout.max(Duration::from_secs(8))
+            } else { timeout };
             return peer.call(method, params, timeout).await;
         }
         let (reply, result) = oneshot::channel();

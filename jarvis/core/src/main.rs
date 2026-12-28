@@ -371,7 +371,7 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true})
+               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
     })
 }
 
@@ -448,6 +448,16 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            rephrase: {
+                let cell = engine_cell.clone();
+                Arc::new(move |instructions, text| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        llm::rephrase(&e, &instructions, &text).await
+                    })
+                })
+            },
             announce: {
                 let cell = engine_cell.clone();
                 Box::new(move |params| {
@@ -455,6 +465,10 @@ async fn run(f: Flags, store: settings::Store) {
                     Box::pin(async move {
                         let e = engine.ok_or("Движок ещё запускается")?;
                         tokio::task::spawn_blocking(move || {
+                            let owner = params["owner"].as_str().unwrap_or_default();
+                            if params["cancel"] == true {
+                                return Ok(json!(e.cancel_announcement(owner, params["id"].as_str().unwrap_or_default())));
+                            }
                             if e.talking() || crate::multiroom::house::in_call() {
                                 return Err("Колонка занята".to_string());
                             }
@@ -466,9 +480,9 @@ async fn run(f: Flags, store: settings::Store) {
                             if let (Some(v), Some(_)) = (volume, old) {
                                 speakervol::set_alice_volume(v)?;
                             }
-                            let result = e.say_aloud_with_profile(
+                            let result = e.say_scoped(
                                 params["text"].as_str().unwrap_or_default(), std::time::Duration::from_secs(30),
-                                params["profile"].as_str(), false,
+                                params["profile"].as_str(), false, params["id"].as_str().map(|id| (owner, id)),
                             );
                             if let Some(v) = old { let _ = speakervol::set_alice_volume(v); }
                             result.map(|_| json!(true))

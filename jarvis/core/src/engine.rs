@@ -696,6 +696,7 @@ pub struct Engine {
     speech_epoch: AtomicU64,
     speech_notify: tokio::sync::Notify,
     saying: AtomicBool,
+    plugin_speech: Mutex<Option<(String, String, u64)>>,
     previews: voice_preview::Previews,
     wake_replies: wake_reply::WakeReplyManager,
     wake_reply_sequence: AtomicU64,
@@ -1349,6 +1350,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
+            plugin_speech: Mutex::new(None),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
@@ -5665,14 +5667,37 @@ impl Engine {
         profile_ref: Option<&str>,
         use_ha_phrase_cache: bool,
     ) -> Result<bool, String> {
+        self.say_scoped(text, limit, profile_ref, use_ha_phrase_cache, None)
+    }
+
+    pub(crate) fn cancel_announcement(&self, plugin: &str, id: &str) -> bool {
+        let current = self.plugin_speech.lock().unwrap();
+        let Some((owner, key, epoch)) = current.as_ref() else { return false };
+        if owner != plugin || key != id || self.speech_epoch.compare_exchange(*epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        self.speech_notify.notify_waiters();
+        self.player.interrupt_now();
+        true
+    }
+
+    pub(crate) fn say_scoped(&self, text: &str, limit: Duration, profile_ref: Option<&str>, use_ha_phrase_cache: bool, owner: Option<(&str, &str)>) -> Result<bool, String> {
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
-        struct Speaking<'a>(&'a AtomicBool);
-        impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
-        let _speaking = Speaking(&self.saying);
-        self.refresh_smart_gain();
+        struct Speaking<'a>(&'a Engine);
+        impl Drop for Speaking<'_> {
+            fn drop(&mut self) {
+                *self.0.plugin_speech.lock().unwrap() = None;
+                self.0.saying.store(false, Ordering::SeqCst);
+            }
+        }
+        let _speaking = Speaking(self);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        if let Some((plugin, id)) = owner {
+            *self.plugin_speech.lock().unwrap() = Some((plugin.into(), id.into(), epoch));
+        }
+        self.refresh_smart_gain();
         let s = self.store.get();
         let p = match profile_ref.map(str::trim).filter(|r| !r.is_empty()) {
             Some(q) => s.find_profile(q).ok_or_else(|| format!("Ассистент «{q}» не найден"))?,
@@ -8064,6 +8089,22 @@ end}"#).unwrap();
         let second = std::time::Duration::from_secs(1);
         let err = engine.play_said_with(&refused, "Привет.", second, std::time::Instant::now(), epoch, second).unwrap_err();
         assert_eq!(err, format!("голос не прозвучал: {detail}"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_only_current_plugin_announcement() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = new_test_engine(&dir);
+        let epoch = e.speech_generation();
+        *e.plugin_speech.lock().unwrap() = Some(("bb".into(), "question".into(), epoch));
+        assert!(!e.cancel_announcement("other", "question"));
+        assert!(!e.cancel_announcement("bb", "old"));
+        assert_eq!(e.speech_generation(), epoch);
+        assert!(e.cancel_announcement("bb", "question"));
+        assert!(!e.cancel_announcement("bb", "question"));
+        assert_eq!(e.speech_generation(), epoch + 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
