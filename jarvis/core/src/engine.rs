@@ -4866,7 +4866,12 @@ impl Engine {
                                     log::info!("уточнение расписания: {error}");
                                 }
                             }
-                            HandleResult::DoneSay(answer) => {
+                            result @ (HandleResult::DoneSay(_) | HandleResult::DoneSayIsolated(_)) => {
+                                let (answer, isolated) = match &result {
+                                    HandleResult::DoneSay(answer) => (answer, false),
+                                    HandleResult::DoneSayIsolated(answer) => (answer, true),
+                                    _ => unreachable!(),
+                                };
                                 let (aborted, end_reason) = {
                                     let mut st = self.st.lock().unwrap();
                                     let aborted = st.aborted || self.speech_epoch.load(Ordering::SeqCst) != converse_epoch;
@@ -4884,7 +4889,29 @@ impl Engine {
                                     return None;
                                 }
                                 log::info!("Джарвис: ответ «{}»", crate::plugins::clip(&answer, 200));
-                                if let Some(sample) = self.cached_say_reply(&p, &answer) {
+                                if isolated {
+                                    // The conversation can still emit a speculative reply. Use only a new readback session.
+                                    close(&sess);
+                                    let result = self.say_ready_text(
+                                        answer,
+                                        Duration::from_secs(18),
+                                        Some(&p.id),
+                                        SayCache::Isolated,
+                                        Some(converse_epoch),
+                                    );
+                                    let interrupted = result.as_ref().is_err_and(|err| err == INTERRUPTED);
+                                    if let Err(err) = result {
+                                        log::info!("озвучка секундомера: {err}");
+                                        if !interrupted {
+                                            self.earcon(true);
+                                        }
+                                    }
+                                    self.player.wait_released(Duration::from_millis(1500));
+                                    let reason = self.st.lock().unwrap().end_reason;
+                                    events.ended(reason.unwrap_or(if interrupted { "stop" } else { "command" }));
+                                    return None;
+                                }
+                                if let Some(sample) = self.cached_say_reply(&p, answer) {
                                     if let Some(s) = sess.take() {
                                         std::thread::spawn(move || s.close());
                                     }
@@ -4918,7 +4945,7 @@ impl Engine {
                                 }
                                 self.leds.set(Mode::Thinking);
                                 x.dialog().unmute();
-                                let open_res = self.play_said_on_open(&*x, &out, &p, &answer, last_voice, converse_epoch);
+                                let open_res = self.play_said_on_open(&*x, &out, &p, answer, last_voice, converse_epoch);
                                 close(&sess);
                                 let mut interrupted_say = false;
                                 if let Err(err) = open_res {
@@ -4927,7 +4954,7 @@ impl Engine {
                                         interrupted_say = true;
                                     } else {
                                         log::info!("озвучка в текущей сессии: {err} — открываю отдельную");
-                                        if let Err(e2) = self.say_aloud_with_profile(&answer, Duration::from_secs(18), Some(&p.id), false) {
+                                        if let Err(e2) = self.say_aloud_with_profile(answer, Duration::from_secs(18), Some(&p.id), false) {
                                             log::info!("озвучка: {e2}");
                                             interrupted_say = e2 == INTERRUPTED;
                                             if !interrupted_say {
@@ -5028,8 +5055,9 @@ impl Engine {
             }
             quiet();
             let answer = self.timers.stopwatch.apply(action);
+            x.dialog().block_followups();
             note("секундомер", &answer);
-            return HandleResult::DoneSay(answer);
+            return HandleResult::DoneSayIsolated(answer);
         }
         if fastcmd::no_schedule_action(&cmd) {
             quiet();
@@ -5757,6 +5785,18 @@ impl Engine {
         profile_ref: Option<&str>,
         use_ha_phrase_cache: bool,
     ) -> Result<bool, String> {
+        let cache = if use_ha_phrase_cache { SayCache::HomeAssistant } else { SayCache::Reply };
+        self.say_ready_text(text, limit, profile_ref, cache, None)
+    }
+
+    fn say_ready_text(
+        &self,
+        text: &str,
+        limit: Duration,
+        profile_ref: Option<&str>,
+        cache: SayCache,
+        expected_epoch: Option<u64>,
+    ) -> Result<bool, String> {
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
@@ -5765,17 +5805,20 @@ impl Engine {
         let _speaking = Speaking(&self.saying);
         self.refresh_smart_gain();
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        if expected_epoch.is_some_and(|expected| expected != epoch) {
+            return Err(INTERRUPTED.into());
+        }
         let s = self.store.get();
         let p = match profile_ref.map(str::trim).filter(|r| !r.is_empty()) {
             Some(q) => s.find_profile(q).ok_or_else(|| format!("Ассистент «{q}» не найден"))?,
             None => s.active_profile(),
         };
-        if use_ha_phrase_cache {
-            if let Some(sample) = self.cached_ha_phrase(&p, text) {
-                self.play_cached_say(&sample, epoch)?;
-                return Ok(true);
-            }
-        } else if let Some(sample) = self.cached_say_reply(&p, text) {
+        let cached = match cache {
+            SayCache::HomeAssistant => self.cached_ha_phrase(&p, text),
+            SayCache::Reply => self.cached_say_reply(&p, text),
+            SayCache::Isolated => None,
+        };
+        if let Some(sample) = cached {
             self.play_cached_say(&sample, epoch)?;
             return Ok(true);
         }
@@ -5791,15 +5834,17 @@ impl Engine {
         let t0 = Instant::now();
         const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
-        let max_record_secs = if use_ha_phrase_cache { 21 } else { 5 };
-        let res = self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6), max_record_secs);
+        let max_record_secs = if matches!(cache, SayCache::HomeAssistant) { 21 } else { 5 };
+        // A second read request could arrive while the first answer is still in flight.
+        let retry_after = if matches!(cache, SayCache::Isolated) { limit } else { Duration::from_secs(6) };
+        let res = self.play_said_capture(&*sess, text, limit, t0, epoch, retry_after, max_record_secs);
         sess.close();
         let recorded = res?;
         if !recorded.is_empty() {
-            if use_ha_phrase_cache {
-                self.store_ha_phrase_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
-            } else {
-                self.store_say_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
+            match cache {
+                SayCache::HomeAssistant => self.store_ha_phrase_cache(&p, text, sess.rate(), sess.out_boost(), &recorded),
+                SayCache::Reply => self.store_say_cache(&p, text, sess.rate(), sess.out_boost(), &recorded),
+                SayCache::Isolated => {}
             }
         }
         Ok(false)
@@ -6674,7 +6719,14 @@ enum HandleResult {
     Pass,
     Done,
     DoneSay(String),
+    DoneSayIsolated(String),
     Clarify(String),
+}
+
+enum SayCache {
+    Isolated,
+    Reply,
+    HomeAssistant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8530,21 +8582,21 @@ end}"#).unwrap();
         tokio::task::spawn_blocking(move || {
             eng.timers.stopwatch.apply(crate::stopwatch::Action::Start);
             s.dialog().on_streamed_user_final("Остановись");
-            assert_eq!(eng.handle(&s, "Остановись", "модель"), super::HandleResult::DoneSay("Секундомер сброшен.".into()));
+            assert_eq!(eng.handle(&s, "Остановись", "модель"), super::HandleResult::DoneSayIsolated("Секундомер сброшен.".into()));
             assert!(!eng.timers.stopwatch.active());
             for phrase in ["Джарвис Включи секундомер", "начни отсчёт", "Засеки время"] {
                 s.dialog().on_streamed_user_final(phrase);
                 s.dialog().note_tool_call();
                 assert!(eng.tools.speaker_handles(phrase));
                 let res = eng.handle(&s, phrase, "модель");
-                assert_eq!(res, super::HandleResult::DoneSay("Секундомер запущен.".into()));
+                assert_eq!(res, super::HandleResult::DoneSayIsolated("Секундомер запущен.".into()));
                 assert!(eng.timers.stopwatch.digits().is_some());
                 let question = "Сколько уже прошло";
                 s.dialog().on_streamed_user_final(question);
                 s.dialog().note_tool_call();
                 assert!(eng.tools.speaker_handles(question));
                 let reply = eng.handle(&s, question, "модель");
-                assert!(matches!(reply, super::HandleResult::DoneSay(ref text) if text.starts_with("На секундомере ")));
+                assert!(matches!(reply, super::HandleResult::DoneSayIsolated(ref text) if text.starts_with("На секундомере ")));
                 assert!(eng.timers.list().is_empty());
                 eng.timers.stopwatch.apply(crate::stopwatch::Action::Reset);
                 assert!(!eng.tools.speaker_handles(question));
