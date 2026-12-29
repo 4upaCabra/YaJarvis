@@ -782,25 +782,51 @@ pub fn install(
             })
         })?)?;
     }
-    if m.permissions.iter().any(|p| p == "dialog") {
+    let dialog_control = m.permissions.iter().any(|p| p == "dialog");
+    let dialog_start = m.permissions.iter().any(|p| p == "dialog.start");
+    if dialog_control || dialog_start {
         let table = lua.create_table()?;
-        let (h, id) = (host.clone(), m.id.clone());
-        table.set(
-            "close",
-            lua.create_function(move |_, options: Option<Table>| {
-                let now = options.map(|o| o.get::<Option<bool>>("now")).transpose()?.flatten().unwrap_or(false);
-                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
-                Ok((host.hooks.dialog_close)(&id, now))
-            })?,
-        )?;
-        let h = host.clone();
-        table.set(
-            "active",
-            lua.create_function(move |_, ()| {
-                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
-                Ok((host.hooks.dialog_active)())
-            })?,
-        )?;
+        if dialog_control {
+            let (h, id) = (host.clone(), m.id.clone());
+            table.set(
+                "close",
+                lua.create_function(move |_, options: Option<Table>| {
+                    let now = options.map(|o| o.get::<Option<bool>>("now")).transpose()?.flatten().unwrap_or(false);
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    Ok((host.hooks.dialog_close)(&id, now))
+                })?,
+            )?;
+            let h = host.clone();
+            table.set(
+                "active",
+                lua.create_function(move |_, ()| {
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    Ok((host.hooks.dialog_active)())
+                })?,
+            )?;
+        }
+        if dialog_start {
+            let (h, id) = (host.clone(), m.id.clone());
+            table.set(
+                "start",
+                lua.create_function(move |lua, (text, prompt): (mlua::Value, mlua::Value)| {
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    let text = match &text {
+                        mlua::Value::String(s) => s.to_str().ok(),
+                        _ => None,
+                    };
+                    let prompt = match &prompt {
+                        mlua::Value::Nil => None,
+                        mlua::Value::String(s) => match s.to_str() {
+                            Ok(s) => Some(s),
+                            Err(_) => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
+                        },
+                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
+                    };
+                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref()))
+                })?,
+            )?;
+        }
         api.set("dialog", table)?;
     }
     if m.permissions.iter().any(|p| p == "udp") {

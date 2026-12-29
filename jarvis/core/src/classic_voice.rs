@@ -18,9 +18,11 @@ pub struct Classic {
     capture_peak: AtomicU64,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
+    prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
+    prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
     speaker:Option<crate::bio::Speaker>,
     history:Mutex<Vec<crate::llm::Turn>>,
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
@@ -74,10 +76,12 @@ struct GeminiVoice<'a> {
     host:&'a Host,settings:&'a Settings,
     pool:Option<&'a crate::gemini_pool::GeminiPool>,
     proxy:Option<&'a crate::vpn::Proxy>,
+    /// Разговор по инструкциям плагина: разрешение проверяем перед каждым запросом.
+    access:Option<&'a crate::plugins::dialog_access::PromptAccess>,
 }
 impl Context {
     fn gemini(&self)->GeminiVoice<'_>{
-        GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref()}
+        GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref(),access:self.prompt_access.as_ref()}
     }
 }
 /// Синтез, который умеет шептать: на Мини 2 первый отвечает за 2,5 с, второй за 4,3 с, лимиты у них разные.
@@ -126,7 +130,7 @@ async fn gemini_stream(gemini:&GeminiVoice<'_>,model:&str,body:Value,timeout:Dur
 /// Текст шёпотом, куски 24 кГц уходят в `sound`. Голоса каталога и обычные называются по-разному: не подошёл первый, берём следующий.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn whisper(host:&Host,settings:&Settings,pool:Option<&crate::gemini_pool::GeminiPool>,proxy:Option<&crate::vpn::Proxy>,model:&str,voices:&[&str],text:&str,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<(),String>{
-    let gemini=GeminiVoice{host,settings,pool,proxy};
+    let gemini=GeminiVoice{host,settings,pool,proxy,access:None};
     let mut why=String::from("не выбран голос");
     for voice in voices.iter().filter(|v|!v.is_empty()) {
         let streaming=streams(model);
@@ -175,6 +179,7 @@ async fn gemini_voice_request(context:&GeminiVoice<'_>,op:&str,model:&str,body:V
 }
 /// Сходить в Gemini ключом, у которого ещё есть лимит; кончился — следующим.
 async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
+    crate::llm::check_prompt_access(context.access)?;
     let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
     if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
     let models=vec![model.to_string()];
@@ -195,6 +200,7 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
     let vpn_blocked=context.proxy.is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
     let mut last_err:Option<String>=None;
     for (i,cand) in candidates.iter().enumerate(){
+        crate::llm::check_prompt_access(context.access)?;
         match call(cand.key.clone()).await{
             Ok(value)=>{
                 if let Some(pool)=context.pool{pool.record_success(&cand.key,&cand.model);}
@@ -204,7 +210,8 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
                 let overloaded=err.contains("503")||err.contains("UNAVAILABLE")||err.contains("overloaded")||err.contains("не ответил вовремя");
                 if let Some(pool)=context.pool{
                     if !overloaded{
-                        let failure=crate::voice_error::classify("gemini",crate::voice_error::Stage::Connect,&err,None,vpn_blocked);
+                        let mut failure=crate::voice_error::classify("gemini",crate::voice_error::Stage::Connect,&err,None,vpn_blocked);
+                        failure.detail=crate::llm::prompt_error(failure.detail,context.access.is_some());
                         if pool.record_failure(&cand.key,cand.key_index,&cand.model,&failure,crate::gemini_pool::now_unix(),&tz).is_some(){
                             last_err=Some(err);
                             if i+1<candidates.len(){continue;}
@@ -239,16 +246,30 @@ impl Drop for Sounding<'_> {
 }
 impl Classic {
     pub fn open(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String)->Arc<Self>{
-        Self::open_with(rt,host,tools,journal,settings,profile,instructions,phrase,None,None,24.0,None)
+        Self::open_with(rt,host,tools,journal,settings,profile,instructions,phrase,None,None,24.0,None,None)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
+    pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>,opening:Option<&str>)->Arc<Self>{
+        Self::open_inner(rt,host,tools,journal,settings,profile,instructions,phrase,gemini_pool,proxy,initial_background,speaker,opening,None)
+    }
+    /// Плагин задаёт инструкции на один разговор. История остаётся в этой сессии.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_prompt(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,opening:&str,plugin:&str)->Arc<Self>{
+        let access=crate::plugins::dialog_access::PromptAccess::new(&host,plugin);
+        Self::open_inner(rt,host,tools,Arc::new(Journal::default()),settings,profile,instructions,phrase,gemini_pool,proxy,initial_background,None,Some(opening),Some(access))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>,opening:Option<&str>,prompt_access:Option<crate::plugins::dialog_access::PromptAccess>)->Arc<Self>{
+        let context_access=prompt_access.clone();
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let streaming_stt = host.stt_stream_peer(profile.effective_stt_engine()).is_some();
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
         let single_reply = profile.single_reply;
-        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
+        let history = opening.into_iter().map(|text| crate::llm::Turn {
+            role: "assistant", content: text.to_owned(),
+        }).collect();
+        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
         rt.spawn(async move {
             let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
@@ -260,6 +281,7 @@ impl Classic {
             let mut deferred_open = false;
             let stream_serial = Arc::new(tokio::sync::Mutex::new(()));
             let mut pending_stream_pcm = Vec::new();
+            let mut access_check=tokio::time::interval(Duration::from_millis(250));
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
@@ -270,6 +292,12 @@ impl Classic {
                     );
                     actor.dialog.finish_turn("stream_capture_overflow");
                     break;
+                },
+                _=access_check.tick(),if actor.prompt_access.is_some()=>{
+                    if actor.prompt_revoked() {
+                        actor.closed.store(true,Ordering::SeqCst);
+                        break;
+                    }
                 },
                 Some(text)=messages.recv()=>{
                     if actor.streaming_stt {
@@ -335,6 +363,7 @@ impl Classic {
                     if actor.streaming_stt {
                         actor.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
                     }
+                    if actor.prompt_revoked() { break; }
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
@@ -441,9 +470,18 @@ impl Classic {
             actor.out.lock().unwrap().take();
         });me
     }
-    fn record_failure(&self, context: &Context, provider: &str, stage: crate::voice_error::Stage, err: &str) {
+    fn prompt_revoked(&self)->bool {
+        self.prompt_access.as_ref().is_some_and(|access| access.revoked())
+    }
+    fn check_prompt_access(&self)->Result<(),String> {
+        if self.prompt_revoked() { Err("Разрешение на разговор отозвано".into()) } else { Ok(()) }
+    }
+    fn record_failure(&self, context: &Context, provider: &str, stage: crate::voice_error::Stage, err: &str) -> String {
         let vpn_blocked = context.proxy.as_ref().is_some_and(|p| matches!(p.route(provider), crate::vpn::Route::Blocked(_)));
-        *self.last_failure.lock().unwrap() = Some(crate::voice_error::classify(provider, stage, err, None, vpn_blocked));
+        let mut failure=crate::voice_error::classify(provider, stage, err, None, vpn_blocked);
+        let message=crate::plugins::dialog_access::provider_message(self.prompt_access.as_ref(), &mut failure, err);
+        *self.last_failure.lock().unwrap() = Some(failure);
+        message
     }
     #[cfg(test)]
     async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
@@ -453,6 +491,7 @@ impl Classic {
     }
     /// Фраза в текст. Пустая строка: в записи не было речи.
     async fn recognize(&self,context:&Context,pcm:Vec<i16>)->Result<String,String>{
+        self.check_prompt_access()?;
         let stt=context.profile.effective_stt_engine();
         let wav_b64=B64.encode(wav(&pcm));
         let response=match stt {
@@ -461,7 +500,7 @@ impl Classic {
                 let model=crate::settings::batch_stt_model(stt,&context.profile.stt_model);
                 match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
                     Ok(v) => v,
-                    Err(e) => { log::warn!("классический STT ({stt}): {e}"); self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    Err(e) => { let safe=self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({stt}): {safe}"); return Err(safe); }
                 }
             },
             "gemini"=>{
@@ -469,12 +508,12 @@ impl Classic {
                 let body=gemini_stt_body(&wav_b64,&context.settings.language);
                 match gemini_voice_request(&context.gemini(),"stt",model,body,Duration::from_secs(45)).await {
                     Ok(v) => v,
-                    Err(e) => { log::warn!("классический STT (gemini): {e}"); self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    Err(e) => { let safe=self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); log::warn!("классический STT (gemini): {safe}"); return Err(safe); }
                 }
             },
             id=>match context.host.plugin_stt(id,json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language})).await {
                 Ok(v) => v,
-                Err(e) => { log::warn!("классический STT ({id}): {e}"); self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                Err(e) => { let safe=self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({id}): {safe}"); return Err(safe); }
             },
         };
         crate::lat::mark("STT готов");
@@ -483,7 +522,11 @@ impl Classic {
         Ok(text)
     }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+        self.check_prompt_access()?;
         self.dialog.on_user_final(text);
+        if self.prompt_access.is_some() {
+            return self.answer_prompt(context,text,generation).await;
+        }
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
@@ -627,7 +670,7 @@ impl Classic {
                     crate::lat::mark("LLM: старт");
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
-                        Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                        Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
                     crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
@@ -715,7 +758,7 @@ impl Classic {
                     };
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
-                        Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                        Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
@@ -740,6 +783,36 @@ impl Classic {
         if close_after {
             self.dialog.request_close();
         }
+        Ok(())
+    }
+    /// В разговоре с промптом распознанная речь идёт только текстовой модели.
+    async fn answer_prompt(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+        self.check_prompt_access()?;
+        let command=crate::fastcmd::command_for_phrase(text,&context.phrase);
+        if crate::fastcmd::is_stop(&command) || crate::fastcmd::norm_text(&command)=="пауза" {
+            self.dialog.request_stop();
+            self.dialog.finish_turn("");
+            self.close();
+            return Ok(());
+        }
+        let history=context.history.lock().unwrap().clone();
+        let access=self.prompt_access.as_ref().ok_or("Нет разрешения на разговор")?;
+        let reply=crate::llm::ask_text_only_with_history_detail_pool(
+            &context.host,&context.settings,&context.profile,&context.instructions,&history,text,context.gemini_pool.as_deref(),
+            access,
+        ).await?;
+        self.check_prompt_access()?;
+        if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
+        {
+            let mut h=context.history.lock().unwrap();
+            h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
+            h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
+            if h.len()>12 { let n=h.len()-12; h.drain(..n); }
+        }
+        self.dialog.on_bot(&reply.text);
+        self.speak(context,&reply.text,generation).await?;
+        self.dialog.finish_turn("");
+        if reply.close_dialog { self.dialog.request_close(); }
         Ok(())
     }
     async fn play_confirmation(&self, context: &Context, command: &str, generation: u64) -> Result<(), String> {
@@ -792,6 +865,7 @@ impl Classic {
         Ok(())
     }
     async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+        self.check_prompt_access()?;
         crate::lat::mark("TTS: старт");
         let provider=context.profile.effective_tts_engine();
         if provider == "none" {
@@ -870,6 +944,7 @@ impl Classic {
     }
     /// Озвучить текст выбранным синтезом: 24 кГц моно.
     async fn synthesize(&self,context:&Context,text:&str)->Result<Vec<i16>,String>{
+        self.check_prompt_access()?;
         let provider=context.profile.effective_tts_engine();
         let voice=tts_voice(context);
         let result=match provider {
@@ -878,7 +953,7 @@ impl Classic {
                 let body=json!({"model":model,"voice":voice,"input":text});
                 match context.host.provider("openai")?.request("openai",json!({"op":"tts","key":&context.settings.openai_key,"voice":voice,"body":body}),Duration::from_secs(60)).await {
                     Ok(v) => v,
-                    Err(e) => { self.record_failure(context, "openai", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    Err(e) => return Err(self.record_failure(context, "openai", crate::voice_error::Stage::Connect, &e)),
                 }
             },
             "elevenlabs"=>{
@@ -886,7 +961,7 @@ impl Classic {
                 let body=json!({"text":text,"model_id":model});
                 match context.host.provider("elevenlabs")?.request("elevenlabs",json!({"op":"tts","key":&context.settings.elevenlabs_key,"voice":voice,"body":body}),Duration::from_secs(60)).await {
                     Ok(v) => v,
-                    Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    Err(e) => return Err(self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e)),
                 }
             },
             "gemini"=>{
@@ -894,12 +969,12 @@ impl Classic {
                 let body=gemini_tts_body(text,voice);
                 match gemini_voice_request(&context.gemini(),"tts",model,body,Duration::from_secs(60)).await {
                     Ok(v) => v,
-                    Err(e) => { self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
+                    Err(e) => return Err(self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e)),
                 }
             },
             id=>match context.host.plugin_tts(id,json!({"text":text,"voice":voice,"model":context.profile.tts_model,"language":context.settings.language})).await {
                 Ok(v) => v,
-                Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                Err(e) => return Err(self.record_failure(context, id, crate::voice_error::Stage::Connect, &e)),
             },
         };
         tts_samples(&result)
@@ -909,7 +984,7 @@ impl Classic {
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
-                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(None);}
+                if self.closed.load(Ordering::SeqCst) || self.prompt_revoked() || self.generation.load(Ordering::SeqCst)!=generation{return Ok(None);}
                 let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
                 match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(None)}
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -921,7 +996,7 @@ impl Classic {
 impl Session for Classic {
     fn handles_commands(&self)->bool{true}
     fn feed(&self,pcm:&[i16]){
-        if self.closed.load(Ordering::SeqCst) { return; }
+        if self.closed.load(Ordering::SeqCst) || self.prompt_revoked() { return; }
         if !self.streaming_stt {
             let _ = self.frames.try_send(pcm.to_vec());
             return;
@@ -945,7 +1020,12 @@ impl Session for Classic {
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
-    fn say(&self,text:&str)->Result<(),String>{self.say.try_send(text.to_string()).map_err(|e|e.to_string())}
+    fn say(&self,text:&str)->Result<(),String>{
+        if self.prompt_access.is_some() {
+            return Err("Команды недоступны в разговоре плагина с инструкциями".into());
+        }
+        self.say.try_send(text.to_string()).map_err(|e|e.to_string())
+    }
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
@@ -1149,7 +1229,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),stt_model:"whisper-x".into(),llm_engine:"my-llm".into(),llm_model:"custom-m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
         let pcm1=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm1.len(),3);
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
@@ -1173,7 +1253,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),tts_engine:"my-tts".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),Arc::new(Journal::default()),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
         let text="Завтра в Москве облачно и прохладно. ".to_owned()+&"Днём около минус пяти градусов, к вечеру пойдёт снег. ".repeat(8);
         sess.speak(&ctx,&text,0).await.unwrap();
         let mut heard=vec![];while let Ok(pcm)=rx.try_recv(){heard.extend(pcm);}
@@ -1442,7 +1522,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             "Джарвис".into(),
         );
         let rx = sess.take_audio().unwrap();
-        let ctx = Context { speaker: None,
+        let ctx = Context { speaker: None, prompt_access: None,
             host: host.clone(),
             tools,
             settings: Settings::default(),
@@ -1497,6 +1577,64 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.feed(&sine_wave(4800, 2000));
         sess.feed(&vec![0; 12800]);
         tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prompt_conversation_uses_only_its_own_history_and_no_commands() {
+        let dir = std::env::temp_dir().join(format!("jarvis-classic-prompt-{}", crate::settings::rand_hex(6)));
+        for (id, provides, src) in [
+            ("talker", "", "return {}"),
+            ("my-stt", "stt", "local n=0; return {transcribe=function() n=n+1; return {text=n==1 and 'выключи свет' or 'а дальше?'} end}"),
+            ("my-llm", "llm", r#"return {chat=function(req)
+                assert(#req.tools == 0)
+                assert(req.messages[1].role == 'system' and req.messages[1].content == 'роль')
+                assert(req.messages[2].role == 'assistant' and req.messages[2].content == 'Как дела?')
+                if #req.messages == 3 then
+                    assert(req.messages[3].content == 'выключи свет')
+                    return 'Первый ответ'
+                end
+                assert(#req.messages == 5 and req.messages[4].role == 'assistant')
+                return 'Второй ответ'
+            end}"#),
+            ("my-tts", "tts", "return {speak=function() return {audio='AQE=',rate=24000} end}"),
+        ] {
+            let pdir=dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let manifest=if id=="talker" {
+                json!({"id":id,"name":id,"version":"1","kind":"lua","category":"assistant","main":"main.lua","permissions":["dialog.start","dialog.prompt"]})
+            } else {
+                json!({"id":id,"name":id,"version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":[provides]})
+            };
+            std::fs::write(pdir.join("plugin.json"),manifest.to_string()).unwrap();
+            std::fs::write(pdir.join("main.lua"),src).unwrap();
+        }
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());
+        host.load().await;
+        host.set_dialog_start_allowed("talker",true).unwrap();
+        host.set_dialog_prompt_allowed("talker",true).unwrap();
+        let store=crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools=Arc::new(Tools::new(host.clone(),store));
+        let profile=Profile { mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),
+            llm_engine:"my-llm".into(),tts_engine:"my-tts".into(),web_search:true,
+            gemini_agent_id:"unused".into(),..Default::default() };
+        let sess=Classic::open_with_prompt(&tokio::runtime::Handle::current(),host.clone(),tools,
+            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?","talker");
+        assert!(!crate::llm::prompt_error("private-marker".into(),true).contains("private-marker"));
+        assert!(sess.say("команда").is_err());
+        assert_eq!(crate::llm::prompt_error("ordinary error".into(),false),"ordinary error");
+        let rx=sess.take_audio().unwrap();
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"первая реплика не озвучена");
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"продолжение не озвучено");
+        host.set_dialog_prompt_allowed("talker",false).unwrap();
+        assert!(sess.prompt_revoked());
+        assert!(sess.check_prompt_access().is_err());
+        phrase(&sess).await;
+        assert!(!heard_answer(&rx,Duration::from_millis(300)).await);
+        sess.close();host.stop_all().await;
+        let _=std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature="lua")]

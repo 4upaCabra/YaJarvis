@@ -125,6 +125,10 @@ impl Dialog {
             return;
         }
         let mut st = self.st.lock().unwrap();
+        // Плагин задал вопрос, человек ещё молчит: приветствие провайдера ответом не считаем.
+        if self.plugin_opening && !user && !begin && st.last_mic.is_none() {
+            return;
+        }
         if st.reading_saved_answer || self.stop_requested() || self.close_requested() {
             return;
         }
@@ -206,6 +210,7 @@ impl Dialog {
             st.turn_user.push_str(text);
             st.user_finalized = replace;
             st.finalized_len = if replace { st.turn_user.len() } else { 0 };
+            Self::observe_plugin_user(&mut st);
             if correcting {
                 self.journal
                     .update(id, |item| item.text = text.trim().into());

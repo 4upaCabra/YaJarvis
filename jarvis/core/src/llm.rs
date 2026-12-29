@@ -188,11 +188,40 @@ pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructi
 }
 
 pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
-    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool).await
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, None).await
+}
+
+/// Текстовый ответ без инструментов и поиска. Настройки профиля остаются неизменными.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_text_only_with_history_detail_pool(
+    host: &Host, s: &Settings, p: &Profile, instructions: &str, history: &[Turn],
+    text: &str, gemini_pool: Option<&crate::gemini_pool::GeminiPool>,
+    access: &crate::plugins::dialog_access::PromptAccess,
+) -> Result<AskReply, String> {
+    let mut profile = p.clone();
+    profile.web_search = false;
+    profile.gemini_agent_id.clear();
+    ask_inner(host, s, &profile, instructions, history, text, None, vec![], gemini_pool, Some(access))
+        .await.map_err(|error| prompt_error(error, true))
+}
+
+/// Ошибка провайдера может содержать текст запроса.
+pub(crate) fn prompt_error(error: String, private: bool) -> String {
+    if private { "Не удалось выполнить запрос в этом разговоре".into() } else { error }
+}
+
+pub(crate) fn check_prompt_access(access: Option<&crate::plugins::dialog_access::PromptAccess>) -> Result<(), String> {
+    if access.is_some_and(|a| a.revoked()) {
+        Err("Разрешение на разговор отозвано".into())
+    } else {
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
+async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,access:Option<&crate::plugins::dialog_access::PromptAccess>)->Result<AskReply,String>{
+    let private = access.is_some();
+    check_prompt_access(access)?;
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
@@ -210,6 +239,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                 return Err("Войдите в ChatGPT в «Подключениях»".into());
             }
             let auth = host.provider("chatgpt")?.request("auth.token", Value::Null, Duration::from_secs(20)).await?;
+            check_prompt_access(access)?;
             return crate::chatgpt::ask_codex_with_history_detail(host, auth, p, instructions, history, text, tools, defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
@@ -227,6 +257,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         let preferred=if ["openai","live",""].contains(&p.engine.as_str()){"openai"}else{p.engine.as_str()};
         if preferred=="chatgpt" && crate::chatgpt::signed_in(&s.chatgpt){
             let auth=host.provider("chatgpt")?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
+            check_prompt_access(access)?;
             return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
@@ -235,6 +266,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         if id=="chatgpt" {
             if !crate::chatgpt::signed_in(&s.chatgpt){return Err("Добавьте API-ключ или войдите в ChatGPT в «Подключениях»".into());}
             let auth=host.provider(id)?.request("auth.token",Value::Null,Duration::from_secs(20)).await?;
+            check_prompt_access(access)?;
             return crate::chatgpt::ask_codex_with_history_detail(host,auth,p,instructions,history,text,tools,defs)
                 .await
                 .map(|r| AskReply { text: r.text, close_dialog: r.close_dialog });
@@ -296,6 +328,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                         continue;
                     }
                     let wait = gemini_text_timeout(cands[i + 1..].iter().any(|c| c.model != cand.model));
+                    check_prompt_access(access)?;
                     let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait).await;
                     // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
                     if let Err(err) = &sent
@@ -303,6 +336,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                         && crate::gemini::strip_search(&mut body)
                     {
                         crate::gemini::block_search(&cand.model);
+                        check_prompt_access(access)?;
                         sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait).await;
                     }
                     match sent {
@@ -312,7 +346,8 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                             break;
                         }
                         Err(err) => {
-                            let failure = crate::voice_error::classify("gemini", crate::voice_error::Stage::Connect, &err, None, false);
+                            let mut failure = crate::voice_error::classify("gemini", crate::voice_error::Stage::Connect, &err, None, false);
+                            failure.detail = prompt_error(failure.detail, private);
                             if let Some(ev) = pool.record_failure(&cand.key, cand.key_index, &cand.model, &failure, crate::gemini_pool::now_unix(), &tz) {
                                 if let Some(next) = cands.get(i + 1) {
                                     log::warn!("Gemini (текст): {}. Переключаюсь на ключ #{} ({}, {}).", ev.summary, next.key_index + 1, next.tail, next.model);
@@ -326,7 +361,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                             if gemini_overloaded(&err)
                                 && let Some(next) = cands[i + 1..].iter().find(|c| c.model != cand.model)
                             {
-                                log::warn!("Gemini (текст): {} не ответила ({}). Пробую {}.", cand.model, err.chars().take(120).collect::<String>(), next.model);
+                                log::warn!("Gemini (текст): {} не ответила ({}). Пробую {}.", cand.model, prompt_error(err.clone(), private).chars().take(120).collect::<String>(), next.model);
                                 GEMINI_OVERLOADED.lock().unwrap().note(&cand.model, std::time::Instant::now());
                                 overloaded.push(cand.model.clone());
                                 continue;
@@ -340,7 +375,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     None => return Err("Все ключи Gemini в лимите".into()),
                 }
             } else {
-                gemini_text_without_pool(&provider, key, &gemini_models, &body).await?
+                gemini_text_without_pool(&provider, key, &gemini_models, &body, access).await?
             }
         } else {
             provider.request(id, json!({"op":"text","key":key,"model":model,"timeout":answer_limit().as_secs(),"body":body}), answer_limit()).await?
@@ -413,14 +448,16 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
 }
 
 /// Без пула ключей: один ключ, модели по порядку, на перегрузке переходим к следующей.
-async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value) -> Result<Value, String> {
+async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value, access: Option<&crate::plugins::dialog_access::PromptAccess>) -> Result<Value, String> {
+    let private = access.is_some();
     let mut last = String::from("Нет текстовой модели Gemini");
     for (i, model) in models.iter().enumerate() {
         let wait = gemini_text_timeout(i + 1 < models.len());
+        check_prompt_access(access)?;
         match provider.request("gemini", json!({"op":"text","key":key,"model":model,"body":body}), wait).await {
             Ok(value) => return Ok(value),
             Err(err) if gemini_overloaded(&err) => {
-                log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", err.chars().take(120).collect::<String>());
+                log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", prompt_error(err.clone(), private).chars().take(120).collect::<String>());
                 GEMINI_OVERLOADED.lock().unwrap().note(model, std::time::Instant::now());
                 last = err;
             }
@@ -550,6 +587,7 @@ pub async fn verify_user_stop_intent(
             None,
             vec![],
             gemini_pool,
+            None,
         ),
     )
     .await

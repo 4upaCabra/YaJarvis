@@ -504,20 +504,25 @@ impl Engine {
                 Some(self.proxy.clone()),
                 24.0,
                 None,
+                None,
             );
         }
         if !crate::plugin_voice::RESERVED.contains(&profile.engine.as_str()) {
-            return crate::plugin_voice::PluginVoice::open(
+            return crate::plugin_voice::PluginVoice::readback(
                 &self.rt,
                 crate::plugin_voice::Open {
+                    options: self.host.profile_options(&profile),
+                    language: self.host.profile_language(&profile, &settings.language),
+                    web_search: false,
                     host: self.host.clone(),
                     plugin: profile.engine,
-                    tools: self.tools.clone(),
+                    tools: None,
+                    plugin_started: false,
+                    prompt_access: None,
                     journal,
                     instructions: instructions.into(),
                     voice: profile.voice,
                     model: profile.live_model,
-                    language: "ru".into(),
                     speaker: None,
                 },
             );
@@ -526,6 +531,7 @@ impl Engine {
             "chatgpt" => chatgpt::ChatGptSession::open(
                 &self.rt,
                 chatgpt::Open {
+                    plugin_started: false,
                     dot_id: String::new(),
                     speaker: None,
                     host: self.host.clone(),
@@ -548,6 +554,7 @@ impl Engine {
                 profile,
                 instructions.into(),
                 crate::cloud_voice::VoiceOptions {
+                    plugin_started: false,
                     speaker: None,
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: if allow_failover { Some(self.store.clone()) } else { None },

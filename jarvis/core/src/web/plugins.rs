@@ -75,6 +75,9 @@ pub async fn upload(State(app): State<App>, body: Bytes) -> Response {
 }
 
 fn installed(app: App, result: Installation, operation: MutexGuard<'static, ()>) -> Response {
+    if result.changed {
+        app.engine.cancel_revoked_plugin_dialog(&result.manifest.id);
+    }
     if result.reboot_from.is_some() {
         schedule_reboot(app, vec![result.manifest.id.clone()], operation, false);
     }
@@ -119,6 +122,7 @@ async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bo
         request.update = true;
         match app.plugins.install_repo(request, can_apply).await {
             Ok(result) if result.changed => {
+                app.engine.cancel_revoked_plugin_dialog(&result.manifest.id);
                 if let Some(boot_id) = result.reboot_from {
                     batch.reboot_from = Some(boot_id);
                     batch.reboot_ids.push(result.manifest.id.clone());
@@ -228,12 +232,37 @@ pub async fn wake_access(State(app): State<App>, Path(id): Path<String>,
     }
 }
 
+pub async fn dialog_start_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_start_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
+pub async fn dialog_prompt_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_prompt_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let on = field(&req, "on").and_then(Value::as_bool).unwrap_or(false);
     match app.plugins.set_enabled(&id, on).await {
         Ok(()) => {
+            if !on { app.engine.cancel_plugin_dialog(&id); }
             if id == "training" && !on { app.engine.set_background_training(None); }
             ok()
         },
@@ -297,6 +326,7 @@ pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response 
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
+            app.engine.cancel_plugin_dialog(&id);
             if id == "training" { app.engine.set_background_training(None); }
             if id == "vpn" { app.proxy.refresh(&app.plugins).await; }
             app.updater.invalidate();
