@@ -17,8 +17,10 @@ The optional extension is versioned independently of process RPC v2. An older ho
 | `stt.stream.end` | `End` → `Final` | 4 s |
 | `stt.stream.cancel` | `Cancel` → JSON null | 500 ms, best effort |
 
+Send requests and replies as JSON objects with named fields. The only exception is the successful `Cancel` reply, which must be JSON `null`. Classic rejects positional arrays, even if the values appear in the same order as the SDK fields.
+
 - `Open` contains a nonzero numeric session ID, version, format, rate, channel count, limits, model and language. Call `Open::supported()` to check the v1 offer. An accepted response is `{"status":"ready","session":1,"version":1}`. Reply `{"status":"unsupported"}` without opening a session to select WAV for that utterance. A timeout, malformed reply or other error fails the turn.
-- V1 offers signed PCM16 LE mono at 16 kHz using standard padded base64. `Audio` contains `session`, `offset` in samples, `samples`, and `pcm`. Frames contain 1–1600 samples, with no alignment requirement. V1 limits the complete utterance to 736,000 samples. Use `Audio::decode(&offer, expected_offset)` before handing the data to a decoder. Advance the offset only after accepting the frame. Acknowledge with the session ID and cumulative `received` samples.
+- V1 offers signed PCM16 LE mono at 16 kHz using standard padded base64. `Audio` contains `session`, `offset` in samples, `samples`, and `pcm`. Frames contain 1–1600 samples, with no alignment requirement. V1 limits the complete utterance to 736,000 samples. Use `Audio::decode(&offer, expected_offset)` before handing the data to a decoder. It checks the offer as well as the frame and returns `unsupported_offer` for unsupported protocol versions or audio settings. Advance the offset only after accepting the frame. Acknowledge with the session ID and cumulative `received` samples.
 - `End` contains `session` and total `samples`. Return `Final {session, samples, text}` as the RPC result. Empty text means successful silence. UTF-8 text is limited to 16 KiB. The text can be consumed by Classic exactly once. The host does not treat text in any other callback as output from this interface.
 - `Cancel` is idempotent. Release the utterance, invalidate any running finalization and reject late input. A provider may accept more than one simultaneous session but must separate them by ID, or reject a busy open explicitly as an RPC error. Bound compute, memory and speech duration on the provider side.
 
@@ -28,7 +30,11 @@ Validate a `stt.stream.feed` request against the accepted offer and the provider
 use jarvis_plugin_sdk::{Value, streaming_stt as stt};
 
 fn decode_frame(params: Value, offer: &stt::Open, received: u32) -> Result<Vec<i16>, String> {
-    let frame: stt::Audio = serde_json::from_value(params).map_err(|err| err.to_string())?;
+    if !params.is_object() {
+        return Err("invalid_request".into());
+    }
+    let frame: stt::Audio = serde_json::from_value(params)
+        .map_err(|_| "invalid_request")?;
     Ok(frame.decode(offer, received)?)
 }
 ```
@@ -53,7 +59,7 @@ Classic can open the first stream at VAD onset and send the retained pre-roll im
 
 Classic must accept the final text within five seconds of VAD End. This includes any remaining wait for Open, queued PCM, Feed acknowledgements, End and delivery to Classic. A final that reaches Classic at or after the deadline expires, even if the provider replied earlier. WAV keeps its own timeout.
 
-When a turn fails or is cancelled, Classic reports the outcome immediately and allows up to 500 ms for cleanup. All dialogs sharing the same process connection wait for that cleanup before the next Open. After a restart, the next utterance can use the new connection. Audio from the old connection stays with the old turn. If the process is down at speech onset, the turn fails with `stream_unavailable`.
+When a turn fails or is cancelled, Classic reports the outcome immediately and allows up to 500 ms for cleanup. All dialogs sharing the same process connection wait for that cleanup before the next Open. After a restart, the next utterance can use the new connection. If the connection closes while Classic waits for a session slot or the next PCM frame, the stream worker releases its resources immediately. Classic reports `stream_disconnected` when it finalizes that utterance. It never replays audio on the new connection. If the process is down at speech onset, the turn fails with `stream_unavailable`.
 
 ## Queue limits
 

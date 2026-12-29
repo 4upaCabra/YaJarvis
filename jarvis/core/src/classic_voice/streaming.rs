@@ -66,6 +66,7 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 enum Failure {
     Cancelled,
     Deadline,
+    Disconnected,
     QueueOverflow,
     OpenFailed,
     InvalidOpenReply,
@@ -81,6 +82,7 @@ impl Failure {
         match self {
             Self::Cancelled => "stream_cancelled",
             Self::Deadline => "stream_deadline",
+            Self::Disconnected => "stream_disconnected",
             Self::QueueOverflow => "stream_queue_overflow",
             Self::OpenFailed => "stream_open_failed",
             Self::InvalidOpenReply => "stream_invalid_open_reply",
@@ -202,6 +204,7 @@ impl Turn {
             let guard = tokio::select! {
                 biased;
                 reason = stopped(&mut state) => Err(reason),
+                _ = peer.closed() => Err(Failure::Disconnected),
                 guard = serial.lock() => Ok(guard),
             };
             let outcome = match &guard {
@@ -241,15 +244,7 @@ impl Turn {
             let _ = done.send(outcome);
             let cleanup = if cancel {
                 // The caller already has its outcome. Stay on the original connection.
-                if peer
-                    .call(
-                        sdk::CANCEL,
-                        json!(sdk::Cancel { session: id }),
-                        CANCEL_TIMEOUT,
-                    )
-                    .await
-                    .is_ok()
-                {
+                if cancel_session(&peer, id).await {
                     "acknowledged"
                 } else {
                     "failed"
@@ -353,7 +348,7 @@ impl Turn {
                     Err(DEADLINE.into())
                 }
                 result = &mut self.result => result
-                    .map_err(|_| "stream_disconnected".to_string())?
+                    .map_err(|_| Failure::Disconnected.code().to_owned())?
                     .map_err(|reason| reason.code().to_owned()),
             }
         }
@@ -370,6 +365,12 @@ impl Drop for Turn {
             true
         });
     }
+}
+
+async fn cancel_session(peer: &Peer, session: u64) -> bool {
+    peer.call(sdk::CANCEL, json!(sdk::Cancel { session }), CANCEL_TIMEOUT)
+        .await
+        .is_ok_and(|reply| reply.is_null())
 }
 
 async fn stopped(state: &mut watch::Receiver<Status>) -> Failure {
@@ -393,6 +394,18 @@ async fn stopped(state: &mut watch::Receiver<Status>) -> Failure {
     }
 }
 
+// Serde can also deserialize a struct from a positional array. The wire
+// protocol requires named fields, especially for a transcript used as input.
+fn parse_reply<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    invalid: Failure,
+) -> Result<T, Failure> {
+    if !value.is_object() {
+        return Err(invalid);
+    }
+    serde_json::from_value(value).map_err(|_| invalid)
+}
+
 async fn run(
     peer: &Peer,
     offer: sdk::Open,
@@ -407,16 +420,25 @@ async fn run(
         .call(sdk::OPEN, json!(offer), OPEN_TIMEOUT)
         .await
         .map_err(|_| Failure::OpenFailed)?;
-    match serde_json::from_value(reply) {
-        Ok(sdk::OpenReply::Ready {
+    match parse_reply(reply, Failure::InvalidOpenReply)? {
+        sdk::OpenReply::Ready {
             session: id,
             version: sdk::VERSION,
-        }) if id == session => {}
-        Ok(sdk::OpenReply::Unsupported) => return Ok(Outcome::Wav),
+        } if id == session => {}
+        sdk::OpenReply::Unsupported => return Ok(Outcome::Wav),
         _ => return Err(Failure::InvalidOpenReply),
     }
 
-    while let Some(pcm) = input.recv().await {
+    // Peer::call monitors disconnection during RPCs. Keep the same guarantee
+    // between calls, even if capture never produces another frame.
+    let mut closed = std::pin::pin!(peer.closed());
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = &mut closed => return Err(Failure::Disconnected),
+            next = input.recv() => next,
+        };
+        let Some(pcm) = next else { break };
         let frame = sdk::Audio::from_pcm(session, stats.acknowledged, &pcm)
             .map_err(|_| Failure::InvalidFrame)?;
         let next = stats.acknowledged + frame.samples;
@@ -426,7 +448,7 @@ async fn run(
             .call(sdk::FEED, json!(frame), FEED_TIMEOUT)
             .await
             .map_err(|_| Failure::FeedFailed)?;
-        let ack: sdk::Ack = serde_json::from_value(ack).map_err(|_| Failure::InvalidAck)?;
+        let ack: sdk::Ack = parse_reply(ack, Failure::InvalidAck)?;
         if ack.session != session || ack.received != next {
             return Err(Failure::InvalidAck);
         }
@@ -449,7 +471,7 @@ async fn run(
         )
         .await
         .map_err(|_| Failure::EndFailed)?;
-    let result: sdk::Final = serde_json::from_value(reply).map_err(|_| Failure::InvalidFinal)?;
+    let result: sdk::Final = parse_reply(reply, Failure::InvalidFinal)?;
     if result.session != session
         || result.samples != stats.acknowledged
         || result.text.len() > sdk::MAX_TEXT_BYTES
@@ -477,6 +499,139 @@ mod fault_tests {
             hw,
             Box::new(|_, _, _| Box::pin(async { Err("no callbacks".into()) })),
         )
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_idle_releases_the_stream_without_more_pcm() {
+        let peer = pair(Box::new(|_, method, params| {
+            Box::pin(async move {
+                let session = params["session"].as_u64().unwrap();
+                Ok(match method.as_str() {
+                    sdk::OPEN => json!(sdk::OpenReply::Ready {
+                        session,
+                        version: sdk::VERSION
+                    }),
+                    sdk::FEED => json!(sdk::Ack {
+                        session,
+                        received: 1
+                    }),
+                    _ => unreachable!(),
+                })
+            })
+        }));
+        let serial = Arc::default();
+        let mut turn = Turn::open(
+            peer.clone(),
+            String::new(),
+            String::new(),
+            Arc::clone(&serial),
+        );
+        turn.push(&[1]);
+        tokio::time::timeout(OPEN_TIMEOUT, async {
+            while turn.queue.pending.load(Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("missing first ACK");
+        peer.close();
+        tokio::time::timeout(OPEN_TIMEOUT, turn.tx.as_ref().unwrap().closed())
+            .await
+            .expect("the dead connection still accepts PCM");
+        assert!(serial.try_lock().is_ok());
+        assert_eq!(turn.finish().await.unwrap_err(), "stream_disconnected");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_while_waiting_for_another_session_fails_immediately() {
+        let peer = pair(Box::new(|_, _, _| Box::pin(std::future::pending())));
+        let serial = Arc::new(Mutex::new(()));
+        let _busy = serial.lock().await;
+        let mut turn = Turn::open(
+            peer.clone(),
+            String::new(),
+            String::new(),
+            Arc::clone(&serial),
+        );
+        turn.push(&[1]);
+        tokio::task::yield_now().await;
+        peer.close();
+        let start = Instant::now();
+        assert_eq!(turn.finish().await.unwrap_err(), "stream_disconnected");
+        assert!(start.elapsed() < FINAL_BUDGET);
+    }
+
+    #[tokio::test]
+    async fn only_null_acknowledges_cancel() {
+        let peer = pair(Box::new(|_, method, params| {
+            Box::pin(async move {
+                assert_eq!(method, sdk::CANCEL);
+                Ok(if params["session"] == 1 {
+                    json!(false)
+                } else {
+                    json!(null)
+                })
+            })
+        }));
+        assert!(!cancel_session(&peer, 1).await);
+        assert!(cancel_session(&peer, 2).await);
+    }
+
+    async fn positional_reply_error(phase: &'static str) -> String {
+        let (sent, mut calls) = mpsc::unbounded_channel();
+        let peer = pair(Box::new(move |_, method, params| {
+            let sent = sent.clone();
+            Box::pin(async move {
+                let session = params["session"].as_u64().unwrap();
+                sent.send(method.clone()).unwrap();
+                Ok(match method.as_str() {
+                    sdk::OPEN => json!(sdk::OpenReply::Ready {
+                        session,
+                        version: sdk::VERSION
+                    }),
+                    sdk::FEED if phase == sdk::FEED => json!([session, 1]),
+                    sdk::FEED => json!(sdk::Ack {
+                        session,
+                        received: 1
+                    }),
+                    sdk::END => json!([session, 1, "unexpected"]),
+                    sdk::CANCEL => json!(null),
+                    _ => unreachable!(),
+                })
+            })
+        }));
+        let mut turn = Turn::new(peer, String::new(), String::new());
+        turn.push(&[1]);
+        let error = turn.finish().await.unwrap_err();
+        assert_eq!(calls.recv().await.as_deref(), Some(sdk::OPEN));
+        assert_eq!(calls.recv().await.as_deref(), Some(sdk::FEED));
+        if phase == sdk::END {
+            assert_eq!(calls.recv().await.as_deref(), Some(sdk::END));
+        }
+        assert_eq!(
+            tokio::time::timeout(OPEN_TIMEOUT, calls.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(sdk::CANCEL)
+        );
+        error
+    }
+
+    #[tokio::test]
+    async fn positional_ack_cannot_advance_the_stream() {
+        assert_eq!(
+            positional_reply_error(sdk::FEED).await,
+            "stream_invalid_ack"
+        );
+    }
+
+    #[tokio::test]
+    async fn positional_final_cannot_supply_a_transcript() {
+        assert_eq!(
+            positional_reply_error(sdk::END).await,
+            "stream_invalid_final"
+        );
     }
 
     #[test]

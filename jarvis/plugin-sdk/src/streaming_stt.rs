@@ -132,19 +132,22 @@ impl Audio {
     /// Validate the declared length, continuity and negotiated limits before decoding.
     ///
     /// # Errors
-    /// Rejects a zero or mismatched session, discontinuity, exceeded limit,
+    /// Rejects an unsupported offer, mismatched session, discontinuity, exceeded limit,
     /// malformed base64, or a byte count inconsistent with the declared samples.
     pub fn decode(&self, offer: &Open, expected_offset: u32) -> Result<Vec<i16>, &'static str> {
         if self.session == 0 || self.session != offer.session || self.offset != expected_offset {
             return Err("unexpected_offset_or_session");
         }
-        if !(1..=offer.max_frame_samples.min(MAX_FRAME_SAMPLES)).contains(&self.samples) {
+        if !offer.supported() {
+            return Err("unsupported_offer");
+        }
+        if !(1..=offer.max_frame_samples).contains(&self.samples) {
             return Err("invalid_frame_length");
         }
         if self
             .offset
             .checked_add(self.samples)
-            .is_none_or(|end| end > offer.max_samples.min(MAX_SAMPLES))
+            .is_none_or(|end| end > offer.max_samples)
         {
             return Err("audio_limit");
         }
@@ -256,6 +259,36 @@ mod tests {
             Err("unexpected_offset_or_session")
         );
         assert!(Audio::from_pcm(7, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn decode_requires_supported_negotiation() {
+        let frame = Audio::from_pcm(7, 0, &[1]).unwrap();
+        for invalid in [
+            Open {
+                version: VERSION + 1,
+                ..offer()
+            },
+            Open {
+                rate: 8000,
+                ..offer()
+            },
+            Open {
+                channels: 2,
+                ..offer()
+            },
+            Open {
+                max_samples: MAX_SAMPLES + 1,
+                ..offer()
+            },
+            Open {
+                max_frame_samples: MAX_FRAME_SAMPLES + 1,
+                ..offer()
+            },
+        ] {
+            assert!(!invalid.supported());
+            assert!(frame.decode(&invalid, 0).is_err());
+        }
     }
 
     #[test]

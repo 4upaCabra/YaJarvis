@@ -21,6 +21,9 @@ fn trace(line: &str) -> Result<(), String> {
 }
 
 fn read<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+    if !params.is_object() {
+        return Err("invalid_request".into());
+    }
     serde_json::from_value(params).map_err(|_| "invalid_request".to_string())
 }
 
@@ -142,4 +145,18 @@ impl Plugin for Probe {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     process::serve_rpc(|_, _| Ok(Box::new(Probe::default()))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_requires_a_named_session() {
+        assert!(read::<stt::Cancel>(json!([7])).is_err());
+        assert_eq!(
+            read::<stt::Cancel>(json!({"session": 7})).unwrap().session,
+            7
+        );
+    }
 }
