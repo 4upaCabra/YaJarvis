@@ -70,6 +70,7 @@ mod quasar_state;
 mod rules;
 mod session;
 mod settings;
+mod stopwatch;
 mod timers;
 mod tools;
 mod updates;
@@ -631,7 +632,8 @@ async fn run(f: Flags, store: settings::Store) {
         }));
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
-            if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
+            let stopwatch = t.stopwatch.digits();
+            if stopwatch.is_none() && timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
                 return None;
             }
             let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
@@ -646,7 +648,7 @@ async fn run(f: Flags, store: settings::Store) {
             st_clock.with(|s| {
                 let now = s.now();
                 let m = &s.modes;
-                let visible = timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
+                let visible = stopwatch.is_some() || timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
                 let auto_ceiling = if !visible { 0 } else if s.is_night() {
                     s.night.bright.clamp(1, 100) as u8
                 } else { 100 };
@@ -663,8 +665,8 @@ async fn run(f: Flags, store: settings::Store) {
                     _ => timers::item_clock_hm(i.deadline(), now.time_zone()),
                 });
                 let digits = digits.or_else(||clock_requested.then_some((now.hour() as u8,now.minute() as u8)));
-                let (hh,mm) = digits.or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
-                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:left.is_some() && digits.is_none(),preview:digits.is_some(),timer_elapsed})
+                let (hh,mm) = digits.or(stopwatch).or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
+                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:(stopwatch.is_some() || left.is_some()) && digits.is_none(),preview:digits.is_some(),timer_elapsed})
             })
         }));
     }
@@ -684,7 +686,7 @@ async fn run(f: Flags, store: settings::Store) {
     }
     if leds.available() {
         // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
-        let (l, st, m) = (leds.clone(), store.clone(), music.clone());
+        let (l, st, m, t) = (leds.clone(), store.clone(), music.clone(), timers.clone());
         tokio::spawn(async move {
             let mut draws = false;
             for tick in 0u64.. {
@@ -693,6 +695,7 @@ async fn run(f: Flags, store: settings::Store) {
                     draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
                 }
                 l.set_firmware(draws, draws && m.alice_playing());
+                l.set_stopwatch(t.stopwatch.light());
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });

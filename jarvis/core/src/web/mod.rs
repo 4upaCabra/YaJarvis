@@ -329,6 +329,7 @@ pub fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
         )
         .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
+        .route("/api/timers/stopwatch", post(standalone::stopwatch))
         .route("/api/timers/snooze", post(standalone::timers_snooze))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))

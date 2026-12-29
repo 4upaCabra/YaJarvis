@@ -254,6 +254,14 @@ impl Classic {
             return Ok(());
         }
         if crate::fastcmd::is_stop(command){
+            if self.dialog.user_turns() == 1 && let Some(timers) = &context.tools.timers
+                && !timers.is_ringing() && let Some(reply) = timers.stopwatch.short_stop(command)
+            {
+                self.dialog.annotate("секундомер", &reply);
+                self.dialog.finish_turn("");
+                self.dialog.request_close();
+                return Ok(());
+            }
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();
             }
@@ -301,6 +309,16 @@ impl Classic {
             self.dialog.annotate("пропущенное", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
+            return Ok(());
+        }
+        if let Some(timers) = &context.tools.timers
+            && let Some(action) = timers.stopwatch.command(command)
+        {
+            let answer = timers.stopwatch.apply(action);
+            self.dialog.annotate("секундомер", &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            if self.dialog.user_turns() == 1 { self.dialog.request_close(); }
             return Ok(());
         }
         if (context.settings.native_timers || context.settings.standalone_no_alice)

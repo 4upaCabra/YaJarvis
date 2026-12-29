@@ -507,6 +507,7 @@ impl Engine {
                     thread: serde_json::Value::Null,
                     instructions: instructions.into(),
                     brain: None,
+                    timers: None,
                     journal,
                     memory: None,
                     proxy: Some(self.proxy.clone()),

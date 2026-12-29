@@ -80,6 +80,7 @@ pub struct ChatGptSession {
     memory: Option<Arc<crate::memory::Memory>>,
     rt: tokio::runtime::Handle,
     brain: Option<Brain>,
+    timers: Option<Arc<crate::timers::Timers>>,
     pending: Mutex<Vec<i16>>,
     overflow_samples: AtomicUsize,
     output_overflow: AtomicUsize,
@@ -115,6 +116,7 @@ pub struct Open {
     pub thread: Value,
     pub instructions: String,
     pub brain: Option<Brain>,
+    pub timers: Option<Arc<crate::timers::Timers>>,
     pub journal: Arc<Journal>,
     pub memory: Option<Arc<crate::memory::Memory>>,
     pub proxy: Option<Arc<crate::vpn::Proxy>>,
@@ -140,6 +142,7 @@ impl ChatGptSession {
             memory: o.memory,
             rt: rt.clone(),
             brain: o.brain,
+            timers: o.timers,
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
             output_overflow: AtomicUsize::default(),
@@ -492,7 +495,11 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
-    if crate::multiroom::house::matches(&user_text) || (user_text.trim().is_empty() && crate::multiroom::house::matches(task)) {
+    let command = if user_text.trim().is_empty() { task } else { &user_text };
+    if crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
+        return Ok(Value::String("Секундомер обрабатывает колонка. Не ставь таймер и не повторяй подтверждение.".into()));
+    }
+    if crate::multiroom::house::matches(command) {
         return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
     }
     let full_task = s.with_history(task);
@@ -861,6 +868,7 @@ mod tests {
                     thread: serde_json::Value::Null,
                     instructions: String::new(),
                     brain: None,
+                    timers: None,
                     journal: std::sync::Arc::new(super::Journal::default()),
                     memory: None,
                     proxy: None,

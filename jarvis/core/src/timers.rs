@@ -198,6 +198,7 @@ const MISSED_TEXT_CHARS: usize = 300;
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
 
 pub struct Timers {
+    pub stopwatch: crate::stopwatch::Stopwatch,
     path: PathBuf,
     st: Mutex<State>,
     missed: Mutex<Vec<Missed>>,
@@ -253,6 +254,7 @@ impl Timers {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Arc::new(Self {
+            stopwatch: Default::default(),
             missed: Mutex::new(missed),
             path,
             st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),
@@ -744,7 +746,18 @@ impl Timers {
     }
 
     fn control(&self, action: &str, query: &str, now: i64) -> String {
-        let mut items: Vec<_> = self.list().into_iter()
+        let items = self.list();
+        // «Сбрось таймер» относится к секундомеру только при отсутствии обычных таймеров.
+        if action == "cancel" && !items.iter().any(|i| i.kind == Kind::Timer) && !self.is_ringing() {
+            let cmd = norm(query);
+            let cmd = cmd.trim_start_matches("джарвис ").trim_end_matches(" пожалуйста");
+            if matches!(cmd, "сбрось таймер" | "останови таймер")
+                && let Some(reply) = self.stopwatch.reset_active()
+            {
+                return reply;
+            }
+        }
+        let mut items: Vec<_> = items.into_iter()
             .filter(|i| i.kind == Kind::Timer && match action {
                 "pause" => i.enabled, "resume" => i.paused_s.is_some(), _ => true,
             }).collect();
@@ -1806,6 +1819,13 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
         words.drain(..words.len() - rest.len());
     }
     if words.first() == Some(&"не") { return None; }
+    if matches!(words.as_slice(), ["засеки"] | ["засеки", "время"]) { return None; }
+    // Без длительности «начни отсчёт» запускает секундомер.
+    if let ["начни" | "запусти" | "включи", "отсчет", rest @ ..] = words.as_slice() {
+        if rest.is_empty() { return None; }
+        words[0] = "поставь";
+        words[1] = "таймер";
+    }
     let clean = words.join(" ");
     let create = matches!(words[0], "поставь" | "создай" | "добавь" | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "поставить" | "создать");
     let object = if create {
@@ -2316,7 +2336,9 @@ mod tests {
     fn spoken_durations_dates_and_partial_commands() {
         let z = test_now();
         let now = z.timestamp().as_second();
-        for phrase in ["таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
+        assert_eq!(parse_voice_command("начни отсчёт", &z), None);
+        assert_eq!(parse_voice_command("засеки время", &z), None);
+        for phrase in ["начни отсчёт на пять минут", "таймер 5 минут", "засеки пять минут", "добавь таймер на 5 мин",
             "можешь поставить мне таймер на 5мин", "Jarvis, поставь, пожалуйста, таймер минут на пять"] {
             let cmd = parse_voice_command(phrase, &z);
             assert_eq!(cmd, Some(TimerCmd::SetTimer { secs: 300, label: String::new() }), "{phrase}");
