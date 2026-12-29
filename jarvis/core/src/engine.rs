@@ -2131,6 +2131,7 @@ impl Engine {
                 let mut resume_pause = None;
                 let mut resume_capture = None;
                 let mut voice_proc: Option<VoiceProcessor> = None;
+                let mut firmware_clean = false;
                 let mut render_chunk: Vec<i16> = Vec::with_capacity(1024);
                 let mut clean: Vec<i16> = Vec::with_capacity(320);
                 let mut late: Vec<i16> = Vec::new();
@@ -2221,6 +2222,7 @@ impl Engine {
                     // нейросеть получала его вместо первых слов.
                     if let Some(before) = before_wake.filter(|_| !mic_muted) {
                         let mut vp = VoiceProcessor::new();
+                        vp.trust_firmware(firmware_clean && !e.store.echo_raw_mic());
                         rawmic_cursor = e.raw_mic.count();
                         vp.process_capture(&before, &mut clean, false);
                         voice_proc = Some(vp);
@@ -2230,7 +2232,9 @@ impl Engine {
                     if (live.is_some() || holding) && !mic_muted {
                         let vp = voice_proc.get_or_insert_with(|| {
                             rawmic_cursor = e.raw_mic.count();
-                            VoiceProcessor::new()
+                            let mut vp = VoiceProcessor::new();
+                            vp.trust_firmware(firmware_clean && !e.store.echo_raw_mic());
+                            vp
                         });
                         vp.set_echo_probe(e.store.voice_barge_in());
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
@@ -2275,16 +2279,15 @@ impl Engine {
                             std::mem::swap(&mut late, &mut clean);
                         }
                     } else {
-                        voice_proc = None;
+                        if let Some(vp) = voice_proc.take() {
+                            firmware_clean = vp.firmware_clean();
+                        }
                         render_chunk.clear();
                         clean.clear();
                         late.clear();
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
-                            log::info!(
-                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}",
-                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers
-                            );
+                            log::info!("эхоподавление: {s}");
                         }
                     }
                     let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
@@ -2618,10 +2621,7 @@ impl Engine {
                         } else if !clean.is_empty() {
                             if closing {
                                 if let Some(s) = double_talk.reset() {
-                                    log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}, эхосовпадений {} (спектр {})",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
-                                    );
+                                    log::info!("эхоподавление: {s}");
                                 }
                                 feed_silence(&*live, clean.len());
                             } else if suppress_echo {
@@ -2673,6 +2673,9 @@ impl Engine {
                                     {
                                         let spectral = evidence == jarvis_dsp::echo::EchoEvidence::SpectralTrajectory;
                                         let veto_count = double_talk.reject_coherent_echo(spectral);
+                                        if let Some(vp) = voice_proc.as_mut() {
+                                            vp.distrust_firmware();
+                                        }
                                         if veto_count == 1 {
                                             log::info!(
                                                 "перебивание: остаточный звук согласован с референсом ответа ({}; ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0})",
@@ -2725,10 +2728,7 @@ impl Engine {
                                 }
                             } else {
                                 if let Some(s) = double_talk.reset() {
-                                    log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}, эхосовпадений {} (спектр {})",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
-                                    );
+                                    log::info!("эхоподавление: {s}");
                                 }
                                 feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
                             }

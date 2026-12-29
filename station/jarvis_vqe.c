@@ -617,6 +617,29 @@ static size_t pull_ref_samples(ref_ring_t *r, float *out_mono, uint32_t frames, 
     return non_empty;
 }
 
+/* Канал динамика с карты точнее программного звука: тот громче (он до регулятора громкости) и
+ * обгоняет динамик на задержку вывода. Подставленный в паузах речи, он сбивал эхоподавление,
+ * и голос колонки оставался в микрофоне. Берём его, только если карта сама ничего не отдаёт. */
+#define SOFT_REF_AFTER_US 1000000u
+typedef struct {
+    int hw_seen;
+    uint64_t alone_us;
+} ref_pick_t;
+
+static int ref_sounds(const float *pcm, uint32_t frames) {
+    for (uint32_t i = 0; i < frames; i++)
+        if (fabsf(pcm[i]) > 0.001f) return 1;
+    return 0;
+}
+
+static int use_soft_ref(ref_pick_t *p, int hw_active, const float *soft, uint32_t frames, unsigned int rate) {
+    if (hw_active) p->hw_seen = 1;
+    if (p->hw_seen) return 0;
+    if (p->alone_us < SOFT_REF_AFTER_US && rate && ref_sounds(soft, frames))
+        p->alone_us += (uint64_t)frames * 1000000u / rate;
+    return p->alone_us >= SOFT_REF_AFTER_US;
+}
+
 static int16_t f32_to_s16(float x) {
     if (x != x) return 0;
     if (x >= 1.0f) return 32767;
@@ -2092,6 +2115,7 @@ int main(int argc, char **argv) {
     int ref_fd = open_ref_socket(ref_sock_path);
     ref_ring_t *ref_ring = calloc(1, sizeof(ref_ring_t));
     if (!ref_ring) return 4;
+    ref_pick_t ref_pick = {0};
 
     char seen_path[256] = {0};
     size_t mlen = strlen(mic_sock_path);
@@ -2269,7 +2293,9 @@ int main(int argc, char **argv) {
                     double var = sq / (double)n_spk - mean * mean;
                     if (var > 1e-8) hw_spk_active = 1;
                 }
-                if (!hw_spk_active && ref_samples > 0) {
+                /* Карту переоткрыли без канала динамика: дальше только программный звук. */
+                if (total_ch <= mics) ref_pick = (ref_pick_t){.alone_us = SOFT_REF_AFTER_US};
+                if (use_soft_ref(&ref_pick, hw_spk_active, ref_mono_buf, chunk, in_rate) && ref_samples > 0) {
                     for (uint32_t i = 0; i < chunk; i++) {
                         float v = ref_mono_buf[i];
                         for (uint32_t c = 0; c < spks; c++) {

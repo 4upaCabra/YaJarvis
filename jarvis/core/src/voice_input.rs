@@ -18,6 +18,16 @@ pub(super) struct EchoSummary {
     pub triggers: u32,
     pub echo_vetos: u32,
     pub spectral_vetos: u32,
+    /// Доля ответа, когда эхо убирала сама прошивка и AEC3 не требовался.
+    pub firmware_clean: f64,
+}
+
+impl std::fmt::Display for EchoSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), прошивка справилась сама {:.0}%, перебиваний {}, эхосовпадений {} (спектр {})",
+            self.avg_erle_db, self.delay_ms, self.avg_in_rms, self.avg_out_rms, self.peak_out_rms,
+            self.firmware_clean * 100.0, self.triggers, self.echo_vetos, self.spectral_vetos)
+    }
 }
 
 pub(super) fn rms(pcm: &[i16]) -> f64 {
@@ -78,6 +88,7 @@ pub(super) struct DoubleTalkDetector {
     last_delay_ms: i32,
     recent_in_rms: f64,
     recent_out_rms: f64,
+    firmware_clean: u32,
 }
 
 impl Default for DoubleTalkDetector {
@@ -99,6 +110,7 @@ impl Default for DoubleTalkDetector {
             last_delay_ms: 0,
             recent_in_rms: 0.0,
             recent_out_rms: 0.0,
+            firmware_clean: 0,
         }
     }
 }
@@ -117,6 +129,7 @@ impl DoubleTalkDetector {
     }
 
     fn track_in_rms(&mut self, stats: CaptureStats) {
+        self.firmware_clean += u32::from(stats.firmware_clean);
         if stats.echo_active {
             let cur = f64::from(stats.in_rms);
             self.recent_in_rms = if cur >= self.recent_in_rms {
@@ -288,6 +301,7 @@ impl DoubleTalkDetector {
                 triggers: self.triggers,
                 echo_vetos: self.echo_vetos,
                 spectral_vetos: self.spectral_vetos,
+                firmware_clean: f64::from(self.firmware_clean) / n,
             }
         });
         self.frames.clear();
@@ -305,6 +319,7 @@ impl DoubleTalkDetector {
         self.last_delay_ms = 0;
         self.recent_in_rms = 0.0;
         self.recent_out_rms = 0.0;
+        self.firmware_clean = 0;
         self.floor = self.floor.clamp(15.0, 90.0);
         summary
     }
@@ -367,6 +382,7 @@ mod tests {
             delay_ms: 40,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         }
     }
 
@@ -446,6 +462,7 @@ mod tests {
             delay_ms: 156,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let frame: Vec<_> = (0..160).map(|n| speech(n, 220.0)).collect();
         det.warm(&frame, stats);
@@ -463,10 +480,41 @@ mod tests {
             delay_ms: 148,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let frame: Vec<_> = (0..160).map(|n| speech(n, 12.0)).collect();
         det.warm(&frame, stats);
         assert!(!det.echo_leaking(stats));
+    }
+
+    /// Прошивка убрала эхо сама: громкий голос хозяина — не просочившееся эхо, и «стоп» не ждёт.
+    #[test]
+    fn voice_is_not_an_echo_when_firmware_removed_it() {
+        let mut det = DoubleTalkDetector::default();
+        let quiet = CaptureStats {
+            in_rms: 3.0,
+            out_rms: 3.0,
+            render_rms: 2500.0,
+            erle_db: 0.2,
+            delay_ms: 176,
+            echo_active: false,
+            converged: true,
+            firmware_clean: true,
+        };
+        for _ in 0..100 {
+            assert!(!det.observe(&[3, -3].repeat(80), false, quiet));
+        }
+        let loud = CaptureStats { in_rms: 600.0, out_rms: 600.0, ..quiet };
+        let mut heard = false;
+        for k in 0..12 {
+            let frame: Vec<_> = (0..160).map(|n| speech(k * 160 + n, 600.0)).collect();
+            assert!(!det.echo_leaking(loud) && !det.is_residual_echo(loud));
+            heard |= det.observe(&frame, true, loud);
+        }
+        assert!(heard);
+        let summary = det.reset().unwrap();
+        assert_eq!(summary.firmware_clean, 1.0);
+        assert!(summary.to_string().contains("прошивка справилась сама 100%"));
     }
 
     #[test]
@@ -480,6 +528,7 @@ mod tests {
             delay_ms: 40,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let frame: Vec<_> = (0..160).map(|n| speech(n, 120.0)).collect();
         det.warm(&frame, stats);
@@ -558,6 +607,7 @@ mod tests {
             delay_ms: 144,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         for i in 0..12 {
             let raw: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 220.0)).collect();
@@ -573,6 +623,7 @@ mod tests {
             delay_ms: 144,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         for i in 12..17 {
             let raw: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 210.0)).collect();
@@ -593,6 +644,7 @@ mod tests {
             delay_ms: 144,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let frame: Vec<i16> = (0..160).map(|n| speech(n, 180.0)).collect();
         det.warm(&frame, stats);
@@ -615,6 +667,7 @@ mod tests {
                 delay_ms: 144,
                 echo_active: true,
                 converged: true,
+                firmware_clean: false,
             };
             let mut hit_ms = None;
             for i in 0..16 {
@@ -640,6 +693,7 @@ mod tests {
             delay_ms: 140,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let f_spike: Vec<i16> = (0..160).map(|n| speech(n, 300.0)).collect();
         det.warm(&f_spike, spike);
@@ -652,6 +706,7 @@ mod tests {
             delay_ms: 140,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         for i in 0..20 {
             let f: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 49.0)).collect();
@@ -671,6 +726,7 @@ mod tests {
             delay_ms: 136,
             echo_active: true,
             converged: true,
+            firmware_clean: false,
         };
         let mut hit_ms = None;
         for i in 0..16 {
