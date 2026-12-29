@@ -29,6 +29,17 @@ pub struct Report {
     pub found: Vec<Item>,
 }
 
+/// Статус проверки целостности архива плагина.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Integrity {
+    /// "official", "sha256sums", "github_digest" или "none".
+    pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+}
+
 /// Окно установки: что это за архив и какой доступ нужен.
 #[derive(Clone, Debug, Serialize)]
 pub struct Consent {
@@ -40,6 +51,8 @@ pub struct Consent {
     pub official: bool,
     pub source: String,
     pub update_from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Integrity>,
     #[serde(flatten)]
     pub report: Report,
 }

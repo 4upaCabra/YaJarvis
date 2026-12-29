@@ -993,6 +993,8 @@ pub struct Settings {
     pub alice_duck_db: i64,
     pub vol_scale: i64,
     pub lan_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub https_only: bool,
     pub home_via: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "nd")]

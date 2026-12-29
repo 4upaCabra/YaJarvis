@@ -168,17 +168,23 @@ pub(crate) fn pct(s: &str) -> String {
 
 pub fn memory_state(s: &Settings, host: &crate::plugins::Host) -> Value {
     let has = |p: &str| crate::llm::memory_available(host, s, p);
-    let active = crate::llm::memory_candidates(host, s).first().copied();
+    let candidates = crate::llm::memory_candidates(host, s);
+    let active = candidates.first().copied();
     let backend = catalog().get("backend_models").cloned().unwrap_or(json!([]));
     json!({
         "separate": s.memory.separate, "people": s.memory.people, "off": s.memory.off, "provider": s.memory.provider, "model": s.memory.model,
         "has": {"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")},
         "models": {"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend},
+        "candidates": candidates,
         "active": active, "active_model": active.map(|provider| crate::llm::memory_model(s, provider)),
     })
 }
 
-pub async fn state(State(app): State<App>) -> Json<Value> {
+pub async fn state(
+    State(app): State<App>,
+    https_ext: Option<axum::Extension<super::tls::IsHttps>>,
+) -> Json<Value> {
+    let active_https = https_ext.is_some_and(|e| e.0.0);
     let (xiaomi,smartlife)=tokio::join!(
         super::home_vendor::state(&app,"xiaomi"),
         super::home_vendor::state(&app,"smartlife")
@@ -373,6 +379,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "tts_plugins": app.plugins.tts_plugins(),
         "realtime_plugins": app.plugins.realtime_plugins(),
         "repo": crate::PLUGINS_REPO,
+        "https": app.tls.info(&s, active_https),
         "security": super::remote_access::checks(&app.data_dir).await,
     });
     out["dns"] = crate::dns::info(&app.data_dir);

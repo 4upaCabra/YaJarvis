@@ -83,13 +83,15 @@ pub fn memory_available(host: &Host, settings: &Settings, provider: &str) -> boo
 
 pub fn memory_candidates(host: &Host, settings: &Settings) -> Vec<&'static str> {
     if settings.memory.off || settings.memory.provider == "none" { return vec![]; }
-    let candidates: Vec<_> = MEMORY_PROVIDERS.into_iter()
-        .filter(|provider| memory_available(host, settings, provider)).collect();
-    if let Some(i) = candidates.iter().position(|provider| *provider == settings.memory.provider) {
-        let selected = candidates[i];
-        return vec![selected];
+    let selected = settings.memory.provider.trim();
+    if !selected.is_empty() {
+        return MEMORY_PROVIDERS.into_iter()
+            .find(|&provider| provider == selected && memory_available(host, settings, provider))
+            .into_iter()
+            .collect();
     }
-    candidates
+    MEMORY_PROVIDERS.into_iter()
+        .filter(|provider| memory_available(host, settings, provider)).collect()
 }
 
 pub fn memory_model<'a>(settings: &'a Settings, provider: &str) -> &'a str {
@@ -134,9 +136,15 @@ fn note_memory_failure(model: &str, error: &str, slow: &mut Overloaded, now: std
     }
 }
 
-/// Конспект памяти: выбранный сервис или все подключённые по очереди.
+/// Конспект памяти: выбранный сервис (строго без переключения на другой) или все подключённые по очереди.
 pub async fn summarize(host: &Host, s: &Settings, tools: &Tools, pool: &crate::gemini_pool::GeminiPool, instructions: &str, text: &str) -> Result<String, String> {
     let providers = memory_candidates(host, s);
+    if providers.is_empty() && !s.memory.off {
+        let selected = s.memory.provider.trim();
+        if !selected.is_empty() && selected != "none" {
+            return Err("выбранный сервис сжатия памяти сейчас недоступен — обработка отложена".into());
+        }
+    }
     // Несколько сервисов должны успеть по очереди, один может думать дольше.
     let limit = if providers.len() == 1 { MEMORY_LIMIT } else { answer_limit() };
     let mut error = crate::memory::NO_SUMMARIZER.to_string();
@@ -663,6 +671,31 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
     if calls.len()>32{return Err("Модель вернула слишком много инструментов".into());}Ok((answer,calls))
 }
 #[cfg(test)]mod tests{use super::*;
+#[test]fn memory_provider_selection_never_falls_back_to_another_service(){
+    let dir = std::env::temp_dir().join(format!("jarvis-mem-prov-{}", crate::settings::rand_hex(6)));
+    std::fs::create_dir_all(dir.join("plugins")).unwrap();
+    let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+    let mut s = Settings::default();
+    s.chatgpt.insert("refresh".into(), "r".into());
+    s.chatgpt.insert("account".into(), "a".into());
+    s.gemini_key = "gkey".into();
+    let all = memory_candidates(&host, &s);
+    if host.provider("chatgpt").is_ok() && host.provider("gemini").is_ok() {
+        assert_eq!(all, vec!["chatgpt", "gemini"]);
+        s.memory.provider = "gemini".into();
+        assert_eq!(memory_candidates(&host, &s), vec!["gemini"]);
+        s.gemini_key.clear();
+        assert!(memory_candidates(&host, &s).is_empty(), "недоступный выбранный сервис не должен подменяться другим");
+    }
+    s.memory.provider = "openai".into();
+    assert!(memory_candidates(&host, &s).is_empty());
+    s.memory.provider = "none".into();
+    assert!(memory_candidates(&host, &s).is_empty());
+    s.memory.provider.clear();
+    s.memory.off = true;
+    assert!(memory_candidates(&host, &s).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
 #[test]fn slow_memory_model_gives_way_to_the_fast_one(){
     let mut s=Settings::default(); s.memory.provider="chatgpt".into(); s.memory.model="gpt-6.2-sol".into();
     let fast=crate::settings::BACKEND_MODELS[0]; let now=std::time::Instant::now();

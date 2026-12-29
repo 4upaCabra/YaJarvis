@@ -271,12 +271,59 @@ impl Drop for Scratch {
     }
 }
 
+pub const VERSION_STR: &str = VERSION;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliMode {
+    Help,
+    Version,
+    Check(String),
+    Serve { skip_panel_check: bool },
+}
+
+fn parse_adb_address_str(input: &str) -> Result<SocketAddrV4, String> {
+    let input = input.trim();
+    if let Ok(ip) = input.parse::<Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, DEFAULT_ADB_PORT));
+    }
+    input
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|address| address.port() != 0)
+        .ok_or_else(|| INVALID_ADB_ADDRESS.to_string())
+}
+
+pub async fn run_check_cli(raw_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let adb_address = parse_adb_address_str(raw_addr)?;
+    let app = Arc::new(Setup {
+        token: token()?,
+        address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        skip_panel_check: true,
+        job: Mutex::default(),
+        staged_backup: Mutex::default(),
+        adb: tokio::sync::OnceCell::new(),
+        scanning: tokio::sync::Mutex::new(()),
+    });
+    let speaker = app.inspect(adb_address).await?;
+    println!("{}", serde_json::to_string_pretty(&speaker)?);
+    Ok(())
+}
+
 pub async fn run(skip_panel_check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var("JARVIS_SETUP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err(format!(
+                "Не удалось открыть локальный порт на 127.0.0.1 ({e}). Возможно, запуск идёт в ограниченной среде или песочнице. Запустите JarvisSetup вне ограничений или используйте --check <ip> для диагностики колонки без веб-сервера."
+            )
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let address = listener.local_addr()?;
     let app = Arc::new(Setup {
         token: token()?,

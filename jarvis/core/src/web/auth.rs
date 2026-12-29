@@ -115,17 +115,18 @@ fn is_use(method: &Method, path: &str) -> bool {
 
 /// Новая cookie, если панелью пользуются, а выданной больше суток: срок снова 30 дней.
 /// Подписывается тем же ключом, которым проверили вход: смена пароля гасит и такую.
-fn renewal(key: &str, method: &Method, path: &str, exp: i64, now: i64) -> Option<HeaderValue> {
-    (is_use(method, path) && exp - now < (MONTH - DAY) as i64).then(|| cookie_for(key, now))
+fn renewal(key: &str, method: &Method, path: &str, exp: i64, now: i64, secure: bool) -> Option<HeaderValue> {
+    (is_use(method, path) && exp - now < (MONTH - DAY) as i64).then(|| cookie_for(key, now, secure))
 }
 
-fn cookie_for(key: &str, now: i64) -> HeaderValue {
+fn cookie_for(key: &str, now: i64, secure: bool) -> HeaderValue {
     let v = sign(key, now + MONTH as i64);
-    HeaderValue::from_str(&format!("{COOKIE}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict")).unwrap()
+    let sec = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COOKIE}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict{sec}")).unwrap()
 }
 
-fn session_cookie(app: &App) -> HeaderValue {
-    app.store.with(|s| cookie_for(&s.session_key, now_unix()))
+pub(super) fn session_cookie(app: &App, secure: bool) -> HeaderValue {
+    app.store.with(|s| cookie_for(&s.session_key, now_unix(), secure))
 }
 
 fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
@@ -135,13 +136,19 @@ fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
 
 /// Только для вошедших. Пароля ещё нет — 428 и предложение задать.
 pub async fn require(State(app): State<App>, req: Request, next: Next) -> Response {
-    if app.store.with(|s| s.password_hash.is_empty()) {
+    let https = super::tls::is_https(&req);
+    let (no_pw, https_only) = app.store.with(|s| (s.password_hash.is_empty(), s.https_only));
+    if https_only && !https {
+        return reply(StatusCode::UPGRADE_REQUIRED, json!({"error": "Включён режим только HTTPS. Откройте панель по https://"}));
+    }
+    if no_pw {
         return reply(StatusCode::PRECONDITION_REQUIRED, json!({"setup": true, "error": "Задайте пароль для настроек"}));
     }
     let now = now_unix();
+    let secure = https || https_only;
     let renew = app.store.with(|s| {
         session_expiry(&s.session_key, req.headers(), now)
-            .map(|exp| renewal(&s.session_key, req.method(), req.uri().path(), exp, now))
+            .map(|exp| renewal(&s.session_key, req.method(), req.uri().path(), exp, now, secure))
     });
     let Some(renew) = renew else {
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Нужно войти"}));
@@ -198,20 +205,22 @@ async fn hash(password: String) -> String {
     hashing(move || bcrypt::hash(password, 10).unwrap_or_default()).await.unwrap_or_default()
 }
 
-pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: axum::body::Bytes) -> Response {
+pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
+    let https = super::tls::is_https(&req);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else { return bad("слишком большой запрос") };
     let ip = peer.ip();
     let Ok(req) = serde_json::from_slice::<PasswordReq>(&body) else { return bad("пустой запрос") };
     if let Err(wait) = take_attempt(&mut app.fails.lock().unwrap(), ip, Instant::now()) {
         return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("Слишком много попыток. Подождите {}s", wait.as_secs().max(1))}));
     }
-    let hash = app.store.with(|s| s.password_hash.clone());
+    let (hash, https_only) = app.store.with(|s| (s.password_hash.clone(), s.https_only));
     if !verify(req.password.clone(), hash).await {
         tokio::time::sleep(Duration::from_millis(700)).await;
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Неверный пароль"}));
     }
     app.fails.lock().unwrap().remove(&ip);
     adopt_home(&app, req.password);
-    with_cookie(ok(), session_cookie(&app))
+    with_cookie(ok(), session_cookie(&app, https || https_only))
 }
 
 /// Колонки с одинаковым паролем панели — один дом (ключ из пароля, без кодов). В фоне: PBKDF2
@@ -221,8 +230,13 @@ fn adopt_home(app: &App, password: String) {
     tokio::spawn(async move { crate::multiroom::house::adopt_password(&app, password, false).await; });
 }
 
-pub async fn logout() -> Response {
-    with_cookie(ok(), HeaderValue::from_static("jarvis_session=; Path=/; Max-Age=0"))
+pub async fn logout(req: Request) -> Response {
+    let c = if super::tls::is_https(&req) {
+        HeaderValue::from_static("jarvis_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure")
+    } else {
+        HeaderValue::from_static("jarvis_session=; Path=/; Max-Age=0")
+    };
+    with_cookie(ok(), c)
 }
 
 fn check_password(p: &str) -> Result<(), &'static str> {
@@ -231,11 +245,14 @@ fn check_password(p: &str) -> Result<(), &'static str> {
 
 /// Первый пароль: только пока пароля нет и только в первые 30 минут после запуска
 /// (или после сброса кнопками) — чтобы чужой в сети не успел задать свой.
-pub async fn setup(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+pub async fn setup(State(app): State<App>, headers: HeaderMap, req: Request) -> Response {
+    let https = super::tls::is_https(&req);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else { return bad("слишком большой запрос") };
     if !home_host(&headers) {
         return reply(StatusCode::FORBIDDEN, json!({"error": "Первый пароль задают на странице с адресом колонки, например http://192.168.1.50:8080"}));
     }
-    if app.store.with(|s| !s.password_hash.is_empty()) {
+    let (has_pw, https_only) = app.store.with(|s| (!s.password_hash.is_empty(), s.https_only));
+    if has_pw {
         return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
     }
     let half_hour = Duration::from_secs(30 * 60);
@@ -252,7 +269,7 @@ pub async fn setup(State(app): State<App>, headers: HeaderMap, body: axum::body:
         return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
     }
     adopt_home(&app, req.password);
-    with_cookie(ok(), session_cookie(&app))
+    with_cookie(ok(), session_cookie(&app, https || https_only))
 }
 
 /// Записать первый пароль. `false` — пока считали хеш, его успел задать другой запрос.
@@ -275,9 +292,11 @@ pub struct ChangeReq {
     new: String,
 }
 
-pub async fn change_password(State(app): State<App>, body: axum::body::Bytes) -> Response {
+pub async fn change_password(State(app): State<App>, req: Request) -> Response {
+    let https = super::tls::is_https(&req);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else { return bad("слишком большой запрос") };
     let Ok(req) = serde_json::from_slice::<ChangeReq>(&body) else { return bad("пустой запрос") };
-    let cur = app.store.with(|s| s.password_hash.clone());
+    let (cur, https_only) = app.store.with(|s| (s.password_hash.clone(), s.https_only));
     if !verify(req.old, cur).await {
         return reply(StatusCode::FORBIDDEN, json!({"error": "Текущий пароль не тот"}));
     }
@@ -293,7 +312,7 @@ pub async fn change_password(State(app): State<App>, body: axum::body::Bytes) ->
         return bad(e.to_string());
     }
     adopt_home(&app, req.new);
-    with_cookie(ok(), session_cookie(&app))
+    with_cookie(ok(), session_cookie(&app, https || https_only))
 }
 
 /// Сброс пароля кнопками колонки: новый можно задать в течение 30 минут.
@@ -301,6 +320,7 @@ pub async fn change_password(State(app): State<App>, body: axum::body::Bytes) ->
 pub fn reset_password(app: &App) {
     let _ = app.store.update(|s| {
         s.password_hash.clear();
+        s.https_only = false;
         s.session_key = rand_hex(32);
         Ok::<(), std::io::Error>(())
     });
@@ -337,17 +357,17 @@ mod tests {
     fn used_session_is_extended_unused_one_expires() {
         let day = DAY as i64;
         let month = MONTH as i64;
-        let first = cookie_for("k", NOW);
+        let first = cookie_for("k", NOW, false);
         let exp = session_expiry("k", &headers(&first), NOW).unwrap();
         assert_eq!(exp, NOW + month);
 
         // Свежий вход не переподписываем: не чаще раза в сутки.
-        assert!(renewal("k", &Method::GET, "/api/state", exp, NOW + day - 60).is_none());
+        assert!(renewal("k", &Method::GET, "/api/state", exp, NOW + day - 60, false).is_none());
 
         // Открыли панель на 29-й день — ещё 30 дней с этого момента.
         let later = NOW + 29 * day;
-        let renewed = renewal("k", &Method::GET, "/api/state", exp, later).unwrap();
-        assert!(renewed.to_str().unwrap().contains("HttpOnly; SameSite=Strict"));
+        let renewed = renewal("k", &Method::GET, "/api/state", exp, later, true).unwrap();
+        assert!(renewed.to_str().unwrap().contains("HttpOnly; SameSite=Strict; Secure"));
         assert!(renewed.to_str().unwrap().contains(&format!("Max-Age={MONTH}")));
         assert_eq!(session_expiry("k", &headers(&renewed), later), Some(later + month));
 
@@ -403,18 +423,18 @@ mod tests {
             (Method::GET, "/api/home-assistant/panel", false),
             (Method::POST, "/api/chatgpt/usage", false),
         ] {
-            assert_eq!(renewal("k", &method, path, exp, NOW).is_some(), used, "{method} {path}");
+            assert_eq!(renewal("k", &method, path, exp, NOW, false).is_some(), used, "{method} {path}");
         }
     }
 
     #[test]
     fn forged_or_old_key_session_is_rejected() {
-        let good = cookie_for("k", NOW);
+        let good = cookie_for("k", NOW, false);
         assert!(session_expiry("new-key", &headers(&good), NOW).is_none(), "после смены пароля ключ другой");
         let forged = HeaderValue::from_str(&format!("{COOKIE}={}.00", NOW + 100)).unwrap();
         assert!(session_expiry("k", &headers(&forged), NOW).is_none());
         // Продление, подписанное прежним ключом, после смены пароля не действует.
-        let renewed = renewal("k", &Method::PUT, "/api/settings", NOW + 100, NOW).unwrap();
+        let renewed = renewal("k", &Method::PUT, "/api/settings", NOW + 100, NOW, false).unwrap();
         assert!(session_expiry("new-key", &headers(&renewed), NOW).is_none());
     }
 

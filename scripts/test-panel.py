@@ -24,6 +24,7 @@ MIME = {".js": "text/javascript", ".css": "text/css", ".html": "text/html",
 ARCHIVE = "a" * 64
 CONSENT = dict(
     archive=ARCHIVE, official=False, source="file", update_from="", size=48_200,
+    integrity=dict(status="sha256sums", detail="Контрольная сумма совпала с SHA256SUMS", sha256=ARCHIVE),
     plugin=dict(id="weather", name="Погода у дачи", version="1.2.0", author="Сосед"),
     access=[
         dict(id="plugins", level="danger", title="Другие плагины", detail="Может вызывать их функции: например, включать свет или музыку"),
@@ -52,7 +53,9 @@ class Fixture:
             youtube=dict(plugin=True, set=True), keys=dict(gemini=True), vless={},
             chatgpt={}, rooms=[], backend_models=[], live_models=[], tts_plugins=[],
             stt_plugins=[], llm_plugins=[], gemini_model_info=[], memory={}, prompts=[],
-            sys={}, usage={}, training={}, services={}, security=[dict(id="adb", title="ADB", hint="Отладка по сети: прошивка и восстановление колонки.", open=True, managed=True), dict(id="ssh", title="SSH", hint="Терминал колонки для диагностики.", open=False, managed=True)],
+            sys={}, usage={}, training={}, services={},
+            https=dict(active=False, only=False, fingerprint="AA:BB:CC:DD", valid_until="2028-12-29", sans=["192.168.1.10", "yajarvis.local"]),
+            security=[dict(id="adb", title="ADB", hint="Отладка по сети: прошивка и восстановление колонки.", open=True, managed=True), dict(id="ssh", title="SSH", hint="Терминал колонки для диагностики.", open=False, managed=True)],
         )
         state["sys"] = dict(temp_c=58, mem_total_mb=471, mem_avail_mb=306, disk_total_mb=1463, disk_free_mb=1277, wifi_dbm=-42)
         self.older_turns = []
@@ -154,6 +157,12 @@ class Fixture:
             "/api/panel/fonts": dict(active="", fonts=[], theme=dict(name="Стандартная", font="")),
             "/api/panel/icons": dict(active="", packs=[], theme=dict(name="Стандартная", icon_pack="")),
             "/api/panel/widgets": dict(home=dict(columns=0, widgets=[], mobile_widgets=[]), plugin_widgets=[]),
+            "/api/memory": dict(
+                memory=dict(profile="", chronicle=[], archive=0, summary=""),
+                settings=dict(off=False, provider="openai", active="", active_model="", candidates=["gemini"],
+                              has=dict(chatgpt=False, gemini=True, openai=False), models=dict(gemini=["gemini-3.8-flash"])),
+                context=dict(),
+            ),
         }
         state["panel"] = dict(theme=dict(active="default", revision=1, overrides={}), home=dict(columns=0, widgets=[], mobile_widgets=[]))
         self.home_puts = []
@@ -1635,6 +1644,21 @@ def check(browser, width):
     page.keyboard.press("Escape")
     if page.locator("dialog.ask[open]").count():
         page.locator("dialog.ask [data-yes]").click()
+    # Security HTTPS card, strict Memory provider notice, and Plugin SHA-256 integrity banner.
+    visit("/security")
+    expect(page.locator("#https-status")).to_have_text("HTTP")
+    expect(page.locator("#https-fp")).to_contain_text("AA:BB:CC:DD")
+    expect(page.locator("#https-cert")).to_have_attribute("href", "/api/security/https/cert")
+    expect(page.get_by_role("button", name="Перевыпустить")).to_be_visible()
+    expect(page.locator("#https-only")).to_be_disabled()
+    visit("/memory")
+    expect(page.get_by_text("другим сервисам история не отправляется", exact=False)).to_be_visible()
+    visit("/plugins")
+    page.locator('input[type="file"]').set_input_files(dict(name="weather.zip", mimeType="application/zip", buffer=b"PK\x05\x06" + b"\x00" * 18))
+    consent_dialog = page.locator("dialog.ask[open]")
+    expect(consent_dialog).to_contain_text("Контрольная сумма совпала с SHA256SUMS")
+    expect(consent_dialog).to_contain_text("SHA-256:")
+    consent_dialog.locator("[data-no]").click()
     page.close()
     print(f"Panel {width}px OK", flush=True)
 

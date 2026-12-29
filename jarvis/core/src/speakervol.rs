@@ -31,7 +31,22 @@ fn volume_table() -> &'static [i64;11] {
 const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
 static MUTED: AtomicBool = AtomicBool::new(false);
 
+fn proc_net_has_listener(content: &str, port: u16) -> bool {
+    let needle = format!(":{port:04X}");
+    content.lines().skip(1).any(|line| {
+        let mut cols = line.split_whitespace();
+        let Some(local) = cols.nth(1) else { return false };
+        let Some(state) = cols.nth(1) else { return false };
+        state == "0A" && local.to_ascii_uppercase().ends_with(&needle)
+    })
+}
+
 pub fn is_alice_available() -> bool {
+    if let Ok(tcp4) = std::fs::read_to_string("/proc/net/tcp") {
+        return proc_net_has_listener(&tcp4, 9875)
+            || std::fs::read_to_string("/proc/net/tcp6")
+                .is_ok_and(|tcp6| proc_net_has_listener(&tcp6, 9875));
+    }
     std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_millis(300)).is_ok()
 }
 
@@ -82,11 +97,14 @@ pub fn master_level_from_pct(pct: i64) -> f64 {
         .unwrap_or(4.0)
 }
 
+static MINI1_ALICE_DIRECT: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 struct Vol {
     set: Option<i64>, // что попросили последним — пока шагаем к нему, панель показывает его
     set_at: Option<Instant>,
     busy: bool, // фоновый шагатель идёт к set
+    waiters: Vec<std::sync::mpsc::Sender<Result<i64, String>>>,
     // Уровень, который насчитали сами: журнал Алисы пишет уровень не на каждую смену (Мини 3),
     // поэтому помним, какой уровень при каком проценте Master.
     last_stamp: String,
@@ -1310,6 +1328,26 @@ mod alarm_volume_tests {
         alarm.set_manual_level(8, None);
         assert_eq!(alarm.restore_target(), Some(AlarmVolumeRestore::Alice(4)));
     }
+
+    #[test]
+    fn mini1_direct_fallback_only_fires_when_ipc_is_silent() {
+        assert!(should_fallback_mini1_direct(true, false, false));
+        assert!(!should_fallback_mini1_direct(false, false, false));
+        assert!(!should_fallback_mini1_direct(true, true, false));
+        assert!(!should_fallback_mini1_direct(true, false, true));
+    }
+
+    #[test]
+    fn verified_volume_waiter_propagates_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut v = VOL.lock().unwrap();
+            v.set = Some(3);
+            v.waiters.push(tx);
+        }
+        finish_with(Err("aliced недоступен".into()));
+        assert_eq!(rx.recv().unwrap(), Err("aliced недоступен".into()));
+    }
 }
 
 static ALARM_VOL: Mutex<Option<AlarmVol>> = Mutex::new(None);
@@ -1610,11 +1648,64 @@ fn set_volume_internal(lvl: i64, refuse_alarm: bool, sync: bool) -> Result<(), S
     Ok(())
 }
 
+fn mini1_direct_active() -> bool {
+    crate::mini1::has_master() && MINI1_ALICE_DIRECT.load(Ordering::Acquire)
+}
+
+fn should_fallback_mini1_direct(has_mini1_master: bool, log_changed: bool, master_changed: bool) -> bool {
+    has_mini1_master && !log_changed && !master_changed
+}
+
+fn mini1_direct_fallback(lvl: i64) -> Result<i64, String> {
+    set_direct_volume(lvl)?;
+    if !MINI1_ALICE_DIRECT.swap(true, Ordering::AcqRel) {
+        log::info!("громкость: Алиса на Мини 1 не отреагировала на IPC, переключаюсь на прямое управление ALSA Master (mini1-pcm)");
+    }
+    Ok(lvl)
+}
+
+/// Поставить уровень громкости и дождаться подтверждения (для голосового инструмента set_speaker_volume).
+pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
+    note_user_volume_change();
+    let clamped = lvl.clamp(0, 10);
+    if is_alarm_vol_active() || !is_alice_available() || mini1_direct_active() {
+        let _write = VOLUME_WRITE.lock().unwrap();
+        if let Some(res) = set_alarm_volume(clamped) {
+            res?;
+        } else {
+            set_direct_volume(clamped)?;
+        }
+        drop(_write);
+        crate::multiroom::house::on_local_volume_changed(clamped * 10);
+        return Ok(clamped);
+    }
+    let rx = {
+        let mut v = VOL.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.waiters.push(tx);
+        v.set = Some(clamped);
+        v.set_at = Some(Instant::now());
+        let start = !v.busy;
+        v.busy = true;
+        drop(v);
+        crate::vqe_ctl::set_volume(clamped);
+        if start {
+            std::thread::spawn(worker);
+        }
+        rx
+    };
+    let applied = rx
+        .recv_timeout(Duration::from_secs(7))
+        .map_err(|_| "Алиса не подтвердила смену громкости".to_string())??;
+    crate::multiroom::house::on_local_volume_changed(applied * 10);
+    Ok(applied)
+}
+
 fn apply_volume_level(lvl: i64) -> Result<(), String> {
     if let Some(result) = set_alarm_volume(lvl) {
         return result;
     }
-    if is_alice_available() {
+    if is_alice_available() && !mini1_direct_active() {
         queue_alice_volume(lvl);
         return Ok(());
     }
@@ -1644,13 +1735,37 @@ fn finish() -> i64 {
     v.set_at = Some(Instant::now());
     let level = v.set.unwrap_or(0);
     v.own = Some(OwnLevel { level, pct, stamp });
+    for tx in v.waiters.drain(..) {
+        let _ = tx.send(Ok(level));
+    }
     level
+}
+
+fn finish_with(result: Result<i64, String>) {
+    match result {
+        Ok(_) => {
+            finish();
+        }
+        Err(err) => {
+            let mut v = VOL.lock().unwrap();
+            v.busy = false;
+            v.set_at = Some(Instant::now());
+            for tx in v.waiters.drain(..) {
+                let _ = tx.send(Err(err.clone()));
+            }
+        }
+    }
 }
 
 fn worker() {
     let Some(mut cur) = current_volume() else {
-        let lvl = finish();
-        let _ = alice::text(&format!("громкость {lvl}"), true);
+        let lvl = VOL.lock().unwrap().set.unwrap_or(0);
+        let res = match alice::text(&format!("громкость {lvl}"), true) {
+            Ok(()) => Ok(lvl),
+            Err(e) if crate::mini1::has_master() => mini1_direct_fallback(lvl),
+            Err(e) => Err(e),
+        };
+        finish_with(res);
         return;
     };
     for _ in 0..30 {
@@ -1664,7 +1779,12 @@ fn worker() {
         let pct0 = master_percent();
         if let Err(e) = alice::text(word, true) {
             log::info!("громкость: {e}");
-            break;
+            if crate::mini1::has_master() {
+                finish_with(mini1_direct_fallback(lvl));
+            } else {
+                finish_with(Err(e));
+            }
+            return;
         }
         let mut changed = false;
         // до 2 с: журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
@@ -1687,9 +1807,41 @@ fn worker() {
             }
         }
         if !changed {
-            let lvl = finish();
+            let lvl = VOL.lock().unwrap().set.unwrap_or(0);
             log::info!("громкость: шаг «{word}» не сработал — прошу у Алисы «громкость {lvl}»");
-            let _ = alice::text(&format!("громкость {lvl}"), true);
+            let (_, fb_stamp0) = alice_volume_log();
+            let fb_pct0 = master_percent();
+            if let Err(e) = alice::text(&format!("громкость {lvl}"), true) {
+                log::info!("громкость: {e}");
+                if crate::mini1::has_master() {
+                    finish_with(mini1_direct_fallback(lvl));
+                } else {
+                    finish_with(Err(e));
+                }
+                return;
+            }
+            if crate::mini1::has_master() {
+                let target_pct = direct_master_pct(lvl);
+                let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if alice_volume_log().1 != fb_stamp0 {
+                        log_changed = true;
+                        break;
+                    }
+                    if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
+                        && p != p0
+                    {
+                        master_changed = true;
+                        break;
+                    }
+                }
+                if should_fallback_mini1_direct(true, log_changed, master_changed) {
+                    finish_with(mini1_direct_fallback(lvl));
+                    return;
+                }
+            }
+            finish();
             return;
         }
         if let Some(p) = master_percent() {
@@ -2585,5 +2737,24 @@ mod voice_step_tests {
         assert_eq!(waited(&ours, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
         // Имя звучало давно и к этому «громче» не относится.
         assert_eq!(waited(&log, 1, hit + 10_000, &Mutex::default()), (false, VOICE_GRACE_MS));
+    }
+
+    #[test]
+    fn proc_net_tcp_detects_listening_port() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let ipv4_loop = format!("{hdr}   0: 0100007F:2693 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 100\n");
+        let ipv4_any = format!("{hdr}   0: 00000000:2693 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101\n");
+        let ipv6_loop = format!("{hdr}   0: 00000000000000000000000001000000:2693 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 102\n");
+        let established = format!("{hdr}   0: 0100007F:2693 0100007F:C123 01 00000000:00000000 00:00000000 00000000 0 0 103\n");
+        let time_wait = format!("{hdr}   0: 0100007F:2693 0100007F:C124 06 00000000:00000000 00:00000000 00000000 0 0 104\n");
+        let other_port = format!("{hdr}   0: 0100007F:2694 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 105\n");
+
+        assert!(proc_net_has_listener(&ipv4_loop, 9875));
+        assert!(proc_net_has_listener(&ipv4_any, 9875));
+        assert!(proc_net_has_listener(&ipv6_loop, 9875));
+        assert!(!proc_net_has_listener(&established, 9875));
+        assert!(!proc_net_has_listener(&time_wait, 9875));
+        assert!(!proc_net_has_listener(&other_port, 9875));
+        assert!(!proc_net_has_listener(hdr, 9875));
     }
 }

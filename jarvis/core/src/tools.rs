@@ -53,6 +53,8 @@ pub struct VoiceSessionContext {
     /// Занять команду расписания за моделью; false — её уже выполняет колонка или она повторная.
     pub claim_schedule: Arc<dyn Fn(String) -> bool + Send + Sync>,
     pub verify_stop_intent: Option<StopIntentVerifier>,
+    /// Имя прозвучало, но звали не нас: закончить молча. `false` — по тексту видно, что звали.
+    pub not_called: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Имя ещё ищут в расшифровке: пока ответа нет, инструменты ждут. `None` — проверять нечего.
     pub called: Option<Arc<std::sync::OnceLock<bool>>>,
     pub wake: Option<ActiveWake>,
@@ -1074,8 +1076,6 @@ impl Tools {
 
     /// Модель зовёт инструмент раньше, чем в расшифровке нашлось имя: ждём вместе с её ответом.
     async fn called(&self) -> bool {
-        // Просьба из чата, Telegram или по времени: имя ищут не в ней.
-        if ASKED.try_with(|_| ()).is_ok() { return true; }
         let called = self.session_ctx.lock().unwrap().as_ref().and_then(|c| c.called.clone());
         let Some(called) = called else { return true };
         for _ in 0..100 {
@@ -1144,8 +1144,8 @@ impl Tools {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
             };
-            return match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(level)).await {
-                Ok(Ok(())) => format!("Громкость колонки {level} из 10."),
+            return match tokio::task::spawn_blocking(move || crate::speakervol::set_volume_verified(level)).await {
+                Ok(Ok(applied)) => format!("Громкость колонки {applied} из 10."),
                 Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
                 Err(_) => "Не удалось изменить громкость.".into(),
             };
@@ -2013,6 +2013,7 @@ mod tests {
             }),
             claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
+            not_called: None,
             called: None,
             wake,
             speaker: None,
@@ -2032,12 +2033,31 @@ mod tests {
             let _guard = tools.enter_voice_session(ctx);
             let args = r#"{"lamp":"фонарь"}"#;
             assert!(tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.is_err(), "имя ещё ищут");
-            // Отложенная просьба и чат тем временем работают.
-            let chat = || ASKED.scope(String::new(), tools.call("set_lamp", args));
-            assert!(!tokio::time::timeout(Duration::from_millis(120), chat()).await.unwrap().contains("послышалось"));
             called.set(named).unwrap();
             assert_eq!(tools.call("set_lamp", args).await.contains("послышалось"), !named);
-            assert!(!chat().await.contains("послышалось"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn model_may_keep_quiet_only_when_it_was_not_called() {
+        let dir = std::env::temp_dir().join(format!("jarvis-quiet-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let offered = |defs: Vec<Value>| defs.iter().any(|d| d["name"] == "not_for_me");
+        assert!(tools.call("not_for_me", "{}").await.contains("ответь"));
+        {
+            // Разговор открыли кнопкой: имени в первой фразе нет.
+            let _guard = tools.enter_voice_session(test_voice_ctx(Arc::new(|| {}), None));
+            assert!(!offered(tools.definitions().await));
+        }
+        for (allowed, answer) in [(true, "Молчи"), (false, "Отказ")] {
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.not_called = Some(Arc::new(move || allowed));
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(offered(tools.definitions().await));
+            assert!(tools.call("not_for_me", "{}").await.contains(answer));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2323,6 +2343,7 @@ mod tests {
                     })
                 })
             }),
+            not_called: None,
             called: None,
             wake: None,
             speaker: None,
@@ -2621,6 +2642,7 @@ mod tests {
             }),
             claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
+            not_called: None,
             called: None,
             wake: None,
             speaker: Some(slot),

@@ -28,6 +28,9 @@ pub struct InstallRequest {
     /// Панель покажет список доступа и для официального плагина.
     #[serde(default)]
     pub ask: bool,
+    /// Заполнено только планировщиком ночного автообновления.
+    #[serde(default, skip_serializing)]
+    pub automatic: bool,
 }
 
 pub struct Installation {
@@ -373,7 +376,7 @@ impl Host {
                 ..Default::default()
             };
             return self
-                .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, || true)
+                .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&digest(raw))), || true)
                 .await;
         }
         // An offline maintenance build can pin one trusted training ZIP.
@@ -386,7 +389,7 @@ impl Host {
                 repo: crate::PLUGINS_REPO.into(),
                 ..Default::default()
             };
-            return self.install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, || true).await;
+            return self.install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&digest(raw))), || true).await;
         }
         if source == "file" && !official {
             if let Ok(mut zr) = open_archive(std::io::Cursor::new(raw))
@@ -418,7 +421,7 @@ impl Host {
                         ..Default::default()
                     };
                     return self
-                        .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, || true)
+                        .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&actual)), || true)
                         .await;
                 }
                 return Err(format!(
@@ -427,7 +430,19 @@ impl Host {
                 ));
             }
         }
-        self.install_reader(std::io::Cursor::new(raw), &digest(raw), source, official, None, access, || true).await
+        let d = digest(raw);
+        let integrity = if source == "file" && !official {
+            Some(access::Integrity {
+                status: "none".into(),
+                detail: "Загружен вручную из файла, контрольная сумма релиза не проверялась".into(),
+                sha256: d.clone(),
+            })
+        } else if official {
+            Some(official_integrity(&d))
+        } else {
+            None
+        };
+        self.install_reader(std::io::Cursor::new(raw), &d, source, official, None, access, integrity, || true).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -439,6 +454,7 @@ impl Host {
         official: bool,
         request: Option<&InstallRequest>,
         access: Access<'_>,
+        integrity: Option<access::Integrity>,
         can_apply: impl Fn() -> bool + Send,
     ) -> Result<Installation, String> {
         let _g = self.install_lock.lock().await; // две установки сразу делили бы одну временную папку
@@ -511,9 +527,12 @@ impl Host {
                     report = access::wider(&access::of_dir(prior, &self.dir().join(&m.id)), &report);
                     update_from.clone_from(&prior.version);
                 }
-                if update_from.is_empty() || !report.is_empty() {
+                let show_unverified = !official
+                    && !request.is_some_and(|r| r.automatic)
+                    && integrity.as_ref().is_some_and(|i| i.status != "sha256sums");
+                if update_from.is_empty() || !report.is_empty() || show_unverified {
                     let consent = Consent {
-                        archive: archive.into(), official, source: source.into(), update_from, size: plan.total_hint, report,
+                        archive: archive.into(), official, source: source.into(), update_from, size: plan.total_hint, integrity, report,
                         plugin: serde_json::json!({"id": m.id, "name": m.name, "version": m.version, "author": m.author,
                             "description": m.description, "homepage": m.homepage, "kind": m.kind}),
                     };
@@ -596,6 +615,7 @@ impl Host {
                 st.enabled = note.is_empty();
             }
             st.access_note.clone_from(&note);
+            st.verified = integrity.as_ref().map(|i| i.status.clone()).unwrap_or_default();
             if !st.source.eq_ignore_ascii_case(&prior_source) {
                 st.auto_update = false; // разрешали другому автору
             }
@@ -666,9 +686,9 @@ impl Host {
         }
         let official = repo.eq_ignore_ascii_case(crate::PLUGINS_REPO);
         let target = (repo.to_ascii_lowercase(), if official { id.to_owned() } else { String::new() });
-        if let Some((file, _guard)) = self.take_waiting(&request.approved, &target) {
+        if let Some((file, _guard, kept_integrity)) = self.take_waiting(&request.approved, &target) {
             return self.install_reader(std::io::BufReader::new(file), &request.approved, if official { crate::PLUGINS_REPO } else { repo },
-                official, Some(request), access, can_apply).await;
+                official, Some(request), access, kept_integrity, can_apply).await;
         }
         if official {
             if !valid_id(id) {
@@ -683,7 +703,7 @@ impl Host {
             let _guard = TempFile(tmp_path.clone());
             let archive = download_official(id, item, &tmp_path).await?;
             let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-            let result = self.install_reader(std::io::BufReader::new(file), &archive, crate::PLUGINS_REPO, true, Some(request), access, can_apply).await?;
+            let result = self.install_reader(std::io::BufReader::new(file), &archive, crate::PLUGINS_REPO, true, Some(request), access, Some(official_integrity(&archive)), can_apply).await?;
             self.keep_waiting(&result, target, &tmp_path);
             return Ok(result);
         }
@@ -697,39 +717,32 @@ impl Host {
                 format!("релиз {repo}: {e}")
             }
         })?;
-        let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let link = names.iter().find_map(|want| {
-            assets.iter().find_map(|a| {
-                let ok = a.get("name").and_then(|v| v.as_str()) == Some(want.as_str())
-                    && a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize <= ZIP_MAX;
-                ok.then(|| a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("").to_string())
-            })
-        });
-        let Some(link) = link.filter(|l| !l.is_empty()) else {
-            return Err(format!("в последнем релизе {repo} нет {}", names.join(" или ")));
-        };
         let tmp_path = self.dir().join("repo.dl.zip");
         let _guard = TempFile(tmp_path.clone());
-        let archive = download_to_temp(&link, ZIP_MAX, &tmp_path).await?;
+        let (archive, integrity, version_hint) = verify_community_release(repo, &rel, &names, &tmp_path).await?;
+        if request.automatic && integrity.status != "sha256sums" {
+            self.note_unverified(id, &version_hint);
+            return Err("В релизе нет SHA256SUMS для автоматического обновления".into());
+        }
         let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-        let result = self.install_reader(std::io::BufReader::new(file), &archive, repo, official, Some(request), access, can_apply).await?;
+        let result = self.install_reader(std::io::BufReader::new(file), &archive, repo, official, Some(request), access, Some(integrity), can_apply).await?;
         self.keep_waiting(&result, target, &tmp_path);
         Ok(result)
     }
 
     /// Согласие относится к архиву, который показали. Спросили про другой — прежний больше не нужен.
-    fn take_waiting(&self, approved: &str, target: &(String, String)) -> Option<(std::fs::File, TempFile)> {
+    fn take_waiting(&self, approved: &str, target: &(String, String)) -> Option<(std::fs::File, TempFile, Option<access::Integrity>)> {
         let waiting = self.waiting.lock().unwrap().take();
         let kept = TempFile(self.dir().join(WAITING));
-        let (archive, shown) = waiting?;
+        let (archive, shown, integrity) = waiting?;
         if archive != approved || shown != *target { return None; }
-        Some((std::fs::File::open(&kept.0).ok()?, kept))
+        Some((std::fs::File::open(&kept.0).ok()?, kept, integrity))
     }
 
     /// Архив ждёт согласия: оставляем его до ответа или до следующей установки.
     fn keep_waiting(&self, result: &Installation, target: (String, String), path: &Path) {
         if let Some(consent) = &result.consent && std::fs::rename(path, self.dir().join(WAITING)).is_ok() {
-            *self.waiting.lock().unwrap() = Some((consent.archive.clone(), target));
+            *self.waiting.lock().unwrap() = Some((consent.archive.clone(), target, consent.integrity.clone()));
         }
     }
 
@@ -770,6 +783,121 @@ impl Host {
             self.save(&g);
         }
     }
+
+    /// Ночью без SHA256SUMS от автора не обновляем, чтобы не подменить пакет.
+    pub fn note_unverified(&self, id: &str, version: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.plugins.contains_key(id) {
+            let label = if version.is_empty() { String::new() } else { format!(" {version}") };
+            g.state_mut(id).access_note = format!(
+                "Автообновление{label} пропущено: в релизе нет SHA256SUMS для проверки целостности. Обновите вручную, если доверяете автору."
+            );
+            self.save(&g);
+        }
+    }
+}
+
+fn official_integrity(sha256: &str) -> access::Integrity {
+    access::Integrity {
+        status: "official".into(),
+        detail: "Проверено по SHA256SUMS официального релиза".into(),
+        sha256: sha256.into(),
+    }
+}
+
+fn sha256_from_github_digest(raw: Option<&str>) -> Option<String> {
+    let hex_part = raw?.trim().strip_prefix("sha256:")?;
+    (hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex_part.to_ascii_lowercase())
+}
+
+fn classify_community_integrity(
+    actual_sha256: &str,
+    asset_name: &str,
+    gh_digest: Option<&str>,
+    sums_text: Option<&str>,
+) -> Result<access::Integrity, String> {
+    let gh_expected = sha256_from_github_digest(gh_digest);
+    if let Some(expected) = gh_expected.as_deref()
+        && expected != actual_sha256
+    {
+        return Err("Контрольная сумма пакета не совпала с подписью релиза GitHub".into());
+    }
+    if let Some(sums) = sums_text {
+        let expected = jarvis_station::checksum(sums, asset_name)
+            .ok_or_else(|| format!("В SHA256SUMS релиза нет записи для {asset_name}"))?;
+        if expected != actual_sha256 {
+            return Err("Контрольная сумма пакета не совпала с SHA256SUMS релиза".into());
+        }
+        return Ok(access::Integrity {
+            status: "sha256sums".into(),
+            detail: "Проверено по SHA256SUMS релиза".into(),
+            sha256: actual_sha256.into(),
+        });
+    }
+    if gh_expected.is_some() {
+        return Ok(access::Integrity {
+            status: "github_digest".into(),
+            detail: "Загрузка подтверждена GitHub, но автор не приложил SHA256SUMS".into(),
+            sha256: actual_sha256.into(),
+        });
+    }
+    Ok(access::Integrity {
+        status: "none".into(),
+        detail: "Контрольная сумма релиза не проверена (нет SHA256SUMS)".into(),
+        sha256: actual_sha256.into(),
+    })
+}
+
+async fn verify_community_release(
+    repo: &str,
+    rel: &serde_json::Value,
+    names: &[String],
+    tmp_path: &Path,
+) -> Result<(String, access::Integrity, String), String> {
+    let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let picked = names.iter().find_map(|want| {
+        assets.iter().find_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str())?;
+            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+            (name == want.as_str() && size <= ZIP_MAX && !url.is_empty()).then(|| {
+                (
+                    name.to_string(),
+                    url.to_string(),
+                    a.get("digest").and_then(|v| v.as_str()).map(str::to_string),
+                )
+            })
+        })
+    });
+    let Some((asset_name, link, gh_digest)) = picked else {
+        return Err(format!("в последнем релизе {repo} нет {}", names.join(" или ")));
+    };
+    let sums_url = assets.iter().find_map(|a| {
+        let name = a.get("name").and_then(|v| v.as_str())?;
+        let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+        (matches!(name, "SHA256SUMS" | "SHA256SUMS.txt") && size <= (64 << 10) && !url.is_empty())
+            .then(|| url.to_string())
+    });
+    let actual = download_to_temp(&link, ZIP_MAX, tmp_path).await?;
+    let sums_text = match sums_url {
+        Some(url) => {
+            let bytes = crate::net::download(&url, 64 << 10)
+                .await
+                .map_err(|e| format!("Не удалось скачать SHA256SUMS релиза: {e}"))?;
+            Some(String::from_utf8(bytes).map_err(|_| "Неверный формат SHA256SUMS".to_string())?)
+        }
+        None => None,
+    };
+    let integrity = classify_community_integrity(
+        &actual,
+        &asset_name,
+        gh_digest.as_deref(),
+        sums_text.as_deref(),
+    )?;
+    let version_hint = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok((actual, integrity, version_hint))
 }
 
 /// Официальный плагин из его репозитория: архив релиза и SHA256SUMS того же релиза.
@@ -913,7 +1041,7 @@ pub(super) mod tests {
     /// Установка из репозитория автора, как её просит панель.
     async fn from_repo(host: &Arc<Host>, zip: &[u8], source: &str, update: bool, access: Access<'_>) -> Installation {
         let request = InstallRequest { id: "dice".into(), repo: source.into(), update, ..Default::default() };
-        host.install_reader(std::io::Cursor::new(zip), &digest(zip), source, false, Some(&request), access, || true).await.unwrap()
+        host.install_reader(std::io::Cursor::new(zip), &digest(zip), source, false, Some(&request), access, None, || true).await.unwrap()
     }
     fn owner(approved: &str) -> Access<'_> { Access::Owner { approved, ask: false } }
     fn row(host: &Host) -> serde_json::Value { host.list().into_iter().find(|p| p["id"] == "dice").unwrap_or_default() }
@@ -971,7 +1099,7 @@ pub(super) mod tests {
             async move {
                 let request = InstallRequest { id: "dice".into(), ask, ..Default::default() };
                 host.install_reader(std::io::Cursor::new(&zip), &digest(&zip), crate::PLUGINS_REPO, true, Some(&request),
-                    Access::Owner { approved, ask }, || true).await.unwrap()
+                    Access::Owner { approved, ask }, Some(official_integrity(&digest(&zip))), || true).await.unwrap()
             }
         };
         let consent = install(dice("1.0", &["plugins"], &[]), true, "").await.consent.unwrap();
@@ -1031,7 +1159,7 @@ pub(super) mod tests {
         let mine = ("author/dice".to_string(), String::new());
         let wait = || {
             std::fs::write(&file, "zip").unwrap();
-            *host.waiting.lock().unwrap() = Some(("aa".into(), mine.clone()));
+            *host.waiting.lock().unwrap() = Some(("aa".into(), mine.clone(), None));
         };
         wait();
         assert!(host.take_waiting("aa", &mine).is_some());
@@ -1041,6 +1169,34 @@ pub(super) mod tests {
             assert!(host.take_waiting(approved, &target).is_none());
             assert!(!file.exists() && host.take_waiting("aa", &mine).is_none());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn community_integrity_blocks_mismatched_hashes_and_unverified_auto_updates() {
+        let good = "a".repeat(64);
+        let bad = "b".repeat(64);
+        let sums = format!("{good}  jarvis-plugin.zip\n");
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{good}")), Some(&sums)).unwrap().status, "sha256sums");
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{bad}")), Some(&sums)).unwrap_err().contains("GitHub"));
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", None, Some(&format!("{bad}  jarvis-plugin.zip\n"))).unwrap_err().contains("SHA256SUMS"));
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", None, Some(&format!("{good}  other.zip\n"))).unwrap_err().contains("SHA256SUMS"));
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{good}")), None).unwrap().status, "github_digest");
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", None, None).unwrap().status, "none");
+
+        let (host, dir) = owner_host();
+        let v1 = dice("1.0", &["tools"], &[]);
+        assert!(from_repo(&host, &v1, "author/dice", false, owner(&digest(&v1))).await.changed);
+        let v2 = dice("1.1", &["tools"], &[]);
+        let unverified = access::Integrity { status: "github_digest".into(), detail: "нет SHA256SUMS".into(), sha256: digest(&v2) };
+        let req = InstallRequest { id: "dice".into(), repo: "author/dice".into(), update: true, ..Default::default() };
+        let res = host.install_reader(std::io::Cursor::new(&v2), &digest(&v2), "author/dice", false, Some(&req), owner(""), Some(unverified), || true).await.unwrap();
+        let consent = res.consent.expect("обновление без SHA256SUMS должно показать статус проверки");
+        assert_eq!(consent.integrity.unwrap().status, "github_digest");
+        assert_eq!(row(&host)["version"], "1.0");
+        host.note_unverified("dice", "v1.1");
+        assert!(row(&host)["access_note"].as_str().unwrap().contains("SHA256SUMS"));
+        host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 

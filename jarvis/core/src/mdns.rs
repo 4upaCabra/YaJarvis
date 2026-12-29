@@ -408,7 +408,7 @@ async fn announce_twice(
     let _ = sock.send_to(&pkt, mcast).await;
 }
 
-fn current_lan_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn current_lan_ipv4() -> Option<Ipv4Addr> {
     #[cfg(target_os = "linux")]
     {
         if let Some(s) = crate::wifi::has_ipv4_on_wlan0()
@@ -541,11 +541,21 @@ async fn handle_port80_conn(mut stream: TcpStream, peer: SocketAddr, panel_port:
         _ => return,
     };
     let domain = mdns.active_domain();
-    let resp = build_redirect_response(&buf[..n], &domain, panel_port);
+    let scheme = if mdns.store.with(|s| s.https_only) { "https" } else { "http" };
+    let resp = build_redirect_response_with_scheme(&buf[..n], &domain, panel_port, scheme);
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
 pub fn build_redirect_response(req_bytes: &[u8], fallback_host: &str, panel_port: u16) -> String {
+    build_redirect_response_with_scheme(req_bytes, fallback_host, panel_port, "http")
+}
+
+pub fn build_redirect_response_with_scheme(
+    req_bytes: &[u8],
+    fallback_host: &str,
+    panel_port: u16,
+    scheme: &str,
+) -> String {
     let text = String::from_utf8_lossy(req_bytes);
     let mut lines = text.lines();
     let req_line = lines.next().unwrap_or("");
@@ -585,7 +595,7 @@ pub fn build_redirect_response(req_bytes: &[u8], fallback_host: &str, panel_port
     }
 
     format!(
-        "HTTP/1.1 302 Found\r\nLocation: http://{host}:{panel_port}{path}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {scheme}://{host}:{panel_port}{path}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     )
 }
 

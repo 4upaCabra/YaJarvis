@@ -37,9 +37,17 @@
   let has = $derived((right) => !!installed.permissions?.includes(right));
   let startsDialog = $derived((has("dialog.start") && (installed.kind === "lua" || rust2))
     || (rust2 && has("dialog") && has("dialog.listen")));
+  let verifiedLabel = $derived(
+    installed.official ? ""
+    : installed.verified === "sha256sums" ? "проверен SHA256SUMS"
+    : installed.verified === "github_digest" ? "только подпись GitHub"
+    : installed.verified === "none" ? "без SHA256SUMS"
+    : ""
+  );
   let meta = $derived([
     installed.version && "версия " + installed.version,
     installed.official ? "официальный" : "неофициальный",
+    verifiedLabel,
     PL_KIND[installed.kind] || installed.kind,
     installed.size && plSize(installed.size),
     installed.author,
@@ -130,7 +138,7 @@
       <div class="f">
         <label for="plugin-auto">Обновлять самому</label>
         <SettingSelect id="plugin-auto" label="Обновлять плагин автоматически" value={!!installed.auto_update} disabled={changingAuto} onchange={setAuto} />
-        <small>Ночью колонка поставит новую версию от автора. Если ей понадобится больше доступа, Джарвис сначала спросит вас.</small>
+        <small>Ночью колонка поставит новую версию от автора, только если в релизе есть SHA256SUMS. Если плагину понадобится больше доступа, Джарвис сначала спросит вас.</small>
       </div>
     {/if}
     {#if installed.kind !== "module"}

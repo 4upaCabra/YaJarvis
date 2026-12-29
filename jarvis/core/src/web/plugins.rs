@@ -55,6 +55,8 @@ pub async fn install(State(app): State<App>, body: Bytes) -> Response {
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let Ok(req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
     let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
+    let mut req = req;
+    req.automatic = false;
     if repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
         if crate::plugins::compiled_modules().iter().any(|module| module == &req.id) && !req.update {
             return match app.plugins.install_module(&req.id).await {Ok(m)=>reply(StatusCode::OK,json!({"ok":true,"plugin":m})),Err(e)=>bad(e)};
@@ -93,6 +95,9 @@ pub async fn update_all(State(app): State<App>, Json(mut requests): Json<Vec<Ins
     if requests.len() > 64 {
         return bad("Слишком много плагинов в одном обновлении");
     }
+    for req in &mut requests {
+        req.automatic = false;
+    }
     let batch = install_batch(&app, &mut requests, false).await;
     if !batch.reboot_ids.is_empty() {
         schedule_reboot(app, batch.reboot_ids, operation, false);
@@ -127,6 +132,7 @@ async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bo
             break;
         }
         request.update = true;
+        request.automatic = automatic;
         // Согласие даёт только человек в окне установки, а не общий запрос на обновление.
         request.approved.clear();
         match app.plugins.install_repo(request, can_apply).await {

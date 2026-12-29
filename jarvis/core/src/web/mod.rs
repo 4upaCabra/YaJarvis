@@ -40,6 +40,7 @@ mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
 mod talk;
+pub(crate) mod tls;
 mod ui;
 mod update;
 mod vpn;
@@ -76,6 +77,7 @@ pub struct Web {
     pub updater: crate::updates::Updater,
     pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
     pub mdns: Arc<crate::mdns::MdnsResponder>,
+    pub tls: Arc<tls::TlsState>,
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
@@ -99,6 +101,7 @@ impl Web {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
         let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        let tls = Arc::new(tls::TlsState::load_or_create(&data_dir, &mdns.active_domain()));
         let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
         let maintenance = sale_prep::MaintenanceCtx {
             store: store.clone(),
@@ -108,7 +111,7 @@ impl Web {
         };
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
         Arc::new(Web {
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
+            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
@@ -195,6 +198,9 @@ pub fn router(app: App) -> Router {
             .layer(DefaultBodyLimit::max(crate::sounds::system::MAX_BYTES)))
         .route("/api/sounds/{id}/play", post(system_sounds::play))
         .route("/api/security/access/{id}", put(remote_access::change))
+        .route("/api/security/https", put(tls::set_mode))
+        .route("/api/security/https/rotate", post(tls::rotate))
+        .route("/api/security/https/cert", get(tls::cert))
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
@@ -474,8 +480,19 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
 
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
-    if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
+    let (lan_only, https_only) = app.store.with(|s| (s.lan_only, s.https_only));
+    if lan_only && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
+    }
+    let https = tls::is_https(&req);
+    if https_only && !https && !(req.method() == Method::GET && req.uri().path() == "/healthz") {
+        if req.method() == Method::GET && !req.uri().path().starts_with("/api/") {
+            let pq = req.uri().path_and_query().map(|v| v.as_str()).unwrap_or("/");
+            if let Some(loc) = tls::safe_https_location(req.headers(), pq) {
+                return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, loc)], Body::empty()).into_response();
+            }
+        }
+        return reply(StatusCode::UPGRADE_REQUIRED, json!({"error": "Включён режим только HTTPS. Откройте панель по https://"}));
     }
     let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
     if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
@@ -491,6 +508,9 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");
+    if https && https_only {
+        set(h, "strict-transport-security", "max-age=86400");
+    }
     if !h.contains_key(header::CACHE_CONTROL) {
         set(h, "cache-control", "no-store");
     }
@@ -971,11 +991,11 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     app.mdns.start(port);
     let domain = app.mdns.active_domain();
     if fallback {
-        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port} и http://{domain}:{port}");
+        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http(s)://<ip колонки>:{port} и http(s)://{domain}:{port}");
     } else {
-        log::info!("веб-настройки: http://<ip колонки>:{port} и http://{domain}");
+        log::info!("веб-настройки: http(s)://<ip колонки>:{port} и http(s)://{domain}");
     }
-    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
+    tls::serve_dual(listener, router(app.clone()), app.tls.clone()).await
 }
 
 pub fn empty(code: StatusCode) -> Response {

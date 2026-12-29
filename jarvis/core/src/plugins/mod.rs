@@ -806,13 +806,16 @@ pub struct PluginState {
     /// Что решить владельцу: новая версия просит больше доступа.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub access_note: String,
+    /// Статус проверки целостности установленного пакета: "official", "sha256sums", "github_digest", "none".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verified: String,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub settings: Map<String, Value>,
 }
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), settings: Map::new() }
+        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
@@ -1219,8 +1222,8 @@ pub struct Host {
     pub hooks: Hooks,
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
-    /// Архив, который ждёт согласия владельца: его SHA-256 и чей он.
-    waiting: Mutex<Option<(String, (String, String))>>,
+    /// Архив, который ждёт согласия владельца: его SHA-256, чей он и статус проверки целостности.
+    waiting: Mutex<Option<(String, (String, String), Option<access::Integrity>)>>,
     pub catalog: catalog::Cache,
     wake_training_cached: AtomicBool,
     pub(crate) wake_access_active: AtomicBool,
@@ -2741,6 +2744,9 @@ impl Host {
                 o.insert("auto_update".into(), st.auto_update.into());
                 if !st.access_note.is_empty() {
                     o.insert("access_note".into(), st.access_note.into());
+                }
+                if !st.verified.is_empty() {
+                    o.insert("verified".into(), st.verified.into());
                 }
                 o.insert("official".into(), st.official.into());
                 o.insert("source".into(), st.source.into());

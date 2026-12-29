@@ -235,7 +235,7 @@
             people: mode === "people" || (mode === "off" ? !!settings.people : false)
           })} />
         <small>
-          {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.
+          {#if settings.off}Каждый разговор начинается с чистого листа, фоновое сжатие остановлено. Старый архив остался на колонке — удалить его можно кнопкой «Стереть» в разделе «Начать заново» ниже.
           {:else if settings.people}Гости не запоминаются.
           {:else}{facts.length} {plural(facts.length, "факт", "факта", "фактов")} · {archiveCount} {plural(archiveCount, "реплика", "реплики", "реплик")} в архиве{memory.archive_since ? " с " + dateFormat.format(memory.archive_since * 1000) : ""} · {memory.turns || 0} в текущем чате{/if}
         </small>
@@ -252,8 +252,10 @@
           </select>
           {#if provider === "none"}
             <small>Джарвис видит только последние реплики, старое ищет в архиве.</small>
+          {:else if provider && !available[provider]}
+            <small class="err">Выбранный сервис ({providerName(provider)}) сейчас недоступен: сжатие отложено, другим сервисам история не отправляется.</small>
           {:else if settings.active}
-            <small>Сейчас: {providerName(settings.active)} · {versionName(settings.active_model)}.{provider && !available[provider] ? " Выбранное не подключено — работает автовыбор." : ""} Раз в несколько десятков реплик старое уходит в досье и конспект.</small>
+            <small>Сейчас: {providerName(settings.active)} · {versionName(settings.active_model)}.{#if !provider && (settings.candidates?.length || 0) > 1} При сбое могут использоваться: {settings.candidates.slice(1).map(providerName).join(", ")}. Чтобы ограничить обработку одним сервисом, выберите его выше.{/if} Раз в несколько десятков реплик старое уходит в досье и конспект.</small>
           {:else}
             <small class="err">Нужна текстовая модель: подписка ChatGPT, ключ Gemini или OpenAI — в разделе <a href="/connections">Голос и ИИ</a>. Пока её нет, архив пишется, но не сжимается.</small>
           {/if}
