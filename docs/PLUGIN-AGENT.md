@@ -410,6 +410,8 @@ strip = true
     - `host.realtime_tool(id, name, arguments)` -> текст результата инструмента Джарвиса (музыка, умный дом, таймеры, инструменты плагинов). Таймаут как у ядра: 15 с, `play_music` 35 с.
 - **Вывод PCM (`music.pcm`, `0.11.3+`):** Rust-плагин с `api: 2`, `provides: ["music"]` и правом `"music.pcm"` отдаёт PCM16 LE stereo 48 кГц через Room EQ, мультирум, стереопару и Bluetooth: `host.call("music.pcm", json!({ "first": true|false, "pcm": "<base64>" }), timeout)`. До 30 720 символов Base64 за вызов, число байтов кратно 4, `first: true` начинает новый поток, пустой `pcm` завершает его. Ответ `null` (выводи звук сам) или `{ active, paced, pcm, device? }`: выводи `pcm` из ответа, при `paced: true` темп держит ядро, `device` — выход Bluetooth. На Bluetooth ядро может играть само, вместе с голосом: тогда `pcm` пустой, а `device` нет. Если весь звук идёт этим путём и громкость следует `volume`, верни в `state` поле `"mixed": true`: ядро приглушит музыку под голосом, а не поставит на паузу. С тем же правом доступны события `music.state`, `music.play`, `music.related_end`. Без права ядро ответит ошибкой.
 
+Для потокового STT в Classic быстро подтверждайте приём PCM и освобождайте сессию после Cancel. Когда VAD фиксирует конец фразы, ядро ждёт финал до пяти секунд. В этот срок входит очередь PCM. Для совместимости со старыми хостами сохраните `stt.transcribe`. [Контракт Streaming STT](CLASSIC-STREAMING-STT.md).
+
 ### Эталонный шаблон `src/main.rs`
 
 ```rust

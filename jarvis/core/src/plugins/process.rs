@@ -508,7 +508,7 @@ impl Process {
         }))
     }
 
-    fn peer(&self) -> Option<(Peer, Arc<super::ring::Session>)> {
+    pub(super) fn peer(&self) -> Option<(Peer, Arc<super::ring::Session>)> {
         self.rpc.as_ref()?.lock().unwrap().clone()
     }
 
