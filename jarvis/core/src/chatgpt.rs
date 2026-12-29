@@ -574,7 +574,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     drop(s);
     let t0 = Instant::now();
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
-    let r = match tokio::time::timeout(Duration::from_secs(55), brain(full_task)).await {
+    let r = match tokio::time::timeout(Duration::from_secs(55), session.dialog.deferred.backend(task, brain(full_task))).await {
         Ok(Ok(reply)) => {
             if session.dialog.stop_requested() {
                 return Ok(Value::String(String::new()));

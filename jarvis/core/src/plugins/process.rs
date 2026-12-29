@@ -214,7 +214,7 @@ async fn launch_rpc(
     host: std::sync::Weak<super::Host>,
     info: Value,
     settings: Map<String, Value>,
-) -> Result<(Child, Group, Peer, Value, super::ring::Lifetime), String> {
+) -> Result<(Child, Group, Connection, Value, super::ring::Lifetime), String> {
     let (mut child, group) = Group::spawn(
         Command::new(exe)
             .current_dir(data)
@@ -231,13 +231,23 @@ async fn launch_rpc(
     let output_stream = Arc::new(tokio::sync::Mutex::new(None));
     let ring = super::ring::Lifetime::new(manifest.permissions.iter().any(|p| p == super::ring::PERMISSION));
     let ring_client = ring.0.clone();
+    let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
+        .then(|| Arc::new(crate::deferred::Port::default()));
+    let callback = port.as_ref().map(Arc::downgrade);
     let peer = Peer::open(
         output,
         input,
         Box::new(move |_, method, params| {
+            let callback = callback.clone();
             let (host, m, output_stream, ring) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
+                if method == "dialog.complete" {
+                    let port = callback.and_then(|w| w.upgrade()).ok_or("permission_denied")?;
+                    return port.complete(&params).inspect_err(|reason| {
+                        log::warn!("deferred: stage=rejected reason={reason}");
+                    });
+                }
                 host.plugin_rpc_with_runtime(&m, Some(&output_stream), Some(&ring), &method, params).await
             })
         }),
@@ -250,7 +260,10 @@ async fn launch_rpc(
         )
         .await;
     match init {
-        Ok(init) if init["api"] == RPC_API => Ok((child, group, peer, init, ring)),
+        Ok(init) if init["api"] == RPC_API => {
+            let connection = Connection { peer, stream_lock: Arc::default(), ring: ring.0.clone(), port };
+            Ok((child, group, connection, init, ring))
+        }
         other => {
             ring.0.close();
             peer.close();
@@ -280,7 +293,17 @@ pub fn check_binary(bytes: &[u8], arch: &str) -> Result<(), String> {
 /// Протокол 2: двусторонний RPC, плагин сам зовёт ядро (`plugins.call`, `realtime.event`…).
 pub const RPC_API: u64 = rpc::PROTOCOL;
 
-type Link = Arc<std::sync::Mutex<Option<(Peer, Arc<super::ring::Session>)>>>;
+#[derive(Clone)]
+pub(crate) struct Connection {
+    pub(crate) peer: Peer,
+    /// All Classic dialogs on one connection share the Open-through-Cancel lock.
+    /// A restarted process gets its own lock along with its new peer.
+    pub(crate) stream_lock: Arc<tokio::sync::Mutex<()>>,
+    ring: Arc<super::ring::Session>,
+    port: Option<Arc<crate::deferred::Port>>,
+}
+
+type Link = Arc<std::sync::Mutex<Option<Connection>>>;
 
 pub struct Process {
     tx: mpsc::Sender<Call>,
@@ -412,9 +435,10 @@ impl Process {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
-        let (mut child, mut group, peer, init, mut ring) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
+        let (mut child, mut group, connection, init, mut ring) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
         let tools = valid_tools(&init);
-        let link: Link = Arc::new(std::sync::Mutex::new(Some((peer.clone(), ring.0.clone()))));
+        let peer = connection.peer.clone();
+        let link: Link = Arc::new(std::sync::Mutex::new(Some(connection)));
         let (tx, _) = mpsc::channel::<Call>(1);
         let (stop, mut stopped) = watch::channel(false);
         let (alive, running) = watch::channel(ProcessState::Running);
@@ -480,10 +504,10 @@ impl Process {
                         _ = stopped.changed() => break 'supervise,
                         result = launch_rpc(&exe, &data, &m, host.clone(), info, settings.clone()) => result,
                     } {
-                        Ok((next_child, next_group, next_peer, _, next_ring)) => {
+                        Ok((next_child, next_group, next_link, _, next_ring)) => {
                             child = next_child;
                             group = next_group;
-                            peer = next_peer;
+                            peer = next_link.peer.clone();
                             ring = next_ring;
                             let Some(owner) = host.upgrade() else {
                                 peer.close();
@@ -496,7 +520,7 @@ impl Process {
                             let mut registry = owner.inner.lock().unwrap();
                             let current = registry.settings_of(id);
                             *barrier.lock().unwrap() = None;
-                            *supervised.lock().unwrap() = Some((peer.clone(), ring.0.clone()));
+                            *supervised.lock().unwrap() = Some(next_link);
                             if current != settings {
                                 Self::configure_peer(&barrier, &tokio::runtime::Handle::current(), peer.clone(), current, Duration::from_secs(5));
                             }
@@ -528,7 +552,12 @@ impl Process {
     }
 
     pub(super) fn peer(&self) -> Option<(Peer, Arc<super::ring::Session>)> {
-        self.rpc.as_ref()?.lock().unwrap().clone()
+        self.rpc.as_ref()?.lock().unwrap().as_ref().map(|c| (c.peer.clone(), c.ring.clone()))
+    }
+
+    pub(super) fn stream_connection(&self) -> Option<Connection> {
+        let link = self.rpc.as_ref()?.lock().ok()?;
+        link.as_ref().filter(|link| link.peer.running()).cloned()
     }
 
     /// Без ожидания ответа: событие или настройки.
@@ -620,15 +649,25 @@ impl Process {
         if let Some(speaker) = speaker {
             params["speaker"] = json!(speaker);
         }
+        let timeout = Duration::from_secs(15);
+        let result = if let Some(link) = &self.rpc {
+            let Some(connection) = link.lock().unwrap().clone() else {
+                return Some("Rust-плагин перезапускается".into());
+            };
+            let reservation = connection.port.as_ref().and_then(|port| port.reserve(&mut params));
+            let mut result = connection.peer.call("tool", params, timeout).await;
+            if let (Some(call), Ok(reply)) = (reservation, &mut result) {
+                call.finish(reply);
+            }
+            if result.is_err() {
+                connection.ring.release();
+            }
+            result
+        } else {
+            self.request("tool", params, timeout).await
+        };
         Some(
-            match self
-                .request(
-                    "tool",
-                    params,
-                    Duration::from_secs(15),
-                )
-                .await
-            {
+            match result {
                 Ok(Value::String(answer)) => answer,
                 Ok(value) => value.to_string(),
                 Err(err) => err,
@@ -647,7 +686,7 @@ impl Process {
         if self.rpc.is_none() {
             return self.notify("configure", values.into(), limit);
         }
-        let Some(peer) = self.peer() else { return };
+        let Some((peer, _)) = self.peer() else { return };
         Self::configure_peer(&self.configured, &self.runtime, peer, values, limit);
     }
 
@@ -830,6 +869,12 @@ fn main() -> io::Result<()> {
         } else if req.contains("\"method\":\"realtime.open\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{current}}}"#))?;
         } else if req.contains("\"method\":\"tool\"") {
+            if let Some((_, rest)) = req.split_once("\"ticket\":\"") {
+                let ticket = rest.split('"').next().unwrap();
+                write(&mut out, &format!(r#"{{"id":{id},"result":{{"deferred":true,"message":"accepted"}}}}"#))?;
+                write(&mut out, &format!(r#"{{"id":902,"method":"dialog.complete","params":{{"ticket":"{ticket}","result":"17 GB"}}}}"#))?;
+                continue;
+            }
             write(&mut out, r#"{"id":900,"method":"music.spectrum","params":null}"#)?;
             let spectrum = read(&mut input)?;
             write(&mut out, r#"{"id":901,"method":"plugins.list","params":null}"#)?;
@@ -869,7 +914,7 @@ fn main() -> io::Result<()> {
             id: "fixture2".into(),
             api: 2,
             main: exe.file_name().unwrap().to_string_lossy().into(),
-            permissions: vec!["spectrum".into()],
+            permissions: vec!["spectrum".into(), "dialog.complete".into()],
             ..Default::default()
         };
         let process = Process::start(&manifest, &dir, Arc::downgrade(&host), Value::Null, Map::new())
@@ -883,6 +928,19 @@ fn main() -> io::Result<()> {
             .unwrap();
         assert_eq!(reply, true);
         assert_eq!(process.request("ping", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
+        let inbox = crate::deferred::Inbox::default();
+        let _active = inbox.activate();
+        let ack = inbox.backend("space?", process.call_tool("ask_core", "{}")).await;
+        assert_eq!(ack.as_deref(), Some("accepted"));
+        let input = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(crate::deferred::Action::Render { input, .. }) = inbox.poll(true) {
+                    break input;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&input).unwrap(), json!({"question":"space?", "result":"17 GB"}));
         let runtime = super::super::Runtime::Process(process.clone());
         assert_eq!(runtime.uninstall(2).await, Ok(()));
         process.stop().await;

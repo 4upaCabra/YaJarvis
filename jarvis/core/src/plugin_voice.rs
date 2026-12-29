@@ -396,10 +396,15 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     } else {
         s.dialog.note_tool_call();
     }
+    struct Working<'a>(&'a Dialog);
+    impl Drop for Working<'_> {
+        fn drop(&mut self) { self.0.working(-1); }
+    }
     s.dialog.working(1);
+    let _working = Working(&s.dialog);
     let result = match tools.taken_by_speaker(&name, &arguments).await {
         Some(reply) => reply,
-        None => match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
+        None => match s.dialog.deferred.native(tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments))).await {
             Ok(result) => result,
             Err(_) => {
                 if name == "play_music" {
@@ -409,7 +414,9 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
             }
         },
     };
-    s.dialog.working(-1);
+    if s.cancelled.load(Ordering::Acquire) || s.dialog.stop_requested() {
+        return Err("Разговор закрыт".into());
+    }
     log::info!("{plugin}: вызов инструмента завершён");
     Ok(json!({"result": result}))
 }

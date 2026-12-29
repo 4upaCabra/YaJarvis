@@ -40,6 +40,13 @@ pub trait Session: Send + Sync {
     fn ready(&self, timeout: Duration) -> Result<(), String>;
     /// Попросить произнести ровно эту фразу.
     fn say(&self, text: &str) -> Result<(), String>;
+    /// Deliver an already model-processed reply to this session only.
+    fn submit_result(&self, mut delivery: crate::deferred::Delivery) -> Result<(), String> {
+        let reply = delivery.claim().ok_or("Задача больше не активна")?;
+        self.say(&reply.speech)?;
+        self.dialog().deferred.remember(&reply);
+        Ok(())
+    }
     fn close(&self);
     fn dialog(&self) -> &Dialog;
     /// Доп. усиление голоса движка (ChatGPT по подписке приходит тише).
@@ -142,6 +149,7 @@ pub struct UserTurnSnapshot {
 
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) deferred: crate::deferred::Inbox,
     journal: Arc<Journal>,
     route: String,
     plugin_opening: bool,
@@ -179,6 +187,7 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            deferred: Default::default(),
             journal,
             route: route.into(),
             plugin_opening: false,
@@ -625,6 +634,18 @@ impl Dialog {
         self.st.lock().unwrap().delegations
     }
 
+    // Classic finishes its own answer task. Unlike a streaming provider it has
+    // no second model reply to wait for after the task has returned.
+    pub fn ready_for_summary(&self, classic: bool) -> bool {
+        if classic { return self.delegations() == 0; }
+        if self.awaiting_tool_reply() { return false; }
+        let st=self.st.lock().unwrap();
+        // Leave the floor to a new question, including when its transcript
+        // arrives before speech onset. Do not block forever on missing audio.
+        st.turn_complete || st.turn==0 || st.turn_user.is_empty() || st.reply_audio
+            || st.user_end.is_none_or(|t| t.elapsed() >= Duration::from_secs_f64(REPLY_WAIT_S))
+    }
+
     pub fn awaiting_tool_reply(&self) -> bool {
         let st = self.st.lock().unwrap();
         st.delegations > 0
@@ -932,6 +953,22 @@ mod tests {
         let frame = take_mic_caught_up_with(&mut pcm, 4800, quiet_threshold(18));
         assert!(frame.iter().any(|&v| v == 1200));
         assert!(pcm.len() < 640);
+    }
+
+    #[test]
+    fn deferred_classic_has_no_second_provider_reply_to_wait_for() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "");
+        d.on_user_final("Проверить");
+        d.working(1);
+        assert!(!d.ready_for_summary(true));
+        d.working(-1);
+        assert!(d.ready_for_summary(true));
+        assert!(!d.ready_for_summary(false));
+        d.heard_voice();
+        assert!(d.ready_for_summary(false));
+        d.provider_turn_complete();
+        d.on_user_final("Ещё вопрос");
+        assert!(!d.ready_for_summary(false));
     }
 
     #[test]

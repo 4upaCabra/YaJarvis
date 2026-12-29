@@ -1028,6 +1028,10 @@ fn reply_settled(start: Option<Instant>, end: Option<Instant>, now: Instant) -> 
         && !playback_drained(end, now)
 }
 
+fn deferred_quiet(speaking: bool, since_voice: Option<Duration>) -> bool {
+    !speaking && since_voice.is_none_or(|quiet| quiet >= Duration::from_millis(600))
+}
+
 fn single_reply_drained(turn_complete: bool, since_voice: Option<Duration>) -> bool {
     match since_voice {
         Some(quiet) => quiet >= Duration::from_millis(if turn_complete { 300 } else { 750 }),
@@ -4079,6 +4083,74 @@ impl Engine {
         out
     }
 
+    fn can_deliver(&self, d: &crate::session::Dialog, profile: &str) -> bool {
+        let current = {
+            let st = self.st.lock().unwrap();
+            !st.aborted && st.live.as_ref().is_some_and(|s| std::ptr::eq(s.dialog(), d))
+                && playback_drained(st.playback_ends_at, Instant::now())
+        };
+        current && d.deferred.active() && !d.muted() && !d.stop_requested()
+            && !d.close_requested() && !d.close_after_reply_requested()
+            && !d.heard_input_since(Instant::now() - Duration::from_millis(600))
+            && !self.mic.is_muted() && !crate::speakervol::is_muted()
+            && !self.store.with(|s| s.dnd())
+            && self.store.dialog_profile_id().as_deref() == Some(profile)
+    }
+
+    /// The audio loop only takes ready work. Never wait here for the model or the voice channel.
+    fn poll_deferred(self: &Arc<Self>, session: &Arc<dyn Session>, settings: &Settings, p: &Profile) {
+        use crate::deferred::Action;
+        let d = session.dialog();
+        if !self.can_deliver(d, &p.id) {
+            return;
+        }
+        // Native replies are themselves awaited tools. Only new backend turns need an idle model.
+        match d.deferred.poll(d.ready_for_summary(p.is_classic())) {
+            Some(Action::Render { seq, input }) => {
+                let (host, pool) = (self.host.clone(), self.gemini_pool.clone());
+                let (settings, profile, session) = (settings.clone(), p.clone(), Arc::downgrade(session));
+                d.touch();
+                let task = self.rt.spawn(async move {
+                    let request = crate::llm::describe_result(&host, &settings, profile, &input, &pool);
+                    let text = match tokio::time::timeout(Duration::from_secs(25), request).await {
+                        Ok(Ok(text)) => Some(text),
+                        Ok(Err(_)) => None,
+                        Err(_) => {
+                            log::warn!("deferred: seq={seq} stage=render_timeout");
+                            None
+                        }
+                    };
+                    if let Some(session) = session.upgrade() {
+                        let dialog = session.dialog();
+                        if dialog.deferred.active() {
+                            dialog.touch();
+                            dialog.deferred.rendered(seq, text);
+                        }
+                    }
+                });
+                d.deferred.track_render(seq, task.abort_handle());
+            }
+            Some(Action::Speak(delivery)) => {
+                let seq = delivery.seq;
+                let classic = p.is_classic();
+                let (engine, session, profile) = (self.clone(), session.clone(), p.id.clone());
+                d.touch();
+                self.rt.spawn_blocking(move || {
+                    let d = session.dialog();
+                    if !engine.can_deliver(d, &profile) || !d.ready_for_summary(classic) {
+                        return; // Delivery::drop requeues if the conversation is still open.
+                    }
+                    if session.submit_result(delivery).is_ok() {
+                        log::info!("deferred: seq={seq} stage=submitted");
+                    } else {
+                        log::warn!("deferred: seq={seq} stage=submit_failed");
+                    }
+                });
+            }
+            None => {}
+        }
+    }
+
     /// Кто думает и управляет домом, когда голосовая модель передаёт задачу: модель подписки ChatGPT.
     fn brain(&self, p: &Profile, opening: Option<&PluginOpening>) -> chatgpt::Brain {
         let (host, tools, p) = (self.host.clone(), self.tools.clone(), p.clone());
@@ -4095,7 +4167,9 @@ impl Engine {
                 });
                 log::info!("бэкенд: контекст и инструменты за {:.2} с", t0.elapsed().as_secs_f64());
                 let instr = format!("{}{ctx}", rules::BACKEND_RULES);
-                chatgpt::ask_codex_with_history_detail(&host, auth?, &p, &instr, question.as_slice(), &task, Some(&tools), defs).await
+                let mut history: Vec<_> = question.into_iter().collect();
+                history.extend(crate::deferred::backend_history());
+                chatgpt::ask_codex_with_history_detail(&host, auth?, &p, &instr, &history, &task, Some(&tools), defs).await
             })
         })
     }
@@ -5195,7 +5269,13 @@ impl Engine {
         let _session_guard = self.tools.enter_voice_session(crate::tools::VoiceSessionContext {
             close_after_reply: {
                 let flag = close_after_flag.clone();
-                Arc::new(move || flag.store(true, Ordering::SeqCst))
+                let active = active_session.clone();
+                Arc::new(move || {
+                    flag.store(true, Ordering::SeqCst);
+                    if let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
+                        s.dialog().deferred.close();
+                    }
+                })
             },
             stop_session: {
                 let flag = stop_session_flag.clone();
@@ -5417,6 +5497,7 @@ impl Engine {
             events.listening("ready", None);
         }
         let x = sess.clone().unwrap();
+        let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
@@ -5767,7 +5848,8 @@ impl Engine {
             if !speaking {
                 self.leds.keep_alive();
             }
-            if !waiting_for_reply && session_stuck_silent(
+            let deferred = &x.dialog().deferred;
+            if !waiting_for_reply && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
                 by_word,
                 answered,
                 speaking || whispering,
@@ -6071,6 +6153,14 @@ impl Engine {
                     }
                 }
             }
+            let d = x.dialog();
+            // ChatGPT RTC can keep sending silence indefinitely. A quiet
+            // playback queue is sufficient, even when recv_timeout never fires.
+            if d.deferred.pending() && !close_after_flag.load(Ordering::SeqCst)
+                && !d.idle(idle) && deferred_quiet(speaking, last_voice.map(|at| at.elapsed()))
+            {
+                self.poll_deferred(&x, &s, &p);
+            }
             let reply_complete = x.dialog().is_turn_complete() && x.dialog().user_turns() > 0;
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
@@ -6094,7 +6184,7 @@ impl Engine {
             } else {
                 x.dialog().idle(idle)
             };
-            if single_reply_finished || (!speaking && !whispering && silent) {
+            if single_reply_finished || (!speaking && !whispering && silent && !d.deferred.rendering()) {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
                 if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
@@ -10013,6 +10103,15 @@ end}"#).unwrap();
         assert!(e.st.lock().unwrap().aborted);
         assert_ne!(e.speech_generation(), epoch);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_silence_is_independent_of_the_rtc_frame_clock() {
+        let ms = super::Duration::from_millis;
+        assert!(super::deferred_quiet(false, None));
+        assert!(super::deferred_quiet(false, Some(ms(600))));
+        assert!(!super::deferred_quiet(false, Some(ms(599))));
+        assert!(!super::deferred_quiet(true, Some(ms(1500))));
     }
 
     #[test]
