@@ -86,6 +86,7 @@
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
+  import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import { musicData } from "#state/player.js";
@@ -101,6 +102,7 @@
   let settings = $derived(state.settings);
   let word = $derived(settings.wake_word || "Джарвис");
   let timezone = $derived(settings.timezone || "UTC");
+  let bargePaused = $derived(state.speaker?.barge_in_paused_until || 0);
   let language = $derived(settings.language ?? "ru");
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
@@ -509,7 +511,9 @@
     "Отключите, если колонка обрывает свой ответ на первом слове. «Стоп» работает всегда.")}
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
-    "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
+    bargePaused
+      ? `Колонка три раза оборвала ответ сама, поэтому до ${untilText(bargePaused, new Date(), timezone)} её прерывают только «стоп» и имя. Чтобы вернуть сразу, выключите и включите этот пункт.`
+      : "Начните говорить во время ответа — Джарвис замолчит и выслушает. Если колонка обрывает себя, она сама отключит это на время.")}
   {@render toggle("Не отвечать, когда говорят о нём", "ignore_mentions", settings.ignore_mentions !== false,
     (value) => saveToggle("ignore_mentions", value, "Джарвис не вмешивается, когда говорят о нём", "Джарвис отвечает на любое упоминание"),
     "Имя прозвучало в чужом разговоре («Джарвис вчера не понял») — колонка промолчит.")}

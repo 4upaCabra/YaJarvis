@@ -45,6 +45,7 @@ mod lat;
 mod journal;
 mod rnnt;
 mod offline_voice;
+mod own_voice;
 mod led;
 mod led_face;
 mod led_midi;

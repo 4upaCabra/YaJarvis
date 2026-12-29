@@ -716,6 +716,7 @@ mod tests {
             voice_error_alice: true,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            own_voice: String::new(),
             follow_up_s: 6.0,
             train_mode: false,
             train_voice_review: false,

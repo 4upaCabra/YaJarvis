@@ -1081,6 +1081,7 @@ pub(crate) struct ReportData {
     pub voice_error_alice: bool,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    pub own_voice: String,
     pub follow_up_s: f64,
     pub train_mode: bool,
     pub train_voice_review: bool,
@@ -1178,6 +1179,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "voice_error_alice: {}", data.voice_error_alice);
     let _ = writeln!(out, "mic_boost_db: {}", data.mic_boost_db);
     let _ = writeln!(out, "mic_gain_db: {}", data.mic_gain_db);
+    let _ = writeln!(out, "own_voice: {}", data.own_voice);
     let _ = writeln!(out, "follow_up_s: {}", data.follow_up_s);
     let _ = writeln!(out, "train_mode: {}", data.train_mode);
     let _ = writeln!(out, "train_voice_review: {}", data.train_voice_review);
@@ -1416,6 +1418,7 @@ pub async fn report(State(app): State<App>) -> Response {
         voice_error_alice: s.voice_error_alice,
         mic_boost_db: s.mic_boost_db,
         mic_gain_db: s.mic_gain_db,
+        own_voice: app.engine.own_voice.report(crate::own_voice::unix_now()),
         follow_up_s: s.follow_up_s,
         train_mode: s.train_mode,
         train_voice_review: s.train_voice_review,
@@ -1703,6 +1706,7 @@ mod tests {
             voice_error_alice: true,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            own_voice: String::new(),
             follow_up_s: 6.0,
             train_mode: false,
             train_voice_review: false,
@@ -1785,6 +1789,7 @@ openai: [REDACTED]"));
             voice_error_alice: true,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            own_voice: String::new(),
             follow_up_s: 6.0,
             train_mode: false,
             train_voice_review: false,

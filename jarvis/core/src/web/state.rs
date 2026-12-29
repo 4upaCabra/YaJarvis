@@ -338,6 +338,7 @@ pub async fn state(
                     "clock_display": app.engine.leds.clock_display_available(),
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
+                    "barge_in_paused_until": app.engine.own_voice.paused(crate::own_voice::unix_now()),
                     "mics": crate::mic_stats::health(),
                     "local_domain": app.mdns.active_domain(),
                     "panel_port": app.mdns.panel_port(),

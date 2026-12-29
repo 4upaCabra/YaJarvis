@@ -83,6 +83,10 @@ impl OwnVoice {
     const VOLUME: f64 = 7.5;
     const MIC_DB: i64 = 12;
     const TOP: f64 = 900.0;
+    /// Тише этого обрывка не прерывает ответ и детектор речи: он мог услышать кашель или разговор в другой комнате.
+    const FAINT: f64 = 60.0;
+    /// Порог 0.11.8 до усиления: без детектора речи колонка не чувствительнее, чем была.
+    const BEFORE: f64 = 115.0;
     /// Детектор речи находит человека не позже чем через 1,2 с, расшифровка приходит ещё позже.
     const VAD_WAIT: Duration = Duration::from_millis(1500);
     const WORDS_WAIT: Duration = Duration::from_millis(2500);
@@ -95,14 +99,23 @@ impl OwnVoice {
         10f64.powf(db / 20.0)
     }
 
-    /// С какого уровня верим голосу без детектора речи. `boosted`: звук для детектора усилен, и обрывки вместе с ним.
-    pub(super) fn sure(&self, boosted: bool) -> f64 {
-        if boosted { self.learned.max(Self::SURE) } else { self.learned }
+    /// Порог, которому колонка научилась раньше (хранит `own_voice::Guard`).
+    pub(super) fn remember(&mut self, learned: f64) { self.learned = learned; }
+
+    /// С какого уровня до усиления звук прерывает ответ. `boosted`: детектор слушает усиленный звук, и обрывки усилены
+    /// вместе с голосом; `human`: детектор речи слышит человека.
+    pub(super) fn gate(&self, scale: f64, boosted: bool, human: bool) -> f64 {
+        match (boosted, human) {
+            (true, true) => Self::FAINT * scale,
+            (true, false) => (self.learned.max(Self::SURE) * scale).max(Self::BEFORE),
+            (false, true) => 0.0,
+            (false, false) => self.learned * scale,
+        }
     }
 
     /// Во сколько раз ослабить обрывок для модели, чтобы на любой колонке он был не громче, чем при замере.
     pub(super) fn hush(&self, scale: f64) -> f32 {
-        (Self::SURE / (self.sure(true) * scale)).min(1.0) as f32
+        (Self::SURE / (self.learned.max(Self::SURE) * scale)).min(1.0) as f32
     }
 
     /// Ответ прерван, а детектор речи молчит. Человек это был или мы сами, покажут следующие секунды.
@@ -267,9 +280,8 @@ impl DoubleTalkDetector {
     /// Самый громкий звук фразы, которая прервала ответ.
     pub(super) fn loudest(&self) -> f64 { self.loudest }
 
-    /// То же, но звуку тише `sure` верим, только когда детектор речи слышит человека: это может быть наш же голос.
-    pub(super) fn observe_over(&mut self, clean: &[i16], sure: f64, human: bool, stats: CaptureStats) -> bool {
-        let sure = if human { 0.0 } else { sure };
+    /// То же, но звук тише `gate` ответ не прерывает: это может быть наш же голос.
+    pub(super) fn observe_over(&mut self, clean: &[i16], gate: f64, human: bool, stats: CaptureStats) -> bool {
         if clean.is_empty() {
             return false;
         }
@@ -303,7 +315,7 @@ impl DoubleTalkDetector {
             } else if self.echo_leaking(stats) {
                 threshold = threshold.max(if human { 165.0 } else { 190.0 });
             }
-            let active = !residual_echo && level > threshold.max(sure);
+            let active = !residual_echo && level > threshold.max(gate);
             let pulse = active && voiced(&self.recent);
             if active {
                 self.loudest = level.max(self.loudest * 0.9);
@@ -529,27 +541,28 @@ mod tests {
         let gain = 10f64.powf(0.5) * 2.0;
         let stats = |level| CaptureStats { firmware_clean: true, echo_active: false, ..converged_stats(level, level) };
         // Обрывок 120 мс каждые 0,8 с; на каком кадре ответ оборвётся.
-        let stopped_at = |level: f32, human: bool, sure: f64| {
+        let stopped_at = |level: f32, human: bool, scale: f64| {
+            let gate = OwnVoice::default().gate(scale, true, human);
             let mut det = DoubleTalkDetector::default();
             (0..400).find(|i| {
                 let amp = if i % 80 < 12 { level / 0.45 } else { 15.0 };
                 let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, amp)).collect();
                 let raw = rms(&frame) as f32;
-                det.observe_over(&crate::cloud_voice::louder(&frame, gain as f32), sure * gain, human, stats(raw))
+                det.observe_over(&crate::cloud_voice::louder(&frame, gain as f32), gate * gain, human, stats(raw))
             })
         };
-        let own = OwnVoice::default();
-        let stopped = |level, human| stopped_at(level, human, own.sure(true) * OwnVoice::scale(12, 7.5, true));
+        let stopped = |level, human| stopped_at(level, human, OwnVoice::scale(12, 7.5, true));
         for level in [62.0, 133.0, 160.0] {
             assert_eq!(stopped(level, false), None, "обрывок {level} оборвал ответ");
         }
-        assert!(stopped(62.0, true).is_some_and(|i| i < 12), "тихий человек перебивает");
+        assert!(stopped(85.0, true).is_some_and(|i| i < 12), "тихий человек перебивает");
+        assert_eq!(stopped(45.0, true), None, "детектор речи услышал шум, а это обрывок");
         assert!(stopped(400.0, false).is_some_and(|i| i < 12), "громкий голос перебивает и без детектора речи");
 
         // Полная громкость и микрофон +15 дБ: те же обрывки в три раза сильнее.
-        let loud = own.sure(true) * OwnVoice::scale(15, 10.0, true);
+        let loud = OwnVoice::scale(15, 10.0, true);
         assert_eq!(stopped_at(160.0 * 3.1, false, loud), None);
-        assert!(stopped_at(160.0, true, loud).is_some_and(|i| i < 12), "человека детектор речи слышит и на полной громкости");
+        assert!(stopped_at(300.0, true, loud).is_some_and(|i| i < 12), "человека детектор речи слышит и на полной громкости");
     }
 
     #[test]
@@ -575,6 +588,24 @@ mod tests {
     }
 
     #[test]
+    fn barge_in_is_never_more_sensitive_than_before_without_the_vad() {
+        let mut own = OwnVoice::default();
+        for learned in [0.0, 300.0] {
+            own.remember(learned);
+            for mic in [0, 6, 12, 24, 42] {
+                for volume in 0..=10 {
+                    for vad in [true, false] {
+                        assert!(own.gate(OwnVoice::scale(mic, f64::from(volume), vad), true, false) >= 115.0, "{mic} дБ, {volume}");
+                    }
+                }
+            }
+        }
+        // Человека слышит детектор речи: тихий голос прерывает, чем тише ответ, тем легче.
+        assert!(own.gate(OwnVoice::scale(0, 5.0, true), true, true) < 10.0);
+        assert_eq!(own.gate(OwnVoice::scale(12, 7.0, true), false, true), 0.0, "другие сервисы как раньше");
+    }
+
+    #[test]
     fn a_false_stop_teaches_the_speaker_its_own_voice() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -588,15 +619,15 @@ mod tests {
             }).next()
         };
         let mut own = OwnVoice::default();
-        assert_eq!(own.sure(false), 0.0, "другим сервисам порог нужен, только если колонка ошиблась");
+        assert_eq!(own.gate(1.0, false, false), 0.0, "другим сервисам порог нужен, только если колонка ошиблась");
         assert_eq!(after(&mut own, 300.0, Some(1200), None), None, "человека услышал детектор речи");
         assert_eq!(after(&mut own, 300.0, None, Some(2000)), None, "пришли слова");
-        assert_eq!(own.sure(false), 0.0);
+        assert_eq!(own.gate(1.0, false, false), 0.0);
         assert_eq!(after(&mut own, 300.0, Some(1900), None), Some(2500), "человек удивился уже после обрыва");
-        assert_eq!((own.sure(false), own.sure(true)), (450.0, 450.0));
+        assert_eq!((own.gate(1.0, false, false), own.gate(1.0, true, false)), (450.0, 450.0));
         assert_eq!(after(&mut own, 200.0, None, None), None, "тише известного");
         assert!(after(&mut own, 9000.0, None, None).is_some());
-        assert_eq!(own.sure(false), OwnVoice::TOP, "человека всё равно можно услышать");
+        assert_eq!(own.gate(1.0, false, false), OwnVoice::TOP, "человека всё равно можно услышать");
 
         let mut own = OwnVoice::default();
         own.stopped(t0, 300.0);
@@ -610,7 +641,7 @@ mod tests {
             let mut det = DoubleTalkDetector::default();
             (0..30).any(|i| {
                 let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, (level / 0.45) as f32)).collect();
-                det.observe_over(&frame, own.sure(false), human, stats(level as f32))
+                det.observe_over(&frame, own.gate(1.0, false, human), human, stats(level as f32))
             }).then(|| det.loudest())
         };
         let level = run(&own, 200.0, false).expect("первый раз ошиблась");

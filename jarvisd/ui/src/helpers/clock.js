@@ -12,6 +12,13 @@ export function zonedDate(now, tz) {
   }
 }
 
+/** Время колонки для подписи «до …»: `14:05` сегодня, `30.12 14:05` в другой день. */
+export function untilText(unix, now, tz) {
+  const [end, today] = [zonedDate(new Date(unix * 1000), tz), zonedDate(now, tz)].map((day) => day.toISOString());
+  const time = end.slice(11, 16);
+  return end.slice(0, 10) === today.slice(0, 10) ? time : `${end.slice(8, 10)}.${end.slice(5, 7)} ${time}`;
+}
+
 export function weekNumber(local) {
   const day = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()));
   day.setUTCDate(day.getUTCDate() + 4 - (day.getUTCDay() || 7));

@@ -390,6 +390,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
     }
+    if v.get("voice_barge_in").is_some() {
+        app.engine.own_voice.reset();
+    }
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
