@@ -710,7 +710,7 @@ fn plugin_status(text: &str) -> String {
 
 /// Идентификатор колонки в журналах Алисы: в хвосте, который попадёт в отчёт, подписи рядом может и не быть.
 fn alice_device_ids(log: &str) -> Vec<String> {
-    let re = regex_lite::Regex::new(r"(?:deviceId=|Receiver-|endpointId=|endpoint id=|for endpoint )([A-Za-z0-9_-]{8,})").expect("device id regex");
+    let re = regex_lite::Regex::new(r"(?:deviceId=|Receiver-|endpointId=|endpoint id=|for endpoint |Stop discoveryItem |Queue connecting to |discoveryItem )([A-Za-z0-9_-]{8,})").expect("device id regex");
     let mut ids: Vec<String> = re.captures_iter(log).map(|c| c[1].to_string())
         .filter(|id| id.bytes().any(|b| b.is_ascii_digit()) && id.bytes().any(|b| b.is_ascii_alphabetic())).collect();
     ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
@@ -1635,10 +1635,11 @@ mod tests {
         ] {
             assert_eq!(plugin_status(status), kept, "{status}");
         }
-        let log = "deviceId=XW0000000000A7 ok\nCommiting service YandexIOReceiver-XW0000000000A7\nid=PhoneCallsCapability to endpoint id=phonecalls";
+        let log = "deviceId=XW0000000000A7 ok\nCommiting service YandexIOReceiver-XW0000000000A7\nid=PhoneCallsCapability to endpoint id=phonecalls\n[glagol] Stop discoveryItem R104WGC005FD4T\nQueue connecting to R104WGC005FD4T cucumber";
         let ids = alice_device_ids(log);
-        assert_eq!(ids, ["XW0000000000A7"]);
+        assert_eq!(ids, ["R104WGC005FD4T", "XW0000000000A7"]);
         assert!(!scrub_personal("StereoPairCapability@XW0000000000A7 (local)", &ids).contains("XW0000000000A7"));
+        assert!(!scrub_personal("Queue connecting to R104WGC005FD4T cucumber", &ids).contains("R104WGC005FD4T"));
     }
 
     #[test]

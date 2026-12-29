@@ -149,58 +149,58 @@ const DEFAULT_THEME: BuiltinTheme = BuiltinTheme {
 const LIGHT_BASE: BuiltinTheme = BuiltinTheme {
     id: "light",
     name: "Светлая",
-    description: "Светлая панель с тёплым оранжевым акцентом. Хорошо видна днём.",
+    description: "Спокойная светлая панель с тёплым оранжевым акцентом.",
     scheme: "light",
     vars: &[
-        ("--bg0", "#eef1f6"),
-        ("--bg", "#f5f7fb"),
+        ("--bg0", "#f3f3f5"),
+        ("--bg", "#f6f6f8"),
         ("--card", "#ffffff"),
-        ("--raise", "#e9edf5"),
-        ("--raise2", "#dce2ee"),
-        ("--line", "#d4dae6"),
-        ("--line2", "#c3cbd9"),
-        ("--line3", "#a6b1c4"),
-        ("--soft-line", "rgb(15 23 42 / 0.09)"),
+        ("--raise", "#ebebf0"),
+        ("--raise2", "#e1e1e8"),
+        ("--line", "#dcdce3"),
+        ("--line2", "#cdcdd6"),
+        ("--line3", "#b5b5c2"),
+        ("--soft-line", "rgb(20 20 28 / 0.08)"),
         ("--soft", "#ffffff"),
-        ("--fg", "#14161f"),
-        ("--fg2", "#4d5364"),
-        ("--fg3", "#666d7f"),
-        ("--ink2", "#282c38"),
-        ("--acc", "#e56a1c"),
-        ("--acc-ink", "#aa4606"),
-        ("--acc-soft", "#ffebdc"),
-        ("--on-acc", "#200f04"),
-        ("--ok", "#147b44"),
-        ("--ok-soft", "#dcf5e7"),
-        ("--warn", "#955e06"),
-        ("--bad", "#c53228"),
-        ("--bad-soft", "#fde7e5"),
+        ("--fg", "#18181c"),
+        ("--fg2", "#555562"),
+        ("--fg3", "#767685"),
+        ("--ink2", "#2d2d36"),
+        ("--acc", "#e8671b"),
+        ("--acc-ink", "#b84a0a"),
+        ("--acc-soft", "#fff0e6"),
+        ("--on-acc", "#ffffff"),
+        ("--ok", "#15803d"),
+        ("--ok-soft", "#e6f6ec"),
+        ("--warn", "#b45309"),
+        ("--bad", "#dc2626"),
+        ("--bad-soft", "#feeceb"),
         ("--radius", "16px"),
-        ("--bg-glow", "rgb(229 106 28 / 0.10)"),
-        ("--side-bg", "#f8f9fc"),
-        ("--chat-bg", "#f1f4f9"),
+        ("--bg-glow", "rgb(232 103 27 / 0.08)"),
+        ("--side-bg", "#f6f6f8"),
+        ("--chat-bg", "#f0f0f3"),
     ],
 };
 
 const OLED_THEME: BuiltinTheme = BuiltinTheme {
     id: "oled",
     name: "AMOLED",
-    description: "Чистый чёрный фон: на экранах OLED чёрные места не светятся.",
+    description: "Чистый чёрный фон: на экранах OLED пиксели полностью выключены.",
     scheme: "dark",
     vars: &[
         ("--bg0", "#000000"),
         ("--bg", "#000000"),
-        ("--card", "#0b0b0f"),
-        ("--raise", "#14141b"),
-        ("--raise2", "#1e1e28"),
-        ("--line", "#22222d"),
-        ("--line2", "#2c2c3a"),
-        ("--line3", "#3e3e50"),
-        ("--soft-line", "rgb(255 255 255 / 0.08)"),
-        ("--soft", "#0b0b0f"),
-        ("--fg", "#f7f7fa"),
-        ("--fg2", "#a2a2b0"),
-        ("--fg3", "#7a7a89"),
+        ("--card", "#0e0e12"),
+        ("--raise", "#17171f"),
+        ("--raise2", "#22222d"),
+        ("--line", "#23232e"),
+        ("--line2", "#2f2f3d"),
+        ("--line3", "#434357"),
+        ("--soft-line", "rgb(255 255 255 / 0.09)"),
+        ("--soft", "#0e0e12"),
+        ("--fg", "#f5f5f8"),
+        ("--fg2", "#a0a0ae"),
+        ("--fg3", "#777786"),
         ("--ink2", "#d2d2dc"),
         ("--acc", "#ff8c43"),
         ("--acc-ink", "#ffb680"),
@@ -212,45 +212,45 @@ const OLED_THEME: BuiltinTheme = BuiltinTheme {
         ("--bad", "#ff8a80"),
         ("--bad-soft", "#331818"),
         ("--radius", "16px"),
-        ("--bg-glow", "rgb(255 140 67 / 0.08)"),
-        ("--side-bg", "#050507"),
-        ("--chat-bg", "#060609"),
+        ("--bg-glow", "transparent"),
+        ("--side-bg", "#000000"),
+        ("--chat-bg", "#050507"),
     ],
 };
 
 const EMERALD_THEME: BuiltinTheme = BuiltinTheme {
     id: "emerald",
     name: "Изумруд",
-    description: "Тёмно-зелёная панель с зелёным акцентом.",
+    description: "Графитово-хвойная тёмная панель с мягким изумрудным акцентом.",
     scheme: "dark",
     vars: &[
-        ("--bg0", "#0c1311"),
-        ("--bg", "#101916"),
-        ("--card", "#16221e"),
-        ("--raise", "#1e2e29"),
-        ("--raise2", "#283d36"),
-        ("--line", "#283b34"),
-        ("--line2", "#334b42"),
-        ("--line3", "#46665b"),
-        ("--soft-line", "rgb(110 231 183 / 0.10)"),
-        ("--soft", "#16221e"),
-        ("--fg", "#edf7f3"),
-        ("--fg2", "#9fbdb2"),
-        ("--fg3", "#78998d"),
-        ("--ink2", "#c6ded5"),
-        ("--acc", "#3ccf7a"),
-        ("--acc-ink", "#8ceab3"),
-        ("--acc-soft", "#173626"),
-        ("--on-acc", "#082013"),
-        ("--ok", "#45e08a"),
-        ("--ok-soft", "#153827"),
-        ("--warn", "#e6b445"),
-        ("--bad", "#ff847c"),
-        ("--bad-soft", "#3b1f21"),
+        ("--bg0", "#0f1412"),
+        ("--bg", "#121816"),
+        ("--card", "#18201d"),
+        ("--raise", "#212c28"),
+        ("--raise2", "#2b3833"),
+        ("--line", "#2a3632"),
+        ("--line2", "#35453f"),
+        ("--line3", "#485d56"),
+        ("--soft-line", "rgb(225 255 242 / 0.075)"),
+        ("--soft", "#18201d"),
+        ("--fg", "#f2f7f5"),
+        ("--fg2", "#a3b3ad"),
+        ("--fg3", "#7e9089"),
+        ("--ink2", "#d0ddd8"),
+        ("--acc", "#2bbd7e"),
+        ("--acc-ink", "#7ee3b4"),
+        ("--acc-soft", "#163327"),
+        ("--on-acc", "#061f14"),
+        ("--ok", "#3cd48b"),
+        ("--ok-soft", "#153325"),
+        ("--warn", "#e2a83b"),
+        ("--bad", "#ff867d"),
+        ("--bad-soft", "#3a1f21"),
         ("--radius", "16px"),
-        ("--bg-glow", "rgb(60 207 122 / 0.14)"),
-        ("--side-bg", "#0e1613"),
-        ("--chat-bg", "#121c18"),
+        ("--bg-glow", "rgb(43 189 126 / 0.13)"),
+        ("--side-bg", "#121816"),
+        ("--chat-bg", "#131917"),
     ],
 };
 
@@ -640,8 +640,8 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
         resolved.insert(k.clone(), v.clone());
     }
     if !theme.vars.contains_key("--side-bg") {
-        if let Some(bg0) = theme.vars.get("--bg0").or_else(|| theme.vars.get("--bg")) {
-            resolved.insert("--side-bg".into(), bg0.clone());
+        if let Some(bg) = theme.vars.get("--bg").or_else(|| theme.vars.get("--bg0")) {
+            resolved.insert("--side-bg".into(), bg.clone());
         }
     }
     if !theme.vars.contains_key("--chat-bg") {
@@ -681,32 +681,29 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
         css.push_str(
             "html:root, body {\n  color-scheme: light;\n}\n\
              body::before { opacity: 1; }\n\
-             .app .side { border-right-color: var(--soft-line); }\n\
-             .side .nav a.on { background: color-mix(in srgb, var(--acc) 16%, transparent); color: var(--acc-ink); }\n\
-             .card, .sec, .np, .kpi, .tg, .dashboard :is(.card, .tg, .kpi), .view[data-route=speaker] .vol-card { background: var(--card); border-color: var(--soft-line); box-shadow: 0 2px 10px rgb(15 23 42 / 0.06); }\n\
+             .side .nav a:where(:not(.prof)):hover, .side .navbtn:hover, .side .prof:hover { background: rgb(20 20 28 / 0.05); color: var(--fg); }\n\
+             .side .nav a.on { background: color-mix(in srgb, var(--acc) 13%, transparent); color: var(--acc-ink); }\n\
+             .card, .sec, .np, .kpi, .tg, .dashboard :is(.card, .tg, .kpi), .view[data-route=speaker] .vol-card, .home-logs { background: var(--card); border-color: var(--soft-line); box-shadow: 0 1px 2px rgb(16 16 24 / 0.04), 0 4px 14px rgb(16 16 24 / 0.03); }\n\
+             .device-status { background: var(--card); border-color: var(--soft-line); color: var(--ink2); box-shadow: 0 1px 2px rgb(16 16 24 / 0.04); }\n\
+             .tile-icon { background: var(--raise); color: var(--ink2); }\n\
              .dashboard .tg-body, .tg-body { background-color: var(--chat-bg, var(--bg)); background-image: radial-gradient(rgb(15 23 42 / 0.06) 1px, transparent 1px); }\n\
              .b.him { background: var(--raise); color: var(--fg); }\n\
-             .b.me { background: color-mix(in srgb, var(--acc) 18%, var(--card)); color: var(--fg); }\n\
+             .b.me { background: color-mix(in srgb, var(--acc) 14%, var(--card)); color: var(--fg); }\n\
              .svc { background: var(--raise); color: var(--fg2); }\n\
              .tg-f input[type=text], .np-form input, input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], input[type=search], textarea { background: var(--card); border-color: var(--line); color: var(--fg); }\n\
-             select { background-color: var(--card); border-color: var(--line); color: var(--fg); }\n\
+             select { background-color: var(--card); border-color: var(--line2); color: var(--fg); }\n\
              select:hover { background-color: var(--raise); }\n\
              .seg, .app .section-pills { background: var(--raise); border-color: var(--soft-line); }\n\
              .seg button.on, .seg-pill, .app .section-pills button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 3px rgb(15 23 42 / 0.08); }\n\
-             .settings-frame.overlay { background: var(--bg); box-shadow: 0 24px 80px rgb(15 23 42 / 0.22); }\n\
-             .overlay .preferences { background: var(--side-bg, var(--bg0)); }\n\
-             .overlay .pref-search { background: var(--card); box-shadow: 0 0 0 11px var(--side-bg, var(--bg0)), 0 -6px 0 10px var(--side-bg, var(--bg0)); }\n\
+             .settings-frame.overlay { background: var(--bg); box-shadow: 0 24px 80px rgb(15 23 42 / 0.18); }\n\
+             .overlay .preferences { background: var(--bg); }\n\
+             .overlay .pref-search { background: var(--card); box-shadow: 0 0 0 11px var(--bg), 0 -6px 0 10px var(--bg); }\n\
              .preferences a { color: var(--fg2); }\n\
              .preferences a.on { color: var(--fg); }\n\
              .panel-tip, .toast { background: var(--card); color: var(--fg); border-color: var(--line); box-shadow: 0 8px 24px rgb(15 23 42 / 0.14); }\n\
              .opt, .voice, .vpn, .nr, .upd, .bg-run, .play-led, .rvp { background: var(--raise); border-color: var(--soft-line); }\n\
              .ring .track { stroke: rgb(15 23 42 / 0.15); }\n",
         );
-    }
-
-    // В теме по умолчанию меню лежит прямо на фоне страницы; у остальных тем у него свой цвет, как на макете.
-    if theme.id != "default" && theme.backdrop_blur == 0 {
-        css.push_str(".app .side { background: var(--side-bg, var(--bg0)); }\n");
     }
 
     if !theme.bg_file.is_empty() {
@@ -728,15 +725,19 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
         ));
     }
 
-    // Размытие видно, только если карточка полупрозрачная.
+    // Размытие видно, только если карточка полупрозрачная; боковое меню размываем только поверх обоев.
     if theme.backdrop_blur > 0 {
         css.push_str(&format!(
-            ".view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi), .app .side {{ backdrop-filter: blur({0}px); -webkit-backdrop-filter: blur({0}px); }}\n\
-             .view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi) {{ background: color-mix(in srgb, var(--card) 72%, transparent); }}\n\
-             .app .side {{ background: color-mix(in srgb, var(--side-bg) 78%, transparent); }}\n\
+            ".view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi) {{ backdrop-filter: blur({0}px); -webkit-backdrop-filter: blur({0}px); background: color-mix(in srgb, var(--card) 72%, transparent); }}\n\
              .dashboard .tg-body, .tg-body {{ background-color: color-mix(in srgb, var(--chat-bg) 45%, transparent); }}\n",
             theme.backdrop_blur
         ));
+        if !theme.bg_file.is_empty() {
+            css.push_str(&format!(
+                ".app .side {{ backdrop-filter: blur({0}px); -webkit-backdrop-filter: blur({0}px); background: color-mix(in srgb, var(--side-bg) 78%, transparent); }}\n",
+                theme.backdrop_blur
+            ));
+        }
     }
 
     if !theme.custom_css.is_empty() {

@@ -18,6 +18,7 @@
   let armed = null;
   let touch = null;
   let closedAt = 0;
+  let openedAt = 0;
   let typed = "";
   let typedAt = 0;
   const uid = "sm" + Math.random().toString(36).slice(2, 7);
@@ -75,6 +76,7 @@
     typed = "";
     (select.closest("dialog") ?? document.body).append(host);
     open = true;
+    openedAt = Date.now();
     select.setAttribute("aria-expanded", "true");
     try { host.showPopover(); } catch { open = false; select.setAttribute("aria-expanded", "false"); field = null; return; }
     await tick();
@@ -202,7 +204,7 @@
       listen(document, "focusout", (event) => { event.target.removeAttribute?.("data-pointer"); }),
       listen(window, "resize", () => { if (!sheet) close(false); }),
       listen(window, "blur", () => { if (!sheet) close(false); }),
-      listen(document, "scroll", (event) => { if (open && !sheet && !panel?.contains(event.target)) close(false); }, true),
+      listen(document, "scroll", (event) => { if (open && !sheet && Date.now() - openedAt > 120 && !panel?.contains(event.target)) close(false); }, true),
     ];
     return () => { stops.forEach((stop) => stop()); host?.remove(); };
   });

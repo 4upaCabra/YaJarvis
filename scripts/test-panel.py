@@ -656,6 +656,7 @@ def check_reports_0118(browser, width):
         # Память по людям по умолчанию выключена: переключатель человека честно говорит, где её включить (#356, #410).
         page.goto(ORIGIN + "/people")
         page.wait_for_url("**/people/v1")
+        assert page.locator("#side #people, #side #add-person").count() == 0
         toggle = page.locator("#person-memory-toggle")
         expect(toggle).to_be_disabled()
         expect(toggle).not_to_be_checked()
@@ -664,6 +665,27 @@ def check_reports_0118(browser, width):
         page.reload()
         expect(toggle).to_be_enabled()
         expect(toggle).to_be_checked()
+        # На десктопе «Люди» живут в настройках, закрепляются в левом меню и переключаются между позицией под «Умным домом» и под «Ассистентами».
+        if width >= 861:
+            assert page.locator('.preferences a[href="/people"]').count() >= 1
+            pin_btn = page.locator('.preferences .pref-row:has(a[href="/people"]) .pin-section')
+            pin_btn.click()
+            expect(page.locator('#side a.pinned-setting[href="/people?pin"]')).to_be_visible()
+            nav_pos = lambda: page.evaluate("""() => {
+                const nav = [...document.querySelectorAll('#side .nav > a')];
+                return {
+                    home: nav.findIndex(a => a.getAttribute('href') === '/home-assistant'),
+                    people: nav.findIndex(a => a.getAttribute('href') === '/people?pin'),
+                    addProf: nav.findIndex(a => a.id === 'add-profile'),
+                };
+            }""")
+            pos_top = nav_pos()
+            assert pos_top["home"] < pos_top["people"] < pos_top["addProf"], pos_top
+            page.locator('.preferences .pin-pos button', has_text="Под «Ассистентами»").click()
+            pos_bot = nav_pos()
+            assert pos_bot["people"] > pos_bot["addProf"], pos_bot
+            page.evaluate("localStorage.removeItem('yajarvis.nav.pinned'); localStorage.removeItem('yajarvis.nav.pinPos')")
+            page.reload()
 
     home, rules = long_home()
     state["home_assistant"] = dict(configured=True, url="http://ha.test:8123")

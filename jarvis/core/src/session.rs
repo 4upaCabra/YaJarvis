@@ -73,6 +73,10 @@ pub trait Session: Send + Sync {
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
+    /// Передать звук поверх ответа без дополнительного усиления тихой речи (когда эхо не погашено).
+    fn feed_over_reply_unboosted(&self, pcm: &[i16]) {
+        self.feed_over_reply(pcm);
+    }
     /// То же, но играет музыка: её детектор может принять за голос.
     fn speech_onset_over_music(&self) {
         self.speech_onset();

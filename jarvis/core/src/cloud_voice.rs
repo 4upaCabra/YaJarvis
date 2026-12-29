@@ -2186,6 +2186,8 @@ mod tests {
         assert!(voice.mic_gain().is_some_and(|gain| gain > GEMINI_MIC_GAIN));
         voice.feed_over_reply(&phrase);
         assert!((sent(&voice) / rms(&phrase) - GEMINI_GAIN_OVER_REPLY).abs() < 0.1);
+        voice.feed_over_reply_unboosted(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - 1.0).abs() < 0.05);
         voice.feed(&phrase);
         assert!((sent(&voice) / rms(&phrase) - GEMINI_MIC_GAIN).abs() < 0.3);
 
@@ -2397,6 +2399,13 @@ impl Session for Voice {
         if self.id == "gemini" {
             // Громкость здесь не мерим: в звуке может быть остаток нашего же ответа.
             self.queue(pcm, self.mic_gain().unwrap_or(1.0).min(GEMINI_GAIN_OVER_REPLY));
+        } else {
+            self.feed(pcm);
+        }
+    }
+    fn feed_over_reply_unboosted(&self, pcm: &[i16]) {
+        if self.id == "gemini" {
+            self.queue(pcm, 1.0);
         } else {
             self.feed(pcm);
         }

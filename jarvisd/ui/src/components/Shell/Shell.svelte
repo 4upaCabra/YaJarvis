@@ -18,19 +18,6 @@
   let active = $derived(access.status === "active");
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
-  let people = $state([]);
-  // Не на каждой колонке есть чем узнавать голос.
-  let knowsVoices = $state(false);
-  async function loadPeople() {
-    try {
-      const data = await api("GET", "/api/people");
-      people = data.voiceprints || [];
-      knowsVoices = !!data.available;
-    } catch {}
-  }
-  $effect(() => {
-    if (page === "people" || page.startsWith("people:")) void loadPeople();
-  });
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
   import { reveal } from "#helpers/reveal.js";
   import { findSettings } from "#helpers/settingsIndex.js";
@@ -60,10 +47,17 @@
   let index=$derived(active && !desktop && route.url.pathname==="/speaker" && !route.url.hash);
   let selected=$derived(index ? "" : current?.[2]);
   const pinKey="yajarvis.nav.pinned";
+  const pinPosKey="yajarvis.nav.pinPos";
   let pins=$state([]);
+  let pinPos=$state("top");
   function togglePin(url){
     pins=pins.includes(url)?pins.filter(p=>p!==url):[...pins,url];
     try {localStorage.setItem(pinKey,JSON.stringify(pins))}
+    catch {toast("Браузер не сохранил меню",true)}
+  }
+  function setPinPos(next){
+    pinPos=next==="bottom"?"bottom":"top";
+    try {localStorage.setItem(pinPosKey,pinPos)}
     catch {toast("Браузер не сохранил меню",true)}
   }
   // Закреплённый раздел открывается не окном настроек, а обычной страницей основного окна
@@ -88,14 +82,12 @@
     try {
       const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
       if(Array.isArray(saved))pins=[...new Set(saved.filter(p=>typeof p==="string"))];
+      if(localStorage.getItem(pinPosKey)==="bottom")pinPos="bottom";
     }catch{}
     const mq=matchMedia("(min-width:861px)");
     const refresh=()=>desktop=mq.matches;
     refresh();mq.addEventListener("change",refresh);
-    void loadPeople();
-    const onPeople=()=>void loadPeople();
-    window.addEventListener("jarvis-people-changed",onPeople);
-    return ()=>{mq.removeEventListener("change",refresh);window.removeEventListener("jarvis-people-changed",onPeople);};
+    return ()=>mq.removeEventListener("change",refresh);
   });
   beforeNavigate(({from,to})=>{
     if(!desktop||!to||!from||settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
@@ -237,18 +229,19 @@
 <div id="app" class="app" class:hidden={!active}>
   <aside inert={modal} class="side" id="side">
     <a class="brand" href="/"><span class="orb" id="orb" data-s={orb.state} role="img" aria-label={orb.text} title={orb.text}><i></i></span><span class="brand-t"><b>YaJarvis</b><small id="ver">v{sidebar?.version ?? "…"}</small></span></a>
+    {#snippet pinnedLinks()}
+      {#each pins as url (url)}
+        {@const entry=destinations.find(d=>d[2]===url)}
+        {#if entry && (url!=="/training"||sidebar?.training)}
+          <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
+        {/if}
+      {/each}
+    {/snippet}
     <nav class="nav" id="nav">
       <a href="/" data-page="home" class:on={page === "home"}>{@html icon("grid")}Главная</a>
       <a href="/player" data-page="player" class:on={page === "player"}>{@html icon("music")}Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
       <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}>{@html icon("home")}Умный дом</a>
-      {#if desktop}
-        {#each pins as url (url)}
-          {@const entry=destinations.find(d=>d[2]===url)}
-          {#if entry && (url!=="/training"||sidebar?.training)}
-            <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
-          {/if}
-        {/each}
-      {/if}
+      {#if desktop && pinPos !== "bottom"}{@render pinnedLinks()}{/if}
       <div class="nav-group">Ассистенты {@html tip("По умолчанию ассистент отвечает в чате и по кнопке «Поговорить». У каждого профиля могут быть свои слова активации.")}</div>
       <div id="profiles" class="profiles">
         {#each profiles as profile (profile.id)}
@@ -262,19 +255,7 @@
         {/each}
       </div>
       <a href={profilePath("new")} class="navbtn" id="add-profile">{@html icon("plus")}Новый ассистент</a>
-      {#if knowsVoices || people.length}
-      <div class="nav-group">Люди {@html tip("Кто говорит с колонкой: голос, личная память и ассистент. Гости, которых не записали, не запоминаются.")}</div>
-      <div id="people" class="profiles">
-        {#each people as person (person.id)}
-          {@const color = (person.name.length % 6) + 1}
-          <a href={"/people/" + encodeURIComponent(person.id)} class="prof" class:on={page === "people:" + person.id}>
-            <span class={"av c" + color}>{person.name.slice(0, 1).toUpperCase()}</span>
-            <div class="meta"><div class="n">{person.name}</div><div class="s">{person.samples} обр. · {person.memory ? "помнит" : "гость"}</div></div>
-          </a>
-        {/each}
-      </div>
-      <a href="/people/new" class="navbtn" id="add-person" class:on={page === "people:new"}>{@html icon("plus")}Новый человек</a>
-      {/if}
+      {#if desktop && pinPos === "bottom"}{@render pinnedLinks()}{/if}
       <div class="nav-sep"></div>
       <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
 
@@ -313,7 +294,7 @@
   {#snippet preferences()}
       <nav class="preferences" aria-label="Разделы настроек">
         {#if editingMenu}
-          <MenuEditor entries={menuEntries} menu={sidebar?.menu} onDone={()=>editingMenu=false}/>
+          <MenuEditor entries={menuEntries} menu={sidebar?.menu} {desktop} {pinPos} onPinPos={setPinPos} onDone={()=>editingMenu=false}/>
         {:else}
         <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
         {#each groups as group (group.key)}
@@ -338,6 +319,15 @@
           {/each}
         {/if}
         {#if !filter.trim()}
+          {#if desktop && pins.length}
+            <div class="pin-pos">
+              <span>Закреплённые в меню</span>
+              <div class="seg" role="group" aria-label="Место закреплённых разделов в левом меню">
+                <button type="button" class:on={pinPos!=="bottom"} aria-pressed={pinPos!=="bottom"} onclick={()=>setPinPos("top")}>Под «Умным домом»</button>
+                <button type="button" class:on={pinPos==="bottom"} aria-pressed={pinPos==="bottom"} onclick={()=>setPinPos("bottom")}>Под «Ассистентами»</button>
+              </div>
+            </div>
+          {/if}
           <button type="button" class="menu-edit" onclick={()=>editingMenu=true}>{@html icon("edit")}Настроить меню{#if hiddenCount}<small>скрыто {hiddenCount}</small>{/if}</button>
         {/if}
         {/if}
@@ -350,7 +340,7 @@
         <button type="button" class="ib" aria-label="Закрыть" onclick={closeSettings}>{@html icon("x")}</button>
       </header>
     {/if}
-    <main class:settings-list={!!current || page.startsWith("p:") || page.startsWith("people:")} class:pinned-page={pinnedView && !!current} data-route={page.startsWith("people:") ? "p:" + page : page} id="view" tabindex="-1" class="view"
+    <main class:settings-list={!!current || page.startsWith("p:")} class:pinned-page={pinnedView && !!current} data-route={page.startsWith("people:") ? "people" : page} id="view" tabindex="-1" class="view"
       aria-label={pinnedHere ? current[1] : undefined}
       use:scrollThumb={pinnedHere}
       use:observePills bind:this={panel}>
@@ -376,6 +366,10 @@
   .phone-foot {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:28px;color:var(--fg3);font-size:13px}
   .phone-foot .btn {min-height:44px;margin-left:-12px}
   :global(.preferences .pref-row .dot) {width:7px;height:7px;border-radius:50%;background:var(--acc);margin-left:auto;box-shadow:0 0 0 3px var(--acc-soft);flex:none}
+  .pin-pos {display:grid;gap:6px;margin:14px 10px 0;padding-top:12px;border-top:1px solid var(--soft-line)}
+  .pin-pos > span {font-size:12px;font-weight:600;color:var(--fg2)}
+  .pin-pos .seg {display:grid;grid-template-columns:1fr;gap:2px;width:100%;padding:3px}
+  .pin-pos .seg button {width:100%;min-height:28px;padding:4px 8px;font-size:12px;text-align:left;justify-content:flex-start}
   @media(max-width:860px) {
     .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:color-mix(in srgb,var(--card) 82%,transparent);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid var(--soft-line);box-shadow:0 8px 26px #0003;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}

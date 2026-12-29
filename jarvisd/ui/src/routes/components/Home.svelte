@@ -1155,10 +1155,11 @@
   .hw-slot.is-active-op { opacity: .35; cursor: grabbing; z-index: 5; }
 
   .hw-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; flex: none; }
-  /* На ПК название сидит на верхнем крае, в промежутке между карточками, и не закрывает содержимое */
+  /* На ПК даём место под плашку в зазоре между карточками, чтобы она не задевала заголовки внутри. */
+  :global(.dashboard.custom-grid:not(.is-mobile-grid):has(.hw-bar)) { row-gap: max(28px, var(--space, 14px)); padding-top: 16px; }
   .custom-grid:not(.is-mobile-grid) .hw-bar {
-    position: absolute; top: calc(-1 * var(--space, 14px)); left: 22px; z-index: 7;
-    max-width: calc(100% - 44px); height: 22px; padding: 0 2px 0 8px; gap: 4px; font-size: 12px;
+    position: absolute; top: -24px; left: 16px; z-index: 7;
+    max-width: calc(100% - 32px); height: 20px; padding: 0 2px 0 8px; gap: 4px; font-size: 11.5px;
     border-radius: 999px; background: var(--raise);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent), 0 3px 10px rgb(0 0 0 / .14);
     transition: box-shadow .15s;

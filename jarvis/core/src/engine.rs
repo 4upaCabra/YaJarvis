@@ -2550,11 +2550,19 @@ impl Engine {
                             } else if suppress_echo {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
-                            } else if playback_active && barge_enabled && (reply_ready || !live.needs_settled_playback()) {
-                                // Музыка не входит в опорный сигнал AEC, и рядом с колонкой она похожа на голос:
-                                // под музыку порог прежний, а ответ на полуслове обрывает сервер.
+                            } else if playback_active && barge_enabled && !reply_ready && live.needs_settled_playback() {
+                                double_talk.warm(&clean, proc_stats);
+                                if double_talk.echo_leaking(proc_stats) {
+                                    live.feed_over_reply_unboosted(&boost(&clean, boost_db));
+                                } else {
+                                    live.feed_over_reply(&boost(&clean, boost_db));
+                                }
+                            } else if playback_active && barge_enabled {
+                                // Музыка не входит в опорный сигнал AEC, и рядом с колонкой она похожа на голос;
+                                // если эхо само летит обратно через VQE (ERLE < 6 дБ), тоже не режем ответ локально.
                                 let music = e.music_playing();
-                                let local = live.needs_settled_playback() && !music;
+                                let leaking = double_talk.echo_leaking(proc_stats);
+                                let local = live.needs_settled_playback() && !music && !leaking;
                                 let gained;
                                 let detect = if local {
                                     // После AEC тихая речь может не дойти до абсолютного порога.
@@ -2599,7 +2607,7 @@ impl Engine {
                                         let now = Instant::now();
                                         live.dialog().heard_input(now);
                                         live.dialog().confirmed_speech(now);
-                                        if music {
+                                        if music || leaking {
                                             live.speech_onset_over_music();
                                         } else {
                                             live.speech_onset();
@@ -2614,6 +2622,8 @@ impl Engine {
                                 if barge_gain_until.is_some_and(|end| Instant::now() < end) {
                                     // Фраза подтверждена: дальше она идёт с полным усилением.
                                     feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
+                                } else if leaking {
+                                    live.feed_over_reply_unboosted(&boost(&clean, boost_db));
                                 } else {
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }

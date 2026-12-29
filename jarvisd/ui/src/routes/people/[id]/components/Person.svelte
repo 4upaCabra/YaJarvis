@@ -1,9 +1,10 @@
 <script>
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
+  import { page as route } from "$app/state";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { ask } from "#helpers/ask.js";
-  import { api, tip, toast } from "#helpers/core.js";
+  import { api, icon, tip, toast } from "#helpers/core.js";
 
   let { personId } = $props();
   let data = $state(null);
@@ -18,6 +19,7 @@
   let checkResult = $state(null);
 
   let isNew = $derived(personId === "new");
+  const personHref = (id) => "/people/" + encodeURIComponent(id) + (route.url.searchParams.has("pin") ? "?pin" : "");
   let people = $derived(data?.voiceprints || []);
   let person = $derived(people.find((p) => p.id === personId));
   let assistants = $derived(data?.assistants || []);
@@ -130,7 +132,7 @@
       changed();
       if (!replace && isNew) {
         newName = "";
-        await goto("/people/" + encodeURIComponent(voiceprint.id), { replaceState: true });
+        await goto(personHref(voiceprint.id), { replaceState: true });
         return;
       }
       toast(replace ? "Образец перезаписан" : `${voiceprint.name}: образцов ${voiceprint.samples}`);
@@ -145,7 +147,7 @@
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}/samples/${encodeURIComponent(sampleId)}`);
       await load();
       changed();
-      if (last) await goto("/people/new", { replaceState: true });
+      if (last) await goto(personHref("new"), { replaceState: true });
     });
   }
 
@@ -156,7 +158,7 @@
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}`);
       changed();
       toast("Человек удалён");
-      await goto("/people/new", { replaceState: true });
+      await goto(personHref("new"), { replaceState: true });
     });
   }
 
@@ -221,7 +223,20 @@
 
 {#if !data}
   <p class="muted" role="status"><span class="spin"></span> Загружаю…</p>
-{:else if isNew}
+{:else}
+  {#if people.length || data.available !== false}
+    <nav class="people-strip" aria-label="Люди">
+      {#each people as p (p.id)}
+        {@const c = (p.name.length % 6) + 1}
+        <a class="person-chip" class:on={!isNew && p.id === personId} href={personHref(p.id)}>
+          <span class={"av c" + c}>{p.name.slice(0, 1).toUpperCase()}</span>
+          <span>{p.name}</span>
+        </a>
+      {/each}
+      <a class="person-chip add" class:on={isNew} href={personHref("new")}>{@html icon("plus")}<span>Новый человек</span></a>
+    </nav>
+  {/if}
+{#if isNew}
   <header class="ph who">
     <span class="ringbox"><span class="av big c5">+</span></span>
     <div>
@@ -229,11 +244,14 @@
       <p class="sub">Имя и голос. Дальше можно добавить образцы и настроить память</p>
     </div>
   </header>
+  {#if data.available === false && !people.length}
+    <p class="muted">На этой модели колонки нет встроенного узнавания по голосу.</p>
+  {:else}
   <section class="sec">
     <div class="sec-h"><h2>Основное</h2><p>Запись голоса — с явного согласия человека</p></div>
     <div class="sec-b">
       <form class="f" onsubmit={(event) => { event.preventDefault(); if (newName.trim()) void record(newName.trim()); }}>
-        <label for="new-person-name">Имя {@html tip("Как человек называется в списке слева и в разговоре.")}</label>
+        <label for="new-person-name">Имя {@html tip("Как человек называется в списке людей и в разговоре.")}</label>
         <span class="ctl">
           <input id="new-person-name" type="text" bind:value={newName} maxlength="40" autocomplete="off" placeholder="Например, Женя" disabled={!!busy} />
           <button type="submit" class="btn primary" disabled={!!busy || !newName.trim()}>
@@ -244,12 +262,13 @@
       </form>
     </div>
   </section>
+  {/if}
 {:else if !person}
-  <p class="muted">Человек не найден. <a href="/people/new">Создать нового</a></p>
+  <p class="muted">Человек не найден. <a href={personHref("new")}>Создать нового</a></p>
 {:else}
   {@const color = (person.name.length % 6) + 1}
   <header class="ph who selectable">
-    <select class="profile-picker" style="opacity:0" aria-label="Выбрать человека" value={person.id} onchange={(event) => { const v = event.currentTarget.value; if (v === "__new") void goto("/people/new"); else if (v !== person.id) void goto("/people/" + encodeURIComponent(v)); }}>
+    <select class="profile-picker" style="opacity:0" aria-label="Выбрать человека" value={person.id} onchange={(event) => { const v = event.currentTarget.value; if (v === "__new") void goto(personHref("new")); else if (v !== person.id) void goto(personHref(v)); }}>
       {#each people as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
       <option value="__new">Новый человек</option>
     </select>
@@ -410,8 +429,22 @@
     <button class="btn ghost danger" type="button" disabled={!!busy} onclick={removePerson}>Удалить</button>
   </div>
 {/if}
+{/if}
 
 <style>
+  :global(#view.pinned-page) .ph.who h1 { display: block; }
+  .people-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 18px; }
+  .person-chip {
+    display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px 4px 6px;
+    border-radius: 999px; border: 1px solid var(--soft-line); background: var(--card); color: var(--fg2);
+    font-size: 13.5px; font-weight: 560; text-decoration: none;
+    transition: background-color .14s, color .14s, border-color .14s;
+  }
+  .person-chip:hover { background: var(--raise); color: var(--fg); }
+  .person-chip.on { background: var(--acc-soft); border-color: color-mix(in srgb, var(--acc) 45%, transparent); color: var(--acc-ink); }
+  .person-chip .av { width: 24px; height: 24px; font-size: 12px; display: grid; place-items: center; border-radius: 50%; flex: none; }
+  .person-chip.add { padding: 4px 12px; }
+  .person-chip.add :global(.ic) { width: 15px; height: 15px; }
   textarea { width: 100%; }
   .pre { white-space: pre-wrap; }
   .voice-field { display: grid; gap: 10px; }

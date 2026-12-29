@@ -6,7 +6,7 @@
   import { arrangeMenu, menuPayload, moveItem, stepGroup, stepItem } from "#helpers/settingsMenu.js";
   import { reload } from "#state/panelState.js";
 
-  let { entries, menu, onDone } = $props();
+  let { entries, menu, desktop = false, pinPos = "top", onPinPos = null, onDone } = $props();
   // Черновик начинается с сохранённого порядка и дальше живёт сам.
   let groups = $state.raw(untrack(() => arrangeMenu(entries, menu)));
   let dragged = $state("");
@@ -105,6 +105,15 @@
   <button type="button" class="btn sm ghost danger" disabled={saving} onclick={() => { groups = arrangeMenu(entries, null); }}>Сбросить</button>
 </div>
 <p class="me-hint">Перетаскивайте пункты за точки. Скрытые остаются в поиске.</p>
+{#if desktop && onPinPos}
+  <div class="me-pinpos">
+    <span>Закреплённые разделы</span>
+    <div class="seg" role="group" aria-label="Место закреплённых разделов в левом меню">
+      <button type="button" class:on={pinPos !== "bottom"} aria-pressed={pinPos !== "bottom"} onclick={() => onPinPos("top")}>Под Умным домом</button>
+      <button type="button" class:on={pinPos === "bottom"} aria-pressed={pinPos === "bottom"} onclick={() => onPinPos("bottom")}>Под Ассистентами</button>
+    </div>
+  </div>
+{/if}
 <div class={["me-list", dragged && "busy"]} bind:this={list}>
   {#each rows as row (row.id)}
     {#if row.group}
@@ -129,6 +138,10 @@
   .me-top { display: flex; gap: 6px; padding: 14px 0 0; }
   .me-top .btn { flex: 1; min-width: 0; min-height: 32px; padding: 0 6px; font-size: 13px; }
   .me-hint { margin: 8px 4px 2px; font-size: 12px; line-height: 1.4; color: var(--fg2); }
+  .me-pinpos { display: grid; gap: 6px; margin: 10px 4px 4px; padding: 8px 0 10px; border-top: 1px solid var(--soft-line); border-bottom: 1px solid var(--soft-line); }
+  .me-pinpos > span { font-size: 12px; font-weight: 600; color: var(--fg2); }
+  .me-pinpos .seg { display: grid; grid-template-columns: 1fr; gap: 2px; width: 100%; padding: 3px; }
+  .me-pinpos .seg button { width: 100%; min-height: 28px; padding: 4px 8px; font-size: 12px; text-align: left; justify-content: flex-start; }
   .me-list.busy { user-select: none; cursor: grabbing; }
   .me-group { display: flex; align-items: center; gap: 2px; margin-top: 12px; }
   .me-group input[type=text] {

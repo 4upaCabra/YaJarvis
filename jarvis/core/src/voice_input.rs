@@ -74,6 +74,7 @@ pub(super) struct DoubleTalkDetector {
     in_rms_sum: f64,
     out_rms_sum: f64,
     out_rms_peak: f64,
+    warm_out_peak: f64,
     erle_sum: f64,
     last_delay_ms: i32,
 }
@@ -93,6 +94,7 @@ impl Default for DoubleTalkDetector {
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
             out_rms_peak: 0.0,
+            warm_out_peak: 0.0,
             erle_sum: 0.0,
             last_delay_ms: 0,
         }
@@ -110,6 +112,32 @@ impl DoubleTalkDetector {
     #[cfg(test)]
     pub(super) fn floor(&self) -> f64 {
         self.floor
+    }
+
+    /// Прогрев оценки эха в первые 550 мс ответа (без срабатывания перебивания).
+    pub(super) fn warm(&mut self, clean: &[i16], stats: CaptureStats) {
+        if clean.is_empty() {
+            return;
+        }
+        let level = rms(clean);
+        self.frames_seen += 1;
+        self.in_rms_sum += f64::from(stats.in_rms);
+        self.out_rms_sum += f64::from(stats.out_rms);
+        self.erle_sum += f64::from(stats.erle_db);
+        self.last_delay_ms = stats.delay_ms;
+        self.out_rms_peak = self.out_rms_peak.max(f64::from(stats.out_rms));
+        self.warm_out_peak = self.warm_out_peak.max(f64::from(stats.out_rms)).max(level);
+        let target = level.min(180.0);
+        if target > self.floor {
+            self.floor += (target - self.floor) * 0.12;
+        }
+    }
+
+    /// AEC3 почти не гасит эхо (ERLE < 6 дБ) и при этом после VQE в микрофон летит громкий остаток ответа.
+    pub(super) fn echo_leaking(&self, stats: CaptureStats) -> bool {
+        stats.echo_active
+            && (!stats.erle_db.is_finite() || stats.erle_db < 6.0)
+            && (self.warm_out_peak > 65.0 || f64::from(stats.in_rms) > 250.0)
     }
 
     /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
@@ -140,7 +168,7 @@ impl DoubleTalkDetector {
             } else {
                 (self.floor * 3.2).max(115.0)
             };
-            if stats.echo_active && !stats.converged {
+            if (stats.echo_active && !stats.converged) || self.echo_leaking(stats) {
                 threshold = threshold.max(280.0);
             }
             let active = level > threshold;
@@ -227,6 +255,7 @@ impl DoubleTalkDetector {
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
         self.out_rms_peak = 0.0;
+        self.warm_out_peak = 0.0;
         self.erle_sum = 0.0;
         self.last_delay_ms = 0;
         self.floor = self.floor.clamp(15.0, 90.0);
@@ -318,6 +347,57 @@ mod tests {
         assert_eq!(detector_gain(None), 1.0);
         assert_eq!(detector_gain(Some(0.5)), 1.0);
         assert_eq!(detector_gain(Some(20.0)), crate::cloud_voice::GEMINI_GAIN_OVER_REPLY);
+    }
+
+    #[test]
+    fn weak_aec_with_loud_residual_echo_is_marked_leaking() {
+        let mut det = DoubleTalkDetector::default();
+        let stats = CaptureStats {
+            in_rms: 1200.0,
+            out_rms: 220.0,
+            render_rms: 1200.0,
+            erle_db: 0.2,
+            delay_ms: 156,
+            echo_active: true,
+            converged: true,
+        };
+        let frame: Vec<_> = (0..160).map(|n| speech(n, 220.0)).collect();
+        det.warm(&frame, stats);
+        assert!(det.echo_leaking(stats));
+    }
+
+    #[test]
+    fn quiet_vqe_speaker_like_midi_is_not_marked_leaking() {
+        let mut det = DoubleTalkDetector::default();
+        let stats = CaptureStats {
+            in_rms: 8.0,
+            out_rms: 12.0,
+            render_rms: 900.0,
+            erle_db: 0.2,
+            delay_ms: 148,
+            echo_active: true,
+            converged: true,
+        };
+        let frame: Vec<_> = (0..160).map(|n| speech(n, 12.0)).collect();
+        det.warm(&frame, stats);
+        assert!(!det.echo_leaking(stats));
+    }
+
+    #[test]
+    fn converged_aec_is_not_marked_leaking() {
+        let mut det = DoubleTalkDetector::default();
+        let stats = CaptureStats {
+            in_rms: 1200.0,
+            out_rms: 120.0,
+            render_rms: 1200.0,
+            erle_db: 18.0,
+            delay_ms: 40,
+            echo_active: true,
+            converged: true,
+        };
+        let frame: Vec<_> = (0..160).map(|n| speech(n, 120.0)).collect();
+        det.warm(&frame, stats);
+        assert!(!det.echo_leaking(stats));
     }
 
     #[test]

@@ -46,6 +46,7 @@ export const ICON_NAMES = {
   pin: "push-pin thumbtack pinned pushpin", eye: "visibility view",
   eyeOff: "eye-off visibility-off eye-slash eye-closed hide",
   palette: "color-lens swatches swatch paint swatchbook", grip: "grip-vertical dots-six-vertical drag-indicator draggable",
+  users: "user-group users-2 people group account-group",
   bulb: "lightbulb light-bulb lamp", main: "lamp-ceiling chandelier ceiling-light lamp-pendant",
   thermo: "thermometer temperature device-thermostat thermostat thermometer-simple", fan: "propeller mode-fan wind",
   drop: "droplet water-drop humidity", plug: "power outlet socket", blinds: "curtains window-blinds roller-shades",
