@@ -70,6 +70,7 @@ mod voice_error;
 mod station_diagnostics;
 mod cloud_voice;
 mod classic_voice;
+mod tts_stream;
 mod net;
 mod plugins;
 mod quasar_state;

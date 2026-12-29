@@ -737,7 +737,12 @@ fn recover_after_tools(
     Some(BrainReply { text, close_dialog })
 }
 
-pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, mut defs: Vec<Value>) -> Result<BrainReply, String> {
+pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, defs: Vec<Value>) -> Result<BrainReply, String> {
+    ask_codex_with_history_detail_stream(host, auth, p, instructions, history, text, tools, defs, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, mut defs: Vec<Value>, on_delta: Option<tokio::sync::mpsc::UnboundedSender<String>>) -> Result<BrainReply, String> {
     let model = if p.effective_llm_model().is_empty() { BACKEND_MODELS[0].to_string() } else { p.effective_llm_model().to_string() };
     let effort = subscription_effort(&model, &p.effort);
     if p.web_search {
@@ -780,7 +785,12 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
         };
         let body = json!({"model": model, "instructions": instructions, "input": input, "tools": defs, "tool_choice": "auto",
             "parallel_tool_calls": false, "reasoning": {"effort": effort}, "store": false, "stream": true, "include": []});
-        let r = match n.request("codex.request", json!({"auth": auth, "session": session, "timeout": crate::llm::answer_limit().as_secs(), "body": body}), step_timeout).await {
+        let req_params = json!({"auth": auth, "session": session, "timeout": crate::llm::answer_limit().as_secs(), "body": body});
+        let req_res = match on_delta.as_ref() {
+            Some(tx) => n.request_stream("codex.request", req_params, step_timeout, tx.clone()).await,
+            None => n.request("codex.request", req_params, step_timeout).await,
+        };
+        let r = match req_res {
             Ok(r) => r,
             Err(e) => {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
@@ -792,6 +802,11 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
         };
         let answer = r.get("answer").or(r.get("Answer")).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let calls = r.get("calls").or(r.get("Calls")).and_then(Value::as_array).cloned().unwrap_or_default();
+        if !calls.is_empty() && !answer.is_empty()
+            && let Some(tx) = on_delta.as_ref()
+        {
+            let _ = tx.send("\n".to_string());
+        }
         if calls.is_empty() {
             if answer.is_empty() {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {

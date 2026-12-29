@@ -1040,6 +1040,30 @@ impl Runtime {
             _ => Err("Провайдер не отдаёт речь потоком".into()),
         }
     }
+    /// Потоковый запрос к встроенному LLM-провайдеру; для внешних процессов/Lua работает как обычный `request`.
+    pub async fn request_stream(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Builtin(b) => b.request_stream(method, params, timeout, on_delta).await,
+            _ => self.request(method, params, timeout).await,
+        }
+    }
+    /// Потоковый TTS-ответ (PCM 24 кГц) для встроенных провайдеров (`openai`, `elevenlabs`).
+    pub async fn tts_stream(
+        &self,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Option<(reqwest::Response, usize)>, String> {
+        match self {
+            Self::Builtin(b) => b.tts_stream(params, timeout).await,
+            _ => Ok(None),
+        }
+    }
     pub async fn notify(&self, method:&str, params:Value)->Result<(),String> {
         match self {
             _=>self.request(method,params,Duration::from_secs(3)).await.map(|_|()),
@@ -1153,9 +1177,34 @@ pub struct Host {
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
+    tts_clients: Mutex<BTreeMap<String, (Value, reqwest::Client)>>,
+    tts_stream_plugins: Mutex<std::collections::BTreeSet<String>>,
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+}
+
+/// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
+pub struct PluginTtsStream {
+    pub response: reqwest::Response,
+    pub rate: usize,
+    pub format: crate::tts_stream::PcmFormat,
+}
+
+/// Ошибка открытия потокового TTS-запроса от плагина.
+pub enum PluginTtsOpenError {
+    /// Сервер ответил HTTP-ошибкой до начала звука (плагин может переключить ключ/модель через fallback).
+    HttpStatus { status: u16, message: String },
+    /// Сетевая, политическая (`network_allow`) или форматная ошибка.
+    Other(String),
+}
+
+impl PluginTtsOpenError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::HttpStatus { message, .. } | Self::Other(message) => message,
+        }
+    }
 }
 
 /// Аккаунты Яндекс Музыки, как их видит плагин.
@@ -1209,6 +1258,8 @@ impl Host {
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
+            tts_clients: Mutex::default(),
+            tts_stream_plugins: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
         });
@@ -1664,6 +1715,8 @@ impl Host {
                 (self.hooks.event)(&manifest, "exit", Value::Null);
             }
         }
+        self.tts_clients.lock().unwrap().remove(id);
+        self.tts_stream_plugins.lock().unwrap().remove(id);
         if vpn {
             self.vpn_changed.notify_one();
         }
@@ -1689,6 +1742,8 @@ impl Host {
         for rt in builtins {
             rt.stop().await;
         }
+        self.tts_clients.lock().unwrap().clear();
+        self.tts_stream_plugins.lock().unwrap().clear();
     }
 
     /// Запущенные плагины по алфавиту id (при одинаковых именах инструментов побеждает первый).
@@ -1948,6 +2003,203 @@ impl Host {
             _ => return Err("Плагин не поддерживает озвучку".into()),
         };
         result.map_err(|error| clip(&error, 300))
+    }
+
+    /// Подтвердил ли загруженный TTS-плагин поддержку потокового контракта `stream`.
+    pub fn plugin_supports_tts_stream(&self, id: &str) -> bool {
+        self.tts_stream_plugins.lock().unwrap().contains(id)
+    }
+
+    /// Запомнить, что TTS-плагин `id` поддерживает потоковый контракт `stream` (сбрасывается при перезапуске/удалении плагина).
+    pub fn mark_plugin_tts_stream(&self, id: &str) {
+        self.tts_stream_plugins.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// Открывает потоковый HTTP-запрос TTS по дескриптору `{ url, method?, headers?, body? | body_base64?, rate?, format?, timeout_ms? }`,
+    /// который вернул TTS-плагин. Строго проверяет права `network`, `network_allow`, редиректы и маршрут VPN.
+    pub async fn open_plugin_tts_stream(&self, id: &str, spec: &Value) -> Result<PluginTtsStream, PluginTtsOpenError> {
+        let (allowed, tls_roots) = {
+            let installed = self.inner.lock().unwrap();
+            let plugin = installed
+                .plugins
+                .get(id)
+                .ok_or_else(|| PluginTtsOpenError::Other(format!("Плагин озвучки «{id}» не найден")))?;
+            if !plugin.manifest.permissions.iter().any(|p| p == "network") {
+                return Err(PluginTtsOpenError::Other("У плагина нет права network для потокового TTS".into()));
+            }
+            (plugin.manifest.network_allow.clone(), plugin.manifest.tls_roots.clone())
+        };
+        let url_str = spec["url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: не указан url".into()))?;
+        let mut url = reqwest::Url::parse(url_str)
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный url".into()))?;
+        let url_ok = |u: &reqwest::Url| -> bool {
+            matches!(u.scheme(), "http" | "https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str().is_some_and(|h| permitted_host(h, &u.origin().ascii_serialization(), &allowed))
+        };
+        if !url_ok(&url) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS: домен не разрешён в network_allow".into()));
+        }
+        let method_str = spec["method"].as_str().unwrap_or("POST");
+        let method = reqwest::Method::from_bytes(method_str.as_bytes())
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный HTTP метод".into()))?;
+        if !matches!(method, reqwest::Method::POST | reqwest::Method::GET) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS поддерживает только GET и POST".into()));
+        }
+        let rate = spec["rate"].as_u64().unwrap_or(24000) as usize;
+        if !matches!(rate, 16000 | 24000 | 48000) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS: неверная частота rate".into()));
+        }
+        let format = crate::tts_stream::PcmFormat::parse(spec["format"].as_str())
+            .map_err(PluginTtsOpenError::Other)?;
+        let req_timeout = Duration::from_millis(
+            spec["timeout_ms"].as_u64().unwrap_or(20_000).clamp(1_000, 30_000),
+        );
+        let raw_body: Vec<u8> = if let Some(b) = spec.get("body").filter(|v| !v.is_null()) {
+            let s = b
+                .as_str()
+                .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: body должен быть строкой".into()))?;
+            if s.len() > 1024 * 1024 {
+                return Err(PluginTtsOpenError::Other("Потоковый TTS: body больше 1 МБ".into()));
+            }
+            s.as_bytes().to_vec()
+        } else if let Some(b) = spec.get("body_base64").filter(|v| !v.is_null()) {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+            let s = b
+                .as_str()
+                .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: body_base64 должен быть строкой".into()))?;
+            let bytes = B64
+                .decode(s)
+                .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный body_base64".into()))?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(PluginTtsOpenError::Other("Потоковый TTS: body_base64 больше 1 МБ".into()));
+            }
+            bytes
+        } else {
+            Vec::new()
+        };
+        let headers: BTreeMap<String, String> = spec
+            .get("headers")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверные headers".into()))?
+            .unwrap_or_default();
+
+        let route = (self.hooks.network)(id);
+        if let Some(error) = route["error"].as_str().filter(|s| !s.is_empty()) {
+            return Err(PluginTtsOpenError::Other(error.to_owned()));
+        }
+        let client = self
+            .plugin_tts_http_client(id, &route, &tls_roots)
+            .map_err(PluginTtsOpenError::Other)?;
+
+        for _ in 0..4 {
+            let mut req = client.request(method.clone(), url.clone());
+            for (k, v) in &headers {
+                if k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: недопустимый символ в заголовке".into()));
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if !raw_body.is_empty() {
+                req = req.body(raw_body.clone());
+            }
+            let response = match tokio::time::timeout(req_timeout, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.tts_clients.lock().unwrap().remove(id);
+                    return Err(PluginTtsOpenError::Other(format!(
+                        "Потоковый TTS ({id}): {}",
+                        crate::net::short(&e)
+                    )));
+                }
+                Err(_) => {
+                    self.tts_clients.lock().unwrap().remove(id);
+                    return Err(PluginTtsOpenError::Other(format!(
+                        "Потоковый TTS ({id}): сервис не ответил вовремя"
+                    )));
+                }
+            };
+            if response.status().is_redirection()
+                && let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            {
+                let next = url
+                    .join(loc)
+                    .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный redirect".into()))?;
+                if !url_ok(&next) {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: redirect вне network_allow".into()));
+                }
+                if url.scheme() == "https" && next.scheme() != "https" {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: небезопасный HTTP redirect".into()));
+                }
+                if next.origin() != url.origin() && !headers.is_empty() {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: redirect с заголовками на другой домен".into()));
+                }
+                url = next;
+                continue;
+            }
+            let status = response.status();
+            if !status.is_success() {
+                return Err(PluginTtsOpenError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!("Потоковый TTS ({id}): HTTP {}", status.as_u16()),
+                });
+            }
+            return Ok(PluginTtsStream { response, rate, format });
+        }
+        Err(PluginTtsOpenError::Other("Потоковый TTS: слишком много redirect".into()))
+    }
+
+    fn plugin_tts_http_client(&self, id: &str, route: &Value, tls_roots: &[String]) -> Result<reqwest::Client, String> {
+        let mut g = self.tts_clients.lock().unwrap();
+        if let Some((prev, client)) = g.get(id)
+            && prev == route
+        {
+            return Ok(client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2)
+            .tcp_keepalive(Duration::from_secs(20))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+            .http2_keep_alive_timeout(Duration::from_secs(8))
+            .http2_keep_alive_while_idle(true);
+        for name in tls_roots {
+            match name.as_str() {
+                "russian_trusted" => {
+                    const RUSSIAN_TRUSTED_ROOT: &[u8] = include_bytes!("../../certs/russian_trusted_root_ca.pem");
+                    let cert = reqwest::Certificate::from_pem(RUSSIAN_TRUSTED_ROOT).map_err(|e| e.to_string())?;
+                    builder = builder.add_root_certificate(cert);
+                }
+                other => return Err(format!("неизвестный корень сертификатов «{other}»")),
+            }
+        }
+        if let Some(socks) = route["socks"].as_str() {
+            let address: std::net::SocketAddr = socks.parse().map_err(|_| "неверный SOCKS VPN".to_string())?;
+            let user = route["user"].as_str().unwrap_or("");
+            let pass = route["pass"].as_str().unwrap_or("");
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err("неверный SOCKS VPN".into());
+            }
+            builder = builder.proxy(
+                reqwest::Proxy::all(format!("socks5h://{socks}"))
+                    .map_err(|e| e.to_string())?
+                    .basic_auth(user, pass),
+            );
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
+        g.insert(id.to_owned(), (route.clone(), client.clone()));
+        Ok(client)
     }
 
     pub async fn plugin_tts_voices(&self, id: &str) -> Result<Value, String> {

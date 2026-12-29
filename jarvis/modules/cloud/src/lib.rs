@@ -406,6 +406,381 @@ impl Provider {
         }
         Ok(value)
     }
+
+    /// Потоковый синтез речи (PCM 24 кГц s16le) без буферизации всего ответа и без base64.
+    pub async fn tts_stream(&self, params: Value, network: Value) -> Result<(reqwest::Response, usize), String> {
+        let key = params["key"].as_str().unwrap_or("").trim();
+        if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| b < 33 || b > 126) {
+            return Err("Неверный API-ключ".into());
+        }
+        if !params["body"].is_object() {
+            return Err("Нужен объект body".into());
+        }
+        let build = |client: &reqwest::Client| -> Result<reqwest::RequestBuilder, String> {
+            match self.id {
+                #[cfg(feature = "openai")]
+                "openai" => {
+                    let mut body = params["body"].clone();
+                    body["response_format"] = json!("pcm");
+                    Ok(client.post(self.base.join("v1/audio/speech").unwrap()).json(&body))
+                }
+                #[cfg(feature = "elevenlabs")]
+                "elevenlabs" => {
+                    let voice = params["voice"].as_str().unwrap_or("");
+                    if !segment_valid(voice) {
+                        return Err("Неверный ID голоса".into());
+                    }
+                    Ok(client
+                        .post(self.base.join(&format!("v1/text-to-speech/{voice}/stream")).unwrap())
+                        .query(&[("output_format", "pcm_24000")])
+                        .json(&params["body"]))
+                }
+                _ => Err(format!("{} не поддерживает потоковый TTS", self.id)),
+            }
+        };
+        let via_vpn = network["socks"].as_str().is_some();
+        let active_client = self.client_for(&network, false)?;
+        let request = build(&active_client)?;
+        let mut response = match self.authenticate(request, key).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if should_retry_transport(&err) {
+                    self.client.lock().unwrap().take();
+                    let retry_client = build_client(&network, true)?;
+                    let retry_req = build(&retry_client)?;
+                    self.authenticate(retry_req, key)
+                        .send()
+                        .await
+                        .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?
+                } else {
+                    return Err(classify_net_error_with_route("Нет соединения с провайдером", &err, via_vpn));
+                }
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = header_retry_after(response.headers());
+            let bytes = read_body(&mut response, 256 * 1024).await.unwrap_or_default();
+            let detail = format_http_error_detail(key, retry_after, &bytes);
+            return Err(format!("{} ответил {}: {detail}", self.id, status.as_u16()));
+        }
+        Ok((response, 24000))
+    }
+
+    /// Потоковый текстовый запрос LLM (SSE): отдаёт дельты текста по мере генерации,
+    /// а в конце возвращает JSON в том же формате, что и `request`.
+    pub async fn request_stream(
+        &self,
+        params: Value,
+        network: Value,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<Value, String> {
+        let op = params["op"].as_str().unwrap_or("");
+        if op != "text" || !matches!(self.id, "openai" | "grok" | "gemini") {
+            return self.request(params, network).await;
+        }
+        let key = params["key"].as_str().unwrap_or("").trim();
+        if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| b < 33 || b > 126) {
+            return Err("Неверный API-ключ".into());
+        }
+        if !params["body"].is_object() {
+            return Err("Нужен объект body".into());
+        }
+        let model = params["model"].as_str().unwrap_or("");
+        let build = |client: &reqwest::Client| -> Result<reqwest::RequestBuilder, String> {
+            match self.id {
+                #[cfg(feature = "openai")]
+                "openai" => {
+                    let mut body = params["body"].clone();
+                    body["stream"] = json!(true);
+                    Ok(client
+                        .post(self.base.join("v1/responses").unwrap())
+                        .timeout(text_timeout(&params))
+                        .header("Accept", "text/event-stream")
+                        .json(&body))
+                }
+                #[cfg(feature = "grok")]
+                "grok" => {
+                    let mut body = params["body"].clone();
+                    body["stream"] = json!(true);
+                    Ok(client
+                        .post(self.base.join("v1/chat/completions").unwrap())
+                        .timeout(text_timeout(&params))
+                        .header("Accept", "text/event-stream")
+                        .json(&body))
+                }
+                #[cfg(feature = "gemini")]
+                "gemini" => {
+                    if !segment_valid(model) {
+                        return Err("Неверная модель Gemini".into());
+                    }
+                    Ok(client
+                        .post(self.base.join(&format!("v1beta/models/{model}:streamGenerateContent")).unwrap())
+                        .query(&[("alt", "sse")])
+                        .header("Accept", "text/event-stream")
+                        .json(&params["body"]))
+                }
+                _ => Err(format!("{} не поддерживает потоковый текст", self.id)),
+            }
+        };
+        let via_vpn = network["socks"].as_str().is_some();
+        let mut active_client = self.client_for(&network, false)?;
+        let req = build(&active_client)?;
+        let mut response = match self.authenticate(req, key).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if should_retry_transport(&err) {
+                    self.client.lock().unwrap().take();
+                    active_client = build_client(&network, true)?;
+                    let retry_req = build(&active_client)?;
+                    self.authenticate(retry_req, key)
+                        .send()
+                        .await
+                        .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?
+                } else {
+                    return Err(classify_net_error_with_route("Нет соединения с провайдером", &err, via_vpn));
+                }
+            }
+        };
+        let mut status = response.status();
+        if !status.is_success() {
+            let mut retry_after = header_retry_after(response.headers());
+            let mut bytes = read_body(&mut response, 512 * 1024).await?;
+            if self.id == "gemini" && gemini_rejected_key(status, &bytes) {
+                let retry_req = build(&active_client)?;
+                response = retry_req
+                    .query(&[("key", key)])
+                    .send()
+                    .await
+                    .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?;
+                status = response.status();
+                if !status.is_success() {
+                    retry_after = header_retry_after(response.headers());
+                    bytes = read_body(&mut response, 512 * 1024).await?;
+                    let detail = format_http_error_detail(key, retry_after, &bytes);
+                    return Err(format!("{} ответил {}: {detail}", self.id, status.as_u16()));
+                }
+            } else {
+                let detail = format_http_error_detail(key, retry_after, &bytes);
+                return Err(format!("{} ответил {}: {detail}", self.id, status.as_u16()));
+            }
+        }
+        match self.id {
+            #[cfg(feature = "openai")]
+            "openai" => read_openai_responses_sse(response, &on_delta).await,
+            #[cfg(feature = "grok")]
+            "grok" => read_chat_completions_sse(response, &on_delta).await,
+            #[cfg(feature = "gemini")]
+            "gemini" => read_gemini_sse(response, &on_delta).await,
+            _ => Err(format!("{} не поддерживает потоковый текст", self.id)),
+        }
+    }
+}
+
+#[cfg(any(feature = "openai", feature = "grok", feature = "gemini"))]
+async fn read_sse_events(
+    mut response: reqwest::Response,
+    mut on_event: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut pending = Vec::new();
+    let mut total = 0usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Обрыв потокового ответа провайдера".to_string())?
+    {
+        total += chunk.len();
+        if total > 16 * 1024 * 1024 {
+            return Err("Слишком большой потоковый ответ провайдера".into());
+        }
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let text = std::str::from_utf8(&line)
+                .map_err(|_| "Неверная кодировка SSE-ответа".to_string())?
+                .trim_end();
+            let Some(data) = text.strip_prefix("data:").map(str::trim_start) else {
+                continue;
+            };
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if on_event(data)? {
+                return Ok(());
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let text = std::str::from_utf8(&pending)
+            .map_err(|_| "Неверная кодировка SSE-ответа".to_string())?
+            .trim();
+        if let Some(data) = text.strip_prefix("data:").map(str::trim_start)
+            && !data.is_empty()
+            && data != "[DONE]"
+        {
+            let _ = on_event(data)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "openai")]
+async fn read_openai_responses_sse(
+    response: reqwest::Response,
+    on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<Value, String> {
+    let mut output: Vec<Value> = Vec::new();
+    let mut delta_text = String::new();
+    let mut completed = false;
+    read_sse_events(response, |data| {
+        let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие OpenAI".to_string())?;
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                    delta_text.push_str(delta);
+                    let _ = on_delta.send(delta.to_owned());
+                }
+            }
+            Some("response.output_item.done") => {
+                if output.len() < 512 {
+                    output.push(event["item"].clone());
+                }
+            }
+            Some("response.completed") => {
+                completed = true;
+                if let Some(items) = event["response"]["output"].as_array().filter(|i| !i.is_empty()) {
+                    output = items.clone();
+                }
+                return Ok(true);
+            }
+            Some("response.failed" | "response.incomplete" | "error") => {
+                let msg = event["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["error"]["message"].as_str())
+                    .or_else(|| event["message"].as_str())
+                    .unwrap_or("OpenAI не завершил потоковый ответ");
+                return Err(msg.chars().take(200).collect());
+            }
+            _ => {}
+        }
+        Ok(false)
+    })
+    .await?;
+    if !completed && output.is_empty() && delta_text.is_empty() {
+        return Err("Ответ OpenAI оборван до завершения".into());
+    }
+    if output.is_empty() && !delta_text.is_empty() {
+        output.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": delta_text}]}));
+    }
+    Ok(json!({"output": output}))
+}
+
+#[cfg(feature = "grok")]
+async fn read_chat_completions_sse(
+    response: reqwest::Response,
+    on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<Value, String> {
+    let mut content = String::new();
+    let mut calls: Vec<(String, String, String)> = Vec::new();
+    read_sse_events(response, |data| {
+        let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие Grok".to_string())?;
+        if let Some(err) = event.get("error").filter(|e| !e.is_null()) {
+            let msg = err["message"].as_str().unwrap_or("Grok вернул ошибку в потоке");
+            return Err(msg.chars().take(200).collect());
+        }
+        let delta = &event["choices"][0]["delta"];
+        if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+            content.push_str(text);
+            let _ = on_delta.send(text.to_owned());
+        }
+        if let Some(tc_list) = delta["tool_calls"].as_array() {
+            for tc in tc_list {
+                let idx = tc["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+                if idx >= 32 {
+                    return Err("Модель вернула слишком много инструментов".into());
+                }
+                while calls.len() <= idx {
+                    calls.push((String::new(), String::new(), String::new()));
+                }
+                if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                    calls[idx].0.push_str(id);
+                }
+                if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                    calls[idx].1.push_str(name);
+                }
+                if let Some(args) = tc["function"]["arguments"].as_str().filter(|s| !s.is_empty()) {
+                    calls[idx].2.push_str(args);
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    let mut msg = json!({"role": "assistant", "content": content});
+    if !calls.is_empty() {
+        let tc: Vec<Value> = calls
+            .into_iter()
+            .map(|(id, name, arguments)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}))
+            .collect();
+        msg["tool_calls"] = Value::Array(tc);
+    }
+    Ok(json!({"choices": [{"message": msg}]}))
+}
+
+#[cfg(feature = "gemini")]
+async fn read_gemini_sse(
+    response: reqwest::Response,
+    on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<Value, String> {
+    let mut parts: Vec<Value> = Vec::new();
+    let mut grounding: Option<Value> = None;
+    read_sse_events(response, |data| {
+        let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие Gemini".to_string())?;
+        if let Some(err) = event.get("error").filter(|e| !e.is_null()) {
+            let msg = err["message"].as_str().unwrap_or("Gemini вернул ошибку в потоке");
+            return Err(msg.chars().take(200).collect());
+        }
+        let cand = &event["candidates"][0];
+        if cand.get("groundingMetadata").is_some_and(|g| !g.is_null()) {
+            grounding = Some(cand["groundingMetadata"].clone());
+        }
+        if let Some(chunk_parts) = cand["content"]["parts"].as_array() {
+            for part in chunk_parts {
+                if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                    let is_thought = part["thought"] == true;
+                    if !is_thought {
+                        let _ = on_delta.send(text.to_owned());
+                    }
+                    // Склеиваем подряд идущие текстовые части одного типа (не мысль / мысль) для компактной истории.
+                    if let Some(last) = parts.last_mut()
+                        && last.get("text").is_some()
+                        && (last["thought"] == true) == is_thought
+                        && last.get("functionCall").is_none()
+                    {
+                        if let Some(prev) = last["text"].as_str() {
+                            let mut combined = prev.to_owned();
+                            combined.push_str(text);
+                            last["text"] = Value::String(combined);
+                            continue;
+                        }
+                    }
+                    parts.push(part.clone());
+                } else if part["functionCall"].is_object() {
+                    parts.push(part.clone());
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if parts.is_empty() {
+        return Err("Gemini не вернул ответ".into());
+    }
+    let mut candidate = json!({"content": {"role": "model", "parts": parts}});
+    if let Some(gm) = grounding {
+        candidate["groundingMetadata"] = gm;
+    }
+    Ok(json!({"candidates": [candidate]}))
 }
 
 #[cfg(feature = "gemini")]
@@ -1650,5 +2025,129 @@ mod tests {
         assert_eq!(gemini_stt_result(&json!({"candidates":[{"content":{"parts":[{"text":" \n"}]}}]})), Ok(json!({"text": ""})));
         assert_eq!(gemini_stt_result(&json!({"candidates":[{"content":{"parts":[{"text":" привет "}]}}]})), Ok(json!({"text": "привет"})));
         assert!(gemini_stt_result(&json!({"promptFeedback":{"blockReason":"SAFETY"}})).is_err());
+    }
+
+    #[cfg(all(feature = "openai", feature = "elevenlabs"))]
+    #[tokio::test]
+    async fn cloud_tts_stream_returns_raw_pcm_chunks() {
+        for (id, expected_path) in [("openai", "/v1/audio/speech"), ("elevenlabs", "/v1/text-to-speech/voice1/stream?output_format=pcm_24000")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut provider = Provider::new(id).unwrap();
+            provider.base = format!("http://{addr}/").parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = vec![0u8; 4096];
+                let n = socket.read(&mut raw).await.unwrap();
+                let req = String::from_utf8_lossy(&raw[..n]);
+                assert!(req.starts_with(&format!("POST {expected_path} ")), "{req}");
+                let pcm: Vec<u8> = vec![1, 0, 2, 0, 3, 0, 4, 0];
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            pcm.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(&pcm).await.unwrap();
+            });
+            let (mut resp, rate) = provider
+                .tts_stream(json!({"key":"sk-test","voice":"voice1","body":{"text":"hi"}}), json!({}))
+                .await
+                .unwrap();
+            assert_eq!(rate, 24000);
+            let mut got = Vec::new();
+            while let Some(c) = resp.chunk().await.unwrap() {
+                got.extend_from_slice(&c);
+            }
+            assert_eq!(got, vec![1, 0, 2, 0, 3, 0, 4, 0]);
+            server.await.unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "openai", feature = "grok", feature = "gemini"))]
+    #[tokio::test]
+    async fn cloud_text_stream_emits_deltas_for_openai_grok_and_gemini() {
+        // OpenAI Responses SSE
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut provider = Provider::new("openai").unwrap();
+            provider.base = format!("http://{addr}/").parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Раз. \"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Два.\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Раз. Два.\"}]}]}}\n\n"
+                );
+                sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let res = provider.request_stream(json!({"op":"text","key":"sk-1","body":{"model":"gpt-5","input":[]}}), json!({}), tx).await.unwrap();
+            assert_eq!(res["output"][0]["content"][0]["text"], "Раз. Два.");
+            assert_eq!(rx.recv().await.as_deref(), Some("Раз. "));
+            assert_eq!(rx.recv().await.as_deref(), Some("Два."));
+            server.await.unwrap();
+        }
+        // Grok Chat Completions SSE (including tool_calls reconstruction)
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut provider = Provider::new("grok").unwrap();
+            provider.base = format!("http://{addr}/").parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"SPb\\\"}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let res = provider.request_stream(json!({"op":"text","key":"xai-1","body":{"model":"grok-4","messages":[]}}), json!({}), tx).await.unwrap();
+            assert_eq!(res["choices"][0]["message"]["content"], "Привет");
+            assert_eq!(res["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "weather");
+            assert_eq!(res["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"city\":\"SPb\"}");
+            assert_eq!(rx.recv().await.as_deref(), Some("Привет"));
+            server.await.unwrap();
+        }
+        // Gemini SSE (thought parts must NOT be emitted to on_delta!)
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut provider = Provider::new("gemini").unwrap();
+            provider.base = format!("http://{addr}/").parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = concat!(
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"internal thought\",\"thought\":true}]}}]}\n\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Ответ \"}]}}]}\n\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"готов.\"}]}}]}\n\n"
+                );
+                sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let res = provider.request_stream(json!({"op":"text","key":"AIza-1","model":"gemini-3.8-flash","body":{"contents":[]}}), json!({}), tx).await.unwrap();
+            let parts = res["candidates"][0]["content"]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0]["thought"], true);
+            assert_eq!(parts[1]["text"], "Ответ готов.");
+            assert_eq!(rx.recv().await.as_deref(), Some("Ответ "));
+            assert_eq!(rx.recv().await.as_deref(), Some("готов."));
+            assert!(rx.try_recv().is_err());
+            server.await.unwrap();
+        }
     }
 }
