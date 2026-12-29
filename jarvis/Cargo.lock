@@ -1246,7 +1246,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-chatgpt"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-cloud"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-dsp"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-home-common"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-native-plugins"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "jarvis-plugin-sdk",
 ]
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-setup"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-station"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "libc",
  "serde",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-station2-ezsp"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "getrandom 0.3.4",
  "zigbee-ash",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-vpn"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-yandexhome"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "axum",
  "jarvis-home-common",
