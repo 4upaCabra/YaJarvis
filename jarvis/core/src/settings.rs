@@ -671,10 +671,26 @@ pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
+/// Раскладка карточек панели. Не входит в конфигурацию плагина и голосовой каталог.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HaCategories {
+    pub custom: BTreeMap<String, String>,
+    pub assignments: BTreeMap<String, String>,
+}
+
+impl HaCategories {
+    fn is_empty(&self) -> bool {
+        self.custom.is_empty() && self.assignments.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub home_assistant: Value,
+    #[serde(skip_serializing_if = "HaCategories::is_empty")]
+    pub ha_categories: HaCategories,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
     pub ha_sound_target: String,
@@ -886,6 +902,7 @@ impl Default for Settings {
         extra.insert("bg_to".into(), Value::from("gdrive"));
         Settings {
             home_assistant: Value::Object(Map::new()),
+            ha_categories: HaCategories::default(),
             ha_bridge_token: String::new(),
             ha_sound_target: String::new(),
             ha_phrases: vec![],
@@ -1031,6 +1048,14 @@ pub fn has_all(v: &Value, keys: &[&str]) -> bool {
 }
 
 impl Settings {
+    /// Один и тот же идентификатор карточки может означать разные приборы в двух домах.
+    pub fn set_home_assistant(&mut self, config: Value) {
+        if self.home_assistant.get("url") != config.get("url") {
+            self.ha_categories = HaCategories::default();
+        }
+        self.home_assistant = config;
+    }
+
     /// Ночью ставить новые версии официальных плагинов.
     pub fn auto_official_plugins(&self) -> bool {
         self.update_auto_official.unwrap_or(self.update_auto)
