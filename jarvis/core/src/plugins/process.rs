@@ -277,7 +277,21 @@ pub fn check_binary(bytes: &[u8], arch: &str) -> Result<(), String> {
 /// Протокол 2: двусторонний RPC, плагин сам зовёт ядро (`plugins.call`, `realtime.event`…).
 pub const RPC_API: u64 = rpc::PROTOCOL;
 
-type Link = Arc<std::sync::Mutex<Option<Peer>>>;
+// All Classic dialogs on one connection share the Open-through-Cancel lock.
+// A restarted process gets its own lock along with its new peer.
+#[derive(Clone)]
+pub(crate) struct Connection {
+    pub(crate) peer: Peer,
+    pub(crate) stream_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Connection {
+    fn new(peer: &Peer) -> Self {
+        Self { peer: peer.clone(), stream_lock: Arc::default() }
+    }
+}
+
+type Link = Arc<std::sync::Mutex<Option<Connection>>>;
 
 pub struct Process {
     tx: mpsc::Sender<Call>,
@@ -409,7 +423,7 @@ impl Process {
     ) -> Result<Arc<Self>, String> {
         let (mut child, mut group, peer, init) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
         let tools = valid_tools(&init);
-        let link: Link = Arc::new(std::sync::Mutex::new(Some(peer.clone())));
+        let link: Link = Arc::new(std::sync::Mutex::new(Some(Connection::new(&peer))));
         let (tx, _) = mpsc::channel::<Call>(1);
         let (stop, mut stopped) = watch::channel(false);
         let (alive, running) = watch::channel(ProcessState::Running);
@@ -472,7 +486,7 @@ impl Process {
                             child = next_child;
                             group = next_group;
                             peer = next_peer;
-                            *supervised.lock().unwrap() = Some(peer.clone());
+                            *supervised.lock().unwrap() = Some(Connection::new(&peer));
                             alive.send_replace(ProcessState::Running);
                             break;
                         }
@@ -499,8 +513,13 @@ impl Process {
         }))
     }
 
-    pub(super) fn peer(&self) -> Option<Peer> {
-        self.rpc.as_ref()?.lock().unwrap().clone()
+    fn peer(&self) -> Option<Peer> {
+        self.rpc.as_ref()?.lock().ok()?.as_ref().map(|link| link.peer.clone())
+    }
+
+    pub(super) fn stream_connection(&self) -> Option<Connection> {
+        let link = self.rpc.as_ref()?.lock().ok()?;
+        link.as_ref().filter(|link| link.peer.running()).cloned()
     }
 
     /// Без ожидания ответа: событие или настройки.

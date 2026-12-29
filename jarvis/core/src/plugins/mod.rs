@@ -567,6 +567,11 @@ pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bo
 }
 
 impl Manifest {
+    fn supports_streaming_stt(&self) -> bool {
+        self.kind == "rust" && self.api == 2 && self.provides("stt")
+            && self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
+    }
+
     pub fn provides(&self, cap: &str) -> bool {
         self.provides.iter().any(|c| c == cap)
     }
@@ -631,9 +636,9 @@ impl Manifest {
             return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
         }
         if self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
-            && (self.kind != "rust" || self.api != 2 || !self.provides("stt"))
+            && !self.supports_streaming_stt()
         {
-            return Err("Streaming STT requires a Rust API 2 provider with stt".into());
+            return Err("Для stt_stream нужен Rust-плагин с API 2 и поддержкой stt".into());
         }
         if self.provides("realtime")
             && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
@@ -1778,14 +1783,20 @@ impl Host {
         result.map_err(|error| clip(&error, 300))
     }
 
-    pub(crate) fn stt_stream_peer(&self, id: &str) -> Option<jarvis_plugin_sdk::process::rpc::Peer> {
-        let installed = self.inner.lock().unwrap();
+    pub(crate) fn supports_streaming_stt(&self, id: &str) -> bool {
+        self.inner.lock().is_ok_and(|installed| {
+            installed.plugins.get(id).is_some_and(|plugin| plugin.manifest.supports_streaming_stt())
+        })
+    }
+
+    pub(crate) fn stt_stream_peer(&self, id: &str) -> Option<process::Connection> {
+        let installed = self.inner.lock().ok()?;
         let plugin = installed.plugins.get(id)?;
-        if plugin.manifest.api != 2 || !plugin.manifest.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY) {
+        if !plugin.manifest.supports_streaming_stt() {
             return None;
         }
         match plugin.rt.as_ref()? {
-            Runtime::Process(process) if process.supports_stt() => process.peer().filter(|peer| peer.running()),
+            Runtime::Process(process) if process.supports_stt() => process.stream_connection(),
             _ => None,
         }
     }

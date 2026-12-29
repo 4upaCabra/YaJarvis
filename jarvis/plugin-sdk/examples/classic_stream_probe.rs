@@ -24,16 +24,29 @@ fn read<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(|_| "invalid_request".to_string())
 }
 
+impl Probe {
+    fn capture(&self) -> Result<std::sync::MutexGuard<'_, Option<Capture>>, String> {
+        self.0.lock().map_err(|_| "capture_poisoned".into())
+    }
+}
+
 impl Plugin for Probe {
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         let method = method.to_owned();
         Box::pin(async move {
+            if method == stt::CANCEL
+                && self
+                    .capture()?
+                    .as_ref()
+                    .is_some_and(|s| s.offer.model == "slow_cancel")
+            {
+                trace("cancel_wait")?;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             // Keep the provider single-session while a test holds End.
             if method == stt::END
                 && self
-                    .0
-                    .lock()
-                    .unwrap()
+                    .capture()?
                     .as_ref()
                     .is_some_and(|s| s.offer.model == "hold_end")
             {
@@ -41,12 +54,12 @@ impl Plugin for Probe {
                 while !std::path::Path::new("release-end").exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     let session = params["session"].as_u64();
-                    if self.0.lock().unwrap().as_ref().map(|s| s.offer.session) != session {
+                    if self.capture()?.as_ref().map(|s| s.offer.session) != session {
                         return Err("cancelled".into());
                     }
                 }
             }
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.capture()?;
             match method.as_str() {
                 stt::OPEN => {
                     let offer: stt::Open = read(params)?;
@@ -90,7 +103,7 @@ impl Plugin for Probe {
                     if capture.offer.session != end.session || capture.received != end.samples {
                         return Err("invalid_end".into());
                     }
-                    let completed = state.take().unwrap();
+                    let completed = state.take().ok_or("unknown_session")?;
                     trace(&format!(
                         "end {} {} {}",
                         end.session, end.samples, completed.checksum

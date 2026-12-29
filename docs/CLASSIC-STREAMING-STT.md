@@ -49,9 +49,14 @@ Classic can open the first stream at VAD onset and send the retained pre-roll im
 | Receiving or finalizing | Close, explicit interruption, or confirmed new speech | Discard the invalidated result and request Cancel |
 | Terminal | Late or duplicate reply | Discard it |
 
-The five-second budget starts at VAD End. It covers outstanding Open or Feed calls, queued PCM, and End. The four-second End limit leaves one second of headroom for queued work. Use this budget as the failure limit after speech ends. Once a turn has failed or been cancelled, Classic allows up to 500 ms for cleanup on the original connection. The next Open in that dialogue waits for cleanup. The failed request returns without waiting for cleanup.
+Classic must accept the final text within five seconds of VAD End. This includes any remaining wait for Open, queued PCM, Feed acknowledgements, End and delivery to Classic. A final that reaches Classic at or after the deadline expires, even if the provider replied earlier. WAV keeps its own timeout.
 
-The transport stays on one connection per turn. A process restart creates a new connection and pending PCM expires with the old turn. Each turn can queue at most 48 PCM blocks. It can hold one block in flight and one for the next RPC. The first block goes out immediately. After that, the host can combine audio already in the queue into blocks of up to 1600 samples. An ACK confirms receipt of samples, while End returns the final transcript.
+When a turn fails or is cancelled, Classic reports the outcome immediately and allows up to 500 ms for cleanup. All dialogs sharing the same process connection wait for that cleanup before the next Open. After a restart, the next utterance can use the new connection. Audio from the old connection stays with the old turn. If the process is down at speech onset, the turn fails with `stream_unavailable`.
+
+## Queue limits
+
+- Capture holds up to 64 messages and 736,000 samples in total. On overflow Classic discards the incomplete utterance and queued audio. It waits for the configured silence interval before listening for the next command in the same dialog. A replacement speech request (`say`) also discards queued input.
+- Each stream allows up to 76,800 unacknowledged samples (4.8 seconds), including pre-roll, the frame in flight and the partial tail. Classic sends the first frame immediately. While waiting for acknowledgements it combines short callbacks into frames of up to 1,600 samples and flushes any tail before End. Exceeding the limit fails that utterance with `stream_queue_overflow`.
 
 Debug logs include capture queue samples, admitted and acknowledged PCM samples, RPC count, time to the first ACK, and the unacknowledged audio at VAD End. Queue durations show the amount of PCM at 16 kHz. Use provider telemetry to measure decoder time. Logs omit PCM, transcripts, session IDs, and provider error payloads.
 
