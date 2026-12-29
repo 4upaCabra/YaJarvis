@@ -37,6 +37,7 @@ pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+
 #[derive(Clone)]
 pub struct ActiveWake {
     pub wake_id: String,
+    pub profile_id: String,
     pub clip: Vec<i16>,
     pub prob: f32,
 }
@@ -1419,6 +1420,7 @@ impl Tools {
                 "training.review_wake",
                 json!({
                     "wake_id": wake.wake_id,
+                    "profile_id": wake.profile_id,
                     "label": label,
                     "pcm": pcm_b64,
                     "prob": wake.prob,
