@@ -66,6 +66,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "music_eq",
         "room_eq",
         "memory",
+        "context",
         "follow_up_s",
         "city",
         "timezone",
@@ -282,6 +283,9 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.context.memory_chars != 0 && !(500..=30_000).contains(&next.context.memory_chars) {
+        return Err(invalid("Лимит памяти — 0 (стандарт) или от 500 до 30000 символов"));
+    }
     if next.gemini_voice_likes.len() > 100 {
         return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
     }

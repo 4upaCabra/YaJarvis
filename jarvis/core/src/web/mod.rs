@@ -305,6 +305,7 @@ pub fn router(app: App) -> Router {
         .route("/api/vpn/subscriptions/{id}/ping", post(vpn::ping_subscription))
         .route("/api/test/net", post(vpn::test_net))
         .route("/api/memory", get(memory::get).put(memory::put))
+        .route("/api/memory/context-preview", get(memory::context_preview))
         .route("/api/memory/month", put(memory::month))
         .route("/api/memory/archive", get(memory::archive))
         .route("/api/memory/forget", post(memory::forget))
