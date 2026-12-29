@@ -63,6 +63,8 @@ impl VadFrames {
 
 const QUEUE_BLOCKS: usize = 48;
 const BLOCK: usize = sdk::MAX_FRAME_SAMPLES as usize;
+// Leave at least half the queue for speech during a delayed audio handoff.
+pub(super) const MAX_PREROLL: usize = QUEUE_BLOCKS * BLOCK / 2;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const FEED_TIMEOUT: Duration = Duration::from_secs(2);
 const END_TIMEOUT: Duration = Duration::from_secs(4);

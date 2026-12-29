@@ -222,12 +222,11 @@ impl Classic {
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
-                    let echo = if actor.streaming_stt {
-                        frames.echo_span(echo)
+                    if actor.streaming_stt {
+                        vad.expect_stream_echo(frames.echo_span(echo), &mut stream);
                     } else {
-                        actor.reply_echo.swap(0, Ordering::SeqCst)
-                    };
-                    vad.expect_echo(echo);
+                        vad.expect_echo(actor.reply_echo.swap(0, Ordering::SeqCst));
+                    }
                     let mut remaining = pcm.as_slice();
                     'input: while !remaining.is_empty() {
                         let chunk = if actor.streaming_stt {
@@ -247,6 +246,11 @@ impl Classic {
                         let (started, finished) = vad.feed_chunks(chunk);
                         let confirmed = (vad.speaking && vad.voiced_frames >= 2) || !finished.is_empty();
                         if actor.streaming_stt {
+                            // Trim in batches instead of shifting the buffer every 20 ms.
+                            if vad.preroll.len() > streaming::MAX_PREROLL {
+                                let keep = streaming::MAX_PREROLL - PREROLL;
+                                vad.preroll.drain(..vad.preroll.len() - keep);
+                            }
                             if stream.should_open(started, confirmed, pending_phrase.is_some()) {
                                 if pending_phrase.take().is_some() {
                                     hearing.abort_all();
@@ -874,6 +878,22 @@ impl Capture {
         self.silence = 0;
         self.echo = 0;
         self.quiet = ECHO_GAP;
+    }
+
+    fn expect_stream_echo(&mut self, samples: usize, stream: &mut Candidate) {
+        if samples == 0 {
+            return;
+        }
+        self.expect_echo(self.echo.max(samples));
+        if self.speaking && self.voiced_frames == 1 {
+            // Echo cannot confirm an isolated noise frame. Keep the audio
+            // in case speech continues through the end of the echo.
+            stream.take();
+            self.preroll = std::mem::take(&mut self.speech);
+            self.speaking = false;
+            self.voiced_frames = 0;
+            self.silence = 0;
+        }
     }
 
     fn skip_until_silence(&mut self, chunk: &[i16]) -> bool {

@@ -45,7 +45,9 @@ The provider owns its decoder state. Feed should quickly admit audio to a bounde
 
 Classic evaluates speech in 20 ms frames (320 samples at 16 kHz). A microphone callback may supply part of a frame or several frames. Classic keeps an incomplete frame until more audio arrives. This keeps speech detection independent of callback size. The RPC frame size can still vary from 1 to 1,600 samples.
 
-When the host marks a span of audio as possible wake-word or speaker echo, VAD ignores it as a speech trigger. The span starts with the next captured samples, even if older audio is still queued or a VAD frame is only partly filled. Classic retains the audio as pre-roll so a command that overlaps the wake response can keep its beginning.
+The host can mark upcoming audio as possible wake-word or speaker echo. The mark starts with the next captured samples, even if older audio is still queued or a VAD frame is only partly filled. If two packets mark overlapping spans, Classic treats the audio as echo until both spans end.
+
+Marked audio cannot start speech or confirm a single voiced frame. If echo follows that frame, Classic returns the frame to the pre-roll and keeps any earlier pending result. A confirmed utterance continues on its existing stream.
 
 Classic can open the first stream at VAD onset and send the retained pre-roll immediately. If an earlier final is pending, Classic holds a new candidate in the VAD buffer. A second voiced frame confirms the candidate. A rejected candidate leaves the earlier stream intact. A confirmed candidate invalidates an earlier final that Classic still has not accepted and sends its own pre-roll once.
 
@@ -66,6 +68,7 @@ When a turn fails or is cancelled, Classic reports the outcome immediately and a
 ## Queue limits
 
 - Capture holds up to 64 messages and 736,000 samples in total. On overflow Classic discards the incomplete utterance and queued audio. It waits for the configured silence interval before listening for the next command in the same dialog. An accepted `say` request drops earlier audio, including any incomplete frame. Classic keeps audio queued after the request.
+- Pre-roll preserves the start of a command spoken over the wake response. When a long echo pushes this buffer above 2.4 seconds, Classic retains the most recent 2.1 seconds. This leaves at least half the stream queue for speech and avoids moving audio on every frame.
 - Each stream allows up to 76,800 unacknowledged samples (4.8 seconds), including pre-roll, the frame in flight and the partial tail. Classic sends the first frame immediately. While waiting for acknowledgements it combines short callbacks into frames of up to 1,600 samples and flushes any tail before End. Exceeding the limit fails that utterance with `stream_queue_overflow`.
 
 Debug logs include capture queue samples, admitted and acknowledged PCM samples, RPC count, time to the first ACK, and the unacknowledged audio at VAD End. Queue durations show the amount of PCM at 16 kHz. Use provider telemetry to measure decoder time. Logs omit PCM, transcripts, session IDs, and provider error payloads.

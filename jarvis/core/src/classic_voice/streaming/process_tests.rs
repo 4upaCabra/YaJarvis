@@ -736,3 +736,108 @@ async fn classic_native_speech_overlapping_echo_keeps_the_full_preroll() {
     s.close();
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_echo_cannot_confirm_noise_during_a_pending_final() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+
+    s.feed(&[4000; 320]); // A single noise frame before the marked echo.
+    s.expect_reply_echo(960);
+    s.feed(&[3000; 960]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 8000 4800000"), "{log}");
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_shorter_echo_cannot_expose_an_earlier_tail() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.expect_reply_echo(1600);
+    s.feed(&[3000; 320]);
+    s.expect_reply_echo(320);
+    s.feed(&[3000; 1280]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    assert_eq!(s.dialog().user_turns(), 0);
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_long_echo_leaves_queue_space_for_speech() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    // A delayed handoff can include more marked audio than the entire RPC queue.
+    let echo = vec![3000; 5 * super::sdk::RATE as usize];
+    s.expect_reply_echo(echo.len());
+    s.feed(&echo);
+    s.feed(&[4000; 1600]);
+    s.feed(&[0; 6400]);
+    f.answer().await;
+    assert_eq!(s.dialog().user_turns(), 1);
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    let end = log.lines().last().expect("missing End");
+    let fields: Vec<_> = end.split_whitespace().collect();
+    let ["end", _, samples, checksum] = fields.as_slice() else {
+        panic!("unexpected probe result: {end}");
+    };
+    let samples: usize = samples.parse().unwrap();
+    let checksum: usize = checksum.parse().unwrap();
+    let retained = samples.checked_sub(1600 + 6400).expect("truncated command");
+    assert!((super::super::PREROLL..=super::MAX_PREROLL).contains(&retained));
+    assert_eq!(checksum, retained * 3000 + 1600 * 4000);
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_echo_after_one_frame_keeps_overlapping_speech() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.feed(&[1000; 320]);
+    wait_for(&f.trace, |log| log.contains("feed ")).await;
+    s.expect_reply_echo(640);
+    s.feed(&[2000; 640]);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("cancel ").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 8960 6400000"), "{log}");
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_echo_during_confirmed_speech_keeps_the_session() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.feed(&[3000; 640]);
+    s.expect_reply_echo(640);
+    s.feed(&[2000; 640]);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 9280 8000000"), "{log}");
+    s.close();
+    f.close().await;
+}
