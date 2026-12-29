@@ -469,7 +469,7 @@
   <p class="note">Джарвис покажет только те устройства и сценарии Home Assistant, которые доступны голосовому ассистенту Assist. Если список изменится, повторите импорт.</p>
   <div class="row">
     <button type="button" class="btn ghost sm" disabled={assistVisibilityBusy} onclick={onImportAssistVisibility}>
-      {assistVisibilityBusy ? "Подождите…" : "Импортировать из Assist"}
+      {assistVisibilityBusy ? "Подождите…" : "Импортировать из Home Assistant"}
     </button>
   </div>
 {/if}
