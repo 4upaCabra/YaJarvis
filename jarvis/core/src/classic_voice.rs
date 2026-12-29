@@ -9,7 +9,8 @@ use streaming::{Candidate, Recognition};
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
 pub struct Classic {
-    dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
+    dialog:Dialog,frames:mpsc::Sender<(u64, Vec<i16>)>,say:mpsc::Sender<String>,
+    capture_epoch: AtomicU64,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
     streaming_stt: bool,
@@ -118,7 +119,7 @@ impl Classic {
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
@@ -128,6 +129,7 @@ impl Classic {
             let mut hearing=tokio::task::JoinSet::<(u64, Recognition)>::new();
             let (mut phrases,mut answered)=(0u64,0u64);
             let mut stream = Candidate::Idle;
+            let mut frames = streaming::VadFrames::new();
             let mut pending_phrase = None;
             let mut recovering = false;
             loop {tokio::select! {
@@ -140,6 +142,7 @@ impl Classic {
                     );
                     stream.take();
                     actor.discard_capture(&mut input);
+                    frames.clear();
                     vad.reset_stream();
                     recovering = true;
                     actor.dialog.finish_turn("stream_capture_overflow");
@@ -149,7 +152,7 @@ impl Classic {
                     if actor.streaming_stt {
                         stream.take();
                         pending_phrase = None;
-                        actor.discard_capture(&mut input);
+                        frames.clear();
                         vad.reset_stream();
                         if actor.sounding.load(Ordering::SeqCst) {
                             actor.interrupted.store(true, Ordering::SeqCst);
@@ -203,16 +206,25 @@ impl Classic {
                         },
                     }
                 },
-                Some(pcm)=input.recv()=>{
+                Some((epoch, pcm))=input.recv()=>{
                     if actor.streaming_stt {
                         actor.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
+                        if epoch != actor.capture_epoch.load(Ordering::Acquire) {
+                            continue;
+                        }
                     }
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
                     vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
-                    let chunk_size = if actor.streaming_stt { 320 } else { pcm.len().max(1) };
-                    'input: for chunk in pcm.chunks(chunk_size) {
+                    let mut remaining = pcm.as_slice();
+                    'input: while !remaining.is_empty() {
+                        let chunk = if actor.streaming_stt {
+                            let Some(frame) = frames.next(&mut remaining) else { break };
+                            frame
+                        } else {
+                            std::mem::take(&mut remaining)
+                        };
                         if recovering {
                             // A gap may have cut a command in half. Wait for a
                             // full VAD pause before accepting a new command.
@@ -307,9 +319,9 @@ impl Classic {
             actor.out.lock().unwrap().take();
         });me
     }
-    fn discard_capture(&self, input: &mut mpsc::Receiver<Vec<i16>>) {
+    fn discard_capture(&self, input: &mut mpsc::Receiver<(u64, Vec<i16>)>) {
         for _ in 0..input.len() {
-            let Ok(pcm) = input.try_recv() else { break };
+            let Ok((_, pcm)) = input.try_recv() else { break };
             self.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
         }
         self.capture_peak.store(self.capture_queued.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -742,12 +754,13 @@ impl Session for Classic {
     fn feed(&self,pcm:&[i16]){
         if self.closed.load(Ordering::SeqCst) { return; }
         if !self.streaming_stt {
-            let _ = self.frames.try_send(pcm.to_vec());
+            let _ = self.frames.try_send((0, pcm.to_vec()));
             return;
         }
         if self.dialog.followups_blocked() || self.lost_pcm.load(Ordering::Acquire) || pcm.is_empty() {
             return;
         }
+        let epoch = self.capture_epoch.load(Ordering::Acquire);
         let samples = pcm.len() as u64;
         let limit = u64::from(jarvis_plugin_sdk::streaming_stt::MAX_SAMPLES);
         if let Ok(slot) = self.frames.try_reserve()
@@ -757,7 +770,7 @@ impl Session for Classic {
         {
             let queued = previous + samples;
             self.capture_peak.fetch_max(queued, Ordering::Relaxed);
-            slot.send(pcm.to_vec());
+            slot.send((epoch, pcm.to_vec()));
             return;
         }
         if !self.lost_pcm.swap(true, Ordering::AcqRel) {
@@ -768,7 +781,16 @@ impl Session for Classic {
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
-    fn say(&self,text:&str)->Result<(),String>{self.say.try_send(text.to_string()).map_err(|e|e.to_string())}
+    fn say(&self, text: &str) -> Result<(), String> {
+        let slot = self.say.try_reserve().map_err(|error| error.to_string())?;
+        if self.streaming_stt {
+            // The actor may already have both older and newer PCM in its inbox.
+            // Only an accepted request invalidates the preceding audio.
+            self.capture_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        slot.send(text.to_owned());
+        Ok(())
+    }
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}

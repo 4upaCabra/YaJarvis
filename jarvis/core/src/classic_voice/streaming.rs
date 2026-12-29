@@ -12,6 +12,46 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+// VAD counts voiced 20 ms frames. Microphone callbacks may end anywhere.
+const VAD_SAMPLES: usize = sdk::RATE as usize / 50;
+
+pub(super) struct VadFrames {
+    partial: [i16; VAD_SAMPLES],
+    used: usize,
+}
+
+impl VadFrames {
+    pub(super) fn new() -> Self {
+        Self {
+            partial: [0; VAD_SAMPLES],
+            used: 0,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.used = 0;
+    }
+
+    /// Borrow aligned frames directly. Only copy a frame split across callbacks.
+    pub(super) fn next<'a, 'pcm: 'a>(&'a mut self, input: &mut &'pcm [i16]) -> Option<&'a [i16]> {
+        if self.used == 0 && input.len() >= VAD_SAMPLES {
+            let (frame, rest) = input.split_at(VAD_SAMPLES);
+            *input = rest;
+            return Some(frame);
+        }
+        let take = input.len().min(VAD_SAMPLES - self.used);
+        let (part, rest) = input.split_at(take);
+        *input = rest;
+        self.partial[self.used..self.used + take].copy_from_slice(part);
+        self.used += take;
+        if self.used < VAD_SAMPLES {
+            return None;
+        }
+        self.used = 0;
+        Some(&self.partial)
+    }
+}
+
 const QUEUE_BLOCKS: usize = 48;
 const BLOCK: usize = sdk::MAX_FRAME_SAMPLES as usize;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -437,6 +477,33 @@ mod fault_tests {
             hw,
             Box::new(|_, _, _| Box::pin(async { Err("no callbacks".into()) })),
         )
+    }
+
+    #[test]
+    fn vad_frames_preserve_samples_across_callback_boundaries() {
+        let pcm: Vec<i16> = (0..3200).collect();
+        for size in [1, 32, 159, 160, 319, 320, 321, 1024, 3200] {
+            let mut frames = VadFrames::new();
+            let mut actual = Vec::new();
+            for mut input in pcm.chunks(size) {
+                while let Some(frame) = frames.next(&mut input) {
+                    assert_eq!(frame.len(), 320);
+                    actual.extend_from_slice(frame);
+                }
+            }
+            assert_eq!(actual, pcm, "callback size {size}");
+        }
+    }
+
+    #[test]
+    fn vad_reset_discards_only_the_incomplete_frame() {
+        let mut frames = VadFrames::new();
+        let mut first = &[1; 319][..];
+        assert!(frames.next(&mut first).is_none());
+        frames.clear();
+        let mut second = &[2; 320][..];
+        assert_eq!(frames.next(&mut second), Some(&[2; 320][..]));
+        assert!(second.is_empty());
     }
 
     #[test]

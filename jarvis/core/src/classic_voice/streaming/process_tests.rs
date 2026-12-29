@@ -289,14 +289,17 @@ async fn classic_native_external_provider() {
     assert!((1..=100).contains(&repeat));
     let (samples, remainder) = input.as_chunks::<2>();
     assert!(remainder.is_empty() && (1..=16_000 * 15).contains(&samples.len()));
-    let pcm: Vec<i16> = samples.iter().copied().map(i16::from_le_bytes).collect();
+    let mut pcm: Vec<i16> = samples.iter().copied().map(i16::from_le_bytes).collect();
+    // Keep each replay at the same position in the continuous VAD frame grid.
+    // Otherwise a partial last frame shifts the next recording's speech boundaries.
+    pcm.resize(pcm.len().next_multiple_of(super::VAD_SAMPLES), 0);
     let f = Fixture::with_assets(true, Some(&assets), &expected).await;
     let s = f.session();
     let audio = s.take_audio().unwrap();
     for request in 1..=repeat {
         let start = tokio::time::Instant::now();
         let mut offset = 0;
-        for chunk in pcm.chunks(320) {
+        for chunk in pcm.chunks(super::VAD_SAMPLES) {
             s.feed(chunk);
             offset += chunk.len();
             tokio::time::sleep_until(
@@ -305,7 +308,7 @@ async fn classic_native_external_provider() {
             .await;
         }
         for _ in 0..30 {
-            s.feed(&[0; 320]);
+            s.feed(&[0; super::VAD_SAMPLES]);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -569,6 +572,68 @@ async fn classic_native_capture_limits_total_queued_samples() {
     s.feed(&longest);
     s.feed(&longest);
     assert!(s.lost_pcm.load(std::sync::atomic::Ordering::Acquire));
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_split_noise_preserves_pending_final() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+
+    // Two callbacks, but only one voiced 20 ms frame.
+    s.feed(&[4000; 160]);
+    s.feed(&[4000; 160]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(!log.contains("cancel "), "{log}");
+    assert!(log.trim().ends_with(" 8000 4800000"), "{log}");
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_small_callbacks_preserve_quiet_speech() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    for block in [180; 1600].chunks(32) {
+        s.feed(block);
+    }
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    let log = std::fs::read_to_string(&f.trace).unwrap_or_default();
+    assert!(log.trim().ends_with(" 8000 288000"), "{log}");
+    assert_eq!(s.dialog().user_turns(), 1);
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_say_preserves_audio_queued_after_it() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    // No yield: both generations are queued when the actor handles say.
+    s.feed(&[2000; 1600]);
+    s.say("replacement").unwrap();
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    let log = std::fs::read_to_string(&f.trace).unwrap_or_default();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 8000 4800000"), "{log}");
+    assert_eq!(s.dialog().user_turns(), 1);
     s.close();
     f.close().await;
 }
