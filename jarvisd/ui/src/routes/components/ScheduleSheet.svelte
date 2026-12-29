@@ -168,9 +168,13 @@
     ].filter(Boolean).join(" · ");
   }
 
-  function dayOf(item) {
-    if (!item.enabled) return "Прошло";
-    return item.date === data.today ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+  function reminderNote(item) {
+    const day = !item.enabled ? "Прошло" : item.date === data.today
+      ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+    const repeat = item.repeat_seconds
+      ? `Раз в ${Number((item.repeat_seconds / 60).toFixed(2))} мин${item.repeat_until ? " до " + item.repeat_until : ""}`
+      : item.repeat_days?.length ? daysText(item.repeat_days) : "";
+    return [day, repeat].filter(Boolean).join(" · ");
   }
 </script>
 
@@ -217,7 +221,7 @@
           </div>
         {:else}
           {@const alarm = view === "alarm"}
-          {@const note = alarm ? alarmNote(item) : dayOf(item)}
+          {@const note = alarm ? alarmNote(item) : reminderNote(item)}
           <div class="item" class:off={!isOn(item)}>
             <button type="button" class="main" title="Изменить" onclick={() => editor = item}>
               <time>{item.time || "--:--"}</time>
