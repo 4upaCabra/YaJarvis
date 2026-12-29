@@ -51,6 +51,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_check",
         "vpn",
         "vpn_auto_switch",
+        "chatgpt_voice_transport",
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
@@ -648,6 +649,20 @@ mod tests {
                 "/api/state не отдаёт настройку {key}"
             );
         }
+    }
+
+    #[test]
+    fn chatgpt_voice_transport_defaults_to_auto_and_can_be_changed() {
+        use crate::settings::ChatGptVoiceTransport::{Auto, Tcp, Udp};
+
+        let mut settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
+        for (mode, expected) in [("tcp", Tcp), ("udp", Udp), ("auto", Auto)] {
+            patch_settings(&mut settings, &json!({"chatgpt_voice_transport": mode})).unwrap();
+            assert_eq!(settings.chatgpt_voice_transport, expected);
+        }
+        assert!(patch_settings(&mut settings, &json!({"chatgpt_voice_transport": "quic"})).is_err());
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
     }
 
     #[test]
