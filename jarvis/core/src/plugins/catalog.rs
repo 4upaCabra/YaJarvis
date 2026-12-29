@@ -133,6 +133,7 @@ fn official_items(index: &Value) -> Result<Vec<Value>, String> {
         if !item["category"].as_str().is_some_and(valid_category) {
             item["category"] = "other".into();
         }
+        item["types"] = json!(super::types::official(&item));
         items.push(item);
     }
     if items.is_empty() {
@@ -366,7 +367,7 @@ async fn probe_release_at(
     }
 }
 
-async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(String, Option<String>, Option<String>)> {
+async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(String, Option<String>, Option<String>, Value)> {
     let base = format!("{}/{repo}/raw/refs/tags/{tag}", web_base.trim_end_matches('/'));
     tokio::time::timeout(Duration::from_secs(3), async {
         for path in ["plugin.json", "plugin/plugin.json"] {
@@ -382,7 +383,7 @@ async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(Stri
                 let version = manifest["version"].as_str().filter(|v| !v.is_empty() && v.len() <= 64
                     && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)));
                 let id = manifest["id"].as_str().filter(|v| super::valid_id(v));
-                return Some((name.to_owned(), version.map(str::to_owned), id.map(str::to_owned)));
+                return Some((name.to_owned(), version.map(str::to_owned), id.map(str::to_owned), manifest.clone()));
             }
         }
         None
@@ -440,8 +441,9 @@ async fn fetch_community_from(
         |(full, mut item)| async move {
             let probe = probe_release_at(client, web_base, &full, arch).await;
             if let ReleaseProbe::Available { tag, size } = &probe {
-                if let Some((name, version, id)) = release_metadata(web_base, &full, tag).await {
+                if let Some((name, version, id, manifest)) = release_metadata(web_base, &full, tag).await {
                     item["name"] = json!(name);
+                    item["types"] = json!(super::types::community(&manifest));
                     if let Some(id) = id { item["id"] = json!(id); }
                     if let Some(version) = version { item["version"] = json!(version); }
                 }
@@ -473,10 +475,12 @@ impl Host {
         let (mut items, error) = self.catalog.official.get(fresh, fetch_official()).await;
         for (manifest, compiled) in super::modules::catalog() {
             items.retain(|item| item["id"] != manifest.id);
+            let types = manifest.plugin_types();
             let mut item = serde_json::to_value(manifest).expect("module manifest");
             item["official"] = true.into();
             item["repo"] = crate::PLUGINS_REPO.into();
             item["bundled"] = compiled.into();
+            item["types"] = json!(types);
             items.push(item);
         }
         (items, error)

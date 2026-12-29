@@ -68,6 +68,7 @@
   "main": "main.lua",
   "api": 1,
   "category": "info",
+  "types": ["tools"],
   "icon": "bolt",
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "network", "storage"],
@@ -104,10 +105,16 @@
 - `api`: `1`. Rust-плагин с обратными вызовами в ядро и Realtime-провайдер: `2` (`0.11.2+`).
 - `category`: строго одно из 9 значений (и соответствующая тема на GitHub `yajarvis-<category>`):
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
+- `types` (`0.11.9+`, желательно): что плагин добавляет, от 1 до 3 разных значений. По этому полю фильтруется каталог в панели.
+  - `voice` — голосовой движок (`provides: ["realtime"]`), `llm` — нейросеть, `tts` — озвучка, `stt` — распознавание речи, `music` — музыка и видео, `home` — устройства дома, `tools` — команды и ответы, `widget` — виджет на главной, `network` — сеть и VPN, `wake` — слово активации, `other` — ничего из перечисленного.
+  - Указывай главное назначение. `tools` ставь, только если кроме команд и инструментов в плагине ничего нет.
+  - Нет поля — тип определится по `provides`. Неизвестный тип или повтор — ошибка установки.
+  - Официальные плагины указывают `types` и в `plugin.json` своего репозитория, и в `plugins/index.json`: без него не проходят тесты ядра.
 - `icon`: одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `live_page` (`true`, `0.11.9+`): плагин сам дополняет страницу своих настроек. Нужна функция `page_render`, подробности ниже, в разделе «Живая страница плагина».
+- `widgets`: виджеты для главной страницы панели, до восьми. Объявление, функции `widget_render` и `widget_action` и готовый пример — в [WIDGETS.md](WIDGETS.md).
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime` (`realtime` — только Rust с `api: 2`, `0.11.2+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
 - `permissions` (для Lua): массив из `led.rgb` (см. описание нового API ниже), `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `network` — права обратных вызовов (для записи RGB нужно отдельное `led.rgb`; `network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
 - `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
@@ -644,6 +651,7 @@ jobs:
    - валидный JSON, `"api": 1`, `"kind"` это `"lua"` или `"rust"`;
    - `"id"` соответствует `^[a-z0-9][a-z0-9-]{1,31}$` и не входит в список официальных ID;
    - `"category"` из 9 допустимых значений;
+   - `"types"`, если указано, содержит 1–3 допустимых значения без повторов;
    - `"icon"` из 20 встроенных иконок панели;
    - `"main"` реально совпадает с именем файла скрипта или бинарника;
    - внутри коллекций `table`/`repeater`/`sequence` нет `"type": "password"`, а все правила `network_allow` валидны.

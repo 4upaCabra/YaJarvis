@@ -249,6 +249,9 @@ impl Vm {
         if m.live_page && exports.get::<Option<Function>>("page_render")?.is_none() {
             return Err(mlua::Error::external("Для live_page нужна функция page_render"));
         }
+        if !m.widgets.is_empty() && exports.get::<Option<Function>>("widget_render")?.is_none() {
+            return Err(mlua::Error::external("Для widgets нужна функция widget_render"));
+        }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
         let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
         if voice_command != (!m.wake_phrase.is_empty() || !m.command_prefixes.is_empty()) {
@@ -366,6 +369,14 @@ impl Vm {
             "panel.page.render" => {
                 self.budget_for(15);
                 self.exports.get::<Function>("page_render")?
+            }
+            "panel.widget.render" => {
+                self.budget_for(10);
+                self.exports.get::<Function>("widget_render")?
+            }
+            "panel.widget.action" => {
+                self.budget_for(15);
+                self.exports.get::<Function>("widget_action")?
             }
             "voice.command" => {
                 self.budget();
@@ -583,6 +594,12 @@ impl Script {
     }
     pub(super) async fn page(&self, args: Value) -> Result<Value, String> {
         self.request_timeout("panel.page.render", args, Duration::from_secs(15)).await
+    }
+    pub(super) async fn widget_render(&self, args: Value) -> Result<Value, String> {
+        self.request_timeout("panel.widget.render", args, Duration::from_secs(10)).await
+    }
+    pub(super) async fn widget_action(&self, args: Value) -> Result<Value, String> {
+        self.request_timeout("panel.widget.action", args, Duration::from_secs(15)).await
     }
     async fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         self.request_timeout(name, args, Duration::from_secs(21)).await
@@ -870,6 +887,37 @@ mod tests {
         host.load().await;
         (host, dir)
     }
+    /// Пример из docs/WIDGETS.md работает как написан.
+    #[tokio::test]
+    async fn documented_widget_counts_glasses() {
+        let doc = include_str!("../../../../docs/WIDGETS.md");
+        let code = |name: &str| {
+            let block = &doc[doc.find(&format!("<!-- проверяется тестом: {name} -->")).unwrap()..];
+            let start = block.find("```").unwrap();
+            let body = start + block[start..].find('\n').unwrap() + 1;
+            block[body..body + block[body..].find("\n```").unwrap()].to_string()
+        };
+        let dir = std::env::temp_dir().join(format!("jarvis-doc-widget-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/water-log");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), code("manifest")).unwrap();
+        std::fs::write(plugin.join("main.lua"), code("lua")).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert_eq!(host.list_widgets()[0]["id"], "plugin:water-log:today", "{:?}", host.list());
+        let view = host.render_widget("water-log", "today", Value::Null, false).await.unwrap();
+        assert_eq!(view["blocks"][0]["value"], "0 из 8");
+        assert_eq!(view["blocks"].as_array().unwrap().len(), 3);
+        let done = host.widget_action("water-log", "today", "add", Value::Null).await.unwrap();
+        assert_eq!((done["message"].as_str(), done["view"]["blocks"][0]["value"].as_str()), (Some("Записал"), Some("1 из 8")));
+        assert_eq!(done["view"]["blocks"][1]["value"], 1.0);
+        host.widget_action("water-log", "today", "reset", Value::Null).await.unwrap();
+        let view = host.render_widget("water-log", "today", Value::Null, false).await.unwrap();
+        assert_eq!(view["blocks"][0]["value"], "0 из 8");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn plugins_call_each_other_with_ids_timeouts_and_no_deadlocks() {
         let dir = std::env::temp_dir().join(format!("jarvis-p2p-{}", crate::settings::rand_hex(6)));

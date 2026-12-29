@@ -8,6 +8,8 @@
   import { QUESTION, hasDrafts } from "#helpers/drafts.js";
   import { legacyHashPath } from "#helpers/paths.js";
   import { setPanel } from "#state/panelContext.js";
+  import { applyIconPack } from "#state/iconPack.js";
+  import { applyThemeCss } from "#state/panelTheme.js";
   import { S, access, coreUpdated, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
   import { musicData, refreshVolume } from "#state/player.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
@@ -15,6 +17,11 @@
   let { children } = $props();
   const lifetime = new AbortController();
   let sidebar = $derived($speaker ? readSidebar($speaker) : null);
+  $effect(() => {
+    const rev = $speaker?.panel?.theme?.revision;
+    if (typeof rev === "number") applyThemeCss(rev);
+  });
+  $effect(() => { if ($speaker) void applyIconPack($speaker.panel); });
   let navigation = $derived({
     nav: page.url.pathname.startsWith("/people/")
       ? "people:" + page.url.pathname.split("/")[2]
@@ -81,6 +88,8 @@
 
   async function start() {
     await reload(lifetime.signal);
+    // Набор ждём до первого показа, чтобы значки не менялись на глазах; без него панель всё равно откроется.
+    await Promise.race([applyIconPack(S.panel), new Promise((resolve) => setTimeout(resolve, 1500))]);
     access.set({ status: "active" });
   }
 
