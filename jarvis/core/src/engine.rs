@@ -3,6 +3,8 @@
 
 #[path = "plugin_wake.rs"]
 mod plugin_wake;
+#[path = "plugin_speech.rs"]
+mod plugin_speech;
 #[path = "voice_input.rs"]
 mod voice_input;
 
@@ -888,6 +890,7 @@ pub struct Engine {
     speech_epoch: AtomicU64,
     speech_notify: tokio::sync::Notify,
     saying: AtomicBool,
+    plugin_speech: Mutex<Option<(String, String, u64)>>,
     previews: voice_preview::Previews,
     wake_replies: wake_reply::WakeReplyManager,
     wake_reply_sequence: AtomicU64,
@@ -1150,13 +1153,16 @@ impl<'a> DialogEvents<'a> {
         Self { host, profile, started: false, speaking: false, ended: false }
     }
 
-    fn listening(&mut self, source: &str, prob: Option<f32>) {
+    fn listening(&mut self, source: &str, prob: Option<f32>, wake_phrase: Option<&str>) {
         if self.ended {
             return;
         }
         self.started = true;
         let mut extra = serde_json::Map::new();
         extra.insert("source".into(), serde_json::json!(source));
+        if let Some(phrase) = wake_phrase.filter(|s| !s.is_empty()) {
+            extra.insert("wake_phrase".into(), serde_json::json!(phrase));
+        }
         if let Some(p) = prob {
             extra.insert("prob".into(), serde_json::json!((p * 100.0).round() / 100.0));
         }
@@ -1630,6 +1636,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
+            plugin_speech: Mutex::new(None),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
@@ -3442,15 +3449,9 @@ impl Engine {
         {
             return Err("permission_denied");
         }
-        if self.mic.is_muted() || crate::speakervol::is_muted() { return Err("muted"); }
-        if self.store.with(|s| s.dnd()) { return Err("do_not_disturb"); }
-        if self.timers.is_ringing() || crate::multiroom::house::in_call()
-            || self.recording_word.load(Ordering::Acquire) || self.saying.load(Ordering::Acquire)
-            || self.player.playing() || self.music.playing()
-            || self.alice_interaction.lock().unwrap().active(Instant::now())
-        {
-            return Err("busy");
-        }
+        if self.mic.is_muted() { return Err("muted"); }
+        if let Some(reason) = self.plugin_voice_blocked() { return Err(reason); }
+        if self.player.playing() || self.music.playing() { return Err("busy"); }
         if !self.mic.online() { return Err("unavailable"); }
         Ok(())
     }
@@ -3688,7 +3689,8 @@ impl Engine {
             let now = Instant::now();
             st.busy = true;
             st.cancel_signaled = false;
-            st.plugin_initiator = opening.as_ref().map(|o| o.plugin.clone());
+            st.plugin_initiator = opening.as_ref().map(|o| o.plugin.clone())
+                .or_else(|| source.strip_prefix("plugin:").map(str::to_owned));
             st.plugin_prompt = opening.as_ref().is_some_and(|o| o.prompt.is_some());
             st.plugin_listen_from = None;
             st.dialog_profile_id = Some(resolved_profile_id.clone());
@@ -4212,13 +4214,13 @@ impl Engine {
     /// Открыть разговор с моделью тем движком, который выбран у ассистента.
     #[allow(dead_code)]
     fn new_session(&self, s: &Settings, p: &Profile) -> Arc<dyn Session> {
-        self.new_session_with_wake(s, p, &self.listener.phrase(), None, None)
+        self.new_session_with_wake(s, p, &self.listener.phrase(), None, None, false)
     }
 
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(
         &self, s: &Settings, p: &Profile, phrase: &str,
-        speaker: Option<crate::bio::Speaker>, opening: Option<&PluginOpening>,
+        speaker: Option<crate::bio::Speaker>, opening: Option<&PluginOpening>, direct_answer: bool,
     ) -> Arc<dyn Session> {
         let context = |instructions| match opening {
             Some(o) => o.context(instructions),
@@ -4335,9 +4337,10 @@ impl Engine {
                 speaker,
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
-                instructions: if dot { String::new() } else { context(self.voice_instructions_with_wake(s, p, phrase) + &hints) },
-                brain: (!dot).then(|| self.brain(p, opening)),
+                thread: if dot || direct_answer { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                instructions: if direct_answer { "Только распознай реплику. Не отвечай и не делегируй задачи.".into() }
+                    else if dot { String::new() } else { context(self.voice_instructions_with_wake(s, p, phrase) + &hints) },
+                brain: (!dot && !direct_answer).then(|| self.brain(p, opening)),
                 timers: Some(self.timers.clone()),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
@@ -5216,9 +5219,18 @@ impl Engine {
             None => wake_at,
         };
         let idle = p.effective_idle_s();
+        let recipient = if p.engine == "chatgpt" && !p.is_classic() && p.chatgpt_dot_id.is_empty() {
+            self.host.dialog_recipient(&source)
+        } else { None };
+        if recipient.is_some() {
+            // Ответ предназначен плагину: местный распознаватель не выполняет его как команду, кроме «стоп».
+            self.st.lock().unwrap().plugin_prompt = true;
+        }
+        let mut speech_notified = false;
         let mut events = DialogEvents::new(&self.host, &p);
+        let activation = (source == "слово").then_some(wake_phrase.as_str());
         if sure {
-            events.listening(&source, by_word.then_some(wake_prob));
+            events.listening(&source, by_word.then_some(wake_prob), activation);
         }
         let mut sess: Option<Arc<dyn Session>> = None;
         let mut out = None;
@@ -5309,6 +5321,7 @@ impl Engine {
                         .and_then(std::sync::Weak::upgrade)
                         .map_or_else(
                             || crate::session::UserTurnSnapshot {
+                                recent: Vec::new(),
                                 turn_id: 0,
                                 text: String::new(),
                                 user_turns: 0,
@@ -5369,7 +5382,7 @@ impl Engine {
             });
             if cancelled() { return Err(None); }
             let session_from = opening_at.elapsed();
-            let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o));
+            let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
             let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
@@ -5494,7 +5507,7 @@ impl Engine {
             return failure;
         }
         if !sure || by_word {
-            events.listening("ready", None);
+            events.listening("ready", None, if sure { None } else { activation });
         }
         let x = sess.clone().unwrap();
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
@@ -5541,7 +5554,7 @@ impl Engine {
                     events.speaking_end(true);
                 }
                 self.leds.set(Mode::Listening);
-                events.listening("interrupt", None);
+                events.listening("interrupt", None, None);
             };
             if cut && (speaking || cut_whisper || self.player.playing() || !self.player.lag().is_zero()) {
                 interrupt(&mut speaking, &mut events);
@@ -5596,6 +5609,8 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => {}
                 // Плагин задал вопрос, человек ещё молчит: приветствие провайдера не проигрываем.
                 Ok(_) if x.dialog().waiting_for_plugin_input() => {}
+                // Ответ ждёт сам плагин: модель здесь только распознаёт речь.
+                Ok(_) if recipient.is_some() => {}
                 Ok(pcm) => {
                     // Модель собралась отвечать, а по тексту видно, что говорили о ней.
                     if by_word && !answered && loud(&pcm) && (s.ignore_mentions && talked_about(x.dialog(), &wake_phrase)
@@ -5702,7 +5717,7 @@ impl Engine {
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
                                     self.leds.set(Mode::Listening);
-                                    events.listening("after_reply", None);
+                                    events.listening("after_reply", None, None);
                                 }
                             }
                         }
@@ -5808,7 +5823,7 @@ impl Engine {
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
                     self.leds.set(Mode::Listening);
-                    events.listening("after_reply", None);
+                    events.listening("after_reply", None, None);
                 }
             }
             if x.dialog().heard_input_since(opening_at) || x.dialog().user_turns() > 0 {
@@ -5826,6 +5841,10 @@ impl Engine {
                 close(&sess);
                 return None;
             }
+            if let Some(rt) = &recipient && !speech_notified && x.dialog().speech_confirmed() {
+                speech_notified = true;
+                rt.emit_event(&serde_json::json!({"type":"dialog.speech_started", "source":source}));
+            }
             let waiting_for_reply = x.dialog().waiting_for_plugin_input();
             let working = !waiting_for_reply && x.dialog().delegations() > 0;
             if working && !was_working && !speaking {
@@ -5842,7 +5861,7 @@ impl Engine {
                 }
             } else if !working && was_working && !speaking && self.leds.phase() == Mode::Thinking {
                 self.leds.set(Mode::Listening);
-                events.listening("resume", None);
+                events.listening("resume", None, None);
             }
             was_working = working;
             if !speaking {
@@ -5989,7 +6008,34 @@ impl Engine {
                     command_settled_stop(schedule, is_stop, urgent_stop, finalized, since, quiet_for)
                 };
                 x.dialog().hold_dictation(id, dictating && !settled);
-                if settled {
+                if let Some(crate::plugins::Runtime::Process(owner)) = &recipient && !is_stop
+                    && (finalized || note_settled(false, since, quiet_for)) {
+                    // Only the requesting plugin gets this transcript. Never retry as a generic command.
+                    self.leds.set(Mode::Thinking);
+                    x.dialog().mute();
+                    let reply = self.rt.block_on(owner.request("dialog.answer", serde_json::json!({"text":text}), Duration::from_secs(12)));
+                    log::info!("dialog.answer: {}", if reply.as_ref().is_ok_and(|v| v.is_string()) { "handled" } else { "unconfirmed" });
+                    let answer = match &reply {
+                        Ok(v) => v.as_str().unwrap_or("Окно ответа закрыто."),
+                        Err(_) => "Не удалось подтвердить отправку. Проверьте ответ на экране.",
+                    };
+                    x.dialog().annotate("плагин", answer);
+                    x.dialog().finish_turn("");
+                    close(&sess);
+                    let aborted = {
+                        let mut st = self.st.lock().unwrap();
+                        st.live = None;
+                        st.aborted || self.speech_epoch.load(Ordering::SeqCst) != converse_epoch
+                    };
+                    if !aborted && !answer.is_empty() {
+                        if let Err(err) = self.say_aloud_with_profile(answer, Duration::from_secs(18), Some(&p.id), false) {
+                            log::info!("озвучка подтверждения: {err}");
+                        }
+                    }
+                    events.ended(if aborted { "stop" } else { "command" });
+                    return None;
+                }
+                if settled && (recipient.is_none() || is_stop) {
                     checked = id;
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);
@@ -6069,6 +6115,7 @@ impl Engine {
                                         Some(&p.id),
                                         SayCache::Isolated,
                                         Some(converse_epoch),
+                                        None,
                                     );
                                     let interrupted = result.as_ref().is_err_and(|err| err == INTERRUPTED);
                                     if let Err(err) = result {
@@ -6174,7 +6221,7 @@ impl Engine {
                 x.dialog().allow_followups();
                 log::info!("разговор: задал вопрос — слушаю ответ без имени");
                 self.leds.set(Mode::Listening);
-                events.listening("after_reply", None);
+                events.listening("after_reply", None, None);
             } else if !waiting_for_reply && p.single_reply && !aloud.waiting() && (reply_complete || x.dialog().responding_to_user()) {
                 x.dialog().block_followups();
             }
@@ -7052,7 +7099,18 @@ impl Engine {
         use_ha_phrase_cache: bool,
     ) -> Result<bool, String> {
         let cache = if use_ha_phrase_cache { SayCache::HomeAssistant } else { SayCache::Reply };
-        self.say_ready_text(text, limit, profile_ref, cache, None)
+        self.say_ready_text(text, limit, profile_ref, cache, None, None)
+    }
+
+    pub(crate) fn cancel_announcement(&self, plugin: &str, id: &str) -> bool {
+        let current = self.plugin_speech.lock().unwrap();
+        let Some((owner, key, epoch)) = current.as_ref() else { return false };
+        if owner != plugin || key != id || self.speech_epoch.compare_exchange(*epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        self.speech_notify.notify_waiters();
+        self.player.interrupt_now();
+        true
     }
 
     fn say_ready_text(
@@ -7062,18 +7120,27 @@ impl Engine {
         profile_ref: Option<&str>,
         cache: SayCache,
         expected_epoch: Option<u64>,
+        owner: Option<(&str, &str)>,
     ) -> Result<bool, String> {
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
-        struct Speaking<'a>(&'a AtomicBool);
-        impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
-        let _speaking = Speaking(&self.saying);
-        self.refresh_smart_gain();
+        struct Speaking<'a>(&'a Engine);
+        impl Drop for Speaking<'_> {
+            fn drop(&mut self) {
+                *self.0.plugin_speech.lock().unwrap() = None;
+                self.0.saying.store(false, Ordering::SeqCst);
+            }
+        }
+        let _speaking = Speaking(self);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         if expected_epoch.is_some_and(|expected| expected != epoch) {
             return Err(INTERRUPTED.into());
         }
+        if let Some((plugin, id)) = owner {
+            *self.plugin_speech.lock().unwrap() = Some((plugin.into(), id.into(), epoch));
+        }
+        self.refresh_smart_gain();
         let s = self.store.get();
         let p = match profile_ref.map(str::trim).filter(|r| !r.is_empty()) {
             Some(q) => s.find_profile(q).ok_or_else(|| format!("Ассистент «{q}» не найден"))?,
@@ -9750,6 +9817,22 @@ end}"#).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn cancel_only_current_plugin_announcement() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = new_test_engine(&dir);
+        let epoch = e.speech_generation();
+        *e.plugin_speech.lock().unwrap() = Some(("bb".into(), "question".into(), epoch));
+        assert!(!e.cancel_announcement("other", "question"));
+        assert!(!e.cancel_announcement("bb", "old"));
+        assert_eq!(e.speech_generation(), epoch);
+        assert!(e.cancel_announcement("bb", "question"));
+        assert!(!e.cancel_announcement("bb", "question"));
+        assert_eq!(e.speech_generation(), epoch + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn new_test_engine(dir: &std::path::Path) -> std::sync::Arc<super::Engine> {
         test_engine_with_player(dir, std::path::Path::new(""))
     }
@@ -10512,6 +10595,7 @@ end}"#).unwrap();
             return {
                 on_event = function(ev)
                     local v = ev.reason or ev.source or ev.text
+                    if ev.wake_phrase then v = v .. ':' .. ev.wake_phrase end
                     if v == nil and ev.interrupted ~= nil then v = tostring(ev.interrupted) end
                     table.insert(out, ev.type .. ':' .. tostring(v or ''))
                 end,
@@ -10528,7 +10612,8 @@ end}"#).unwrap();
         let profile = crate::settings::Settings::default().active_profile();
         {
             let mut events = super::DialogEvents::new(&host, &profile);
-            events.listening("слово", Some(0.95));
+            events.listening("слово", Some(0.95), Some("Орион"));
+            events.listening("ready", None, None);
             events.thinking(Some("привет"));
             events.speaking_start();
             events.speaking_end(false);
@@ -10537,7 +10622,7 @@ end}"#).unwrap();
         let log = host.call_tool("read_events", "{}").await.unwrap();
         assert_eq!(
             log,
-            "dialog.listening:слово|dialog.thinking:привет|dialog.speaking_start:|dialog.speaking_end:false|dialog.ended:stop"
+            "dialog.listening:слово:Орион|dialog.listening:ready|dialog.thinking:привет|dialog.speaking_start:|dialog.speaking_end:false|dialog.ended:stop"
         );
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);

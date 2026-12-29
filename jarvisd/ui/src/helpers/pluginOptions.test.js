@@ -8,6 +8,8 @@ test("сохранённое значение остаётся в списке, 
   assert.deepEqual(optionList({ options: [{ value: "7", label: "Казань" }] }, 7), [{ value: "7", label: "Казань" }]);
   assert.equal(optionList({ options: ["а"] }, "")[0].label, "Не выбрано");
   assert.deepEqual(optionList({ options: ["а"] }), [{ value: "а", label: "а" }]);
+  assert.deepEqual(optionList({ options: ["off", "auto"], option_labels: { off: "Выключено" } }),
+    [{ value: "off", label: "Выключено" }, { value: "auto", label: "auto" }]);
 });
 
 test("плагин меняет объявленные поля, в том числе внутри таблицы, и прячет лишние", () => {

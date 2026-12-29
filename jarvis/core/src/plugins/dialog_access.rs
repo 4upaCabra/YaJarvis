@@ -37,9 +37,16 @@ pub struct Request {
     pub allowed: bool,
 }
 
+fn has(m: &Manifest, right: &str) -> bool { m.permissions.iter().any(|p| p == right) }
+
+/// Плагин сам говорит первую фразу и слушает ответ (`dialog.start`).
 fn declared(m: &Manifest) -> bool {
-    (m.kind == "lua" || (m.kind == "rust" && m.api == 2))
-        && m.permissions.iter().any(|p| p == "dialog.start")
+    (m.kind == "lua" || (m.kind == "rust" && m.api == 2)) && has(m, "dialog.start")
+}
+
+/// Плагин включает микрофон после своего объявления (`dialog.listen`).
+fn listen_declared(m: &Manifest) -> bool {
+    m.kind == "rust" && m.api == 2 && has(m, "dialog") && has(m, "dialog.listen")
 }
 
 fn prompt_declared(m: &Manifest) -> bool {
@@ -54,12 +61,19 @@ impl Host {
             && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_start_allowed)
     }
 
+    /// То же согласие для `dialog.listen`: для хозяина колонки это одно и то же — плагин начинает разговор сам.
+    pub fn dialog_listen_allowed(&self, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.get(id).is_some_and(|p| listen_declared(&p.manifest))
+            && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_start_allowed)
+    }
+
     pub fn set_dialog_start_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
         let plugin = g.plugins.get(id).ok_or("Плагин удалён")?;
         let mut state = g.state.get(id).cloned().ok_or("Нет состояния плагина")?;
-        if allowed && (!declared(&plugin.manifest) || !state.enabled || state.removed) {
-            return Err("Включите плагин с разрешением dialog.start".into());
+        if allowed && (!(declared(&plugin.manifest) || listen_declared(&plugin.manifest)) || !state.enabled || state.removed) {
+            return Err("Включите плагин с разрешением dialog.start или dialog.listen".into());
         }
         state.dialog_start_allowed = allowed;
         self.save_voice_access(&mut g, id, state)
@@ -81,6 +95,26 @@ impl Host {
         }
         state.dialog_prompt_allowed = allowed;
         self.save_voice_access(&mut g, id, state)
+    }
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::*;
+
+    #[test]
+    fn only_rpc_plugins_with_both_rights_may_ask_to_listen() {
+        let plugin = |kind: &str, api, rights: &[&str]| Manifest {
+            kind: kind.into(), api, permissions: rights.iter().map(|r| r.to_string()).collect(), ..Default::default()
+        };
+        assert!(listen_declared(&plugin("rust", 2, &["dialog", "dialog.listen"])));
+        assert!(!listen_declared(&plugin("rust", 2, &["dialog.listen"])));
+        assert!(!listen_declared(&plugin("rust", 2, &["dialog", "say"])));
+        assert!(!listen_declared(&plugin("rust", 1, &["dialog", "dialog.listen"])));
+        assert!(!listen_declared(&plugin("lua", 0, &["dialog", "dialog.listen"])));
+        // Право слушать не даёт права говорить от первого лица и наоборот.
+        assert!(!declared(&plugin("rust", 2, &["dialog", "dialog.listen"])));
+        assert!(!listen_declared(&plugin("rust", 2, &["dialog.start"])));
     }
 }
 

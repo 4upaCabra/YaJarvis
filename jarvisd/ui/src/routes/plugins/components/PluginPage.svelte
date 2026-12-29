@@ -21,6 +21,10 @@
   let uploading = $state(false);
   let filePicker = $state();
   let changingDialogAccess = $state(false);
+  let rust2 = $derived(installed.kind === "rust" && installed.api === 2);
+  let has = $derived((right) => !!installed.permissions?.includes(right));
+  let startsDialog = $derived((has("dialog.start") && (installed.kind === "lua" || rust2))
+    || (rust2 && has("dialog") && has("dialog.listen")));
   let meta = $derived([
     installed.version && "версия " + installed.version,
     installed.official ? "официальный" : "неофициальный",
@@ -105,7 +109,7 @@
         <small>Загрузите .zip-архив новой версии — текущие настройки плагина сохранятся.</small>
       </div>
     {/if}
-    {#if installed.permissions?.includes("dialog.start") && (installed.kind === "lua" || (installed.kind === "rust" && installed.api === 2))}
+    {#if startsDialog}
       <div class="f">
         <label for="plugin-dialog-start">Начинать голосовой диалог</label>
         <SettingSelect id="plugin-dialog-start" label="Разрешить начинать голосовой диалог"

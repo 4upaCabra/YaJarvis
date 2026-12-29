@@ -613,7 +613,26 @@ pub async fn verify_user_stop_intent(
     if clipped.is_empty() {
         return Ok(false);
     }
-    let neutral = Profile {
+    let neutral = text_only_profile(p);
+    let prompt = format!("Фраза пользователя:\n«{clipped}»");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        ask_inner(host, s, &neutral, STOP_INTENT_CLASSIFIER_PROMPT, &[], &prompt, None, vec![], gemini_pool, None, None),
+    ).await.map_err(|_| String::from("классификатор не ответил за 10 с"))??;
+    Ok(parse_yes_no_verdict(&reply.text))
+}
+
+/// Один ответ модели активного ассистента для плагина: без истории, памяти и инструментов.
+pub(crate) async fn rephrase(e: &crate::engine::Engine, instructions: &str, text: &str) -> Result<String, String> {
+    let s = e.store.get();
+    let profile = text_only_profile(&s.active_profile());
+    tokio::time::timeout(Duration::from_secs(4),
+        ask_inner(&e.host, &s, &profile, instructions, &[], text, None, vec![], Some(&e.gemini_pool), None, None),
+    ).await.map_err(|_| "Модель не ответила вовремя")?.map(|reply| reply.text)
+}
+
+fn text_only_profile(p: &Profile) -> Profile {
+    Profile {
         engine: p.engine.clone(),
         mode: p.mode.clone(),
         live_model: p.live_model.clone(),
@@ -626,27 +645,7 @@ pub async fn verify_user_stop_intent(
         web_search: false,
         prompt: String::new(),
         ..Default::default()
-    };
-    let prompt = format!("Фраза пользователя:\n«{clipped}»");
-    let reply = tokio::time::timeout(
-        Duration::from_secs(10),
-        ask_inner(
-            host,
-            s,
-            &neutral,
-            STOP_INTENT_CLASSIFIER_PROMPT,
-            &[],
-            &prompt,
-            None,
-            vec![],
-            gemini_pool,
-            None,
-            None,
-        ),
-    )
-    .await
-    .map_err(|_| String::from("классификатор не ответил за 10 с"))??;
-    Ok(parse_yes_no_verdict(&reply.text))
+    }
 }
 
 struct Call {name:String,arguments:String,id:String}

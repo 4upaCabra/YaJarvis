@@ -11,3 +11,6 @@ assert.equal(neededFor(secret,{mode:"auto"}),false);
 const rules = [{key:"model",one_of:["audio"]},{key:"mode",one_of:["manual"]}];
 assert.equal(shownFor({visible_if:rules},{model:"audio",mode:"manual"}),true);
 assert.equal(shownFor({visible_if:rules},{model:"text",mode:"manual"}),false);
+const quiet = { visible_if: [{ key: "quiet", one_of: ["true"] }] };
+assert.equal(shownFor(quiet,{quiet:true}),true);
+assert.equal(shownFor(quiet,{quiet:false}),false);

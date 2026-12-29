@@ -1712,7 +1712,10 @@ impl Tools {
                 weather_args.to_string()
             } else { args.to_owned() };
             let speaker = self.wait_session_speaker(Duration::from_millis(600)).await;
-            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref()).await {
+            // Живой голос зовёт инструмент и раньше `dialog.thinking`, и без него: реплику берём из разговора.
+            let turn = self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn)())
+                .filter(|turn| turn.turn_id != 0 && !turn.text.is_empty());
+            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
@@ -1983,6 +1986,7 @@ mod tests {
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 0,
                 text: String::new(),
                 user_turns: 0,
@@ -2263,6 +2267,7 @@ mod tests {
         assert!(out_res.contains("только во время голосового"));
 
         let mk_snap = |turn_id: i64, text: &str| crate::session::UserTurnSnapshot {
+            recent: Vec::new(),
             turn_id,
             text: text.to_string(),
             user_turns: 1,
@@ -2589,6 +2594,7 @@ mod tests {
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 1,
                 text: "включи мою волну".into(),
                 user_turns: 1,

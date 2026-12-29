@@ -338,6 +338,31 @@ impl Host {
                 }
                 Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str()))
             },
+            "dialog.rephrase" if has("dialog.rephrase") => {
+                let prompt = params["prompt"].as_str().unwrap_or_default().trim();
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if prompt.is_empty() || text.is_empty() || prompt.len() > 8192 || text.len() > 8192 {
+                    return Err("Нужны инструкция и текст до 8 КБ каждый".into());
+                }
+                (self.hooks.rephrase)(prompt.into(), text.into()).await.map(Value::String)
+            }
+            "dialog.announce" | "dialog.cancel_announcement" if has("say") && has("dialog") => {
+                let cancel = method == "dialog.cancel_announcement";
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if !cancel && (text.is_empty() || text.chars().count() > 600) {
+                    return Err("Нужна фраза длиной до 600 символов".into());
+                }
+                if (cancel || params.get("id").is_some()) && !params["id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 160) {
+                    return Err("Нужен идентификатор объявления".into());
+                }
+                let mut params = params;
+                params["owner"] = json!(m.id);
+                params["cancel"] = json!(cancel);
+                (self.hooks.announce)(params).await
+            }
+            "dialog.listen" if has("dialog") && has("dialog.listen") => {
+                (self.hooks.listen)(&m.id).map(Value::Bool)
+            }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -474,6 +499,22 @@ mod tests {
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
         assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn speaking_does_not_grant_permission_to_start_a_conversation() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            listen: Box::new(|id| Ok(id == "bb")),
+            ..Default::default()
+        });
+        let mut plugin = Manifest { id: "bb".into(), permissions: vec!["say".into(), "dialog".into()], ..Default::default() };
+        assert!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await.is_err());
+        plugin.permissions.push("dialog.listen".into());
+        let args = json!({"prompt":"Коротко", "text":"Второй вариант"});
+        assert!(host.plugin_rpc(&plugin, "dialog.rephrase", args).await.unwrap_err().contains("недоступен плагину"));
+        assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

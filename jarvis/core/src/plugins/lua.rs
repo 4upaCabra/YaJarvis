@@ -2508,7 +2508,7 @@ mod tests {
         let (host, dir) = fixture(src, vec!["tools"]).await;
         assert_eq!(host.call_tool("who", "{}").await.unwrap(), "не узнал");
         let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true };
-        assert_eq!(host.call_tool_by("who", "{}", Some(&dima)).await.unwrap(), "Дима");
+        assert_eq!(host.call_tool_by("who", "{}", Some(&dima), None).await.unwrap(), "Дима");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

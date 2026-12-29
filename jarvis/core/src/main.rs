@@ -455,7 +455,7 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name})
+               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
     })
 }
 
@@ -530,6 +530,38 @@ async fn run(f: Flags, store: settings::Store) {
                     if let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) {
                         let _ = std::thread::Builder::new().name("say".into()).stack_size(512 * 1024).spawn(move || e.say_text(&text));
                     }
+                })
+            },
+            rephrase: {
+                let cell = engine_cell.clone();
+                Arc::new(move |instructions, text| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        llm::rephrase(&e, &instructions, &text).await
+                    })
+                })
+            },
+            announce: {
+                let cell = engine_cell.clone();
+                Box::new(move |params| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        tokio::task::spawn_blocking(move || {
+                            if params["cancel"] == true {
+                                let (owner, id) = (params["owner"].as_str().unwrap_or_default(), params["id"].as_str().unwrap_or_default());
+                                return Ok(json!(e.cancel_announcement(owner, id)));
+                            }
+                            e.announce_by_plugin(&params).map(Value::Bool)
+                        }).await.map_err(|e| e.to_string())?
+                    })
+                })
+            },
+            listen: {
+                let cell = engine_cell.clone();
+                Box::new(move |id| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?.listen_by_plugin(id)
                 })
             },
             dialog_close: {

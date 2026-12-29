@@ -305,7 +305,21 @@ pub(crate) struct Connection {
 
 type Link = Arc<std::sync::Mutex<Option<Connection>>>;
 
+/// Номер реплики видит любой плагин с событиями, а её текст — только с правом `dialog.context`.
+fn add_turn(
+    params: &mut Value, turn: &crate::session::UserTurnSnapshot,
+    speaker: Option<&crate::bio::SpeakerMatch>, context: bool,
+) {
+    params["user_turn_id"] = json!(turn.turn_id);
+    if context {
+        params["recognized"] = json!(speaker.is_some_and(|who| who.confident));
+        params["user_text"] = json!(turn.text);
+        params["recent"] = json!(turn.recent);
+    }
+}
+
 pub struct Process {
+    rephrase: bool,
     tx: mpsc::Sender<Call>,
     /// Есть у плагинов api 2: текущее соединение (меняется при перезапуске).
     rpc: Option<Link>,
@@ -319,6 +333,7 @@ pub struct Process {
     tts: bool,
     music: bool,
     events: bool,
+    dialog_context: bool,
 }
 
 impl Process {
@@ -415,6 +430,7 @@ impl Process {
             rpc: None,
             configured: Arc::default(),
             runtime: tokio::runtime::Handle::current(),
+            rephrase: false,
             stop,
             running,
             tools,
@@ -422,6 +438,7 @@ impl Process {
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
             music: manifest.provides("music"),
+            dialog_context: manifest.permissions.iter().any(|p| p == "dialog.context"),
             events: manifest.provides("events")
                 || manifest.permissions.iter().any(|p| p == "events"),
         }))
@@ -539,6 +556,7 @@ impl Process {
             rpc: Some(link),
             configured,
             runtime: tokio::runtime::Handle::current(),
+            rephrase: manifest.permissions.iter().any(|p| p == "dialog.rephrase"),
             stop,
             running,
             tools,
@@ -546,6 +564,7 @@ impl Process {
             stt: manifest.provides("stt"),
             tts: manifest.provides("tts"),
             music: manifest.provides("music"),
+            dialog_context: manifest.permissions.iter().any(|p| p == "dialog.context"),
             events: manifest.provides("events")
                 || manifest.permissions.iter().any(|p| p == "events"),
         }))
@@ -619,6 +638,8 @@ impl Process {
                     }
                 }
             }
+            // Пока плагин отвечает на команду, он может попросить модель сформулировать ответ.
+            let timeout = if method == "command" && self.rephrase { timeout.max(Duration::from_secs(8)) } else { timeout };
             let result = peer.call(method, params, timeout).await;
             if result.is_err() { ring.release(); }
             return result;
@@ -637,7 +658,10 @@ impl Process {
             .map_err(|_| "Rust-плагин не ответил вовремя")?
             .map_err(|_| "Rust-плагин остановлен")?
     }
-    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
+    pub async fn call_tool(
+        &self, name: &str, args: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>,
+    ) -> Option<String> {
         if !self.running() || !self.tools.iter().any(|tool| tool["name"] == name) {
             return None;
         }
@@ -648,6 +672,9 @@ impl Process {
         let mut params = json!({"name":name,"arguments":arguments});
         if let Some(speaker) = speaker {
             params["speaker"] = json!(speaker);
+        }
+        if self.events && let Some(turn) = turn {
+            add_turn(&mut params, turn, speaker, self.dialog_context);
         }
         let timeout = Duration::from_secs(15);
         let result = if let Some(link) = &self.rpc {
@@ -930,7 +957,7 @@ fn main() -> io::Result<()> {
         assert_eq!(process.request("ping", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
         let inbox = crate::deferred::Inbox::default();
         let _active = inbox.activate();
-        let ack = inbox.backend("space?", process.call_tool("ask_core", "{}")).await;
+        let ack = inbox.backend("space?", process.call_tool("ask_core", "{}", None, None)).await;
         assert_eq!(ack.as_deref(), Some("accepted"));
         let input = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -995,5 +1022,19 @@ fn main() -> io::Result<()> {
         assert_eq!(process.request("realtime.open", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
         process.stop().await;
         assert!(!process.running());
+    }
+
+    #[test]
+    fn spoken_text_reaches_a_plugin_only_with_its_own_permission() {
+        let turn = crate::session::UserTurnSnapshot {
+            turn_id: 7, text: "напиши маме".into(), user_turns: 1, recent: vec!["привет".into()],
+            turn_complete: true, user_finalized: true, since_last_user_chunk: Duration::ZERO, has_recent_input: true,
+        };
+        let mut plain = json!({"name": "send"});
+        add_turn(&mut plain, &turn, None, false);
+        assert_eq!(plain, json!({"name": "send", "user_turn_id": 7}));
+        let mut full = json!({});
+        add_turn(&mut full, &turn, None, true);
+        assert_eq!(full, json!({"user_turn_id": 7, "recognized": false, "user_text": "напиши маме", "recent": ["привет"]}));
     }
 }

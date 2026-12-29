@@ -122,6 +122,12 @@ pub struct Setting {
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// Подписи вариантов select: значение из `options` остаётся прежним.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_labels: BTreeMap<String, String>,
+    /// Откуда панель берёт варианты для `text`: `wake_profiles`, `assistant_profiles` или `time`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub options_source: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub option_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -148,7 +154,7 @@ pub struct Setting {
     pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
-    #[serde(skip_serializing_if="Vec::is_empty")]
+    #[serde(skip_serializing_if="Vec::is_empty", deserialize_with = "conditions")]
     pub visible_if: Vec<Condition>,
     #[serde(skip_serializing_if="Vec::is_empty")]
     pub required_if: Vec<Condition>,
@@ -161,9 +167,27 @@ pub struct Condition {
     pub one_of: Vec<String>,
 }
 
+/// `visible_if` — список условий или короткая запись `"ключ"`: показать при включённом переключателе.
+fn conditions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Condition>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Rules { Switch(String), List(Vec<Condition>) }
+    Ok(match Rules::deserialize(d)? {
+        Rules::Switch(key) => vec![Condition { key, one_of: vec!["true".into()] }],
+        Rules::List(rules) => rules,
+    })
+}
+
 fn matches_all(rules: &[Condition], values: &Map<String, Value>) -> bool {
-    rules.iter().all(|rule| values.get(&rule.key).and_then(Value::as_str)
-        .is_some_and(|s| rule.one_of.iter().any(|v| v == s)))
+    rules.iter().all(|rule| {
+        let is = |s: &str| rule.one_of.iter().any(|v| v == s);
+        match values.get(&rule.key) {
+            Some(Value::String(s)) => is(s),
+            Some(Value::Bool(on)) => is(if *on { "true" } else { "false" }),
+            None | Some(Value::Null) => is("false"), // переключатель ещё не трогали
+            _ => false,
+        }
+    })
 }
 
 fn validate_candidate(fields: &[Setting], values: &Map<String, Value>) -> Result<(), String> {
@@ -217,14 +241,16 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
         for rules in [&s.visible_if, &s.required_if] {
             if rules.len()>3 { return Err("Слишком много условий".into()); }
             for (i,rule) in rules.iter().enumerate() {
-                let controller = fields[..index].iter().find(|f| f.key == rule.key && f.kind == "select");
+                let controller = fields[..index].iter().find(|f| f.key == rule.key);
                 if depth!=0 || rules[..i].iter().any(|r| r.key==rule.key)
                     || !(1..=16).contains(&rule.one_of.len())
-                    || !controller.is_some_and(|f| {
-                        f.default.as_ref().and_then(Value::as_str).is_some_and(|d| f.options.iter().any(|o| o == d))
-                            && rule.one_of.iter().all(|v| f.options.contains(v))
+                    || !controller.is_some_and(|f| match f.kind.as_str() {
+                        "bool" => rule.one_of.iter().all(|v| v == "true" || v == "false"),
+                        "select" => f.default.as_ref().and_then(Value::as_str).is_some_and(|d| f.options.iter().any(|o| o == d))
+                            && rule.one_of.iter().all(|v| f.options.contains(v)),
+                        _ => false,
                     }) {
-                    return Err("Условие должно ссылаться на варианты предыдущего поля select с default".into());
+                    return Err("Условие должно ссылаться на предыдущий переключатель или на варианты предыдущего поля select с default".into());
                 }
             }
         }
@@ -829,6 +855,12 @@ pub struct Hooks {
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// `dialog.announce` и `dialog.cancel_announcement`.
+    pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
+    /// Послушать ответ на объявление плагина (id). `false`: сейчас нельзя.
+    pub listen: Box<dyn Fn(&str) -> Result<bool, String> + Send + Sync>,
+    /// Один запрос к модели активного ассистента: инструкция, текст.
+    pub rephrase: crate::memory::Summarizer,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
@@ -852,6 +884,9 @@ impl Default for Hooks {
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
+            listen: Box::new(|_| Ok(false)),
+            rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
             dialog_close: Box::new(|_, _| false),
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
@@ -886,10 +921,10 @@ impl Runtime {
             Runtime::Lua(n) => n.tools(),
         }
     }
-    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>) -> Option<String> {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.call_tool(name, args, speaker).await,
+            Runtime::Process(n) => n.call_tool(name, args, speaker, turn).await,
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.call_tool(name, args).await,
             #[cfg(feature = "lua")]
@@ -2270,13 +2305,16 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
-        self.call_tool_by(name, args, None).await
+        self.call_tool_by(name, args, None, None).await
     }
 
-    /// `speaker` — кто попросил, если голос узнан.
-    pub async fn call_tool_by(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
+    /// `speaker` — кто попросил, если голос узнан. `turn` — реплика, из-за которой модель позвала инструмент.
+    pub async fn call_tool_by(
+        &self, name: &str, args: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>,
+    ) -> Option<String> {
         for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args, speaker).await {
+            if let Some(r) = rt.call_tool(name, args, speaker, turn).await {
                 return Some(r);
             }
         }
@@ -2339,6 +2377,15 @@ impl Host {
         } else {
             (CommandOutcome::None, None)
         }
+    }
+
+    pub(crate) fn dialog_recipient(&self, source: &str) -> Option<Runtime> {
+        let id = source.strip_prefix("plugin:")?;
+        if !self.dialog_listen_allowed(id) { return None; }
+        let inner = self.inner.lock().unwrap();
+        let p = inner.plugins.get(id)?;
+        if !p.manifest.provides("dialog_answer") { return None; }
+        Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
     /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.
@@ -2454,6 +2501,17 @@ impl Host {
                         }
                     }
                     continue;
+                }
+                if s.kind == "text" && s.options_source == "time" && v.as_str().and_then(crate::settings::hhmm).is_none() {
+                    return Err(format!("«{}»: укажите время в формате ЧЧ:ММ", setting_title(s)));
+                }
+                if s.kind == "text" && s.options_source == "wake_profiles" {
+                    let phrase = v.as_str().ok_or("Ожидается фраза активации")?;
+                    if !phrase.is_empty() && !crate::wake_profiles::list(&self.data_dir)
+                        .iter().any(|p| !p.id.is_empty() && p.phrase == phrase)
+                    {
+                        return Err(format!("«{}»: нет такого обученного слова", setting_title(s)));
+                    }
                 }
                 if conditional || is_collection_kind(&s.kind) {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
@@ -3155,6 +3213,17 @@ fn conditional_settings_are_bounded_and_typed() {
         assert!(validate_settings(&fields,0).is_err());
     }
     assert!(serde_json::from_value::<Condition>(json!({"key":"model","one_of":["A"],"eval":"x"})).is_err());
+    // Короткая запись: поле видно, пока включён переключатель выше.
+    let hours = json!([{"key":"quiet","type":"bool"},{"key":"from","type":"text","options_source":"time","visible_if":"quiet"}]);
+    let switch: Vec<Setting> = serde_json::from_value(hours.clone()).unwrap();
+    assert!(validate_settings(&switch, 0).is_ok());
+    let seen = |values: Value| matches_all(&switch[1].visible_if, values.as_object().unwrap());
+    assert!(seen(json!({"quiet": true})));
+    assert!(!seen(json!({"quiet": false})) && !seen(json!({})));
+    let mut lost = hours;
+    lost[1]["visible_if"] = json!("nothing");
+    let lost: Vec<Setting> = serde_json::from_value(lost).unwrap();
+    assert!(validate_settings(&lost, 0).is_err());
     assert!(validate_setting_value(&fields[1], &json!({}),0).is_err());
 }
 
