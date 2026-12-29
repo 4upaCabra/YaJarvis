@@ -1,8 +1,9 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast, upload } from "#helpers/core.js";
-  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import {
     ACTION_DEVICE_DOMAINS,
     LIGHT_PRESETS,
@@ -207,8 +208,8 @@
   onMount(() => trackDraft(edited, (url) => url.pathname === "/home-assistant"));
 
   /** Можно ли закрыть конструктор: спрашивает, если есть правки. */
-  export function canClose() {
-    return !edited() || confirm(QUESTION);
+  export async function canClose() {
+    return !edited() || await askLeave();
   }
 
   let stepCounts = $derived.by(() => {
@@ -943,7 +944,7 @@
       <h2>{init.id ? "Редактировать сценарий" : "Новый сценарий «ЕСЛИ → ТО»"}</h2>
       <p>Выберите, когда сценарий должен запускаться и что сделать по порядку.</p>
     </div>
-    <button type="button" class="btn ghost sm" onclick={() => canClose() && onclose()} aria-label="Закрыть конструктор">
+    <button type="button" class="btn ghost sm" onclick={async () => { if (await canClose()) onclose(); }} aria-label="Закрыть конструктор">
       {@html svg("x", "ti")} Закрыть
     </button>
   </header>
@@ -1233,8 +1234,8 @@
                     <button class="btn sm" type="button" disabled={soundBusy || !st.sound} onclick={() => playSound(st)}>Прослушать</button>
                     {#if sounds.find(cue => cue.id === st.sound)?.custom}
                       <button class="btn sm" type="button" disabled={soundBusy}
-                        onclick={() => {
-                          if (confirm("Удалить этот звук с колонки? Сценарии, которые его используют, нужно обновить.")) {
+                        onclick={async () => {
+                          if (await ask("Удалить этот звук с колонки? Сценарии, которые его используют, нужно обновить.")) {
                             void soundAction(async () => {
                               await api("DELETE", "/api/home-assistant/sounds/" + encodeURIComponent(st.sound));
                               st.sound = "";
@@ -1753,7 +1754,7 @@
         >
       </div>
       <div class="save-btns">
-        <button type="button" class="btn ghost" onclick={() => canClose() && onclose()} disabled={busy}>Отмена</button>
+        <button type="button" class="btn ghost" onclick={async () => { if (await canClose()) onclose(); }} disabled={busy}>Отмена</button>
         <button type="submit" class="btn primary save" disabled={!canSave}>
           {busy ? "Сохраняю…" : init.id ? "Сохранить изменения" : "Сохранить сценарий"}
         </button>

@@ -616,6 +616,7 @@ mod tests {
                     official: true,
                     version: "1.1.0".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "youtube".into(),
@@ -624,6 +625,7 @@ mod tests {
                     official: true,
                     version: "1.0.0".into(),
                     enabled: true,
+                    access: None,
                 },
             ],
             "0.10.15",

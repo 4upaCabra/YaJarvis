@@ -1476,6 +1476,7 @@ async fn portal_status_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json
 }
 
 async fn portal_rescan_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json<Value> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rescanned = false;
     #[cfg(target_os = "linux")]
     {

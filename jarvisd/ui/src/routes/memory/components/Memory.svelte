@@ -1,6 +1,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, plural, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import Archive from "./Archive/Archive.svelte";
@@ -116,8 +117,8 @@
     save("/api/memory", { family: draft }, draft.trim() ? "Семейная память сохранена" : "Семейная память очищена");
   }
 
-  function clearFamily() {
-    if (busy || !confirm("Очистить семейную память? Она общая для всех ассистентов.")) return;
+  async function clearFamily() {
+    if (busy || !await ask("Очистить семейную память? Она общая для всех ассистентов.")) return;
     save("/api/memory", { family: "" }, "Семейная память очищена");
   }
 
@@ -128,9 +129,9 @@
     save("/api/memory/month", { month, text: draft.trim() }, "Летопись сохранена");
   }
 
-  function deleteMonth(event, month) {
+  async function deleteMonth(event, month) {
     event.preventDefault();
-    if (!confirm("Удалить этот месяц из летописи? Джарвис забудет, о чём тогда говорили.")) return;
+    if (!await ask("Удалить этот месяц из летописи? Джарвис забудет, о чём тогда говорили.")) return;
     save("/api/memory/month", { month, text: "" }, "Месяц удалён");
   }
 
@@ -186,11 +187,11 @@
     });
   }
 
-  function resetChat(all) {
+  async function resetChat(all) {
     const prompt = all
       ? "Стереть всю память Джарвиса — досье о вас, конспект, летопись и архив разговоров? Это не отменить."
       : "Начать новый чат? Джарвис забудет конспект и недавние реплики. Досье о вас, летопись и архив останутся.";
-    if (!confirm(prompt)) return;
+    if (!await ask(prompt)) return;
     void run(async () => {
       await api("POST", all ? "/api/chatgpt/newchat?all=1" : "/api/chatgpt/newchat");
       if (signal.aborted) return;

@@ -20,6 +20,7 @@
   // Общие настройки будильников: мелодия, повтор, свет заранее и сводка после.
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, plural, toast, upload } from "#helpers/core.js";
 
   let { settings, pending, saveToggle, sound, providers, onChange } = $props();
@@ -61,9 +62,9 @@
     finally { busy = false; }
   }
 
-  function choose(next) {
+  async function choose(next) {
     if (next !== "default" || saved === "default") { chosen = next; if (next === "file" && saved !== "file") picker.click(); return; }
-    if (confirm("Вернуть стандартную мелодию будильника?")) void run(() => api("DELETE", "/api/timers/alarm-sound"), "Возвращена стандартная мелодия");
+    if (await ask("Вернуть стандартную мелодию будильника?")) void run(() => api("DELETE", "/api/timers/alarm-sound"), "Возвращена стандартная мелодия");
   }
 
   function pick(event) {

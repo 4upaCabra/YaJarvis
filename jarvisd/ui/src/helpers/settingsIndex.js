@@ -72,6 +72,7 @@ export const settingsIndex = [
   ["Мастер знакомства", "/security#updates", "настроить заново"],
   ["Скачать резервную копию", "/security#backup", "бэкап сохранить настройки"],
   ["Восстановить из файла", "/security#backup", "бэкап"],
+  ["Положить в копию ключи и пароли", "/security#backup", "бэкап токены секреты"],
   ["Адрес сервера", "/home-assistant?view=settings&section=Подключение", "home assistant url подключение"],
   ["Долгосрочный токен", "/home-assistant?view=settings&section=Подключение", "home assistant ключ"],
   ["Уборка по комнатам", "/home-assistant?view=settings&section=Уборка", "пылесос комнаты"],

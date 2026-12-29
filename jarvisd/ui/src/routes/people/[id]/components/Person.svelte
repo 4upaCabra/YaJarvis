@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, tip, toast } from "#helpers/core.js";
 
   let { personId } = $props();
@@ -136,10 +137,10 @@
     });
   }
 
-  function removeSample(sampleId) {
+  async function removeSample(sampleId) {
     if (!person) return;
     const last = person.samples <= 1;
-    if (!confirm(last ? `Удалить человека «${person.name}»?` : "Удалить этот образец?")) return;
+    if (!await ask(last ? `Удалить человека «${person.name}»?` : "Удалить этот образец?")) return;
     return run("sample", async () => {
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}/samples/${encodeURIComponent(sampleId)}`);
       await load();
@@ -148,8 +149,8 @@
     });
   }
 
-  function removePerson() {
-    if (!person || !confirm(`Удалить человека «${person.name}» и его личную память? Голосовые образцы тоже будут удалены.`)) return;
+  async function removePerson() {
+    if (!person || !await ask(`Удалить человека «${person.name}» и его личную память? Голосовые образцы тоже будут удалены.`)) return;
     return run("delete", async () => {
       await api("POST", `/api/people/${encodeURIComponent(person.id)}/memory/clear`, {});
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}`);
@@ -192,8 +193,8 @@
     });
   }
 
-  function clearMemory() {
-    if (!person || !confirm(`Очистить личную память «${person.name}»? Досье, конспект, летопись и архив будут удалены.`)) return;
+  async function clearMemory() {
+    if (!person || !await ask(`Очистить личную память «${person.name}»? Досье, конспект, летопись и архив будут удалены.`)) return;
     return run("clear", async () => {
       await api("POST", `/api/people/${encodeURIComponent(person.id)}/memory/clear`, {});
       await loadMemory(true);
@@ -202,8 +203,8 @@
     });
   }
 
-  function importShared() {
-    if (!person || !confirm(`Перенести общую память (досье, конспект, летопись) в личную память «${person.name}»? Текущая личная память будет заменена.`)) return;
+  async function importShared() {
+    if (!person || !await ask(`Перенести общую память (досье, конспект, летопись) в личную память «${person.name}»? Текущая личная память будет заменена.`)) return;
     return run("import", async () => {
       await api("POST", "/api/people/import-shared", { person_id: person.id });
       await loadMemory(true);
@@ -292,7 +293,8 @@
         </div>
         <div class="f">
           <label for="person-memory-toggle">Помнить разговоры {@html tip("Если выключить, разговоры этого человека не записываются — как у гостя. Семейная память общая.")}</label>
-          <SettingSelect id="person-memory-toggle" label="Помнить разговоры" value={!!person.memory} disabled={!!busy} onchange={toggleMemory} />
+          <SettingSelect id="person-memory-toggle" label="Помнить разговоры" value={!!data.people_mode && !!person.memory} disabled={!!busy || !data.people_mode} onchange={toggleMemory} />
+          {#if !data.people_mode}<small>Сейчас память общая. Своя у каждого человека включается в разделе <a href="/memory">Память</a>.</small>{/if}
         </div>
       </div>
     </section>
@@ -352,8 +354,10 @@
       <section class="sec">
         <div class="sec-h"><h2>Личная память</h2></div>
         <div class="sec-b">
-          {#if !person.memory}
-            <p class="muted">Память выключена — новые разговоры не записываются.</p>
+          {#if !data.people_mode}
+            <p class="muted">Сейчас память общая, сюда ничего не записывается. Своя у каждого человека включается в разделе <a href="/memory">Память</a>.</p>
+          {:else if !person.memory}
+            <p class="muted">Память выключена, новые разговоры не записываются.</p>
           {/if}
           <div class="f memory-field">
             <label>Личные факты {@html tip("Что Джарвис знает об этом человеке. Факты пополняются при сжатии разговоров; можно править вручную.")}</label>

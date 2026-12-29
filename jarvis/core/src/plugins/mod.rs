@@ -1,6 +1,7 @@
 //! Плагины. Лежат в <data>/plugins/<id>/, включённость и настройки — в <data>/plugins.json (0600).
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
+pub mod access;
 pub mod catalog;
 mod notes;
 pub mod card;
@@ -799,13 +800,19 @@ pub struct PluginState {
     pub source: String,
     pub official: bool,
     pub installed_at: String,
+    /// Ночью ставить новые версии этого плагина сообщества. Официальные обновляет общая настройка.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update: bool,
+    /// Что решить владельцу: новая версия просит больше доступа.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub access_note: String,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub settings: Map<String, Value>,
 }
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), settings: Map::new() }
     }
 }
 
@@ -1212,6 +1219,8 @@ pub struct Host {
     pub hooks: Hooks,
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
+    /// Архив, который ждёт согласия владельца: его SHA-256 и чей он.
+    waiting: Mutex<Option<(String, (String, String))>>,
     pub catalog: catalog::Cache,
     wake_training_cached: AtomicBool,
     pub(crate) wake_access_active: AtomicBool,
@@ -1293,6 +1302,7 @@ impl Host {
             hooks,
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
+            waiting: Mutex::default(),
             catalog: catalog::Cache::default(),
             wake_training_cached: AtomicBool::new(false),
             wake_access_active: AtomicBool::new(false),
@@ -2454,6 +2464,9 @@ impl Host {
             let st = g.state_mut(id);
             let was = st.enabled;
             st.enabled = on;
+            if on {
+                st.access_note.clear(); // владелец посмотрел и решил
+            }
             self.save(&g);
             self.sync_wake_training(&g);
             was
@@ -2620,6 +2633,7 @@ impl Host {
                     official: st.is_some_and(|s| s.official),
                     version: p.manifest.version.clone(),
                     enabled: st.is_some_and(|s| s.enabled),
+                    access: st.is_some_and(|s| !s.official).then(|| access::of_dir(&p.manifest, &p.dir).keys()),
                 }
             })
             .collect()
@@ -2656,10 +2670,9 @@ impl Host {
                 let req = install::InstallRequest {
                     id: p.id.clone(),
                     repo: p.source.clone(),
-                    expected_version: String::new(),
-                    update: false,
+                    ..Default::default()
                 };
-                self.install_repo(&req, || true).await.map(|_| ())
+                self.restore_repo(&req, p.access.as_deref()).await.map(|_| ())
             } else {
                 Err("нет репозитория источника".into())
             };
@@ -2725,6 +2738,10 @@ impl Host {
                 o.insert("dialog_start_allowed".into(), st.dialog_start_allowed.into());
                 o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
+                o.insert("auto_update".into(), st.auto_update.into());
+                if !st.access_note.is_empty() {
+                    o.insert("access_note".into(), st.access_note.into());
+                }
                 o.insert("official".into(), st.official.into());
                 o.insert("source".into(), st.source.into());
                 if !err.is_empty() {

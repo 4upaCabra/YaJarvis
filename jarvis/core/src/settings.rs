@@ -1066,7 +1066,6 @@ pub struct Settings {
     pub led: LedSettings,
     pub dev_mode: bool,
     pub onboarded: bool,
-    pub plugins_warned: bool,
     pub language: String,
     pub radio_off: bool,
     pub night: NightSettings,
@@ -1081,11 +1080,9 @@ pub struct Settings {
     pub update_check: bool,
     /// Автообновление ядра.
     pub update_auto: bool,
-    /// Автообновление официальных плагинов и плагинов сообщества; None — как у ядра (старые настройки).
+    /// Автообновление официальных плагинов; None — как у ядра (старые настройки).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_auto_official: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_auto_community: Option<bool>,
     pub no_stats: bool,
     pub auto_once: i64,
 
@@ -1230,7 +1227,6 @@ impl Default for Settings {
             led: default_led(),
             dev_mode: false,
             onboarded: false,
-            plugins_warned: false,
             language: "ru".into(),
             radio_off: false,
             night: NightSettings::default(),
@@ -1242,7 +1238,6 @@ impl Default for Settings {
             update_check: true,
             update_auto: true,
             update_auto_official: None,
-            update_auto_community: None,
             no_stats: false,
             auto_once: 1,
             panel: PanelSettings::default(),
@@ -1271,10 +1266,6 @@ impl Settings {
         self.update_auto_official.unwrap_or(self.update_auto)
     }
 
-    /// Ночью ставить новые версии плагинов сообщества.
-    pub fn auto_community_plugins(&self) -> bool {
-        self.update_auto_community.unwrap_or(self.update_auto)
-    }
 }
 
 impl Settings {

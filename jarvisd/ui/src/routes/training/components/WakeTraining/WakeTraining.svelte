@@ -19,6 +19,8 @@
 <script>
   import { onMount } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
+  import { trackDraft } from "#helpers/drafts.js";
   import { api, toast, upload } from "#helpers/core.js";
   import { profileWakeWords, reload, S } from "#state/panelState.js";
   import { PROFILES, loadWakeProfiles, modelLabel, recordWakeSample, selectWakeProfile, wakeSampleUrl } from "#helpers/wake-training.js";
@@ -48,7 +50,10 @@
     refresh().catch((error) => {
       if (!signal.aborted) loadError = error.message;
     });
+    // Записи живут только в этой вкладке, пока не нажмут «Обучить»: без вопроса они пропадали (#295).
+    const untrack = trackDraft(() => samples.length > 0);
     return () => {
+      untrack();
       controller.abort();
       clearPreview();
     };
@@ -102,7 +107,7 @@
     });
   }
 
-  function removeProfile(profile, owner) {
+  async function removeProfile(profile, owner) {
     const steps = [];
     if (profile.id === data.selected) steps.push("Выберите другую активную фразу.");
     if (owner) steps.push("Уберите её в разделе «Слова активации» у ассистента «" + owner.name + "» и сохраните профиль.");
@@ -110,7 +115,7 @@
       results.set(profile.id, "Пока нельзя удалить фразу. " + steps.join(" "));
       return;
     }
-    if (!confirm(`Удалить фразу «${profile.phrase}»?`)) return;
+    if (!await ask(`Удалить фразу «${profile.phrase}»?`)) return;
     void run("remove", async () => {
       await api("DELETE", PROFILES + "/" + encodeURIComponent(profile.id));
       if (signal.aborted) return;
@@ -269,7 +274,7 @@
           {#if badSample !== null && !busy}
             <small class="err" role="alert">{badReason} Остальные записи сохранены.</small>
           {:else}
-            <small role="status">{instructions}</small>
+            <small role="status">{instructions}{samples.length && !busy ? " Пока вы не нажали «Обучить», записи хранятся только в этой вкладке." : ""}</small>
           {/if}
         </div>
         {#if previewUrl}

@@ -299,7 +299,7 @@ fn finish(mut child: std::process::Child, input: &[u8], limit: Duration) -> Opti
         }).ok()?;
     }
     #[cfg(not(unix))]
-    drop(waiting);
+    drop((waiting, limit));
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
@@ -1120,8 +1120,8 @@ mod tests {
     #[test]
     fn person_settings_persist_and_disabled_voice_is_ignored() {
         let (dir, st) = store();
-        st.enroll("Иван", "p1", vec![1.0, 0.0], None).unwrap();
-        st.enroll("Анна", "p2", vec![0.0, 1.0], None).unwrap();
+        st.enroll("Иван", "p1", voice(&[1.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "p2", voice(&[0.0, 1.0]), None).unwrap();
         let id = st.list_view()["voiceprints"][0]["id"].as_str().unwrap().to_owned();
         st.set_recognize(&id, true).unwrap();
         st.set_memory(&id, false).unwrap();
@@ -1133,7 +1133,7 @@ mod tests {
         assert_eq!(v["auto_assistant"], true);
         // Выключенный голос игнорируется при совпадении.
         st2.set_recognize(&id, false).unwrap();
-        assert!(st2.hear(&[1.0, 0.0], 0.7).0.is_none());
+        assert!(st2.hear(&voice(&[1.0, 0.0]), 0.7).0.is_none());
         assert!(st2.has_recognizable());
         st2.set_recognize("нет", true).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1142,8 +1142,8 @@ mod tests {
     #[test]
     fn legacy_recognition_settings_migrate_into_people() {
         let (dir, st) = store();
-        st.enroll("Иван", "p1", vec![1.0, 0.0], None).unwrap();
-        st.enroll("Анна", "p2", vec![0.0, 1.0], None).unwrap();
+        st.enroll("Иван", "p1", voice(&[1.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "p2", voice(&[0.0, 1.0]), None).unwrap();
         let ids: Vec<String> = st.list_view()["voiceprints"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect();
         st.migrate_legacy(true, true, &[ids[1].clone()], &[]);
         let v = st.list_view();

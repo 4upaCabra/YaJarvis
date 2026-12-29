@@ -789,6 +789,13 @@ fn minute_edge(since_epoch: Duration) -> bool {
     !(2_000..59_900).contains(&ms)
 }
 
+/// Цифры новой минуты прошивка пишет примерно через 0,9 с после её начала (замер на Мини 3, #234).
+/// При обычном шаге в 40 мс они успевают мелькнуть, поэтому в эту секунду кадры идут чаще.
+fn digits_wait(usual: Duration, since_epoch: Duration) -> Duration {
+    let ms = since_epoch.as_millis() % 60_000;
+    if (600..1_300).contains(&ms) { usual.min(Duration::from_millis(5)) } else { usual }
+}
+
 /// Сколько выключенные часы Джарвиса ещё гасят дисплей, прежде чем отдать его другой программе.
 const HIDDEN_CLOCK_RELEASE: Duration = Duration::from_secs(10);
 
@@ -3049,6 +3056,8 @@ impl Leds {
                             // Привязка к началу клипа, чтобы время записи и пробуждения не накапливалось.
                             let phase = st.since.elapsed().as_nanos() % interval.as_nanos();
                             interval - Duration::from_nanos(phase as u64)
+                        } else if !st.clock.is_empty() && st.midi.display.is_none() {
+                            digits_wait(st.next_frame_wait(interval), unix_now())
                         } else {
                             st.next_frame_wait(interval)
                         };
@@ -5884,6 +5893,19 @@ mod tests {
         inner.set_inner(Mode::Off, false);
         assert_eq!(shown(&inner.st.lock().unwrap()), timer);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn frames_go_faster_while_the_firmware_writes_a_new_minute() {
+        let usual = Duration::from_millis(40);
+        let at = |ms: u64| digits_wait(usual, Duration::from_millis(60_000 * 7 + ms));
+        for ms in [880, 910] {
+            assert!(at(ms) <= Duration::from_millis(5), "{ms} мс: цифры видно целый кадр");
+        }
+        for ms in [0, 300, 1_500, 30_000, 59_990] {
+            assert_eq!(at(ms), usual, "{ms} мс: лишняя работа");
+        }
+        assert_eq!(digits_wait(Duration::from_millis(2), Duration::from_millis(900)), Duration::from_millis(2));
     }
 
     #[test]

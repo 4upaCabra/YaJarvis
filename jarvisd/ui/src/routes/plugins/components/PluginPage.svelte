@@ -9,6 +9,7 @@
   import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
   import PluginName from "./PluginName.svelte";
+  import PluginAccess from "#components/PluginAccess.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
 
   let { plugin, services, panel } = $props();
@@ -21,6 +22,17 @@
   let uploading = $state(false);
   let filePicker = $state();
   let changingDialogAccess = $state(false);
+  let changingAuto = $state(false);
+  let access = $state.raw(null);
+  // Своих репозиториев у плагинов из файла нет: обновлять их неоткуда.
+  let hasRepo = $derived(!installed.official && installed.kind !== "module" && /^[\w.-]+\/[\w.-]+$/.test(installed.source || ""));
+  $effect(() => {
+    const url = "/api/plugins/" + encodeURIComponent(installed.id) + "/access?v=" + encodeURIComponent(installed.version || "");
+    let current = true;
+    access = null;
+    api("GET", url).then((report) => { if (current) access = report; }).catch(() => {});
+    return () => { current = false; };
+  });
   let rust2 = $derived(installed.kind === "rust" && installed.api === 2);
   let has = $derived((right) => !!installed.permissions?.includes(right));
   let startsDialog = $derived((has("dialog.start") && (installed.kind === "lua" || rust2))
@@ -62,6 +74,19 @@
     }
   }
 
+  async function setAuto(next) {
+    changingAuto = true;
+    try {
+      await api("POST", "/api/plugins/" + encodeURIComponent(installed.id) + "/auto-update", { on: next });
+      await plLoad();
+      refreshRoute();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      changingAuto = false;
+    }
+  }
+
   async function remove(event) {
     const pluginId = installed.id;
     await removeConnectionPlugin(pluginId, event.currentTarget);
@@ -99,8 +124,15 @@
       {:else}
         <span class="ctl">Последняя</span>
       {/if}
-      <small>{meta}</small>
+      <small>{#if installed.access_note}<span class="err">{installed.access_note}</span> {/if}{meta}</small>
     </div>
+    {#if hasRepo}
+      <div class="f">
+        <label for="plugin-auto">Обновлять самому</label>
+        <SettingSelect id="plugin-auto" label="Обновлять плагин автоматически" value={!!installed.auto_update} disabled={changingAuto} onchange={setAuto} />
+        <small>Ночью колонка поставит новую версию от автора. Если ей понадобится больше доступа, Джарвис сначала спросит вас.</small>
+      </div>
+    {/if}
     {#if installed.kind !== "module"}
       <div class="f">
         <label for="plugin-upload">Обновить из файла</label>
@@ -134,6 +166,13 @@
 </section>
 
 <PluginSettings plugin={item.x} services={plugin.services} inline />
+
+{#if access?.access?.length || access?.found?.length}
+  <section class="sec">
+    <div class="sec-h"><h2>Доступ</h2><p>Что плагин получил на колонке</p></div>
+    <div class="sec-b"><PluginAccess consent={access} inline /></div>
+  </section>
+{/if}
 
 {#if item.id === "training" && installed.enabled && panel.settings.wake_training}
   <!-- Обучение живёт прямо на странице своего плагина, без отдельного раздела. -->

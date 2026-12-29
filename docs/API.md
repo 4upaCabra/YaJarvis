@@ -106,7 +106,7 @@ curl -H 'Authorization: Bearer ТОКЕН' -H 'Content-Type: application/json' \
 | `GET /api/update` | Текущая и доступная версии |
 | `POST /api/update/check` | Проверить сейчас |
 | `POST /api/update/install` | Установить найденное обновление |
-| `PUT /api/update` | `auto`, `auto_official`, `auto_community`, `check` |
+| `PUT /api/update` | `auto`, `auto_official`, `check` |
 
 Во время разговора или музыки обновление не ставится, придёт `400`. После установки ядро перезапускается, соединение на несколько секунд пропадает. Дождитесь новой версии в `/healthz`.
 
@@ -147,7 +147,10 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 |---|---|
 | `GET /api/plugins` | Установленные |
 | `GET /api/plugins/catalog` | Каталог |
-| `POST /api/plugins/install` | `{"id":"weather","repo":"newfpv/YaJarvis"}`, для обновления ещё `"update": true` |
+| `POST /api/plugins/install` | `{"id":"weather","repo":"newfpv/YaJarvis"}`, для обновления ещё `"update": true`. Плагин сообщества сначала вернёт `consent`: список доступа и `archive`. Чтобы согласиться, повторите запрос с `"approved": "<archive>"` |
+| `POST /api/plugins/upload?approved=` | Плагин из zip, согласие такое же |
+| `GET /api/plugins/{id}/access` | Что плагин получил: `access` и найденное в коде `found` |
+| `POST /api/plugins/{id}/auto-update` | `{"on": true}`: обновлять этот плагин сообщества ночью |
 | `POST /api/plugins/{id}/enable` | `{"on": true}` |
 | `POST /api/plugins/{id}/settings` | Поля настроек плагина |
 | `DELETE /api/plugins/{id}` | Удалить |

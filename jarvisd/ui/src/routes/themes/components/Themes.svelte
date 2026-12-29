@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
-  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import { SCHEME_COLORS, schemeColors, switchScheme, themeVars, unreadable } from "#helpers/themeColors.js";
   import {
     activateTheme,
@@ -125,8 +125,8 @@
     openEditorFor({ name: "Моя тема", scheme: "dark", vars: {} });
   }
 
-  function closeEditor() {
-    if (draftChanged() && !confirm(QUESTION)) return;
+  async function closeEditor() {
+    if (draftChanged() && !await askLeave()) return;
     view = "catalog";
   }
 

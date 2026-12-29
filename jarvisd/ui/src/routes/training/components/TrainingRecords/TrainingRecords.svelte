@@ -6,6 +6,7 @@
 
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
@@ -605,11 +606,11 @@
     });
   }
 
-  function clearRecords() {
+  async function clearRecords() {
     const prompt = hasCloud
       ? `Удалить записи «${phrase}» с колонки и из папки YaJarvis на Яндекс Диске? Сначала лучше скачать архив.`
       : `Удалить записи для «${phrase}»? Сначала лучше скачать архив.`;
-    if (busy || !confirm(prompt)) return;
+    if (busy || !await ask(prompt)) return;
     void run(async () => {
       clearTimeout(syncTimer);
       syncTimer = null;
@@ -793,6 +794,9 @@
           <button class="btn" type="button" disabled>Скачать записи</button>
         {/if}
       </div>
+      {#if !clips.length}
+        <p class="note">Здесь срабатывания из обычной жизни: включите «Собирать примеры», и колонка начнёт их складывать. Десять записей из «Новой фразы» сюда не попадают, они нужны только для обучения на колонке.</p>
+      {/if}
       <ol class="steps">
         <li><b>Скачайте и распакуйте архив.</b> Записи уже разложены по вашим ответам.</li>
         <li><b>Дообучите модель.</b> В распакованной папке установите зависимости командой <code>pip install torch numpy</code> и запустите <code>python finetune.py</code>.</li>

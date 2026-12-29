@@ -1,6 +1,7 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { goto } from "$app/navigation";
+  import { ask } from "#helpers/ask.js";
   import { api, setDirty, toast } from "#helpers/core.js";
   import { profileWakeWords, reload, S, speaker } from "#state/panelState.js";
   import { profilePath } from "#helpers/paths.js";
@@ -129,8 +130,8 @@
     });
   }
 
-  function remove() {
-    if (!confirm(`Удалить ассистента «${profile.name}»?`)) return;
+  async function remove() {
+    if (!await ask(`Удалить ассистента «${profile.name}»?`)) return;
     return run("delete", async () => {
       await api("DELETE", "/api/profile?id=" + encodeURIComponent(profile.id), undefined, { signal });
       await reload();

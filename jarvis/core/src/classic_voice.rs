@@ -2524,7 +2524,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             speaker: None,
             history: Mutex::new(Vec::new()),
             gemini_pool: None,
-            proxy: None,
+            proxy: None, prompt_access: None,
         });
 
         // 1. Первый звук должен прийти в плеер ДО завершения HTTP-ответа!
@@ -2689,7 +2689,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             speaker: None,
             history: Mutex::new(Vec::new()),
             gemini_pool: None,
-            proxy: None,
+            proxy: None, prompt_access: None,
         };
         let long_text = "Завтра в Москве облачно и прохладно. Днём около минус пяти градусов, ветер слабый. К вечеру пойдёт небольшой снег, поэтому лучше надеть шапку. Ночью подморозит до минус десяти градусов.";
         // Первый длинный ответ: пробуем 1-ю часть, узнаём что плагин потоковый, и склеиваем остаток в 1 запрос (итого 2 запроса).

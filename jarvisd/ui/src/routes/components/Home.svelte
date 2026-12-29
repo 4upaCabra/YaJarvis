@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, icon, TELEGRAM_URL, toast } from "#helpers/core.js";
-  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import { COLS, MAX_H, clamp, resizeBox, shrinkNeighbours } from "#helpers/homeGrid.js";
   import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
@@ -310,8 +310,8 @@
   const layoutChanged = () => editing && (desktopDirty || mobileDirty);
   onMount(() => trackDraft(layoutChanged));
 
-  function cancelEdit() {
-    if (layoutChanged() && !confirm(QUESTION)) return;
+  async function cancelEdit() {
+    if (layoutChanged() && !await askLeave()) return;
     editing = false;
     pointerOp = null;
     ghost = null;

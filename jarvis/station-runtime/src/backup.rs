@@ -29,6 +29,9 @@ pub struct BackupPlugin {
     pub official: bool,
     pub version: String,
     pub enabled: bool,
+    /// Доступ плагина сообщества (`plugins/access.rs`): восстановление не даст ему больше. Старые копии его не хранят.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -341,6 +344,7 @@ mod tests {
                     official: true,
                     version: "0.3.4".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "chatgpt".into(),
@@ -349,6 +353,7 @@ mod tests {
                     official: true,
                     version: "0.2.5".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "weather".into(),
@@ -357,6 +362,7 @@ mod tests {
                     official: true,
                     version: "1.1.0".into(),
                     enabled: true,
+                    access: None,
                 },
             ],
             secrets_included: false,

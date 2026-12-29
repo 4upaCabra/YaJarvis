@@ -40,6 +40,7 @@
   // Всё расписание окном поверх главной: будильники, таймеры, напоминания и настройки будильника.
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import SettingSelect from "#components/SettingSelect.svelte";
@@ -156,7 +157,7 @@
 
   async function remove(item) {
     const name = item.label ? `«${item.label}»` : `на ${item.time}`;
-    if (confirm(`Удалить ${item.kind === "alarm" ? "будильник" : "напоминание"} ${name}?`)) await change("DELETE", pathOf(item));
+    if (await ask(`Удалить ${item.kind === "alarm" ? "будильник" : "напоминание"} ${name}?`)) await change("DELETE", pathOf(item));
   }
 
   const pathOf = (item) => "/" + encodeURIComponent(item.id);

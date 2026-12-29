@@ -2,10 +2,11 @@
   import { onMount } from "svelte";
   import { afterNavigate, beforeNavigate, goto } from "$app/navigation";
   import { page, updated } from "$app/state";
+  import Ask from "#components/Ask.svelte";
   import SelectMenu from "#components/SelectMenu.svelte";
   import Shell from "#components/Shell/Shell.svelte";
   import { api, dirty, setDirty, toast } from "#helpers/core.js";
-  import { QUESTION, hasDrafts } from "#helpers/drafts.js";
+  import { askLeave, hasDrafts } from "#helpers/drafts.js";
   import { legacyHashPath } from "#helpers/paths.js";
   import { setPanel } from "#state/panelContext.js";
   import { applyIconPack } from "#state/iconPack.js";
@@ -42,10 +43,29 @@
 
   setPanel({ poll, onPoll });
 
-  beforeNavigate(({ to, willUnload, cancel }) => {
-    if (!willUnload && (dirty || hasDrafts(to?.url)) && !confirm(QUESTION)) cancel();
+  // Переход ждать ответа не умеет: отменяем его и после согласия повторяем сами.
+  let leaving = false;
+  beforeNavigate(({ to, willUnload, type, delta, cancel }) => {
+    if (willUnload || leaving || !(dirty || hasDrafts(to?.url))) return;
+    cancel();
+    void askLeave().then(async (yes) => {
+      if (!yes || !to?.url) return;
+      leaving = true;
+      try {
+        if (type === "popstate" && delta) {
+          const arrived = new Promise((resolve) => { onArrive = resolve; });
+          history.go(delta);
+          await Promise.race([arrived, new Promise((resolve) => setTimeout(resolve, 3000))]);
+        } else {
+          await goto(to.url);
+        }
+      } finally {
+        leaving = false;
+      }
+    });
   });
-  afterNavigate(() => setDirty(false));
+  let onArrive;
+  afterNavigate(() => { setDirty(false); onArrive?.(); });
 
   onMount(() => {
     const legacyPath = location.pathname === "/" ? legacyHashPath(location.hash) : "";
@@ -201,6 +221,7 @@
 <svelte:window onbeforeunload={(event) => { if (dirty || hasDrafts()) event.preventDefault(); }} />
 
 <SelectMenu />
+<Ask />
 <Shell access={$access} {login} {logout} {sidebar} {orb} {navigation}>
   {#if $access.status === "active"}
     {#key $routeRequests}

@@ -1,6 +1,7 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { shownFor, neededFor } from "#helpers/conditions.js";
   import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
@@ -69,7 +70,7 @@
 
   async function bindWord(word, phrase) {
     const profile = assistant;
-    if (!confirm(`Добавить «${phrase}» ассистенту «${profile.name}»? Остальные слова активации сохранятся.`)) return;
+    if (!await ask(`Добавить «${phrase}» ассистенту «${profile.name}»? Остальные слова активации сохранятся.`)) return;
     binding = true;
     try {
       await api("PUT", "/api/profile/wake-word", { profile: profile.id, word: word.id });

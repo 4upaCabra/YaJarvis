@@ -42,6 +42,22 @@ impl Drop for MusicLoadGuard {
     }
 }
 
+/// Что ответить модели, когда она вызвала инструмент, которого ей не давали. Gemini так просит поиск,
+/// когда он выключен или у ключа кончилась его квота: на сухое «не объявлен» она молчала или повторяла вызов.
+fn missing_tool(name: &str, defs: &[Value]) -> String {
+    let search = |name: &str| {
+        let name = name.to_lowercase();
+        name.contains("search") && ["google", "web", "internet"].iter().any(|word| name.contains(word))
+    };
+    if !search(name) {
+        return "Такого инструмента нет, не вызывай его снова. Ответь без него или честно скажи, что этого не умеешь.".into();
+    }
+    match defs.iter().filter_map(|d| d["name"].as_str()).find(|other| search(other)) {
+        Some(other) => format!("Поиск Google сейчас недоступен. Вызови вместо него {other} с тем же вопросом."),
+        None => "Поиск в интернете сейчас недоступен, не вызывай его снова. Ответь по памяти и предупреди, что свежих данных нет.".into(),
+    }
+}
+
 pub struct VoiceOptions {
     pub plugin_started: bool,
     pub gemini_pool: Option<Arc<GeminiPool>>,
@@ -1273,6 +1289,7 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
+                        let missing = (!declared).then(|| missing_tool(call["name"].as_str().unwrap_or_default(), &defs));
                         let dialog = self.dialog.clone();
                         let can_delegate = dialog.can_delegate();
                         let turn = dialog.user_turn_snapshot();
@@ -1348,7 +1365,7 @@ impl Voice {
                                     }
                                 }
                             } else {
-                                "Этот инструмент не был объявлен".into()
+                                missing.unwrap_or_default()
                             };
                             if music {
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
@@ -1834,6 +1851,17 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_to_a_tool_that_was_not_given_gets_a_useful_answer() {
+        let defs = [json!({"name": "play_music"}), json!({"type": "function", "name": "internet_search"})];
+        let other = missing_tool("google_search", &defs);
+        assert!(other.contains("internet_search"), "{other}");
+        let none = missing_tool("google_search", &defs[..1]);
+        assert!(none.contains("не вызывай") && none.contains("по памяти"), "{none}");
+        let unknown = missing_tool("make_coffee", &defs);
+        assert!(unknown.contains("нет") && !unknown.contains("Поиск"), "{unknown}");
+    }
 
     #[test]
     fn isolated_gemini_selects_one_available_pair() {

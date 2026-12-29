@@ -492,9 +492,10 @@ pub fn install(
             })?,
         )?;
         let p = path.clone();
+        let keys_dir = data_dir.clone();
         store.set("keys", lua.create_function(move |lua, ()| {
             let _lock = super::super::STORE_LOCK.lock().unwrap();
-            lua.create_sequence_from(read_store(&p)?.into_iter().map(|(key, _)| key))
+            lua.create_sequence_from(read_store(&p, &keys_dir)?.into_iter().map(|(key, _)| key))
         })?)?;
         let stop = stopped.clone();
         let set_dir = data_dir.clone();

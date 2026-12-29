@@ -47,6 +47,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, tip, toast, toastProgress } from "#helpers/core.js";
   import { reload, S } from "#state/panelState.js";
   import styles from "./ProfileVoice.module.css";
@@ -353,7 +354,7 @@
   }
 
   async function deleteVoice(id) {
-    if (savingVoice || !confirm("Удалить этот голос из списка?")) return;
+    if (savingVoice || !await ask("Удалить этот голос из списка?")) return;
     savingVoice = true;
     try {
       await api("DELETE", "/api/voices?id=" + encodeURIComponent(id), undefined, { signal });
@@ -466,14 +467,14 @@
     }
   }
 
-  function generateWake() {
+  async function generateWake() {
     const missing = Math.max(0, (wake?.total || 12) - (wake?.ready || 0));
-    if (!confirm(`Сгенерировать ${missing} коротких фраз голосом «${wake?.voice}» через ${wake?.engine_name}? Это потратит запросы и может задеть лимит. На лимите генерация остановится, готовые фразы сохранятся.`)) return;
+    if (!await ask(`Сгенерировать ${missing} коротких фраз голосом «${wake?.voice}» через ${wake?.engine_name}? Это потратит запросы и может задеть лимит. На лимите генерация остановится, готовые фразы сохранятся.`)) return;
     void wakeAction("POST", "/api/wake-replies/generate", (next) => next?.running ? "Генерация откликов запущена" : "Все отклики уже готовы");
   }
 
-  function clearWake() {
-    if (!confirm("Очистить быстрые отклики этого ассистента?")) return;
+  async function clearWake() {
+    if (!await ask("Очистить быстрые отклики этого ассистента?")) return;
     void wakeAction("DELETE", "/api/wake-replies", "Отклики очищены");
   }
 

@@ -79,6 +79,7 @@
   import { SvelteSet } from "svelte/reactivity";
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
+  import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
   import VoiceGlobal from "./VoiceGlobal.svelte";
@@ -217,7 +218,7 @@
   let wifiApStarting = $state(false);
   async function startWifiAp() {
     if (wifiApStarting) return;
-    if (!confirm("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
+    if (!await ask("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
       return;
     }
     wifiApStarting = true;
@@ -230,8 +231,8 @@
       wifiApStarting = false;
     }
   }
-  function saveNoAlice(value) {
-    if (value && !confirm("Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.")) {
+  async function saveNoAlice(value) {
+    if (value && !await ask("Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.")) {
       return;
     }
     void enqueue("standalone_no_alice", async () => {
@@ -246,7 +247,7 @@
     });
   }
   async function rebootSpeaker() {
-    if (rebooting || !confirm("Перезагрузить колонку сейчас?")) return;
+    if (rebooting || !await ask("Перезагрузить колонку сейчас?")) return;
     rebooting = true;
     try {
       await api("POST", "/api/standalone/reboot");

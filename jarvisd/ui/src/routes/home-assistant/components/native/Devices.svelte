@@ -1,4 +1,5 @@
 <script>
+  import { ask } from "#helpers/ask.js";
   import { api, tip, toast } from "#helpers/core.js";
   import { svg } from "../model.js";
   import { KINDS, brief, iconFor, isPowered, ago } from "./home.js";
@@ -43,7 +44,7 @@
   }
 
   async function permit(seconds) {
-    if (ezsp && seconds && !confirm(`Открыть сеть Zigbee на ${seconds} секунд? Для сопряжения используется стандартный ключ. Могут подключиться соседние устройства.`)) return;
+    if (ezsp && seconds && !await ask(`Открыть сеть Zigbee на ${seconds} секунд? Для сопряжения используется стандартный ключ. Могут подключиться соседние устройства.`)) return;
     permitBusy = true;
     try {
       await api("POST", "/api/home/zigbee/permit", { seconds });
@@ -107,7 +108,7 @@
     if (!opened || removingId) return;
     const { id, name, kind } = opened;
     const hint = ezsp && kind === "sensor" ? "\n\nЕсли датчик спит, коротко нажмите его кнопку перед подтверждением." : "";
-    if (!confirm(`Удалить «${name}» из сети? Чтобы вернуть, его придётся подключить заново.${hint}`)) return;
+    if (!await ask(`Удалить «${name}» из сети? Чтобы вернуть, его придётся подключить заново.${hint}`)) return;
     if (ezsp) removingId = id;
     try {
       await api("DELETE", `/api/home/devices/${encodeURIComponent(id)}`);
@@ -126,7 +127,7 @@
     const { id, name, nwk, last_seen } = opened;
     const keys = devices.some((d) => d.ieee === opened.ieee && d.key != null);
     const target = keys ? `«${name}» и все его клавиши` : `«${name}»`;
-    if (!confirm(`Забыть ${target} в YaJarvis?\n\nУстройство не получит команду выхода из сети. Если оно выйдет на связь, карточка может появиться снова. Сценарии останутся без изменений.`)) return;
+    if (!await ask(`Забыть ${target} в YaJarvis?\n\nУстройство не получит команду выхода из сети. Если оно выйдет на связь, карточка может появиться снова. Сценарии останутся без изменений.`)) return;
     removingId = id;
     try {
       await api("POST", `/api/home/devices/${encodeURIComponent(id)}/forget`, { confirm: true, nwk, last_seen });

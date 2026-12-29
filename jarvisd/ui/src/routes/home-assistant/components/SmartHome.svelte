@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { getPanel } from "#state/panelContext.js";
   import { S, reload, speaker } from "#state/panelState.js";
@@ -234,7 +235,7 @@
   async function setDevicesHidden(hidden) {
     const ids = hidden ? deviceEntities.filter((e) => !e.excluded).map((e) => e.entity_id) : lastHidden;
     if (visibilityBusy || !ids.length) return;
-    if (hidden && !confirm(`Скрыть все устройства (${ids.length})? Они пропадут из списка и перестанут управляться голосом.`)) return;
+    if (hidden && !await ask(`Скрыть все устройства (${ids.length})? Они пропадут из списка и перестанут управляться голосом.`)) return;
     visibilityBusy = true;
     try {
       await api("POST", "/api/home-assistant/device", { entity_ids: ids, hidden });
