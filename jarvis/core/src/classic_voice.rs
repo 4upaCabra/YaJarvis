@@ -1,6 +1,6 @@
 //! Classic STT → tools/LLM → TTS, without a Go process.
 use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Journal,session::{Session,Dialog}};
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
+use std::{future::Future,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
@@ -62,13 +62,109 @@ fn gemini_tts_body(text:&str,voice:&str)->Value{
         }
     })
 }
-async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,timeout:Duration)->Result<Value,String>{
+/// Чем сходить за распознаванием или синтезом Gemini.
+struct GeminiVoice<'a> {
+    host:&'a Host,settings:&'a Settings,
+    pool:Option<&'a crate::gemini_pool::GeminiPool>,
+    proxy:Option<&'a crate::vpn::Proxy>,
+}
+impl Context {
+    fn gemini(&self)->GeminiVoice<'_>{
+        GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref()}
+    }
+}
+/// Синтез, который умеет шептать: на Мини 2 первый отвечает за 2,5 с, второй за 4,3 с, лимиты у них разные.
+pub(crate) const WHISPER_MODELS:[&str;2]=["gemini-3.8-flash-lite-tts","gemini-3.8-flash-tts"];
+fn whisper_body(text:&str,voice:&str)->Value{
+    json!({
+        "contents":[{"role":"user","parts":[{"text":text,"speech_metadata":{"style":"whispering, soft and calm"}}]}],
+        "generationConfig":{
+            "responseModalities":["AUDIO"],
+            "speechConfig":{"voiceConfig":{"voice":voice}}
+        }
+    })
+}
+/// То же для потока: звук приходит, пока фраза ещё озвучивается.
+fn whisper_stream_body(model:&str,text:&str,voice:&str)->Value{
+    json!({
+        "model":model,"stream":true,"store":false,
+        "input":[{"type":"user_input","content":[{"type":"text","text":text,
+            "annotations":[{"type":"speech_metadata","style":"whispering, soft and calm"}]}]}],
+        "response_format":{"type":"audio"},
+        "generation_config":{"speech_config":[{"voice":voice}]}
+    })
+}
+/// Потока нет, а обычный запрос работает: больше не пробуем, чтобы не терять время на каждой фразе.
+static WHISPER_STREAM:AtomicBool=AtomicBool::new(true);
+/// Текст шёпотом, куски 24 кГц уходят в `sound`. Голоса каталога и обычные называются по-разному: не подошёл первый, берём следующий.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn whisper(host:&Host,settings:&Settings,pool:Option<&crate::gemini_pool::GeminiPool>,proxy:Option<&crate::vpn::Proxy>,model:&str,voices:&[&str],text:&str,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<(),String>{
+    let gemini=GeminiVoice{host,settings,pool,proxy};
+    let provider=host.provider("gemini")?;
+    let mut why=String::from("не выбран голос");
+    for voice in voices.iter().filter(|v|!v.is_empty()) {
+        let streaming=WHISPER_STREAM.load(Ordering::Relaxed);
+        if streaming {
+            let body=whisper_stream_body(model,text,voice);
+            let result=with_gemini_key(&gemini,model,|key|{
+                let (provider,body)=(&provider,&body);
+                async move {
+                    let mut heard=false;
+                    let result=provider.speak(json!({"key":key,"body":body}),Duration::from_secs(20),|pcm|{
+                        heard=true;
+                        let _=sound.send(pcm.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect());
+                    }).await;
+                    // Часть фразы уже прозвучала: начинать её заново другим ключом нельзя.
+                    match result {Err(err) if !heard=>Err(err),result=>Ok(result)}
+                }
+            }).await;
+            match result {
+                Ok(done)=>{
+                    if let Err(err)=done{log::warn!("шёпот: фраза оборвалась ({err})");}
+                    return Ok(());
+                }
+                Err(err)=>why=err,
+            }
+            if why.contains("429")||why.contains("лимит"){break;}
+            log::info!("шёпот: поток не открылся ({}), прошу фразу целиком",why.chars().take(160).collect::<String>());
+        }
+        match gemini_voice_request(&gemini,"tts",model,whisper_body(text,voice),Duration::from_secs(20)).await {
+            Ok(result)=>{
+                if streaming&&(why.contains("400")||why.contains("404")){WHISPER_STREAM.store(false,Ordering::Relaxed);}
+                let _=sound.send(tts_samples(&result)?);
+                return Ok(());
+            }
+            Err(err)=>{
+                let voice_refused=err.contains("400")||err.contains("INVALID_ARGUMENT");
+                why=err;
+                if !voice_refused{break;}
+            }
+        }
+    }
+    Err(why)
+}
+fn tts_samples(result:&Value)->Result<Vec<i16>,String>{
+    let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
+    let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
+    let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
+    if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
+    let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
+    Ok(resample_pcm(&samples,rate,24000))
+}
+async fn gemini_voice_request(context:&GeminiVoice<'_>,op:&str,model:&str,body:Value,timeout:Duration)->Result<Value,String>{
+    let provider=context.host.provider("gemini")?;
+    let (provider,body)=(&provider,&body);
+    with_gemini_key(context,model,|key|async move{
+        provider.request("gemini",json!({"op":op,"key":key,"model":model,"body":body}),timeout).await
+    }).await
+}
+/// Сходить в Gemini ключом, у которого ещё есть лимит; кончился — следующим.
+async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
     let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
     if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
-    let provider=context.host.provider("gemini")?;
     let models=vec![model.to_string()];
     let now=crate::gemini_pool::now_unix();
-    let candidates=match context.gemini_pool.as_ref(){
+    let candidates=match context.pool{
         Some(pool)=>pool.candidates(&all_keys,&context.settings.gemini_key,&models,now),
         None=>all_keys.iter().enumerate().map(|(key_index,key)| crate::gemini_pool::Candidate{
             key_index,key:key.clone(),tail:crate::gemini_pool::key_tail(key),model:model.to_string(),
@@ -76,22 +172,22 @@ async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,tim
     };
     let tz=jiff::tz::TimeZone::get(&context.settings.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     if candidates.is_empty(){
-        if let Some(pool)=context.gemini_pool.as_ref(){
+        if let Some(pool)=context.pool{
             return Err(pool.all_exhausted_failure(&all_keys,&models,now,&tz).detail);
         }
         return Err("Нет доступных ключей Gemini".into());
     }
-    let vpn_blocked=context.proxy.as_ref().is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
+    let vpn_blocked=context.proxy.is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
     let mut last_err:Option<String>=None;
     for (i,cand) in candidates.iter().enumerate(){
-        match provider.request("gemini",json!({"op":op,"key":&cand.key,"model":&cand.model,"body":&body}),timeout).await{
+        match call(cand.key.clone()).await{
             Ok(value)=>{
-                if let Some(pool)=context.gemini_pool.as_ref(){pool.record_success(&cand.key,&cand.model);}
+                if let Some(pool)=context.pool{pool.record_success(&cand.key,&cand.model);}
                 return Ok(value);
             }
             Err(err)=>{
                 let overloaded=err.contains("503")||err.contains("UNAVAILABLE")||err.contains("overloaded")||err.contains("не ответил вовремя");
-                if let Some(pool)=context.gemini_pool.as_ref(){
+                if let Some(pool)=context.pool{
                     if !overloaded{
                         let failure=crate::voice_error::classify("gemini",crate::voice_error::Stage::Connect,&err,None,vpn_blocked);
                         if pool.record_failure(&cand.key,cand.key_index,&cand.model,&failure,crate::gemini_pool::now_unix(),&tz).is_some(){
@@ -237,7 +333,7 @@ impl Classic {
             "gemini"=>{
                 let model=crate::settings::batch_stt_model("gemini",&context.profile.stt_model);
                 let body=gemini_stt_body(&wav_b64,&context.settings.language);
-                match gemini_voice_request(context,"stt",model,body,Duration::from_secs(45)).await {
+                match gemini_voice_request(&context.gemini(),"stt",model,body,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { log::warn!("классический STT (gemini): {e}"); self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
@@ -620,7 +716,7 @@ impl Classic {
             "gemini"=>{
                 let model=if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model};
                 let body=gemini_tts_body(text,voice);
-                match gemini_voice_request(context,"tts",model,body,Duration::from_secs(60)).await {
+                match gemini_voice_request(&context.gemini(),"tts",model,body,Duration::from_secs(60)).await {
                     Ok(v) => v,
                     Err(e) => { self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
@@ -630,12 +726,7 @@ impl Classic {
                 Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
-        let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
-        let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
-        let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
-        if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
-        let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
-        Ok(resample_pcm(&samples,rate,24000))
+        tts_samples(&result)
     }
     /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
     async fn play_samples(&self,samples:Vec<i16>,generation:u64)->Result<Option<Duration>,String>{
