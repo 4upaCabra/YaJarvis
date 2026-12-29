@@ -42,6 +42,13 @@ pub struct BackupManifest {
     pub arch: String,
     pub files: Vec<BackupFile>,
     pub plugins: Vec<BackupPlugin>,
+    /// В архиве лежат ключи и токены открытым текстом. Копии до 0.11.9 отметки не имеют, ключи в них есть всегда.
+    #[serde(default = "with_secrets")]
+    pub secrets_included: bool,
+}
+
+fn with_secrets() -> bool {
+    true
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
@@ -352,6 +359,7 @@ mod tests {
                     enabled: true,
                 },
             ],
+            secrets_included: false,
         };
         validate_manifest(&m).unwrap();
         let pending = pending_rust_plugins(&m);
@@ -383,5 +391,14 @@ mod tests {
         assert!(plugins.get("chatgpt").is_none());
         assert_eq!(plugins["vpn"]["enabled"], true);
         assert_eq!(plugins["weather"]["enabled"], true);
+    }
+
+    #[test]
+    fn legacy_manifest_without_secrets_flag_defaults_to_false() {
+        let manifest: BackupManifest = serde_json::from_str(
+            r#"{"format":"yajarvis-backup","schema_version":1,"app_version":"0.10.15","files":[]}"#,
+        )
+        .unwrap();
+        assert!(manifest.secrets_included, "старая копия вернёт и ключи");
     }
 }

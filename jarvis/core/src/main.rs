@@ -74,6 +74,7 @@ mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod secrets;
 mod session;
 mod settings;
 mod stopwatch;
@@ -170,6 +171,7 @@ fn main() {
             arch: jarvis_station::arch().into(), modules: plugins::compiled_modules() };
         let mut info = serde_json::to_value(&image).unwrap();
         info["dns_filter"] = true.into();
+        info["secrets_open"] = true.into();
         println!("{}", serde_json::to_string(&info).unwrap());
         return;
     }
@@ -224,6 +226,18 @@ fn main() {
                 eprintln!("DNS: {e}");
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("secrets-open") {
+        // Установщик ставит другую версию: ядра до 0.11.9 зашифрованных ключей не поймут.
+        let result = match std::env::args().nth(2) {
+            Some(dir) => secrets::open_files(std::path::Path::new(&dir)),
+            None => Err(std::io::Error::other("usage: jarvis secrets-open <data_dir>")),
+        };
+        if let Err(e) = result {
+            eprintln!("секреты: {e}");
+            std::process::exit(1);
         }
         return;
     }

@@ -560,7 +560,10 @@ impl Updater {
                     .into(),
             );
         }
-        crate::dns::restore_hook(&self.data)?;
+        // Хук сам проверяет, умеет ли ядро фильтровать DNS, поэтому обновлению он не помеха.
+        if let Err(e) = crate::dns::restore_hook(&self.data) {
+            log::warn!("DNS: {e}");
+        }
         if std::env::var_os("JARVIS_READY_PATH").is_some() {
             let pending = Pending {
                 version: image.version,
@@ -622,6 +625,11 @@ impl Updater {
             return Err("Сначала обновите службу запуска установщиком".into());
         }
         let _ = std::fs::remove_file(self.data.join(FAILURE));
+        self.store.resave();
+        self.host.resave();
+        if let Err(e) = crate::secrets::open_files(&self.data) {
+            log::warn!("секреты: ключи остались зашифрованными: {e}");
+        }
         let host = self.host.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(800)).await;

@@ -100,6 +100,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "reminder_repeat",
         "maintenance",
         "watchdog",
+        "backup_include_sensitive",
         "music_source",
         "offline_home_commands",
         "bio_thresholds",

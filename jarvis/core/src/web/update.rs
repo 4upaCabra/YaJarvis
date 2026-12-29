@@ -111,12 +111,19 @@ pub fn automatic(app: App) {
     // The supervisor keeps the old image until startup is confirmed. Afterwards,
     // its copy could still contain the machine code of a removed module.
     if std::env::var_os("JARVIS_READY_PATH").is_some() {
+        let (store, plugins) = (app.store.clone(), app.plugins.clone());
         tokio::spawn(async move {
             // Сборка может упасть и позже запуска: на первом слове или на плагине. Прежнюю держим
             // до конца испытания, чтобы jarvis-supervisor мог к ней вернуться.
             tokio::time::sleep(jarvis_station::PROBATION).await;
             if !data.join(jarvis_station::PENDING).exists() {
                 let _ = tokio::fs::remove_file(data.join(jarvis_station::PREVIOUS)).await;
+                // Возвращаться больше некуда, ключи на диске можно спрятать.
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.resave();
+                    plugins.resave();
+                })
+                .await;
             }
         });
     }
