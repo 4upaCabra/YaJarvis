@@ -386,6 +386,9 @@ pub struct Profile {
     /// Пустое значение сохраняет обычный GPT-Live у существующих профилей.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chatgpt_dot_id: String,
+    /// Обработчик задач GPT-Live по подписке. Пусто — штатная модель ChatGPT.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub live_delegate_plugin: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
     pub live_model: String,
@@ -470,6 +473,11 @@ impl Profile {
         if self.eleven_volume_boost.unwrap_or(true)
             && (self.engine == "eleven_realtime" || (self.is_classic() && self.effective_tts_engine() == "elevenlabs"))
         { 2 } else { 1 }
+    }
+
+    pub fn live_delegate(&self) -> Option<&str> {
+        (self.engine == "chatgpt" && !self.is_classic() && self.chatgpt_dot_id.is_empty()
+            && !self.live_delegate_plugin.is_empty()).then_some(&self.live_delegate_plugin)
     }
 
     pub fn is_classic(&self) -> bool {

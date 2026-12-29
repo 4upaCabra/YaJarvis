@@ -73,7 +73,41 @@ pub struct BrainReply {
     pub close_dialog: bool,
 }
 
-pub type Brain = Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>;
+pub enum Brain {
+    Subscription(Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
+    Plugin { host: Arc<Host>, id: String, turn: AtomicUsize },
+}
+
+impl Brain {
+    pub fn plugin(host: Arc<Host>, id: &str) -> Self {
+        Self::Plugin { host, id: id.to_owned(), turn: AtomicUsize::new(0) }
+    }
+
+    /// Плагин ведёт собственный диалог. Не передаём историю колонки, настройки
+    /// модели подписки или инструменты дома. Сбой не переключает обработчик.
+    pub(crate) async fn answer(
+        &self,
+        task: &str,
+        with_history: impl FnOnce(&str) -> String,
+    ) -> Result<BrainReply, String> {
+        let (host, id, turn) = match self {
+            Self::Subscription(ask) => return ask(with_history(task)).await,
+            Self::Plugin { host, id, turn } => (host, id, turn),
+        };
+        let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let error = "Нет ответа от выбранного помощника. Проверьте подключение.";
+        let query = crate::llm::ask_plugin(host, id, "", "Ответь кратко для озвучивания.",
+            &[], task, None, &[]);
+        let answer = match tokio::time::timeout(Duration::from_secs(35), query).await {
+            Ok(Ok(reply)) => reply.text,
+            // Технические ошибки могут содержать настройки или токены плагина.
+            _ => error.to_owned(),
+        };
+        // Перебивание с новой задачей делает прежний голосовой ответ неактуальным.
+        let text = if turn.load(Ordering::Acquire) == current { answer } else { String::new() };
+        Ok(BrainReply { text, close_dialog: false })
+    }
+}
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<ChatGptSession>>>> = LazyLock::new(Mutex::default);
 
@@ -559,8 +593,10 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
         return Ok(Value::String("Человек ещё не ответил. Ничего не выполняй до его ответа.".into()));
     }
     if s.cancelled.load(Ordering::SeqCst) { return Err("session closed".into()); }
-    let brain = s.brain.clone().ok_or("brain unavailable")?;
-    let raw_task = task.to_string();
+    let brain = s.brain.as_ref().ok_or("brain unavailable")?;
+    if task.trim().is_empty() || s.dialog.stop_requested() {
+        return Ok(Value::String(String::new()));
+    }
     let user_text = s.dialog.utterance().1;
     let command = if user_text.trim().is_empty() { task } else { &user_text };
     if crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
@@ -569,23 +605,21 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     if crate::multiroom::house::matches(command) {
         return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
     }
-    let full_task = s.with_history(task);
-    let session = s.clone();
-    drop(s);
     let t0 = Instant::now();
-    log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
-    let r = match tokio::time::timeout(Duration::from_secs(55), session.dialog.deferred.backend(task, brain(full_task))).await {
+    log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());
+    let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
+    let r = match tokio::time::timeout(Duration::from_secs(55), answer).await {
         Ok(Ok(reply)) => {
-            if session.dialog.stop_requested() {
+            if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) {
                 return Ok(Value::String(String::new()));
             }
             let mut reply_text = reply.text;
             if reply.close_dialog
                 && !crate::music::wants_keep_talking(&user_text)
-                && !crate::music::wants_keep_talking(&raw_task)
+                && !crate::music::wants_keep_talking(task)
             {
-                session.dialog.on_bot_note(&reply_text);
-                session.dialog.request_close_after_reply();
+                s.dialog.on_bot_note(&reply_text);
+                s.dialog.request_close_after_reply();
                 reply_text = format!(
                     "{reply_text} Музыка уже играет, разговор сразу закроется. Если голосом уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами («Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
                 );
@@ -892,6 +926,56 @@ mod tests {
         let cancelled=tokio::sync::Notify::new();cancelled.notify_one();
         assert!(super::await_open(std::future::pending(),&cancelled).await.unwrap_err().contains("отменён"));
     }
+    #[tokio::test]
+    async fn subscription_still_uses_the_station_context() {
+        let brain = super::Brain::Subscription(std::sync::Arc::new(|text| Box::pin(async move {
+            Ok(super::BrainReply { text, close_dialog: true })
+        })));
+        let reply = brain.answer("question", |t| format!("context {t}")).await.unwrap();
+        assert_eq!(reply.text, "context question");
+        assert!(reply.close_dialog);
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn live_plugin_only_receives_the_current_task_and_reports_failures_safely() {
+        use crate::plugins::{Hooks, Host};
+        let dir = std::env::temp_dir().join(format!("jarvis-delegate-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/example-llm");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), r#"{
+            "id":"example-llm","name":"Example","version":"1.0.0","kind":"lua","category":"assistant",
+            "main":"main.lua","api":1,"provides":["llm"]
+        }"#).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"return {
+            chat = function(req)
+                assert(#req.messages == 2 and req.messages[1].role == "system")
+                assert(req.messages[2].role == "user" and #req.tools == 0 and req.model == nil)
+                local task = req.messages[2].content
+                if task == "err" then error("private error") end
+                if task == "empty" then return "" end
+                if task == "tool" then return {tool_calls={{name="test", id="1", arguments="{}"}}} end
+                return "Voice " .. task
+            end
+        }"#).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let brain = super::Brain::plugin(host.clone(), "example-llm");
+        let no_history = |_: &str| -> String { panic!("read station memory") };
+        for task in ["Вопрос", "А когда?", "Проверь ответ", "Новый разговор"] {
+            let reply = brain.answer(task, no_history).await.unwrap();
+            assert_eq!(reply.text, format!("Voice {task}"));
+            assert!(!reply.close_dialog);
+        }
+        let unavailable = "Нет ответа от выбранного помощника. Проверьте подключение.";
+        for task in ["err", "empty", "tool"] {
+            assert_eq!(brain.answer(task, no_history).await.unwrap().text, unavailable);
+        }
+        host.set_enabled("example-llm", false).await.unwrap();
+        assert_eq!(brain.answer("test", no_history).await.unwrap().text, unavailable);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn efforts_and_ids() {
         assert_eq!(super::effort("gpt-6.3-astra", "max"), "max");
@@ -966,10 +1050,10 @@ mod tests {
         let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
             plugin_started: true, dot_id: String::new(), speaker: None, host,
             voice: "cove".into(), thread: Value::Null, instructions: String::new(),
-            brain: Some(Arc::new(|task| Box::pin(async move {
+            brain: Some(Brain::Subscription(Arc::new(|task| Box::pin(async move {
                 assert_eq!(task.rsplit_once(TASK_MARK).map(|(_, task)| task), Some("ответ"));
                 Ok(BrainReply { text: "понял".into(), close_dialog: false })
-            }))),
+            })))),
             timers: None, journal: Arc::new(Journal::default()), memory: None, proxy: None,
         });
         // Без сетевого соединения подставляем только обратный вызов голосовой модели.

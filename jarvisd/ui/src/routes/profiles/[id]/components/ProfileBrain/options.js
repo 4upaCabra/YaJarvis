@@ -90,6 +90,13 @@ function optionsWithCurrent(options, current, label = current) {
   return [...items];
 }
 
+export function liveDelegateOptions(profile, plugins = []) {
+  if (profile.engine !== "chatgpt" || profile.chatgpt_dot) return [];
+  const current = profile.live_delegate_plugin;
+  return optionsWithCurrent([["", "Штатная модель ChatGPT"], ...plugins.map(({ id, name }) => [id, name])],
+    current, `${current} (недоступен)`);
+}
+
 function providerOptions(builtins, plugins = [], current, { prefix = [], suffix = [] } = {}) {
   const options = builtins.flatMap(([id, name]) => {
     if (voiceEnabled(id)) return [[id, name]];
