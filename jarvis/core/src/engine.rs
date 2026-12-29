@@ -99,6 +99,22 @@ impl ConversationProfile {
     }
 }
 
+/// Разрешать ли биометрии сменить ассистента в начале разговора.
+/// - Общее слово без привязки к профилю (`None`) — да.
+/// - Основное слово активного профиля (`is_default_wake && id == active_profile_id`) — да,
+///   так как без `wake_words` на профиле основное слово активации не слушается.
+/// - Явное персональное слово конкретного профиля — нет (пользователь сам назвал ассистента).
+fn voice_switch_allowed(
+    target_profile_id: Option<&str>,
+    active_profile_id: &str,
+    is_default_wake: bool,
+) -> bool {
+    match target_profile_id {
+        None => true,
+        Some(id) => is_default_wake && id == active_profile_id,
+    }
+}
+
 #[derive(Default)]
 struct St {
     live: Option<Arc<dyn Session>>,
@@ -2957,7 +2973,18 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
-        let allow_voice_switch = target_profile_id.is_none();
+        let allow_voice_switch = {
+            let active_id = self.store.with(|s| s.active.clone());
+            let default_phrase = self.listener.phrase();
+            let phrase = if wake_phrase.trim().is_empty() {
+                default_phrase.as_str()
+            } else {
+                wake_phrase.trim()
+            };
+            let is_default_wake = source == "слово"
+                && phrase.to_lowercase() == default_phrase.trim().to_lowercase();
+            voice_switch_allowed(target_profile_id.as_deref(), &active_id, is_default_wake)
+        };
         if self.mic.is_muted() {
             return;
         }
@@ -4138,22 +4165,42 @@ impl Engine {
             let bio = self.bio.clone();
             let bio_clip = clip.clone();
             let threshold = crate::bio::profile_threshold(&s, &profile.current.id);
+            let event_host = self.host.clone();
+            let event_profile = profile.current.clone();
             let (tx, rx) = tokio::sync::watch::channel(crate::bio::Heard::Pending);
             speaker = Some(rx);
             std::thread::spawn(move || {
                 let Ok(a) = bio.analyze(&bio_clip) else {
                     slot_tx.finish(None);
+                    emit_dialog_event_for(
+                        &event_host,
+                        "dialog.speaker",
+                        &event_profile,
+                        serde_json::json!({ "speaker": serde_json::Value::Null }),
+                    );
                     return;
                 };
                 let (found, heard) = bio.hear(&a, threshold);
                 if found.is_none() && crate::bio::is_child(a.age) {
                     log::info!("биометрия: детский голос (age {:.2})", a.age);
                 }
+                emit_dialog_event_for(
+                    &event_host,
+                    "dialog.speaker",
+                    &event_profile,
+                    serde_json::json!({ "speaker": found.clone() }),
+                );
                 slot_tx.finish(found);
                 let _ = tx.send(heard);
             });
             slot
         } else {
+            emit_dialog_event_for(
+                &self.host,
+                "dialog.speaker",
+                &profile.current,
+                serde_json::json!({ "speaker": serde_json::Value::Null }),
+            );
             crate::bio::SpeakerSlot::ready(None)
         };
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
@@ -6891,6 +6938,18 @@ mod tests {
         let anna = crate::bio::SpeakerMatch { name: "Анна".into(), profile_id: "p2".into(), ..matched };
         assert!(!dialog.switch_by_voice(&s, Some(&anna)));
         assert_eq!(dialog.current.id, "p1");
+    }
+
+    #[test]
+    fn voice_switch_allowed_for_default_wake_on_active_profile() {
+        use super::voice_switch_allowed;
+        assert!(voice_switch_allowed(None, "p1", false));
+        assert!(voice_switch_allowed(None, "p1", true));
+        // Основное слово, закреплённое за активным профилем, должно разрешать выбор по голосу.
+        assert!(voice_switch_allowed(Some("p1"), "p1", true));
+        // Персональное слово (например, "Алиса"/"Яндекс") или слово другого профиля не перебивается.
+        assert!(!voice_switch_allowed(Some("p1"), "p1", false));
+        assert!(!voice_switch_allowed(Some("p2"), "p1", true));
     }
 
     #[test]
