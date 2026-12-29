@@ -6,6 +6,7 @@ pub mod audio;
 pub mod echo;
 pub mod kws;
 pub mod oww;
+pub mod render;
 
 #[derive(Clone, Copy)]
 pub struct WakeTuning {
