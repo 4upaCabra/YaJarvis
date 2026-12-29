@@ -21,6 +21,9 @@ use std::{
 };
 
 const COOKIE: &str = "jarvis_session";
+/// У входа по https своё имя. Cookie с пометкой Secure браузер не даёт заменить со страницы http: с общим
+/// именем один заход по https закрывал бы вход по http на все 30 дней.
+const COOKIE_TLS: &str = "jarvis_session_s";
 const MONTH: u64 = 30 * 24 * 3600;
 const DAY: u64 = 24 * 3600;
 
@@ -80,20 +83,23 @@ fn sign(key: &str, exp: i64) -> String {
     format!("{exp}.{}", hex::encode(m.finalize().into_bytes()))
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn session_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == name)
+        .filter(|(k, _)| [COOKIE, COOKIE_TLS].contains(k))
         .map(|(_, v)| v)
 }
 
 /// Срок действующего входа. None — cookie нет, она подделана, просрочена или подписана старым ключом.
 fn session_expiry(key: &str, headers: &HeaderMap, now: i64) -> Option<i64> {
-    let c = cookie_value(headers, COOKIE)?;
+    session_values(headers).filter_map(|c| valid_until(key, c, now)).max()
+}
+
+fn valid_until(key: &str, c: &str, now: i64) -> Option<i64> {
     let exp = c.split_once('.')?.0.parse::<i64>().ok()?;
     if now > exp {
         return None;
@@ -121,8 +127,8 @@ fn renewal(key: &str, method: &Method, path: &str, exp: i64, now: i64, secure: b
 
 fn cookie_for(key: &str, now: i64, secure: bool) -> HeaderValue {
     let v = sign(key, now + MONTH as i64);
-    let sec = if secure { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("{COOKIE}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict{sec}")).unwrap()
+    let (name, sec) = if secure { (COOKIE_TLS, "; Secure") } else { (COOKIE, "") };
+    HeaderValue::from_str(&format!("{name}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict{sec}")).unwrap()
 }
 
 pub(super) fn session_cookie(app: &App, secure: bool) -> HeaderValue {
@@ -231,12 +237,17 @@ fn adopt_home(app: &App, password: String) {
 }
 
 pub async fn logout(req: Request) -> Response {
-    let c = if super::tls::is_https(&req) {
-        HeaderValue::from_static("jarvis_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure")
-    } else {
-        HeaderValue::from_static("jarvis_session=; Path=/; Max-Age=0")
-    };
-    with_cookie(ok(), c)
+    let mut r = ok();
+    for c in logout_cookies(super::tls::is_https(&req)) {
+        r = with_cookie(r, HeaderValue::from_static(c));
+    }
+    r
+}
+
+fn logout_cookies(https: bool) -> &'static [&'static str] {
+    const PLAIN: &str = "jarvis_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
+    const TLS: &str = "jarvis_session_s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure";
+    if https { &[PLAIN, TLS] } else { &[PLAIN] }
 }
 
 fn check_password(p: &str) -> Result<(), &'static str> {
@@ -373,6 +384,34 @@ mod tests {
 
         // Не пользовались 30 дней — вход кончился, и продлевать нечего.
         assert_eq!(session_expiry("k", &headers(&first), NOW + month + 1), None);
+    }
+
+    /// Вход по https не должен мешать входу по http: браузер не заменит Secure-cookie с тем же именем.
+    #[test]
+    fn https_and_http_sessions_do_not_share_a_name() {
+        let name = |c: &HeaderValue| c.to_str().unwrap().split('=').next().unwrap().to_owned();
+        let (plain, tls) = (cookie_for("k", NOW, false), cookie_for("k", NOW + 60, true));
+        assert_ne!(name(&plain), name(&tls));
+        assert!(!plain.to_str().unwrap().contains("Secure") && tls.to_str().unwrap().contains("; Secure"));
+        assert!(session_expiry("k", &headers(&tls), NOW).is_some());
+
+        // Браузер прислал обе: просроченная или поддельная не заслоняет действующую.
+        let pair = |c: &HeaderValue| c.to_str().unwrap().split(';').next().unwrap().to_owned();
+        let both = |a: &str, b: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(&format!("{a}; {b}")).unwrap());
+            h
+        };
+        let good = NOW + 60 + MONTH as i64;
+        assert_eq!(session_expiry("k", &both(&pair(&plain), &pair(&tls)), NOW), Some(good));
+        assert_eq!(session_expiry("k", &both(&format!("{COOKIE}=1.00"), &pair(&tls)), NOW), Some(good));
+        assert_eq!(session_expiry("k", &both(&pair(&tls), "x=1"), good + 1), None);
+
+        // Выход по https закрывает оба входа. По http cookie с Secure браузер всё равно не тронет.
+        let names = |https| logout_cookies(https).iter().map(|c| c.split('=').next().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(true), [COOKIE, COOKIE_TLS]);
+        assert_eq!(names(false), [COOKIE]);
+        assert!(logout_cookies(true).iter().all(|c| c.contains("Max-Age=0")));
     }
 
     #[test]

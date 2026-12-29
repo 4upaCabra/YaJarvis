@@ -5,7 +5,7 @@
 use super::{App, bad, reply};
 use crate::settings::rand_hex;
 use axum::{
-    Json, Router,
+    Router,
     body::Body,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},

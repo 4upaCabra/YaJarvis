@@ -8,6 +8,7 @@
 
   let room = $state("all");
   let openedId = $state("");
+  const show = (node) => node.showModal();
   let busy = $state("");
   let removingId = $state("");
   let permitBusy = $state(false);
@@ -239,8 +240,8 @@
 {/if}
 
 {#if opened}
-  <div class="back" role="presentation" onclick={() => openedId = ""}></div>
-  <div class="sheet" role="dialog" aria-modal="true" aria-label={opened.name}>
+  <dialog class="sheet" aria-label={opened.name} use:show onclose={() => openedId = ""}
+    onclick={(ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); }}>
     <div class="sh-h">
       <span class="bubble">{@html svg(iconFor(opened))}</span>
       <div>
@@ -303,7 +304,7 @@
       </div>
     {/if}
     <p class="tech">IEEE {opened.ieee} · адрес {opened.nwk?.toString(16).padStart(4, "0")}{opened.lqi != null ? " · сигнал " + opened.lqi : ""}{opened.last_seen ? " · на связи " + ago(opened.last_seen) : ""}</p>
-  </div>
+  </dialog>
 {/if}
 
 <style>
@@ -351,10 +352,10 @@
   .log { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 13px; color: var(--fg2); }
   .log span { display: inline-block; min-width: 96px; color: var(--fg3); font-variant-numeric: tabular-nums; }
 
-  .back { position: fixed; inset: 0; z-index: 40; background: color-mix(in srgb, #000 45%, transparent); }
-  .sheet { position: fixed; z-index: 41; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(440px, calc(100vw - 24px));
+  .sheet::backdrop { background: color-mix(in srgb, #000 45%, transparent); }
+  .sheet { position: fixed; inset: 0; margin: auto; width: min(440px, calc(100vw - 24px)); height: fit-content;
     max-height: calc(100vh - 32px); overflow: auto; display: grid; gap: 14px; padding: 18px; border-radius: 18px;
-    background: var(--bg2, var(--card)); border: 1px solid var(--line2); box-shadow: 0 20px 60px rgb(0 0 0 / .35); }
+    color: var(--fg); background: var(--bg2, var(--card)); border: 1px solid var(--line2); box-shadow: 0 20px 60px rgb(0 0 0 / .35); }
   .sh-h { display: flex; gap: 12px; align-items: center; }
   .sh-h > div { flex: 1; display: grid; min-width: 0; }
   .sh-h span:not(.bubble) { font-size: 12px; color: var(--fg3); }

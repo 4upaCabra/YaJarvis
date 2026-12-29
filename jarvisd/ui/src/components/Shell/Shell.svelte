@@ -66,6 +66,8 @@
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
   let modal=$derived(active && desktop && !!current && !pinnedView);
+  // Страница со своей прокруткой уходит за край плавно. У Главной и Плеера свои края.
+  let fadedPage=$derived(!desktop || modal || page==="home" || page==="player" ? "" : pinnedHere || page);
   // Скрытые в меню пункты остаются в поиске: иначе настройку было бы не найти.
   let editingMenu=$state(false);
   let menuEntries=$derived(destinations.filter(d=>sidebar?.training||d[2]!=="/training"));
@@ -342,7 +344,7 @@
     {/if}
     <main class:settings-list={!!current || page.startsWith("p:")} class:pinned-page={pinnedView && !!current} data-route={page.startsWith("people:") ? "people" : page} id="view" tabindex="-1" class="view"
       aria-label={pinnedHere ? current[1] : undefined}
-      use:scrollThumb={pinnedHere}
+      use:scrollThumb={fadedPage}
       use:observePills bind:this={panel}>
       {#if index}
         <header class="ph"><h1>Настройки</h1></header>

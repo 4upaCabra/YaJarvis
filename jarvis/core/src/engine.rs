@@ -2140,6 +2140,7 @@ impl Engine {
                 let mut echo_in: Vec<i16> = Vec::with_capacity(1024);
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
                 let mut barge_gain_until = None;
+                let mut withheld = voice_input::Withheld::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -2601,6 +2602,9 @@ impl Engine {
                     if live.is_none() || mic_muted || closing || !barge_enabled {
                         barge_gain_until = None;
                     }
+                    if live.is_none() || mic_muted || closing || !barge_enabled || !playback_active {
+                        withheld.clear();
+                    }
                     if let Some(live) = live {
                         if let Some(whisper) = faint.whisper {
                             clean = whisper;
@@ -2635,8 +2639,10 @@ impl Engine {
                                     double_talk.warm(&clean, proc_stats);
                                 }
                                 if leaking || double_talk.is_residual_echo(proc_stats) {
+                                    withheld.push(&clean);
                                     feed_silence(&*live, clean.len());
                                 } else {
+                                    withheld.clear();
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }
                             } else if playback_active && barge_enabled {
@@ -2689,13 +2695,17 @@ impl Engine {
                                         let now = Instant::now();
                                         live.dialog().heard_input(now);
                                         live.dialog().confirmed_speech(now);
-                                        if music || leaking {
+                                        if music {
                                             live.speech_onset_over_music();
                                         } else {
                                             live.speech_onset();
                                         }
-                                        if local {
+                                        if live.needs_settled_playback() && !music {
                                             barge_gain_until = Some(Instant::now() + Duration::from_secs(2));
+                                            let start = withheld.take();
+                                            if !start.is_empty() {
+                                                feed_voice(&*live, &start, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
+                                            }
                                         }
                                     }
                                 }
@@ -2705,10 +2715,12 @@ impl Engine {
                                     // Фраза подтверждена: дальше она идёт с полным усилением.
                                     feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
                                 } else if live.needs_settled_playback() && (leaking || double_talk.is_residual_echo(proc_stats)) {
+                                    withheld.push(&clean);
                                     feed_silence(&*live, clean.len());
                                 } else if leaking {
                                     live.feed_over_reply_unboosted(&clean);
                                 } else {
+                                    withheld.clear();
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }
                             } else {
@@ -3364,12 +3376,13 @@ impl Engine {
         let active_talk = talking || self.player.playing() || self.saying.load(Ordering::Relaxed);
         let timer_ringing = self.timers.is_ringing();
         let music_playing = self.music_playing();
-        // Модель сообщает о «стоп» с 0,30. Пока звенит таймер, разговора нет, и второго шанса у тихого «стоп»
-        // не будет. То же, когда микрофон для модели закрыт до конца ответа: сама она «стоп» не услышит.
-        let only_ear = timer_ringing && !talking
-            || talking && self.st.lock().unwrap().live.as_ref().is_some_and(|live| live.dialog().followups_blocked());
-        let quiet_stop = only_ear && phrase == "стоп" && conf.is_some_and(|c| c >= 0.30);
-        if !quiet_stop && !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
+        // Слабое «стоп» может быть и эхом самого ответа. Пока микрофон для модели закрыт до конца ответа,
+        // верим и ему: сама она «стоп» не услышит.
+        let maybe_echo = phrase == "стоп" && conf.is_some_and(|c| c < 0.34) && {
+            let live = if talking { self.st.lock().unwrap().live.clone() } else { None };
+            live.is_some_and(|live| !live.dialog().followups_blocked() && says_stop(&live.dialog().spoken().1))
+        };
+        if maybe_echo || !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
             if let Some(c) = conf {
                 log::info!(
                     "команды: пропустил «{phrase}» с низкой уверенностью ({c:.2}; разговор={active_talk}, таймер={timer_ringing}, музыка={music_playing})"
@@ -8314,7 +8327,9 @@ fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, m
     let needed = if urgent { Ear::Keen } else if music_playing { Ear::Music } else { Ear::Factory };
     if ear > Ear::Keen && ear >= needed { return true; }
     let min = match (fastcmd::norm_text(phrase).as_str(), needed) {
-        ("стоп", Ear::Keen) => 0.34,
+        // Порог самой модели. На Лайте сказанное поверх ответа «стоп» даёт 0,30–0,33: планка 0,34
+        // отбрасывала каждое второе, и повторять приходилось по три раза.
+        ("стоп", Ear::Keen) => 0.30,
         // На Мини 2 у «пауза» и заводской порог ниже: 0,429.
         ("пауза", Ear::Keen) => 0.42,
         ("стоп" | "пауза", Ear::Music) => 0.55,
@@ -8322,6 +8337,11 @@ fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, m
         _ => return true,
     };
     c >= min
+}
+
+/// В самом ответе есть «стоп»: тихое «стоп» в микрофоне может оказаться его эхом.
+fn says_stop(reply: &str) -> bool {
+    fastcmd::norm_text(reply).split_whitespace().any(|word| word.starts_with("стоп"))
 }
 
 /// Классифицирует фразу локального command spotter (для тестов совместимости без звонящего таймера).
@@ -11285,8 +11305,9 @@ end}"#).unwrap();
         }
         let stopped = || { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
         assert!(engine.talking());
+        spy.dialog().on_bot("Скажите «стоп», и я замолчу");
         engine.on_command("стоп", Some(0.32), super::Ear::Keen);
-        assert!(!stopped());
+        assert!(!stopped(), "это могло быть эхо ответа");
         spy.dialog().block_followups();
         engine.on_command("стоп", Some(0.2), super::Ear::Keen);
         assert!(!stopped());
@@ -11295,11 +11316,40 @@ end}"#).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Живые записи со Станции Лайт: «стоп» поверх ответа. С первого раза, если сам ответ этого слова не говорит.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn faint_stop_over_a_reply_works_the_first_time() {
+        use crate::session::Session;
+        let dir = std::env::temp_dir().join(format!("jarvis-stop1-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (reply, heard, stops) in [
+            ("Сегодня в Минске снег", 0.30, true),
+            ("Сегодня в Минске снег", 0.32, true),
+            ("Сегодня в Минске снег", 0.25, false),
+            ("Автобус делает стоп у рынка", 0.32, false),
+            ("Автобус делает стоп у рынка", 0.40, true),
+        ] {
+            let engine = new_test_engine(&dir);
+            let spy = SpySession::new(std::time::Instant::now());
+            {
+                let mut st = engine.st.lock().unwrap();
+                st.live = Some(spy.clone());
+                st.busy = true;
+            }
+            spy.dialog().on_bot(reply);
+            engine.on_command("стоп", Some(heard), super::Ear::Keen);
+            let stopped = { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
+            assert_eq!(stopped, stops, "{reply}: {heard}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn spot_stop_accepted_applies_context_thresholds() {
         use super::{Ear, spot_stop_accepted as ok};
         // Разговор или звонок таймера: модель слушает чутко.
-        assert!(ok("стоп", Some(0.34), Ear::Keen, true, false) && !ok("стоп", Some(0.30), Ear::Keen, true, false));
+        // Со Станции Лайт: девять настоящих «стоп» поверх ответа дали от 0,30 до 0,33.
+        assert!(ok("стоп", Some(0.30), Ear::Keen, true, false) && !ok("стоп", Some(0.29), Ear::Keen, true, false));
         assert!(ok("пауза", Some(0.43), Ear::Keen, true, false) && !ok("пауза", Some(0.40), Ear::Keen, true, false));
         // Музыка: из отчёта с Мини 2 (заводской порог «пауза» 0,429), раньше не проходило ни одно слово.
         for heard in [0.43, 0.44, 0.45, 0.46, 0.47, 0.49, 0.50] {

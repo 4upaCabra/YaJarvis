@@ -147,6 +147,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "panel",
     "panel-tls.crt",
     "panel-tls.key",
+    "panel-tls.json",
 ];
 
 const WIPE_PLUGIN_USER_ITEMS: &[&str] = &[
@@ -994,6 +995,7 @@ mod tests {
         fs::write(root.join("panel/wallpapers/bg.png"), b"png").unwrap();
         fs::write(root.join("panel-tls.crt"), b"cert").unwrap();
         fs::write(root.join("panel-tls.key"), b"key").unwrap();
+        fs::write(root.join("panel-tls.json"), b"{}").unwrap();
         fs::write(root.join("jarvisd"), b"bin").unwrap();
 
         let (removed, errors) = wipe_jarvis_data(root, &SalePrepOptions { reset_alice: false, reset_wifi: false, remove_plugins: false });
@@ -1002,6 +1004,7 @@ mod tests {
         assert!(!root.join("panel").exists());
         assert!(!root.join("panel-tls.crt").exists());
         assert!(!root.join("panel-tls.key").exists());
+        assert!(!root.join("panel-tls.json").exists());
         assert!(root.join("jarvisd").exists());
     }
 

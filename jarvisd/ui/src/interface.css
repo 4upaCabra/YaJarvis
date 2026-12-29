@@ -361,7 +361,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .side .brand{margin:0 8px clamp(19px,2.4dvh,32px);min-height:40px}
   .app .settings-frame:not(.overlay) .view,.app .underlay .view{max-width:1512px;align-self:start;margin-block:var(--inset-top) 0;padding-inline:clamp(14px,1.6vw,36px);padding-top:var(--heading-y)}
   .app .view[data-route=home]{max-height:1060px}
-  .app .settings-frame:not(.overlay) .view:not([data-route=home]){max-height:min(1060px,100dvh);overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+  .app .settings-frame:not(.overlay) .view:not([data-route=home]){position:relative;max-height:min(1060px,100dvh);overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
   .app .view[data-route=player]>.ph{min-height:clamp(40px,6dvh,64px);display:flex;align-items:flex-start;flex:none}
   .app .settings-frame:not(.overlay) .view[data-route=player]{height:min(1060px,100dvh);align-self:start;display:flex;flex-direction:column;overflow-y:auto;padding-bottom:16px}
   @media(min-height:620px){.app .settings-frame:not(.overlay) .view[data-route=player]:not(:has(#plh[data-video="open"])){overflow:hidden}}
@@ -528,14 +528,16 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   html:has(#view[data-route=player]) {scrollbar-width:none}
   html:has(#view[data-route=player])::-webkit-scrollbar {display:none}
 }
-.app .settings-frame:not(.overlay) .view:is(.pinned-page,[data-route=player]):not([data-route=home]),
+.app .settings-frame:not(.overlay) .view:is([data-scroll-fade],.pinned-page,[data-route=player]):not([data-route=home]),
 .app .side,.app .overlay .view .section-pills,.app [data-route=player] * {scrollbar-width:none}
-.app :is(.side,.preferences,.pinned-page,.overlay .view,[data-route=player],.section-pills)::-webkit-scrollbar,
+.app :is(.side,.preferences,.pinned-page,[data-scroll-fade],.overlay .view,[data-route=player],.section-pills)::-webkit-scrollbar,
 .app [data-route=player] ::-webkit-scrollbar {display:none}
-.pinned-page[data-scroll-fade] {
+#view[data-scroll-fade] {
   --edge-mask:linear-gradient(to bottom,transparent,#000 var(--fade-top),#000 calc(100% - var(--fade-bottom)),transparent);
   -webkit-mask-image:var(--edge-mask);mask-image:var(--edge-mask)
 }
+/* Окно внутри страницы закрывает весь экран: затухание его бы обрезало. */
+#view[data-scroll-fade]:has(.modal:not(.hidden)) {-webkit-mask-image:none;mask-image:none}
 .scroll-thumb {position:fixed;top:0;left:0;width:24px;z-index:99;opacity:0;pointer-events:none;touch-action:none;transition:opacity 240ms ease-in-out;cursor:pointer;user-select:none}
 .scroll-thumb.shown {opacity:1;pointer-events:auto;transition:opacity 140ms ease-out}
 .scroll-thumb i {display:flex;align-items:center;height:8px;color:rgb(171 172 183 / .25)}

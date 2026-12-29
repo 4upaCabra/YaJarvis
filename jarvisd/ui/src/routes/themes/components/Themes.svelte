@@ -694,14 +694,25 @@
             </small>
           </div>
 
-          {#if isActive}
-            <button class="btn even" type="button" onclick={() => openEditorFor(theme)}>Редактировать</button>
-          {:else if theme.installed}
+          {#if theme.installed}
             <div class="cat-actions">
-              <button class="btn primary" type="button" disabled={!!busy} onclick={() => pickTheme(theme.id)}>
-                {busy === "use:" + theme.id ? "Ставлю…" : "Применить"}
-              </button>
+              {#if !isActive}
+                <button class="btn primary" type="button" disabled={!!busy} onclick={() => pickTheme(theme.id)}>
+                  {busy === "use:" + theme.id ? "Ставлю…" : "Применить"}
+                </button>
+              {/if}
               <button class="btn even" type="button" onclick={() => openEditorFor(theme)}>Редактировать</button>
+              {#if !theme.builtin}
+                <button
+                  class={["btn", confirmDeleteId === theme.id ? "danger" : "ghost danger"]}
+                  type="button"
+                  disabled={!!busy}
+                  aria-label={`Удалить тему ${theme.name}`}
+                  onclick={() => askDelete(theme)}
+                >
+                  {busy === "del:" + theme.id ? "Удаляю…" : confirmDeleteId === theme.id ? "Точно удалить?" : "Удалить"}
+                </button>
+              {/if}
             </div>
           {:else}
             <button class="btn cat-install even" type="button" disabled={!!busy} onclick={() => installTheme(theme)}>
@@ -814,7 +825,7 @@
             disabled={!!busy}
             onclick={() => askDelete(galleryTheme)}
           >
-            {confirmDeleteId === galleryTheme.id ? "Нажмите ещё раз" : "Удалить"}
+            {confirmDeleteId === galleryTheme.id ? "Точно удалить?" : "Удалить"}
           </button>
         {/if}
       </div>

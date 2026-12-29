@@ -208,6 +208,13 @@ class Fixture:
             return route.fulfill(json=dict(items=older[:50], has_more=len(older)>50))
         if path == "/api/panel/theme.css":
             return route.fulfill(body="html:root { color-scheme: dark; }", content_type="text/css; charset=utf-8")
+        if path.startswith("/api/panel/themes/") and req.method == "DELETE":
+            themes = self.routes["/api/panel/themes"]
+            gone = path.rsplit("/", 1)[1]
+            themes["themes"] = [t for t in themes["themes"] if t["id"] != gone or t["builtin"]]
+            if themes["active"] == gone:
+                themes["active"] = "default"
+            return route.fulfill(json=dict(ok=True, revision=2))
         if path == "/api/panel/home" and req.method == "PUT":
             body = req.post_data_json or {}
             self.home_puts.append(body)
@@ -711,6 +718,47 @@ def check_reports_0118(browser, width):
             el.getBoundingClientRect().right - tile.getBoundingClientRect().right).filter(d => d > 0)""")
         assert over == [], over
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    @part("умный дом уходит за край плавно")
+    def home_fades():
+        page.goto(ORIGIN + "/home-assistant")
+        page.locator(".tile:has(.gangs)").wait_for()
+        view = page.locator("#view")
+        if width <= 860:
+            return
+        size = page.viewport_size
+        page.set_viewport_size(dict(width=width, height=360))
+        def edges(top, bottom):
+            page.wait_for_function("""([top, bottom]) => {
+                const style = getComputedStyle(document.querySelector('#view'));
+                return style.maskImage.includes('linear-gradient') && style.scrollbarWidth === 'none' &&
+                    (parseFloat(style.getPropertyValue('--fade-top')) > 0) === top &&
+                    (parseFloat(style.getPropertyValue('--fade-bottom')) > 0) === bottom;
+            }""", arg=[top, bottom])
+        edges(False, True)
+        assert page.evaluate("document.documentElement.scrollHeight <= innerHeight"), "вместе со страницей едет всё окно"
+        view.evaluate("v => v.scrollTop = 80")
+        edges(True, True)
+        view.evaluate("v => v.scrollTop = v.scrollHeight")
+        edges(True, False)
+        page.set_viewport_size(size)
+
+    @part("окно устройства Zigbee поверх всей панели")
+    def zigbee_sheet():
+        fixture.routes["/api/home"] = dict(supported=True, devices=[dict(id="z1", ieee="00", name="Торшер", room="Спальня",
+            kind="light", state=dict(on=True, brightness=40), endpoints=[dict(id=1, inputs=[6, 8])])], scenarios=[], zigbee=dict(running=True))
+        page.goto(ORIGIN + "/home-assistant")
+        card = page.get_by_role("button", name="Настроить: Торшер")
+        card.wait_for()
+        card.click()
+        sheet = page.locator("dialog.sheet[open]", has_text="Торшер")
+        expect(sheet).to_be_visible()
+        assert sheet.evaluate("d => d.matches(':modal')")
+        box = sheet.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= width
+        page.keyboard.press("Escape")
+        expect(sheet).to_have_count(0)
+        fixture.routes["/api/home"] = dict(devices=[], scenarios=[], zigbee={})
 
     @part("повторы эффектов в карточке лампы")
     def lamp_effects():
@@ -1638,6 +1686,24 @@ def check(browser, width):
     for sel in ("#font-pick", "#icons-pick", 'select[aria-label="Схема"]', 'select[aria-label="Сортировка"]'):
         bg_img = page.locator(sel).evaluate("el => getComputedStyle(el).backgroundImage")
         assert bg_img and bg_img != "none", (sel, bg_img)
+    # Скачанная тема удаляется прямо из списка, и включённая тоже. Встроенную удалить нечем.
+    installed = fixture.routes["/api/panel/themes"]
+    base = list(installed["themes"])
+    for active in (False, True):
+        installed["themes"] = base + [dict(id="midnight", name="Полночь", author="YaJarvis", scheme="dark", builtin=False, vars={})]
+        installed["active"] = "midnight" if active else "default"
+        visit("/")
+        visit("/themes")
+        row = page.locator(".cat-row", has=page.get_by_role("button", name="Полночь", exact=True))
+        drop = row.get_by_role("button", name="Удалить тему Полночь")
+        expect(page.get_by_role("button", name="Удалить тему", exact=False)).to_have_count(1)
+        drop.click()
+        expect(drop).to_have_text("Точно удалить?")
+        assert len(installed["themes"]) == len(base) + 1, "удалилась без подтверждения"
+        drop.click()
+        expect(row).to_have_count(0)
+        expect(page.locator(".cat-row", has_text="Стандартная").locator(".cat-upd")).to_have_text("активна")
+        layout()
     page.locator('#widgets input[aria-label="Показывать «Часы»"]').locator("..").click()
     page.wait_for_function("() => true")
     assert any(any(w.get("id") == "clock" for w in (p.get("widgets") or p.get("mobile_widgets") or [])) for p in fixture.home_puts), fixture.home_puts

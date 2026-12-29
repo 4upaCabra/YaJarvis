@@ -74,10 +74,10 @@ pub(super) struct DoubleTalkDetector {
     in_rms_sum: f64,
     out_rms_sum: f64,
     out_rms_peak: f64,
-    warm_out_peak: f64,
     erle_sum: f64,
     last_delay_ms: i32,
     recent_in_rms: f64,
+    recent_out_rms: f64,
 }
 
 impl Default for DoubleTalkDetector {
@@ -95,10 +95,10 @@ impl Default for DoubleTalkDetector {
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
             out_rms_peak: 0.0,
-            warm_out_peak: 0.0,
             erle_sum: 0.0,
             last_delay_ms: 0,
             recent_in_rms: 0.0,
+            recent_out_rms: 0.0,
         }
     }
 }
@@ -124,8 +124,15 @@ impl DoubleTalkDetector {
             } else {
                 self.recent_in_rms * 0.90
             };
+            let cur_out = f64::from(stats.out_rms);
+            self.recent_out_rms = if cur_out >= self.recent_out_rms {
+                cur_out
+            } else {
+                self.recent_out_rms * 0.85
+            };
         } else {
             self.recent_in_rms *= 0.70;
+            self.recent_out_rms *= 0.70;
         }
     }
 
@@ -142,7 +149,6 @@ impl DoubleTalkDetector {
         self.erle_sum += f64::from(stats.erle_db);
         self.last_delay_ms = stats.delay_ms;
         self.out_rms_peak = self.out_rms_peak.max(f64::from(stats.out_rms));
-        self.warm_out_peak = self.warm_out_peak.max(f64::from(stats.out_rms));
         let target = level.min(180.0);
         if target > self.floor {
             self.floor += (target - self.floor) * 0.12;
@@ -153,7 +159,7 @@ impl DoubleTalkDetector {
     pub(super) fn echo_leaking(&self, stats: CaptureStats) -> bool {
         stats.echo_active
             && (!stats.erle_db.is_finite() || stats.erle_db < 6.0)
-            && (self.warm_out_peak > 65.0
+            && ((self.recent_out_rms > 65.0 && self.recent_in_rms > 80.0)
                 || f64::from(stats.in_rms) > 250.0
                 || (f64::from(stats.out_rms) > 65.0 && f64::from(stats.in_rms) > 80.0))
     }
@@ -205,8 +211,10 @@ impl DoubleTalkDetector {
             } else {
                 (self.floor * 3.2).max(115.0)
             };
-            if (stats.echo_active && !stats.converged) || self.echo_leaking(stats) {
-                threshold = threshold.max(280.0);
+            if stats.echo_active && !stats.converged {
+                threshold = threshold.max(240.0);
+            } else if self.echo_leaking(stats) {
+                threshold = threshold.max(if human { 165.0 } else { 190.0 });
             }
             let active = !residual_echo && level > threshold;
             let pulse = active && voiced(&self.recent);
@@ -293,18 +301,57 @@ impl DoubleTalkDetector {
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
         self.out_rms_peak = 0.0;
-        self.warm_out_peak = 0.0;
         self.erle_sum = 0.0;
         self.last_delay_ms = 0;
         self.recent_in_rms = 0.0;
+        self.recent_out_rms = 0.0;
         self.floor = self.floor.clamp(15.0, 90.0);
         summary
     }
 }
 
+/// Звук, вместо которого модель получила тишину: колонка ещё не решила, человек это или её эхо.
+/// Голос подтвердился — отдаём его следом, чтобы у короткой команды не пропало начало.
+#[derive(Default)]
+pub(super) struct Withheld(VecDeque<i16>);
+
+impl Withheld {
+    pub(super) const KEEP: usize = RATE * 320 / 1000;
+
+    pub(super) fn push(&mut self, pcm: &[i16]) {
+        let pcm = &pcm[pcm.len().saturating_sub(Self::KEEP)..];
+        let extra = (self.0.len() + pcm.len()).saturating_sub(Self::KEEP);
+        self.0.drain(..extra);
+        self.0.extend(pcm);
+    }
+
+    pub(super) fn clear(&mut self) { self.0.clear(); }
+
+    pub(super) fn take(&mut self) -> Vec<i16> { std::mem::take(&mut self.0).into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withheld_speech_keeps_the_latest_samples_once() {
+        let mut held = Withheld::default();
+        assert!(held.take().is_empty());
+        held.push(&[1; 160]);
+        held.push(&[2; 160]);
+        assert_eq!(held.take(), [[1; 160], [2; 160]].concat());
+        assert!(held.take().is_empty(), "второй раз тот же звук не отдаём");
+        for level in 0..100 { held.push(&[level; 160]); }
+        let pcm = held.take();
+        assert_eq!(pcm.len(), Withheld::KEEP);
+        assert_eq!((pcm[0], *pcm.last().unwrap()), (100 - (Withheld::KEEP / 160) as i16, 99));
+        held.push(&vec![7; Withheld::KEEP * 2]);
+        assert_eq!(held.take().len(), Withheld::KEEP);
+        held.push(&[1; 160]);
+        held.clear();
+        assert!(held.take().is_empty());
+    }
 
     fn speech(i: usize, amp: f32) -> i16 {
         let t = i as f32 * std::f32::consts::TAU * 135. / RATE as f32;
@@ -580,5 +627,60 @@ mod tests {
             let elapsed = hit_ms.expect("real speech over Lite echo must trigger");
             assert!(elapsed <= 120, "human={human} took {elapsed}ms");
         }
+    }
+
+    #[test]
+    fn echo_leaking_clears_when_quiet_reply_echo_subsides() {
+        let mut det = DoubleTalkDetector::default();
+        let spike = CaptureStats {
+            in_rms: 500.0,
+            out_rms: 300.0,
+            render_rms: 1200.0,
+            erle_db: 0.2,
+            delay_ms: 140,
+            echo_active: true,
+            converged: true,
+        };
+        let f_spike: Vec<i16> = (0..160).map(|n| speech(n, 300.0)).collect();
+        det.warm(&f_spike, spike);
+        assert!(det.echo_leaking(spike));
+        let quiet = CaptureStats {
+            in_rms: 67.0,
+            out_rms: 49.0,
+            render_rms: 400.0,
+            erle_db: 0.2,
+            delay_ms: 140,
+            echo_active: true,
+            converged: true,
+        };
+        for i in 0..20 {
+            let f: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 49.0)).collect();
+            let _ = det.observe(&f, false, quiet);
+        }
+        assert!(!det.echo_leaking(quiet), "leaking should decay once quiet echo subsides");
+    }
+
+    #[test]
+    fn normal_user_speech_triggers_during_lite_weak_erle() {
+        let mut det = DoubleTalkDetector::default();
+        let stats = CaptureStats {
+            in_rms: 320.0,
+            out_rms: 240.0,
+            render_rms: 900.0,
+            erle_db: 0.2,
+            delay_ms: 136,
+            echo_active: true,
+            converged: true,
+        };
+        let mut hit_ms = None;
+        for i in 0..16 {
+            let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 480.0)).collect();
+            if det.observe(&frame, false, stats) {
+                hit_ms = Some((i + 1) * 10);
+                break;
+            }
+        }
+        let elapsed = hit_ms.expect("normal user speech during weak ERLE must trigger");
+        assert!(elapsed <= 120, "took {elapsed}ms");
     }
 }
