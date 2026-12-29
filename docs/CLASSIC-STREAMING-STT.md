@@ -45,6 +45,8 @@ The provider owns its decoder state. Feed should quickly admit audio to a bounde
 
 Classic evaluates speech in 20 ms frames (320 samples at 16 kHz). A microphone callback may supply part of a frame or several frames. Classic keeps an incomplete frame until more audio arrives. This keeps speech detection independent of callback size. The RPC frame size can still vary from 1 to 1,600 samples.
 
+When the host marks a span of audio as possible wake-word or speaker echo, VAD ignores it as a speech trigger. The span starts with the next captured samples, even if older audio is still queued or a VAD frame is only partly filled. Classic retains the audio as pre-roll so a command that overlaps the wake response can keep its beginning.
+
 Classic can open the first stream at VAD onset and send the retained pre-roll immediately. If an earlier final is pending, Classic holds a new candidate in the VAD buffer. A second voiced frame confirms the candidate. A rejected candidate leaves the earlier stream intact. A confirmed candidate invalidates an earlier final that Classic still has not accepted and sends its own pre-roll once.
 
 | Current state | Input | Host behavior |

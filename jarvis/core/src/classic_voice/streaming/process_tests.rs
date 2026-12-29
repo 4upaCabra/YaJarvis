@@ -637,3 +637,102 @@ async fn classic_native_say_preserves_audio_queued_after_it() {
     s.close();
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_echo_applies_to_the_next_packet_not_queued_silence() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.feed(&[0; 1600]);
+    s.expect_reply_echo(1600);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    assert_eq!(s.dialog().user_turns(), 0);
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_echo_starting_mid_frame_preserves_previous_final() {
+    let f = Fixture::new(true).await;
+    let s = f.session_with_model("hold_end", false);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    wait_for(&f.trace, |log| log.contains("end_wait")).await;
+    s.feed(&[0; 160]);
+    drained(&s).await;
+    s.expect_reply_echo(640);
+    s.feed(&[3000; 640]);
+    s.feed(&[0; 160]);
+    // Only one voiced frame after the echo. It cannot replace the first utterance.
+    s.feed(&[4000; 320]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    std::fs::write(f.trace.with_file_name("release-end"), []).unwrap();
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 8000 4800000"), "{log}");
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_say_discards_the_old_echo_with_its_audio() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.expect_reply_echo(1600);
+    s.feed(&[2000; 1600]);
+    s.say("replacement").unwrap();
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    assert_eq!(s.dialog().user_turns(), 1);
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert!(log.trim().ends_with(" 8000 4800000"), "{log}");
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_recovery_silence_consumes_echo_time() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    for _ in 0..=s.frames.max_capacity() {
+        s.feed(&[3000; 320]);
+    }
+    drained(&s).await;
+    s.expect_reply_echo(1600);
+    s.feed(&[0; 6400]);
+    s.feed(&[3000; 1600]);
+    s.feed(&[0; 6400]);
+    drained(&s).await;
+    assert_settled(&s).await;
+    assert_eq!(s.dialog().user_turns(), 1);
+    s.close();
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires classic_stream_probe"]
+async fn classic_native_speech_overlapping_echo_keeps_the_full_preroll() {
+    let f = Fixture::new(true).await;
+    let s = f.session();
+    s.feed(&[0; 160]);
+    s.expect_reply_echo(640);
+    s.feed(&[2000; 640]);
+    s.feed(&[3000; 1760]);
+    s.feed(&[0; 6400]);
+    f.answer().await;
+    let log = std::fs::read_to_string(&f.trace).unwrap();
+    assert_eq!(log.matches("open_attempt").count(), 1, "{log}");
+    assert!(log.trim().ends_with(" 8960 6560000"), "{log}");
+    s.close();
+    f.close().await;
+}

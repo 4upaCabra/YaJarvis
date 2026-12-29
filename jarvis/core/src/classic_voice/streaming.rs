@@ -32,6 +32,15 @@ impl VadFrames {
         self.used = 0;
     }
 
+    /// VAD counts from the start of the frame, but echo starts at the
+    /// first sample of the new packet. Zero means there is no new marker.
+    pub(super) fn echo_span(&self, samples: usize) -> usize {
+        if samples == 0 {
+            return 0;
+        }
+        self.used.saturating_add(samples)
+    }
+
     /// Borrow aligned frames directly. Only copy a frame split across callbacks.
     pub(super) fn next<'a, 'pcm: 'a>(&'a mut self, input: &mut &'pcm [i16]) -> Option<&'a [i16]> {
         if self.used == 0 && input.len() >= VAD_SAMPLES {
@@ -647,6 +656,20 @@ mod fault_tests {
                 }
             }
             assert_eq!(actual, pcm, "callback size {size}");
+        }
+    }
+
+    #[test]
+    fn echo_span_accounts_for_every_partial_frame_offset() {
+        for offset in 0..VAD_SAMPLES {
+            let mut frames = VadFrames::new();
+            let mut input = &[0; VAD_SAMPLES][..offset];
+            assert!(frames.next(&mut input).is_none());
+            assert_eq!(frames.echo_span(0), 0);
+            assert_eq!(frames.echo_span(640), offset + 640);
+            assert_eq!(frames.echo_span(usize::MAX), usize::MAX);
+            frames.clear();
+            assert_eq!(frames.echo_span(640), 640);
         }
     }
 

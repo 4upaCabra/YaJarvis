@@ -8,8 +8,14 @@ use streaming::{Candidate, Recognition};
 
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
+struct CapturePacket {
+    epoch: u64,
+    echo: usize,
+    pcm: Vec<i16>,
+}
+
 pub struct Classic {
-    dialog:Dialog,frames:mpsc::Sender<(u64, Vec<i16>)>,say:mpsc::Sender<String>,
+    dialog:Dialog,frames:mpsc::Sender<CapturePacket>,say:mpsc::Sender<String>,
     capture_epoch: AtomicU64,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
@@ -206,7 +212,7 @@ impl Classic {
                         },
                     }
                 },
-                Some((epoch, pcm))=input.recv()=>{
+                Some(CapturePacket { epoch, echo, pcm })=input.recv()=>{
                     if actor.streaming_stt {
                         actor.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
                         if epoch != actor.capture_epoch.load(Ordering::Acquire) {
@@ -216,7 +222,12 @@ impl Classic {
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
-                    vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
+                    let echo = if actor.streaming_stt {
+                        frames.echo_span(echo)
+                    } else {
+                        actor.reply_echo.swap(0, Ordering::SeqCst)
+                    };
+                    vad.expect_echo(echo);
                     let mut remaining = pcm.as_slice();
                     'input: while !remaining.is_empty() {
                         let chunk = if actor.streaming_stt {
@@ -319,10 +330,10 @@ impl Classic {
             actor.out.lock().unwrap().take();
         });me
     }
-    fn discard_capture(&self, input: &mut mpsc::Receiver<(u64, Vec<i16>)>) {
+    fn discard_capture(&self, input: &mut mpsc::Receiver<CapturePacket>) {
         for _ in 0..input.len() {
-            let Ok((_, pcm)) = input.try_recv() else { break };
-            self.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
+            let Ok(packet) = input.try_recv() else { break };
+            self.capture_queued.fetch_sub(packet.pcm.len() as u64, Ordering::Relaxed);
         }
         self.capture_peak.store(self.capture_queued.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -754,13 +765,19 @@ impl Session for Classic {
     fn feed(&self,pcm:&[i16]){
         if self.closed.load(Ordering::SeqCst) { return; }
         if !self.streaming_stt {
-            let _ = self.frames.try_send((0, pcm.to_vec()));
+            let _ = self.frames.try_send(CapturePacket { epoch: 0, echo: 0, pcm: pcm.to_vec() });
             return;
         }
-        if self.dialog.followups_blocked() || self.lost_pcm.load(Ordering::Acquire) || pcm.is_empty() {
+        if self.dialog.followups_blocked() || pcm.is_empty() {
             return;
         }
         let epoch = self.capture_epoch.load(Ordering::Acquire);
+        // The marker belongs to the next captured samples, even if this
+        // packet is later discarded on overflow or by a replacement request.
+        let echo = self.reply_echo.swap(0, Ordering::SeqCst);
+        if self.lost_pcm.load(Ordering::Acquire) {
+            return;
+        }
         let samples = pcm.len() as u64;
         let limit = u64::from(jarvis_plugin_sdk::streaming_stt::MAX_SAMPLES);
         if let Ok(slot) = self.frames.try_reserve()
@@ -770,7 +787,7 @@ impl Session for Classic {
         {
             let queued = previous + samples;
             self.capture_peak.fetch_max(queued, Ordering::Relaxed);
-            slot.send((epoch, pcm.to_vec()));
+            slot.send(CapturePacket { epoch, echo, pcm: pcm.to_vec() });
             return;
         }
         if !self.lost_pcm.swap(true, Ordering::AcqRel) {
@@ -860,6 +877,7 @@ impl Capture {
     }
 
     fn skip_until_silence(&mut self, chunk: &[i16]) -> bool {
+        self.echo = self.echo.saturating_sub(chunk.len());
         if (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
             || crate::engine::loud(chunk)
         {
