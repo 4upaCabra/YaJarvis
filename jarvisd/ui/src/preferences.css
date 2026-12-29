@@ -6,6 +6,10 @@
 .preferences input[type=search] {height:36px;font-size:14px;min-width:0;flex:1;padding:0;background:none;box-shadow:none;border:0}
 .preferences input[type=search]:focus-visible {outline:none}
 .preferences .pref-search:focus-within {border-color:var(--acc)}
+.preferences .pref-clear {display:grid;place-items:center;flex:none;width:24px;height:24px;margin-right:-4px;padding:0;border:0;border-radius:6px;background:none;color:var(--fg2);cursor:pointer}
+.preferences .pref-clear:hover {color:var(--fg);background:#ffffff14}
+.preferences .pref-clear:focus-visible {outline:2px solid var(--acc-ink);outline-offset:1px}
+.preferences input[type=search]::-webkit-search-cancel-button {-webkit-appearance:none;appearance:none;display:none}
 .preferences h3 {margin:16px 10px 5px;font:600 12px/1.4 var(--sans);color:var(--fg2)}
 .pref-row {gap:0;border-radius:7px;scroll-margin-block:54px 12px}
 .pref-row:is(:hover,:focus-within) {background:#ffffff08}

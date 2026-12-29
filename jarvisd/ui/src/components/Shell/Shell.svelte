@@ -40,7 +40,7 @@
     }
   });
 
-  let desktop=$state(false), filter=$state(""), previous=$state("/"), backdrop, panel=$state();
+  let desktop=$state(false), filter=$state(""), filterInput=$state(null), previous=$state("/"), backdrop, panel=$state();
   let current=$derived(settingFor(route.url));
   let index=$derived(active && !desktop && route.url.pathname==="/speaker" && !route.url.hash);
   let selected=$derived(index ? "" : current?.[2]);
@@ -275,7 +275,7 @@
   {/if}
   {#snippet preferences()}
       <nav class="preferences" aria-label="Разделы настроек">
-        <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
+        <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter} bind:this={filterInput}/>{#if filter}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{filter="";filterInput?.focus()}}>{@html icon("x")}</button>{/if}</label>
         {#each links as [group,title,url,glyph,,hasUpdate],i}
           {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
           <div class="pref-row" class:chosen={selected===url}>
