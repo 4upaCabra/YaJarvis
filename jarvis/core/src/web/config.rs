@@ -100,8 +100,6 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "watchdog",
         "music_source",
         "offline_home_commands",
-        "bio_enabled",
-        "bio_auto_profile",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",

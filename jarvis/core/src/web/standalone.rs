@@ -1120,6 +1120,14 @@ pub async fn bio_set_profile(
     }
 }
 
+pub async fn bio_rename(State(app): State<App>, Path(id): Path<String>, Json(v): Json<Value>) -> Response {
+    let name = v["name"].as_str().unwrap_or("");
+    match app.bio.rename(&id, name) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn bio_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
     match app.bio.remove(&id) {
         Ok(()) => ok(),

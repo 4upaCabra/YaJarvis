@@ -2685,7 +2685,7 @@ impl Engine {
             };
             let s = e.store.get();
             // Кто говорит, важно только памяти «у каждого человека своя».
-            if !s.bio_enabled || !s.memory.people || !e.bio.available() || !e.bio.has_prints() || e.bio.resting() {
+            if !s.memory.people || !e.bio.available() || !e.bio.has_recognizable() || e.bio.resting() {
                 quiet_resume(&e, &live, &phrase);
                 return;
             }
@@ -4695,8 +4695,8 @@ impl Engine {
         }
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
-        let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000
-            && self.bio.has_prints() && !self.bio.resting() {
+        let recognize = by_word && self.bio.available() && self.bio.has_recognizable() && !self.bio.resting();
+        let speaker_slot = if recognize && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
             let bio = self.bio.clone();
@@ -4742,16 +4742,17 @@ impl Engine {
         };
         // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент
         // или личная память: остальным эта задержка ни к чему.
-        let matched = if by_word && s.bio_enabled && (s.memory.people || allow_voice_switch && s.bio_auto_profile) {
+        let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant()) {
             let wait = crate::bio::NAME_WAIT;
             self.rt.block_on(speaker_slot.wait(if s.memory.people { wait.max(Duration::from_millis(800)) } else { wait }))
         } else {
             None
         };
         self.store.set_dialog_speaker(matched.clone());
+        self.store.set_dialog_voice_active(by_word && s.memory.people);
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
-        // или не успел, остаётся исходный профиль.
-        if allow_voice_switch && s.bio_auto_profile && s.bio_enabled {
+        // или не успел, остаётся исходный профиль. Решение принимает сам человек (auto_assistant).
+        if allow_voice_switch && recognize {
             if profile.switch_by_voice(&s, matched.as_ref()) {
                 let next = profile.current.clone();
                 log::info!("биометрия: по голосу выбран ассистент «{}»", next.name);
@@ -7760,13 +7761,14 @@ mod tests {
         let main = s.profiles[0].clone();
         let matched = crate::bio::SpeakerMatch {
             id: "vp1".into(), name: "Иван".into(), profile_id: "p1".into(), score: 0.95, confident: true,
+            memory: true, auto_assistant: true,
         };
-        // Выключено по умолчанию: профиль не меняется даже при уверенном совпадении.
+        // Человеку выключили выбор ассистента по голосу — профиль не меняется.
         let mut dialog = ConversationProfile::new(main.clone());
-        assert!(!dialog.switch_by_voice(&s, Some(&matched)));
+        let off = crate::bio::SpeakerMatch { auto_assistant: false, ..matched.clone() };
+        assert!(!dialog.switch_by_voice(&s, Some(&off)));
         assert_eq!(dialog.start().id, "main");
         // Неуверенное совпадение не переключает.
-        s.bio_auto_profile = true;
         let unsure = crate::bio::SpeakerMatch { confident: false, ..matched.clone() };
         let mut dialog = ConversationProfile::new(main.clone());
         assert!(!dialog.switch_by_voice(&s, Some(&unsure)));

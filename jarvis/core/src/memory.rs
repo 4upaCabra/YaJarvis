@@ -650,14 +650,25 @@ fn is_secret_turn(t: &ChatTurn) -> bool {
     looks_like_secret(&t.user) || looks_like_secret(&t.bot)
 }
 
+/// Служебная область для гостя/неузнанного голоса: память в ней выключена наглухо.
+pub const GUEST_SCOPE: &str = "guest";
+
 /// Область личной памяти для текущего разговора.
-/// В режиме «по людям» — по уверенно узнанному голосовому слепку (один ассистент на всех),
-/// иначе — как раньше: отдельная память профиля при `separate`, иначе общая корневая.
+/// В режиме «по людям» — по уверенно узнанному голосовому слепку (один ассистент на всех);
+/// неузнанный/неуверенный голос в голосовом разговоре — гость без памяти (не общая корневая!).
+/// Иначе — как раньше: отдельная память профиля при `separate`, либо общая корневая.
 pub fn memory_scope(store: &crate::settings::Store, s: &crate::settings::Settings, profile_id: &str) -> Option<String> {
     if s.memory.people {
-        if let Some(sp) = store.dialog_speaker().filter(|m| m.confident && !m.id.trim().is_empty()) {
-            return Some(format!("person/{}", sp.id));
+        if store.dialog_voice_active() {
+            if let Some(sp) = store
+                .dialog_speaker()
+                .filter(|m| m.confident && !m.id.trim().is_empty() && m.memory)
+            {
+                return Some(format!("person/{}", sp.id));
+            }
+            return Some(GUEST_SCOPE.to_string());
         }
+        // Текст в панели/кнопка без голосового узнавания — не гость, обычная память по настройкам ниже.
         return None;
     }
     s.memory.separate.then(|| profile_id.to_string())
@@ -823,9 +834,15 @@ impl Memory {
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
             let (enabled, clock) = (Arc::downgrade(self), Arc::downgrade(self));
-            let m = Self::load(path, Box::new(move || enabled.upgrade().is_some_and(|m| m.enabled())),
-                Box::new(move || clock.upgrade().map_or_else(Zoned::now, |m| (m.clock)())));
-            m.set_summarizer(self.summarize.lock().unwrap().clone());
+            let guest = id == GUEST_SCOPE;
+            let m = Self::load(
+                path,
+                Box::new(move || !guest && enabled.upgrade().is_some_and(|m| m.enabled())),
+                Box::new(move || clock.upgrade().map_or_else(Zoned::now, |m| (m.clock)())),
+            );
+            if !guest {
+                m.set_summarizer(self.summarize.lock().unwrap().clone());
+            }
             let _ = m.root.set(self.clone());
             m
         }).clone()
@@ -1744,6 +1761,36 @@ impl Memory {
     }
 
     /// «Стереть память»: досье, летопись и архив.
+    /// Перенести общую (корневую) память в эту область (личную память человека):
+    /// досье, конспект и летопись. Семейный слой остаётся в корне. Возвращает число перенесённых слоёв.
+    pub fn import_shared_from(&self, src: &Memory) -> usize {
+        let (profile, summary, summary_at, summary_upto, chronicle) = {
+            let st = src.st.lock().unwrap();
+            (st.d.profile.clone(), st.d.summary.clone(), st.d.summary_at, st.d.summary_upto, st.d.chronicle.clone())
+        };
+        let mut copied = 0;
+        let mut st = self.st.lock().unwrap();
+        if !profile.trim().is_empty() {
+            st.d.profile = profile;
+            copied += 1;
+        }
+        if !summary.trim().is_empty() {
+            st.d.summary = summary;
+            st.d.summary_at = summary_at;
+            st.d.summary_upto = summary_upto;
+            copied += 1;
+        }
+        if !chronicle.is_empty() {
+            st.d.chronicle = chronicle;
+            copied += 1;
+        }
+        if copied > 0 {
+            st.profile_rev += 1;
+            self.save(&st);
+        }
+        copied
+    }
+
     pub fn erase(&self) {
         let mut st = self.st.lock().unwrap();
         st.reset();
@@ -2629,6 +2676,22 @@ mod tests {
     }
 
     #[test]
+    fn shared_memory_can_be_imported_into_person() {
+        let dir = std::env::temp_dir().join(format!("jmem-import-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = mem(&dir);
+        root.set_profile("- любит футбол").unwrap();
+        root.add("Как дела?", "Отлично");
+        let dst = root.scoped(Some("person/vp1"));
+        let copied = dst.import_shared_from(&root);
+        assert!(copied >= 1);
+        let st = dst.state();
+        assert!(st["profile"].as_str().unwrap().contains("футбол"), "{st}");
+        assert!(st["summary"].as_str().unwrap().contains("Отлично") || st["profile"].as_str().unwrap().contains("футбол"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn people_memory_scope_uses_confident_voiceprint_and_keeps_old_modes() {
         let dir = std::env::temp_dir().join(format!("jmem-people-{}", crate::chatgpt::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2640,6 +2703,8 @@ mod tests {
             profile_id: "p1".into(),
             score: 0.9,
             confident: true,
+            memory: true,
+            auto_assistant: false,
         };
         // По умолчанию — старое поведение: общая память.
         assert_eq!(memory_scope(&store, &s, "p1"), None);
@@ -2649,11 +2714,19 @@ mod tests {
         s.memory.people = true;
         s.memory.separate = false;
         store.set_dialog_speaker(Some(matched.clone()));
+        store.set_dialog_voice_active(true);
         assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some("person/vp1"));
-        // Неуверенное совпадение не даёт писать в чужую личную память — остаётся общая.
+        // Память конкретного человека можно выключить — тогда он гость без памяти.
+        store.set_dialog_speaker(Some(crate::bio::SpeakerMatch { memory: false, ..matched.clone() }));
+        assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some(GUEST_SCOPE));
+        store.set_dialog_speaker(Some(matched.clone()));
+        // Неуверенное совпадение и неузнанный голос в голосовом разговоре — гость без памяти.
         store.set_dialog_speaker(Some(crate::bio::SpeakerMatch { confident: false, ..matched.clone() }));
-        assert_eq!(memory_scope(&store, &s, "p1"), None);
+        assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some(GUEST_SCOPE));
         store.set_dialog_speaker(None);
+        assert_eq!(memory_scope(&store, &s, "p1").as_deref(), Some(GUEST_SCOPE));
+        // Текст в панели (не голосовой разговор) в режиме «по людям» — обычная общая память.
+        store.set_dialog_voice_active(false);
         assert_eq!(memory_scope(&store, &s, "p1"), None);
         // Конец разговора (профиль сброшен) очищает и говорящего.
         store.set_dialog_speaker(Some(matched));

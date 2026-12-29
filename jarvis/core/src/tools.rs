@@ -1363,6 +1363,13 @@ impl Tools {
             let s = self.store.get();
             let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
             let scope = crate::memory::memory_scope(&self.store, &s, &pid);
+            if scope.as_deref() == Some(crate::memory::GUEST_SCOPE) {
+                return if name == "recall_conversation" {
+                    "Гостей и незнакомые голоса я не запоминаю — вспоминать о них нечего. Так и скажи.".into()
+                } else {
+                    "Гостей и незнакомые голоса я не запоминаю. Если хочешь, чтобы я тебя помнил, скажи: «запомни, это <имя>».".into()
+                };
+            }
             let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
@@ -1381,7 +1388,7 @@ impl Tools {
                     return m.add_family(&remember);
                 }
                 // Своя память у каждого человека: неузнанному голосу не даём переписать имя хозяина.
-                let voice_dialog = s.memory.people && s.bio_enabled && self.store.dialog_profile_id().is_some();
+                let voice_dialog = s.memory.people && self.store.dialog_profile_id().is_some();
                 let confident_speaker = self.store.dialog_speaker().is_some_and(|m| m.confident);
                 let r = remember.to_lowercase().replace('ё', "е");
                 let owner_name_edit = ["имя хозяина", "хозяина зовут", "хозяин по имени", "меня зовут"].iter().any(|p| r.contains(p));
@@ -2574,6 +2581,8 @@ mod tests {
             profile_id: String::new(),
             score: 0.92,
             confident: true,
+            memory: true,
+            auto_assistant: false,
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             close_after_reply: Arc::new(|| {}),

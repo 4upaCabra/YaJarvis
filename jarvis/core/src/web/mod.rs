@@ -26,6 +26,7 @@ mod home_vendor;
 mod keys;
 mod memory;
 mod music;
+mod people;
 mod plugins;
 mod remote_access;
 mod standalone;
@@ -346,8 +347,14 @@ pub fn router(app: App) -> Router {
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
         .route("/api/bio/check", post(standalone::bio_check))
         .route("/api/bio/{id}/profile", post(standalone::bio_set_profile))
+        .route("/api/bio/{id}/name", post(standalone::bio_rename))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
         .route("/api/bio/{id}/samples/{sample}", delete(standalone::bio_sample_delete))
+        .route("/api/people", get(people::list))
+        .route("/api/people/import-shared", post(people::import_shared))
+        .route("/api/people/{id}/memory", get(people::memory_get).put(people::memory_put))
+        .route("/api/people/{id}/memory/clear", post(people::memory_clear))
+        .route("/api/people/{id}/settings", post(people::settings))
         .route("/api/hw/room-eq", post(standalone::room_eq))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
