@@ -1637,7 +1637,7 @@ mod tests {
         }
         let log = "deviceId=XW0000000000A7 ok\nCommiting service YandexIOReceiver-XW0000000000A7\nid=PhoneCallsCapability to endpoint id=phonecalls\n[glagol] Stop discoveryItem R104WGC005FD4T\nQueue connecting to R104WGC005FD4T cucumber";
         let ids = alice_device_ids(log);
-        assert_eq!(ids, ["R104WGC005FD4T", "XW0000000000A7"]);
+        assert_eq!(ids, ["XW0000000000A7", "R104WGC005FD4T"]);
         assert!(!scrub_personal("StereoPairCapability@XW0000000000A7 (local)", &ids).contains("XW0000000000A7"));
         assert!(!scrub_personal("Queue connecting to R104WGC005FD4T cucumber", &ids).contains("R104WGC005FD4T"));
     }

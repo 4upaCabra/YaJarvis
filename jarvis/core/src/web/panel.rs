@@ -164,19 +164,19 @@ const LIGHT_BASE: BuiltinTheme = BuiltinTheme {
         ("--soft", "#ffffff"),
         ("--fg", "#18181c"),
         ("--fg2", "#555562"),
-        ("--fg3", "#767685"),
+        ("--fg3", "#636370"),
         ("--ink2", "#2d2d36"),
-        ("--acc", "#e8671b"),
-        ("--acc-ink", "#b84a0a"),
+        ("--acc", "#c74f0e"),
+        ("--acc-ink", "#a63f08"),
         ("--acc-soft", "#fff0e6"),
         ("--on-acc", "#ffffff"),
-        ("--ok", "#15803d"),
+        ("--ok", "#157a3c"),
         ("--ok-soft", "#e6f6ec"),
-        ("--warn", "#b45309"),
-        ("--bad", "#dc2626"),
+        ("--warn", "#9c4b07"),
+        ("--bad", "#c52222"),
         ("--bad-soft", "#feeceb"),
         ("--radius", "16px"),
-        ("--bg-glow", "rgb(232 103 27 / 0.08)"),
+        ("--bg-glow", "rgb(199 79 14 / 0.08)"),
         ("--side-bg", "#f6f6f8"),
         ("--chat-bg", "#f0f0f3"),
     ],
@@ -200,7 +200,7 @@ const OLED_THEME: BuiltinTheme = BuiltinTheme {
         ("--soft", "#0e0e12"),
         ("--fg", "#f5f5f8"),
         ("--fg2", "#a0a0ae"),
-        ("--fg3", "#777786"),
+        ("--fg3", "#838393"),
         ("--ink2", "#d2d2dc"),
         ("--acc", "#ff8c43"),
         ("--acc-ink", "#ffb680"),
@@ -236,7 +236,7 @@ const EMERALD_THEME: BuiltinTheme = BuiltinTheme {
         ("--soft", "#18201d"),
         ("--fg", "#f2f7f5"),
         ("--fg2", "#a3b3ad"),
-        ("--fg3", "#7e9089"),
+        ("--fg3", "#8b9e97"),
         ("--ink2", "#d0ddd8"),
         ("--acc", "#2bbd7e"),
         ("--acc-ink", "#7ee3b4"),
@@ -1906,12 +1906,15 @@ mod tests {
         assert!(css.contains("--on-acc: #14100d;"));
         // Размытие без прозрачной карточки не видно.
         assert!(css.contains("blur(12px)") && css.contains("color-mix(in srgb, var(--card) 72%, transparent)"));
-        // Цвет меню виден на главной, как на макете; только стандартная тема кладёт меню на фон страницы.
-        assert!(css.contains(".app .side { background: color-mix(in srgb, var(--side-bg) 78%, transparent); }"));
-        let menu = ".app .side { background: var(--side-bg";
+        // Боковая панель прозрачна во всех темах без обоев; размывается только поверх обоев.
+        assert!(!css.contains(".app .side { background:"));
+        save_custom_theme(&dir, theme("wall", "dark", &[("--side-bg", "#0d1321")]), Some(("png", b"\x89PNG\r\n\x1a\n"))).unwrap();
+        let wall_css = build_theme_css(&dir, "wall", &BTreeMap::new(), 1);
+        assert!(wall_css.contains(".app .side { backdrop-filter: blur(12px);"));
+        assert!(wall_css.contains("color-mix(in srgb, var(--side-bg) 78%, transparent)"));
         save_custom_theme(&dir, ThemeManifest { backdrop_blur: 0, ..theme("sea", "dark", &[("--side-bg", "#0d1321")]) }, None).unwrap();
-        assert!(build_theme_css(&dir, "sea", &BTreeMap::new(), 1).contains(menu));
-        assert!(!build_theme_css(&dir, "default", &BTreeMap::new(), 1).contains(menu));
+        assert!(!build_theme_css(&dir, "sea", &BTreeMap::new(), 1).contains(".app .side { background:"));
+        assert!(!build_theme_css(&dir, "default", &BTreeMap::new(), 1).contains(".app .side { background:"));
         save_custom_theme(&dir, theme("navy", "light", &[("--acc", "#1d3fbb"), ("--acc-soft", "#dde4ff")]), None).unwrap();
         let css = build_theme_css(&dir, "navy", &BTreeMap::new(), 1);
         assert!(css.contains("--on-acc: #ffffff;") && css.contains("--acc-soft: #dde4ff;"));
@@ -1979,10 +1982,10 @@ mod tests {
         };
         save_custom_theme(&dir, m, None).unwrap();
         let css = build_theme_css(&dir, "sakura-test", &BTreeMap::new(), 1);
-        assert!(css.contains("--side-bg: #fbf5f7;"));
+        assert!(css.contains("--side-bg: #fffafb;"));
         assert!(css.contains("--chat-bg: #fffafb;"));
         assert!(css.contains("--line2: #e6d2da;"));
-        assert!(css.contains("--soft-line: rgb(15 23 42 / 0.09);"));
+        assert!(css.contains("--soft-line: rgb(20 20 28 / 0.08);"));
         let _ = fs::remove_dir_all(dir);
     }
 
