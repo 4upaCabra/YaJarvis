@@ -23,7 +23,7 @@
     try {
       const [zb, ha] = await Promise.all([
         api("GET", "/api/home").catch(() => null),
-        haConfigured ? api("GET", "/api/homeassistant/panel").catch(() => null) : Promise.resolve(null),
+        haConfigured ? api("GET", "/api/home-assistant/panel").catch(() => null) : Promise.resolve(null),
       ]);
       // Сервер не ответил: оставляем прошлые плитки, а не пустой виджет.
       if (zb) zigbeeDevices = (zb.devices || []).filter((d) => ["light", "switch", "socket", "relay", "outlet"].includes(d.kind) || d.state?.on !== undefined).slice(0, 24);
@@ -31,7 +31,8 @@
       if (ha || !haConfigured) haEntities = (ha?.entities || [])
         .filter((e) => {
           const dom = String(e.entity_id || "").split(".")[0];
-          return ["light", "switch", "fan", "scene", "script", "input_boolean"].includes(dom);
+          // Скрытое от Джарвиса на странице «Умный дом» скрыто и здесь.
+          return !e.excluded && !e.hidden_in_ha && ["light", "switch", "fan", "scene", "script", "input_boolean"].includes(dom);
         })
         .slice(0, 24);
     } finally {
@@ -72,7 +73,7 @@
     const isAction = dom === "scene" || dom === "script";
     const action = isAction ? "turn_on" : (e.state === "on" ? "turn_off" : "turn_on");
     try {
-      await api("POST", "/api/homeassistant/control", { entity_id: e.entity_id, action });
+      await api("POST", "/api/home-assistant/control", { entity_id: e.entity_id, action });
       if (isAction) toast(`Запущено: ${e.name || e.entity_id}`);
       await load();
     } catch (err) { toast(err.message, true); }

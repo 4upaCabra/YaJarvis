@@ -709,6 +709,25 @@ def check_reports_0118(browser, width):
     fixture.routes["/api/home-assistant/automations"] = rules
     fixture.routes["/api/home"] = dict(devices=[], scenarios=[], zigbee={})
 
+    @part("устройства Home Assistant в виджете главной")
+    def home_widget_ha():
+        placement = dict(id="smart_home", kind="builtin", enabled=True, size="md", col=1, row=1, w=6, h=4)
+        layout = state["panel"]["home"]
+        layout.update(widgets=[placement], mobile_widgets=[placement])
+        home["entities"].append(dict(entity_id="light.hidden", name="Скрытая лампа", state="on", excluded=True, attributes={}))
+        try:
+            page.goto(ORIGIN + "/")
+            widget = page.locator(".hw-home")
+            tile = widget.locator(".hw-tile", has_text="Лампа")
+            tile.first.wait_for()
+            expect(widget).not_to_contain_text("Скрытая лампа")
+            with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/home-assistant/control")) as press:
+                tile.first.click()
+            assert press.value.post_data_json == dict(entity_id="light.lamp", action="turn_off")
+        finally:
+            home["entities"].pop()
+            layout.update(widgets=[], mobile_widgets=[])
+
     @part("карточка Home Assistant с длинными именами")
     def long_tiles():
         page.goto(ORIGIN + "/home-assistant")
