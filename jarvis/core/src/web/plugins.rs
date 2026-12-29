@@ -53,10 +53,9 @@ fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 
 pub async fn install(State(app): State<App>, body: Bytes) -> Response {
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
-    let Ok(req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
-    let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
-    let mut req = req;
+    let Ok(mut req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
     req.automatic = false;
+    let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
     if repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
         if crate::plugins::compiled_modules().iter().any(|module| module == &req.id) && !req.update {
             return match app.plugins.install_module(&req.id).await {Ok(m)=>reply(StatusCode::OK,json!({"ok":true,"plugin":m})),Err(e)=>bad(e)};

@@ -676,8 +676,7 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
     std::fs::create_dir_all(dir.join("plugins")).unwrap();
     let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
     let mut s = Settings::default();
-    s.chatgpt.insert("refresh".into(), "r".into());
-    s.chatgpt.insert("account".into(), "a".into());
+    s.chatgpt = json!({"refresh": "r", "account": "a"});
     s.gemini_key = "gkey".into();
     let all = memory_candidates(&host, &s);
     if host.provider("chatgpt").is_ok() && host.provider("gemini").is_ok() {

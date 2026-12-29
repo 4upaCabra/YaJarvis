@@ -399,6 +399,7 @@ fn make_service(
     hyper::Request<hyper::body::Incoming>,
     Response = Response,
     Error = std::convert::Infallible,
+    Future = impl std::future::Future<Output = Result<Response, std::convert::Infallible>> + Send,
 > {
     hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let mut r = router.clone();
@@ -541,10 +542,34 @@ mod tests {
         std::fs::create_dir_all(dir.join("plugins")).unwrap();
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
         let plugins = crate::plugins::Host::new(dir.clone(), crate::plugins::Hooks::default());
-        let proxy = Arc::new(crate::vpn::Proxy::new(store.clone()));
-        let timers = Arc::new(crate::timers::Timers::new(dir.clone(), store.clone()));
+        let proxy = crate::vpn::Proxy::new(store.clone());
+        let mic = crate::audio::Mic::new(dir.join("mic.sock"), Box::new(|| 0));
+        let player = crate::audio::Player::new(std::path::Path::new(""), Box::new(|| 40), Box::new(|| 1.0));
+        let leds = crate::led::Leds::new(Box::new(crate::settings::default_led));
+        let journal = Arc::new(crate::journal::Journal::default());
+        let tools = Arc::new(crate::tools::Tools::new(plugins.clone(), store.clone()));
+        let (listener, _) = crate::wake::Listener::new(&dir, &store, false);
+        let music = Arc::new(crate::music::Music::default());
+        let timers = crate::timers::Timers::open(dir.join("timers.json"));
         let bio = Arc::new(crate::bio::BioStore::open(&dir));
-        let engine = Arc::new(crate::engine::Engine::new_for_test(store.clone(), plugins.clone(), proxy.clone(), dir.clone()));
+        let raw_mic = crate::audio::RawMicBuf::new(16000 * 3);
+        let engine = crate::engine::Engine::new(
+            tokio::runtime::Handle::current(),
+            store.clone(),
+            plugins.clone(),
+            proxy.clone(),
+            mic,
+            player,
+            leds,
+            journal,
+            tools,
+            listener,
+            dir.clone(),
+            music,
+            timers.clone(),
+            bio.clone(),
+            raw_mic,
+        );
         let app = super::super::Web::new(store.clone(), plugins, proxy, dir.clone(), engine, timers, bio);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -1209,6 +1209,7 @@ impl Default for Settings {
             alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
             lan_only: true,
+            https_only: false,
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
