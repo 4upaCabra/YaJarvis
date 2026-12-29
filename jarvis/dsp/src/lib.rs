@@ -4,6 +4,7 @@
 pub mod agc;
 pub mod audio;
 pub mod echo;
+mod echo_coherence;
 pub mod kws;
 pub mod oww;
 pub mod render;
