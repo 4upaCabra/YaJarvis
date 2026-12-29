@@ -703,7 +703,10 @@ async fn run(f: Flags, store: settings::Store) {
         if muted && !saved { buttons::persist_mic_muted(&f.data, hardware, true); }
         mic.set_muted(muted);
         mic.clone().run();
-        audio::MultiMic::run(f.mic.with_file_name("multi.sock"));
+        let st = store.clone();
+        // Без Алисы три канала нужны всегда, рядом с ней — по желанию: это лишняя работа процессору.
+        audio::MultiMic::run(f.mic.with_file_name("multi.sock"),
+            move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels());
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());

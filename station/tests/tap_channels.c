@@ -1,7 +1,7 @@
 /* vqe_tap.so рядом с Алисой: основной канал не меняется, а рядом идут BNR и сырой микрофон того же кадра.
  * Один файл — и поддельная библиотека прошивки (-DFAKE_VQE -shared), и сама проверка. Проверку назвать
  * maind и запустить с LD_PRELOAD=vqe_tap.so JARVIS_MIC_SOCKET=<папка>/mic.sock и ключом --platformd:
- *   0 — прошивка отдаёт все каналы, 1 — без BNR, 2 — только основной. */
+ *   0 — прошивка отдаёт все каналы, 1 — без BNR, 2 — только основной, 3 — три канала никто не слушает. */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,8 +41,10 @@ static int listen_at(const char *name) {
 static int near(short got, int want) { return got >= want - 1 && got <= want + 1; }
 
 int main(int argc, char **argv) {
-    fake_missing = argc > 2 ? atoi(argv[2]) : 0;
+    int mode = argc > 2 ? atoi(argv[2]) : 0, unheard = mode == 3;
+    fake_missing = unheard ? 0 : mode;
     int mic = listen_at("mic.sock"), multi = listen_at("multi.sock"), bad = mic < 0 || multi < 0;
+    if (unheard) { close(multi); }
     for (int round = 0; round < 60 && !bad; round++) {
         const float *data = NULL;
         size_t n = 0;
@@ -50,6 +52,7 @@ int main(int argc, char **argv) {
         for (int part = 0; part < N / 160 && !bad; part++) {
             short one[161], three[160 * 3 + 1];
             bad |= recv(mic, one, sizeof one, 0) != 320;
+            if (unheard) continue;
             ssize_t got = recv(multi, three, sizeof three, 0);
             if (fake_missing == 2) { bad |= got > 0; continue; }
             bad |= got != 960;
@@ -61,8 +64,10 @@ int main(int argc, char **argv) {
         }
     }
     /* Отказы прошивки освобождаем, а через полсекунды больше не спрашиваем. */
-    bad |= fake_freed != 50 * fake_missing || fake_asked != 60 + 60 * (2 - fake_missing) + 50 * fake_missing;
-    printf("tap channels, firmware %d: %s\n", fake_missing, bad ? "FAIL" : "ok");
+    /* Слушать некому — спросили два канала один раз и отстали. */
+    int asked = unheard ? 60 + 2 : 60 + 60 * (2 - fake_missing) + 50 * fake_missing;
+    bad |= fake_freed != 50 * fake_missing || fake_asked != asked;
+    printf("tap channels, firmware %d: %s\n", mode, bad ? "FAIL" : "ok");
     return bad;
 }
 #endif

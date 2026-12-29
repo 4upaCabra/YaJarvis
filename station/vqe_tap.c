@@ -416,8 +416,11 @@ static const float *extra_channel(void *engine, unsigned int kind, size_t n, int
 
 /* Три канала кадрами по 160, как send_multi_f32 в jarvis_vqe.c. */
 static void send_multi(void *engine, const float *main_ch, size_t n) {
-    static int no_bnr, no_raw;
+    static int no_bnr, no_raw, idle;
+    enum { IDLE_FRAMES = 100 };
     if (multi_sock < 0) return;
+    /* Три канала слушают не всегда. Адресата нет — две-три секунды не трогаем прошивку зря. */
+    if (idle > 0) { idle--; return; }
     const float *bnr = extra_channel(engine, 8, n, &no_bnr);
     const float *raw = extra_channel(engine, 2, n, &no_raw);
     if (!bnr && !raw) return;
@@ -431,8 +434,11 @@ static void send_multi(void *engine, const float *main_ch, size_t n) {
             pkt[i * 3 + 1] = to_s16(bnr[off + i], 1.0f);
             pkt[i * 3 + 2] = to_s16(raw[off + i], 1.0f);
         }
-        (void)sendto(multi_sock, pkt, c * 3 * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
-                     (const struct sockaddr *)&multi_dest, multi_dest_len);
+        if (sendto(multi_sock, pkt, c * 3 * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+                   (const struct sockaddr *)&multi_dest, multi_dest_len) < 0 && (errno == ENOENT || errno == ECONNREFUSED)) {
+            idle = IDLE_FRAMES;
+            return;
+        }
         off += c;
     }
 }

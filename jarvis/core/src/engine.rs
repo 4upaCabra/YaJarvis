@@ -2171,7 +2171,9 @@ impl Engine {
                         // AEC3 должен видеть линейное эхо: сырой микрофон (kind 1:0, до VQE),
                         // а не vqe_0 — тот уже нелинейно почищен Яндексом, и линейный фильтр
                         // на его остатке не сходится (ERLE ~0.2 дБ). Нет сырого канала — vqe_0.
-                        let rawmic_online = e.raw_mic.online();
+                        // За это платим шумодавом прошивки, поэтому режим включает человек.
+                        // Говорят с телефона — микрофон колонки здесь ни при чём.
+                        let rawmic_online = e.store.echo_raw_mic() && !e.mic.is_external_override() && e.raw_mic.online();
                         if rawmic_online {
                             if !rawmic_was_online {
                                 rawmic_cursor = e.raw_mic.count();

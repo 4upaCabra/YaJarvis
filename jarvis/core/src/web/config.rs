@@ -62,6 +62,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
+        "echo_raw_mic",
+        "alice_wake_channels",
         "smart_volume",
         "smart_speaker_volume",
         "music_eq",
@@ -859,6 +861,17 @@ mod tests {
         patch_settings(&mut s, &json!({"ignore_mentions": false, "whisper_reply": false, "keep_assistant": false})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(on(&s), [false; 3], "выбор переживает перезапуск");
+    }
+
+    #[test]
+    fn microphone_experiments_are_off_until_switched_on() {
+        let on = |s: &Settings| [s.echo_raw_mic, s.alice_wake_channels];
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(on(&s), [false; 2]);
+        assert_eq!(on(&Settings::default()), [false; 2]);
+        patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
+        let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(on(&s), [true; 2]);
     }
 
     #[test]

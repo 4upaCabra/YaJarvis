@@ -935,6 +935,12 @@ pub struct Settings {
     pub wake_sensitivity_reply: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    /// Убирать эхо ответа по сырому микрофону, а не по каналу, который уже почистила прошивка.
+    #[serde(default)]
+    pub echo_raw_mic: bool,
+    /// Рядом с Алисой искать имя в тех же трёх каналах, что и она.
+    #[serde(default)]
+    pub alice_wake_channels: bool,
     pub smart_volume: bool,
     /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
     #[serde(default)]
@@ -1162,6 +1168,8 @@ impl Default for Settings {
             wake_sensitivity_music: 0,
             wake_sensitivity_reply: 0,
             mic_boost_db: MIC_BOOST_DB.0,
+            echo_raw_mic: false,
+            alice_wake_channels: false,
             mic_gain_db: 0,
             smart_volume: true,
             smart_speaker_volume: false,
@@ -1560,6 +1568,8 @@ struct Hot {
     wake_interrupt: AtomicBool,
     voice_barge_in: AtomicBool,
     whisper_reply: AtomicBool,
+    echo_raw_mic: AtomicBool,
+    alice_wake_channels: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -1587,6 +1597,8 @@ impl Hot {
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
             voice_barge_in: AtomicBool::new(s.voice_barge_in),
             whisper_reply: AtomicBool::new(s.whisper_reply),
+            echo_raw_mic: AtomicBool::new(s.echo_raw_mic),
+            alice_wake_channels: AtomicBool::new(s.alice_wake_channels),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -1607,6 +1619,8 @@ impl Hot {
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
         self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
         self.whisper_reply.store(s.whisper_reply, Ordering::Relaxed);
+        self.echo_raw_mic.store(s.echo_raw_mic, Ordering::Relaxed);
+        self.alice_wake_channels.store(s.alice_wake_channels, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -1675,6 +1689,8 @@ impl Store {
     pub fn wake_interrupt(&self) -> bool { self.hot.wake_interrupt.load(Ordering::Relaxed) }
     pub fn voice_barge_in(&self) -> bool { self.hot.voice_barge_in.load(Ordering::Relaxed) }
     pub fn whisper_reply(&self) -> bool { self.hot.whisper_reply.load(Ordering::Relaxed) }
+    pub fn echo_raw_mic(&self) -> bool { self.hot.echo_raw_mic.load(Ordering::Relaxed) }
+    pub fn alice_wake_channels(&self) -> bool { self.hot.alice_wake_channels.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }

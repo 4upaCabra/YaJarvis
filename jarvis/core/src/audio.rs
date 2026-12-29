@@ -331,16 +331,18 @@ impl MultiMic {
         Some((q.frames.drain(..n).collect(), q.raw_alsa))
     }
 
-    /// Слушать сокет в своём потоке; сокета нет или он упал — повтор через 3 с.
-    pub fn run(path: PathBuf) {
+    /// Слушать сокет в своём потоке, пока каналы нужны; сокет упал — повтор через 3 с.
+    /// Не нужны — сокета нет, и отправитель их даже не готовит.
+    pub fn run(path: PathBuf, wanted: impl Fn() -> bool + Send + 'static) {
         thread::Builder::new()
             .name("mic-multi".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 loop {
-                    if let Err(e) = multi().serve(&path) {
+                    if wanted() && let Err(e) = multi().serve(&path, &wanted) {
                         log::info!("микрофон (три канала): {e} — повтор через 3 с");
                     }
+                    let _ = std::fs::remove_file(&path);
                     thread::sleep(Duration::from_secs(3));
                 }
             })
@@ -348,7 +350,7 @@ impl MultiMic {
     }
 
     #[cfg(unix)]
-    fn serve(&self, path: &Path) -> std::io::Result<()> {
+    fn serve(&self, path: &Path, wanted: &dyn Fn() -> bool) -> std::io::Result<()> {
         use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -356,10 +358,20 @@ impl MultiMic {
         let _ = std::fs::remove_file(path);
         let sock = UnixDatagram::bind(path)?;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+        sock.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut buf = [0u8; 6 * 1024];
         let mut frames = Vec::with_capacity(1024);
+        let mut checked = Instant::now();
         loop {
-            let n = sock.recv(&mut buf)?;
+            if checked.elapsed() >= Duration::from_secs(2) {
+                if !wanted() { return Ok(()); }
+                checked = Instant::now();
+            }
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e),
+            };
             frames.clear();
             frames.extend(parse_multi(&buf[..n]));
             if !frames.is_empty() {
@@ -369,7 +381,7 @@ impl MultiMic {
     }
 
     #[cfg(not(unix))]
-    fn serve(&self, _path: &Path) -> std::io::Result<()> {
+    fn serve(&self, _path: &Path, _wanted: &dyn Fn() -> bool) -> std::io::Result<()> {
         Err(std::io::Error::other("микрофон есть только на колонке"))
     }
 }
@@ -1314,6 +1326,47 @@ mod tests {
     }
 
     #[test]
+    fn raw_microphone_is_read_once_and_in_order() {
+        let raw = super::RawMicBuf::new(8);
+        assert!(!raw.online());
+        raw.push(&[1, 2, 3]);
+        assert!(raw.online());
+        let (mut cursor, mut out) = (raw.count(), Vec::new());
+        raw.take_since(&mut cursor, &mut out);
+        assert!(out.is_empty(), "звук до начала разговора не отдаём");
+        raw.push(&[4, 5]);
+        raw.take_since(&mut cursor, &mut out);
+        raw.take_since(&mut cursor, &mut out);
+        assert_eq!(out, [4, 5]);
+        // Отстали больше, чем на весь буфер: остаётся то, что в нём есть.
+        raw.push(&[6, 7, 8, 9, 10]);
+        raw.push(&[11, 12, 13, 14, 15]);
+        out.clear();
+        raw.take_since(&mut cursor, &mut out);
+        assert_eq!(out, [8, 9, 10, 11, 12, 13, 14, 15]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn three_channels_stop_when_nobody_needs_them() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("jarvis-multi-{}", crate::settings::rand_hex(6)));
+        let path = dir.join("multi.sock");
+        let on = std::sync::Arc::new(AtomicBool::new(true));
+        let (flag, at) = (on.clone(), path.clone());
+        let listener = std::thread::spawn(move || {
+            let mic = MultiMic { fifo: Default::default(), seen: Default::default() };
+            mic.serve(&at, &|| flag.load(Ordering::Relaxed)).map(|()| mic.take(1).is_some())
+        });
+        while !path.exists() { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let sock = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        while sock.send_to(&[1, 0, 2, 0, 3, 0], &path).is_err() {}
+        on.store(false, Ordering::Relaxed);
+        let _ = listener.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn raw_capture_tag_never_becomes_audio_or_leaks_into_vqe() {
         let packet = b"\x01\x00\x02\x00\x03\x00RAW1";
         assert!(super::raw_multi_packet(packet));
@@ -1634,8 +1687,8 @@ impl RawMicBuf {
             }
             g.push_back(s);
         }
-        drop(g);
         self.last_ms.store(now_ms(), Ordering::Relaxed);
+        // Под замком: `take_since` не должен увидеть отсчёты раньше счётчика.
         self.count.fetch_add(pcm.len() as u64,Ordering::Release);
     }
 
@@ -1650,11 +1703,11 @@ impl RawMicBuf {
     /// Отдать все отсчёты, пришедшие после позиции `cursor` (абсолютный счётчик с запуска).
     /// Если курсор отстал больше кольца, старые отсчёты пропускаются.
     pub fn take_since(&self, cursor: &mut u64, out: &mut Vec<i16>) {
+        let g = self.samples.lock().unwrap();
         let total = self.count.load(Ordering::Acquire);
         if total <= *cursor {
             return;
         }
-        let g = self.samples.lock().unwrap();
         let avail = g.len() as u64;
         let ring_start = total.saturating_sub(avail);
         let skip = cursor.saturating_sub(ring_start) as usize;
