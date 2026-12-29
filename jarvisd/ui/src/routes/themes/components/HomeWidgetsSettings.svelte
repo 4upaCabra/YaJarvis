@@ -1,5 +1,5 @@
 <script>
-  // Настройка виджетов главной страницы внутри «Темы и оформление».
+  // Настройка виджетов главной страницы внутри «Темы».
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { icon, toast } from "#helpers/core.js";

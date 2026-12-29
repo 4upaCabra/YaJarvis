@@ -56,6 +56,13 @@ export const ICON_NAMES = {
   dots: "ellipsis more-horizontal dots-three more-horiz more three-dots", gear: "settings gear-six cog cog-6-tooth settings-3",
   sunrise: "sun-horizon wb-twilight", sensor: "activity pulse heartbeat monitor-heart", arrowDown: "arrow-down",
   sliders: "sliders-vertical adjustments faders tune", sparkles: "sparkle auto-awesome magic stars",
+  coffee: "cup-soda mug-hot coffee-maker local-cafe",
+  washer: "washing-machine laundry local-laundry-service",
+  paw: "paw-print pets pet",
+  plant: "sprout flower leaf potted-plant yard",
+  monitor: "desktop display computer laptop screen",
+  battery: "battery-full battery-charging battery-medium",
+  folder: "folder-open directory archive",
 };
 
 const STYLES = "regular outlined outline line linear rounded round light thin sharp bold filled fill solid duotone twotone broken bulk".split(" ");

@@ -2035,16 +2035,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn model_knows_only_the_lamps_this_speaker_has() {
-        use crate::led_scene::Lamp;
-        assert!(lamp_def(&[]).is_none());
-        assert_eq!(lamp_def(Lamp::ALL).unwrap(), def("set_lamp"));
-        let lava = lamp_def(&[Lamp::Lava]).unwrap();
-        assert_eq!(lava["parameters"]["properties"]["lamp"]["enum"], json!(["lava", "off"]));
-        assert!(!lava["description"].as_str().unwrap().contains("candle"));
-    }
-
     #[tokio::test]
     async fn tools_wait_until_the_name_is_checked() {
         let dir = std::env::temp_dir().join(format!("jarvis-called-{}", crate::settings::rand_hex(6)));
@@ -2085,6 +2075,16 @@ mod tests {
             assert!(tools.call("not_for_me", "{}").await.contains(answer));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_knows_only_the_lamps_this_speaker_has() {
+        use crate::led_scene::Lamp;
+        assert!(lamp_def(&[]).is_none());
+        assert_eq!(lamp_def(Lamp::ALL).unwrap(), def("set_lamp"));
+        let lava = lamp_def(&[Lamp::Lava]).unwrap();
+        assert_eq!(lava["parameters"]["properties"]["lamp"]["enum"], json!(["lava", "off"]));
+        assert!(!lava["description"].as_str().unwrap().contains("candle"));
     }
 
     #[tokio::test]

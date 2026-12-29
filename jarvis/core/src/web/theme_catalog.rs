@@ -16,6 +16,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const THEME_TOPIC: &str = "yajarvis-theme";
+const BUNDLED_OFFICIAL_INDEX: &str = include_str!("../../../../themes/index.json");
 
 struct CacheSlot {
     items: Vec<Value>,
@@ -103,13 +104,26 @@ fn preview_from_vars(vars: &Value, scheme: &str) -> Value {
     })
 }
 
+fn bundled_official_themes() -> Result<Vec<Value>, String> {
+    let index: Value = serde_json::from_str(BUNDLED_OFFICIAL_INDEX).map_err(|_| "Встроенный каталог тем повреждён")?;
+    parse_official_index(&index)
+}
+
 async fn fetch_official_themes() -> Result<Vec<Value>, String> {
     let url = official_index_url();
-    let raw = tokio::time::timeout(Duration::from_secs(10), crate::net::download(&url, 256 << 10))
+    let fetched = tokio::time::timeout(Duration::from_secs(10), crate::net::download(&url, 256 << 10))
         .await
-        .map_err(|_| "GitHub не ответил вовремя")??;
-    let index: Value = serde_json::from_slice(&raw).map_err(|_| "Каталог тем повреждён")?;
-    parse_official_index(&index)
+        .map_err(|_| "GitHub не ответил вовремя".to_string())
+        .and_then(|res| res)
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| "Каталог тем повреждён".to_string()))
+        .and_then(|index| parse_official_index(&index));
+    match fetched {
+        Ok(items) => Ok(items),
+        Err(err) => {
+            log::debug!("каталог тем: {url} недоступен ({err}), использую встроенный индекс");
+            bundled_official_themes().map_err(|_| err)
+        }
+    }
 }
 
 async fn fetch_community_themes() -> Result<Vec<Value>, String> {
@@ -378,6 +392,16 @@ mod tests {
             let id = theme["id"].as_str().unwrap();
             assert!(items.iter().any(|t| t["id"] == id), "{id}: тема не попадёт в каталог");
             assert!(!panel::is_builtin_id(id), "{id}: уже есть в ядре, поставить не получится");
+        }
+    }
+
+    #[test]
+    fn bundled_official_themes_fallback_returns_six_inline_themes() {
+        let items = bundled_official_themes().unwrap();
+        assert!(items.len() >= 6, "len={}", items.len());
+        for item in &items {
+            assert_eq!(item["official"], json!(true));
+            assert!(item["vars"].is_object(), "missing vars on {}", item["id"]);
         }
     }
 }

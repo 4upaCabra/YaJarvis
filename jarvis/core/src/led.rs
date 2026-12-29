@@ -1050,7 +1050,6 @@ pub fn release_for_exit() {
     }
     // При остановке процесса затухание может ещё идти, хотя режим уже Off.
     if let Some(panel) = &mut st.station2 { panel.release(); }
-    if let Some(mini1) = &mut st.mini1 { mini1.release(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
 }
@@ -2610,7 +2609,10 @@ impl St {
         }
         let now = Instant::now();
         if self.alice_owns_ring(now) || (self.plum_ring() && self.mode == Mode::Off && self.firmware_music) {
-            if self.plum_ring() || self.lamp.is_some() { self.lend_ring(); }
+            self.end_show();
+            if self.plum_ring() || self.stopwatch.is_some() || self.lamp.is_some() {
+                if self.lamp.is_some() && !self.plum_ring() { self.lend_ring(); } else { self.finish_idle_overlay(); }
+            }
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
@@ -2730,9 +2732,15 @@ impl St {
                         }
                     }
                 }
-            } else if let Some(lamp) = &self.lamp {
-                // Микрофон выключен, и красное кольцо рисует прошивка, или на нём ещё рисует Алиса.
-                if self.muted || lamp.lent(now) { self.lend_ring(); } else { self.paint_lamp(now); }
+            } else if self.midi.plugin_ring.lease.is_some() {
+                // The three physical zones latch the last accepted frame. Only
+                // the ring is overridden; keep updating the normal display/clock.
+                if let Some(sound) = &sound { crate::plugin_feed::publish_sound(sound); }
+            } else if self.lamp.is_some() {
+                // Микрофон выключен, и красное кольцо рисует прошивка.
+                if self.muted { self.lend_ring(); } else { self.paint_lamp(now); }
+            } else if let Some(light) = watch {
+                self.paint_stopwatch(light, now);
             } else {
                 if sound.is_none() { self.finish_idle_overlay(); }
                 if let Some(mini1) = &mut self.mini1 {
@@ -3023,7 +3031,8 @@ impl Leds {
                     let mut st = inner.st.lock().unwrap();
                     loop {
                         if st.stopped {
-                            if st.plum_ring() || st.lamp.is_some() { st.finish_idle_overlay(); }
+                            st.end_show();
+                            st.finish_idle_overlay();
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -3701,14 +3710,6 @@ impl Leds {
             if st.plum_ring() { st.finish_idle_overlay(); }
             st.yield_midi_lights();
         }
-        self.inner.wake.notify_one();
-    }
-
-    /// Алиса рисует на кольце сама: ответ, громкость, будильник. Лампа ждёт. `None` — кольцо свободно.
-    pub fn lend_lamp(&self, time: Option<Duration>) {
-        let mut st = self.inner.st.lock().unwrap();
-        let Some(lamp) = &mut st.lamp else { return };
-        lamp.lend(time, Instant::now());
         self.inner.wake.notify_one();
     }
 
@@ -5983,18 +5984,6 @@ mod tests {
             st.alice_active_until = None;
             st.frame();
         }
-        assert_eq!(lit(), 6);
-        // Она ещё отвечает, хотя разговор уже разобран: ждём, пока кольцо не освободится. Громкость ожидание не сокращает.
-        let lend = |time: Option<u64>| {
-            let mut st = inner.st.lock().unwrap();
-            st.lamp.as_mut().unwrap().lend(time.map(Duration::from_secs), Instant::now());
-            st.frame();
-        };
-        lend(Some(600));
-        assert_eq!(lit(), 0);
-        lend(Some(0));
-        assert_eq!(lit(), 0);
-        lend(None);
         assert_eq!(lit(), 6);
         // Микрофон выключили, и красный свет рисует прошивка. Лампу гасят из панели — он остаётся.
         {

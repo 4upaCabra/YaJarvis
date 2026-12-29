@@ -2624,9 +2624,18 @@ impl Engine {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
                             } else if playback_active && barge_enabled && !reply_ready && live.needs_settled_playback() {
-                                double_talk.warm(&clean, proc_stats);
-                                if double_talk.echo_leaking(proc_stats) {
-                                    live.feed_over_reply_unboosted(&boost(&clean, boost_db));
+                                let leaking = double_talk.echo_leaking(proc_stats);
+                                if !leaking && !e.music_playing() {
+                                    let warmed = crate::cloud_voice::louder(
+                                        &boost(&clean, boost_db.min(12)),
+                                        voice_input::detector_gain(live.mic_gain()),
+                                    );
+                                    double_talk.warm(&warmed, proc_stats);
+                                } else {
+                                    double_talk.warm(&clean, proc_stats);
+                                }
+                                if leaking || double_talk.is_residual_echo(proc_stats) {
+                                    feed_silence(&*live, clean.len());
                                 } else {
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }
@@ -2651,7 +2660,7 @@ impl Engine {
                                 if double_talk.observe(detect, e.human_speaking(), proc_stats) {
                                     let weak_cancellation = !proc_stats.converged
                                         || !proc_stats.erle_db.is_finite()
-                                        || proc_stats.erle_db < 10.0;
+                                        || proc_stats.erle_db < 18.0;
                                     if let Some(evidence) = voice_proc
                                         .as_mut()
                                         .and_then(|vp| vp.residual_echo_evidence(proc_stats.delay_ms, weak_cancellation))
@@ -2695,8 +2704,10 @@ impl Engine {
                                 if barge_gain_until.is_some_and(|end| Instant::now() < end) {
                                     // Фраза подтверждена: дальше она идёт с полным усилением.
                                     feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
+                                } else if live.needs_settled_playback() && (leaking || double_talk.is_residual_echo(proc_stats)) {
+                                    feed_silence(&*live, clean.len());
                                 } else if leaking {
-                                    live.feed_over_reply_unboosted(&boost(&clean, boost_db));
+                                    live.feed_over_reply_unboosted(&clean);
                                 } else {
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }
@@ -8072,13 +8083,11 @@ impl Engine {
                 if let Some(shown) = alice::display_timer(line) {
                     e.leds.set_alice_timer(shown);
                 }
-                if let Some(busy) = alice::ring_busy(line) { e.leds.lend_lamp(busy.then_some(ALICE_RING_MAX)); }
                 if is_jarvis_alice_log(line) {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }
                 e.observe_alice_interaction(line, Instant::now());
                 if let Some((volume, button)) = parse_alice_volume(line) {
-                    e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
                     let dir = if before.is_some_and(|old| volume < old) { -1 } else { 1 };
                     // На Миди шкала прошивки 0..20, на дисплей попадает только она.
@@ -8188,9 +8197,6 @@ impl AliceInteraction {
 
 const VOICE_MUSIC_DEDUPE: Duration = Duration::from_millis(1500);
 const ALICE_SELF_REQ_WINDOW: Duration = Duration::from_secs(2);
-/// Сколько лампа ждёт Алису, если строка «кольцо свободно» потерялась, и сколько видна громкость.
-const ALICE_RING_MAX: Duration = Duration::from_secs(600);
-const ALICE_RING_VOLUME: Duration = Duration::from_millis(2500);
 
 /// Новая громкость из журнала Алисы и нажата ли для неё кнопка.
 fn parse_alice_volume(line: &str) -> Option<(i64, bool)> {

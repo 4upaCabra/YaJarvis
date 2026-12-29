@@ -120,7 +120,7 @@ class Fixture:
                     ("vpn","VPN","Свой VPN только для Джарвиса","system",True,55,"2026-12-12"),
                     ("todo","Список дел","Дела и напоминания голосом","productivity",False,12,"2026-10-02"),
                 ]]),
-            "/api/leds/lamp": dict(light_sensor=True, ambient=dict(lux=0, percent=0)),
+            "/api/leds/lamp": dict(available=True, lamps=["night", "lava", "candle"], light_sensor=True, ambient=dict(lux=0, percent=0)),
             "/api/leds/preview": dict(ok=True),
             "/api/logs/hardware": dict(
                 version="demo", model="midi", arch="arm64", uptime_s=42,
@@ -1629,6 +1629,9 @@ def check(browser, width):
     expect(page.locator('.home-head-actions :is(a,button):has-text("Темы")')).to_have_count(0)
     expect(page.locator('.home-head-actions :is(a,button):has-text("Виджеты")')).to_have_count(0)
     visit("/themes")
+    if not mobile:
+        expect(page.locator('.preferences a[href="/themes"]')).to_have_text("Темы")
+    expect(page.locator("h1")).to_have_text("Темы")
     expect(page.locator("#widgets")).to_be_visible()
     for name in ("Стандартная", "Светлая", "AMOLED", "Изумруд"):
         expect(page.locator(".cat-row").get_by_role("button", name=name, exact=True)).to_be_visible()

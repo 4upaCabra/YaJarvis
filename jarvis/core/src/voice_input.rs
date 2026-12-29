@@ -77,6 +77,7 @@ pub(super) struct DoubleTalkDetector {
     warm_out_peak: f64,
     erle_sum: f64,
     last_delay_ms: i32,
+    recent_in_rms: f64,
 }
 
 impl Default for DoubleTalkDetector {
@@ -97,6 +98,7 @@ impl Default for DoubleTalkDetector {
             warm_out_peak: 0.0,
             erle_sum: 0.0,
             last_delay_ms: 0,
+            recent_in_rms: 0.0,
         }
     }
 }
@@ -114,19 +116,33 @@ impl DoubleTalkDetector {
         self.floor
     }
 
+    fn track_in_rms(&mut self, stats: CaptureStats) {
+        if stats.echo_active {
+            let cur = f64::from(stats.in_rms);
+            self.recent_in_rms = if cur >= self.recent_in_rms {
+                cur
+            } else {
+                self.recent_in_rms * 0.90
+            };
+        } else {
+            self.recent_in_rms *= 0.70;
+        }
+    }
+
     /// Прогрев оценки эха в первые 550 мс ответа (без срабатывания перебивания).
     pub(super) fn warm(&mut self, clean: &[i16], stats: CaptureStats) {
         if clean.is_empty() {
             return;
         }
         let level = rms(clean);
+        self.track_in_rms(stats);
         self.frames_seen += 1;
         self.in_rms_sum += f64::from(stats.in_rms);
         self.out_rms_sum += f64::from(stats.out_rms);
         self.erle_sum += f64::from(stats.erle_db);
         self.last_delay_ms = stats.delay_ms;
         self.out_rms_peak = self.out_rms_peak.max(f64::from(stats.out_rms));
-        self.warm_out_peak = self.warm_out_peak.max(f64::from(stats.out_rms)).max(level);
+        self.warm_out_peak = self.warm_out_peak.max(f64::from(stats.out_rms));
         let target = level.min(180.0);
         if target > self.floor {
             self.floor += (target - self.floor) * 0.12;
@@ -137,7 +153,26 @@ impl DoubleTalkDetector {
     pub(super) fn echo_leaking(&self, stats: CaptureStats) -> bool {
         stats.echo_active
             && (!stats.erle_db.is_finite() || stats.erle_db < 6.0)
-            && (self.warm_out_peak > 65.0 || f64::from(stats.in_rms) > 250.0)
+            && (self.warm_out_peak > 65.0
+                || f64::from(stats.in_rms) > 250.0
+                || (f64::from(stats.out_rms) > 65.0 && f64::from(stats.in_rms) > 80.0))
+    }
+
+    /// Остаточный сигнал после AEC3 объясняется эхом громкого фрагмента ответа и хвостом комнаты.
+    pub(super) fn residual_echo_frame(&self, stats: CaptureStats, human: bool) -> bool {
+        if !stats.echo_active {
+            return false;
+        }
+        let effective_in = f64::from(stats.in_rms).max(self.recent_in_rms * 0.65);
+        if effective_in < 150.0 {
+            return false;
+        }
+        let max_ratio = if human { 0.18 } else { 0.24 };
+        f64::from(stats.out_rms) <= effective_in * max_ratio
+    }
+
+    pub(super) fn is_residual_echo(&self, stats: CaptureStats) -> bool {
+        self.residual_echo_frame(stats, false)
     }
 
     /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
@@ -145,6 +180,7 @@ impl DoubleTalkDetector {
         if clean.is_empty() {
             return false;
         }
+        self.track_in_rms(stats);
         self.frames_seen += 1;
         self.in_rms_sum += f64::from(stats.in_rms);
         self.out_rms_sum += f64::from(stats.out_rms);
@@ -155,6 +191,7 @@ impl DoubleTalkDetector {
             return false;
         }
         self.out_rms_peak = self.out_rms_peak.max(f64::from(stats.out_rms));
+        let residual_echo = self.residual_echo_frame(stats, human);
 
         for chunk in clean.chunks(RATE / 100) {
             let n = chunk.len();
@@ -171,7 +208,7 @@ impl DoubleTalkDetector {
             if (stats.echo_active && !stats.converged) || self.echo_leaking(stats) {
                 threshold = threshold.max(280.0);
             }
-            let active = level > threshold;
+            let active = !residual_echo && level > threshold;
             let pulse = active && voiced(&self.recent);
 
             // Пол поднимается только от ровного остаточного фона, но не от голоса пользователя.
@@ -201,14 +238,15 @@ impl DoubleTalkDetector {
         let strong_unvoiced = (!stats.echo_active || (stats.converged && stats.erle_db >= 10.0))
             && sound >= 100 * ms
             && clean_rms >= (self.floor * 7.0).max(450.0);
-        let confirmed = if human {
-            (voice >= 40 * ms && sound >= 60 * ms)
-                || (voice >= 30 * ms && sound >= 80 * ms)
-                || strong_unvoiced
-        } else {
-            (voice >= 60 * ms && sound >= 80 * ms)
-                || (sound >= 100 * ms && clean_rms >= (self.floor * 4.5).max(260.0))
-        };
+        let confirmed = !residual_echo
+            && if human {
+                (voice >= 40 * ms && sound >= 60 * ms)
+                    || (voice >= 30 * ms && sound >= 80 * ms)
+                    || strong_unvoiced
+            } else {
+                (voice >= 60 * ms && sound >= 80 * ms)
+                    || (sound >= 100 * ms && clean_rms >= (self.floor * 4.5).max(260.0))
+            };
         if confirmed {
             self.triggered = true;
             self.triggers += 1;
@@ -258,6 +296,7 @@ impl DoubleTalkDetector {
         self.warm_out_peak = 0.0;
         self.erle_sum = 0.0;
         self.last_delay_ms = 0;
+        self.recent_in_rms = 0.0;
         self.floor = self.floor.clamp(15.0, 90.0);
         summary
     }
@@ -458,5 +497,88 @@ mod tests {
             "floor poisoned by voice: before={baseline}, after={}",
             det.floor()
         );
+    }
+
+    #[test]
+    fn lite_loud_echo_burst_and_reverb_tail_do_not_trigger() {
+        let mut det = DoubleTalkDetector::default();
+        let boost = |frame: &[i16]| crate::cloud_voice::louder(&super::super::boost(frame, 5), 1.8);
+        let burst_stats = CaptureStats {
+            in_rms: 1769.0,
+            out_rms: 157.0,
+            render_rms: 1800.0,
+            erle_db: 13.4,
+            delay_ms: 144,
+            echo_active: true,
+            converged: true,
+        };
+        for i in 0..12 {
+            let raw: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 220.0)).collect();
+            let detect = boost(&raw);
+            assert!(det.is_residual_echo(burst_stats));
+            assert!(!det.observe(&detect, false, burst_stats), "burst echo triggered at {i}");
+        }
+        let tail_stats = CaptureStats {
+            in_rms: 200.0,
+            out_rms: 150.0,
+            render_rms: 300.0,
+            erle_db: 11.3,
+            delay_ms: 144,
+            echo_active: true,
+            converged: true,
+        };
+        for i in 12..17 {
+            let raw: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 210.0)).collect();
+            let detect = boost(&raw);
+            assert!(det.is_residual_echo(tail_stats));
+            assert!(!det.observe(&detect, false, tail_stats), "reverb tail triggered at {i}");
+        }
+    }
+
+    #[test]
+    fn lite_first_reply_weak_erle_is_marked_leaking_and_residual() {
+        let mut det = DoubleTalkDetector::default();
+        let stats = CaptureStats {
+            in_rms: 167.0,
+            out_rms: 124.0,
+            render_rms: 900.0,
+            erle_db: 0.2,
+            delay_ms: 144,
+            echo_active: true,
+            converged: true,
+        };
+        let frame: Vec<i16> = (0..160).map(|n| speech(n, 180.0)).collect();
+        det.warm(&frame, stats);
+        assert!(det.echo_leaking(stats));
+        for i in 0..16 {
+            let f: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 180.0)).collect();
+            assert!(!det.observe(&f, false, stats), "weak ERLE triggered at {i}");
+        }
+    }
+
+    #[test]
+    fn real_user_speech_over_lite_echo_still_triggers() {
+        for human in [true, false] {
+            let mut det = DoubleTalkDetector::default();
+            let stats = CaptureStats {
+                in_rms: 1769.0,
+                out_rms: 620.0,
+                render_rms: 1800.0,
+                erle_db: 13.4,
+                delay_ms: 144,
+                echo_active: true,
+                converged: true,
+            };
+            let mut hit_ms = None;
+            for i in 0..16 {
+                let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, 850.0)).collect();
+                if det.observe(&frame, human, stats) {
+                    hit_ms = Some((i + 1) * 10);
+                    break;
+                }
+            }
+            let elapsed = hit_ms.expect("real speech over Lite echo must trigger");
+            assert!(elapsed <= 120, "human={human} took {elapsed}ms");
+        }
     }
 }
