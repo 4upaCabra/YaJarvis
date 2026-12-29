@@ -753,6 +753,12 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
+    #[serde(default = "default_true")]
+    pub ignore_mentions: bool,
+    /// На шёпот отвечать шёпотом.
+    #[serde(default = "default_true")]
+    pub whisper_reply: bool,
     /// Короткий нисходящий сигнал, когда Джарвис перестал слушать (тишина после ответа). По умолчанию выключен.
     #[serde(default)]
     pub end_chime: bool,
@@ -964,6 +970,8 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            ignore_mentions: true,
+            whisper_reply: true,
             end_chime: false,
             wake_reply_enabled: true,
             wake_reply_instant: false,
@@ -1367,6 +1375,7 @@ struct Hot {
     wake_enabled: AtomicBool,
     wake_interrupt: AtomicBool,
     voice_barge_in: AtomicBool,
+    whisper_reply: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -1389,6 +1398,7 @@ impl Hot {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
             voice_barge_in: AtomicBool::new(s.voice_barge_in),
+            whisper_reply: AtomicBool::new(s.whisper_reply),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -1406,6 +1416,7 @@ impl Hot {
         self.wake_enabled.store(s.wake_enabled, Ordering::Relaxed);
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
         self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
+        self.whisper_reply.store(s.whisper_reply, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -1463,6 +1474,7 @@ impl Store {
     pub fn wake_enabled(&self) -> bool { self.hot.wake_enabled.load(Ordering::Relaxed) }
     pub fn wake_interrupt(&self) -> bool { self.hot.wake_interrupt.load(Ordering::Relaxed) }
     pub fn voice_barge_in(&self) -> bool { self.hot.voice_barge_in.load(Ordering::Relaxed) }
+    pub fn whisper_reply(&self) -> bool { self.hot.whisper_reply.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }

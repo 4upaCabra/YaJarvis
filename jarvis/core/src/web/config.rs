@@ -47,6 +47,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "ignore_mentions",
+        "whisper_reply",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
@@ -763,6 +765,19 @@ mod tests {
         }
         assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
         assert_eq!(json!(s.led.music_display), "off");
+    }
+
+    #[test]
+    fn whisper_and_mentions_are_on_until_switched_off() {
+        for old in ["{}", r#"{"wake_enabled":true}"#] {
+            let s: Settings = serde_json::from_str(old).unwrap();
+            assert!(s.ignore_mentions && s.whisper_reply, "{old}");
+        }
+        let mut s = Settings::default();
+        assert!(s.ignore_mentions && s.whisper_reply);
+        patch_settings(&mut s, &json!({"ignore_mentions": false, "whisper_reply": false})).unwrap();
+        let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(!s.ignore_mentions && !s.whisper_reply, "выбор переживает перезапуск");
     }
 
     #[test]

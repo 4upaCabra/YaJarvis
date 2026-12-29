@@ -9,7 +9,7 @@ mod voice_input;
 use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
 use crate::cmdspot::Ear;
 use crate::{
-    addressed::{Said, said},
+    addressed::{Said, judged, said},
     alice,
     audio::{Mic, Player},
     chatgpt, fastcmd,
@@ -2041,7 +2041,15 @@ impl Engine {
                     let bare: Option<Vec<i16>> = multi.as_deref().filter(|_| !music).map(|m| m.iter().map(|f| f[2]).collect());
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
-                    let faint = e.ear.lock().unwrap().hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some());
+                    let whispers = e.store.whisper_reply();
+                    let faint = {
+                        let mut ear = e.ear.lock().unwrap();
+                        // Посреди разговора настройку не меняем: ответ мог уже начаться шёпотом.
+                        if live.is_none() && !holding {
+                            ear.turn(whispers);
+                        }
+                        ear.hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some())
+                    };
                     let heard = !muted_input && !input_locked && !activity_pcm.is_empty()
                         && (activity.observe(activity_pcm, busy, boost_db) || faint.speaking);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
@@ -2197,7 +2205,10 @@ impl Engine {
                     };
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
                     let mut hit = hit;
-                    if ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
+                    if !whispers {
+                        far = None;
+                    }
+                    if whispers && ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
                         let now = Instant::now();
                         let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
                         // На Станции 2 и в резервном режиме второй канал — уже усиленный микрофон, третий не нужен.
@@ -3380,7 +3391,7 @@ impl Engine {
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
         // Музыка из колонки звучит без пауз и сошла бы за речь.
-        if by_word && !self.music_playing() {
+        if by_word && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
             self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);
         }
         let name = self.ear.lock().unwrap().wake(by_word);
@@ -3736,9 +3747,10 @@ impl Engine {
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
         let hints = {
             let st = self.st.lock().unwrap();
-            rules::addressing(phrase)
+            // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
+            (if s.ignore_mentions || st.misheard { rules::addressing(phrase) } else { String::new() })
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
-                + rules::WHISPER_RULES + if st.whispered { rules::WHISPER_NOW } else { "" }
+                + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
@@ -4722,7 +4734,7 @@ impl Engine {
                     })
                 })
             }),
-            not_called: (by_word && !p.is_classic() && p.engine != "chatgpt").then(|| {
+            not_called: (by_word && (s.ignore_mentions || misheard) && !p.is_classic() && p.engine != "chatgpt").then(|| {
                 let flag = not_called_flag.clone();
                 let active = active_session.clone();
                 let wake_phrase = wake_phrase.clone();
@@ -4950,7 +4962,7 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
                     // Модель собралась отвечать, а по тексту видно, что говорили о ней.
-                    if by_word && !answered && loud(&pcm) && (talked_about(x.dialog(), &wake_phrase)
+                    if by_word && !answered && loud(&pcm) && (s.ignore_mentions && talked_about(x.dialog(), &wake_phrase)
                         || misheard && self.ear.lock().unwrap().voice() && not_named(x.dialog(), &wake_phrase)) {
                         x.dialog().mute();
                         not_called_flag.store(true, Ordering::SeqCst);
@@ -5236,11 +5248,11 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
-            if by_word && !answered && !text.is_empty() {
+            if by_word && (s.ignore_mentions || misheard) && !answered && !text.is_empty() {
                 let turn = x.dialog().user_turn_snapshot();
                 let began = *first_heard.get_or_insert_with(Instant::now);
                 if turn.user_turns <= 1 {
-                    first_said = said(&text, &wake_phrase);
+                    first_said = judged(&text, &wake_phrase, s.ignore_mentions);
                 }
                 let phrase = FirstPhrase {
                     said: first_said,
@@ -5260,7 +5272,7 @@ impl Engine {
                 }
             }
             let acting = speaking || whispering || working || x.dialog().awaiting_tool_reply();
-            if answered && aside.over(Instant::now(), (id, text.len()), acting)
+            if s.ignore_mentions && answered && aside.over(Instant::now(), (id, text.len()), acting)
                 && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::dictating(&text)
             {
                 x.dialog().mute();
