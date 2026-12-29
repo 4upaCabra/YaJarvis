@@ -105,6 +105,12 @@ pub enum MusicDisplayStyle {
     #[default]
     #[serde(alias = "mirror")]
     Bars,
+    // Отдельные значения: старый дефолт Bars на Станции 3 оставляет часы.
+    OrionSpectrum,
+    OrionColumns,
+    OrionMirror,
+    OrionPulse,
+    OrionWave,
     /// Бегущая строка из названия текущего трека.
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
@@ -119,6 +125,16 @@ pub enum MusicDisplayStyle {
     Off,
 }
 
+impl MusicDisplayStyle {
+    pub fn supported_on(self, model: &str) -> bool {
+        !self.orion_eq() || model == "station3"
+    }
+
+    pub fn orion_eq(self) -> bool {
+        matches!(self, Self::OrionSpectrum | Self::OrionColumns | Self::OrionMirror | Self::OrionPulse | Self::OrionWave)
+    }
+
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -1252,7 +1268,14 @@ impl Settings {
         HOME_CHANNELS.iter().map(|ch| (ch.to_string(), self.use_home(ch))).collect()
     }
 
+    fn normalize_music_display(&mut self, model: &str) -> bool {
+        if self.led.music_display.supported_on(model) { return false; }
+        self.led.music_display = MusicDisplayStyle::default();
+        true
+    }
+
     pub fn normalize(&mut self) {
+        self.normalize_music_display(crate::hardware::station_model().id);
         self.migrate_wake_words();
         self.migrate_gemini_agent();
     }
@@ -1604,6 +1627,7 @@ pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    dirty |= s.normalize_music_display(crate::hardware::station_model().id);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
@@ -1776,6 +1800,27 @@ mod tests {
         s.profiles[0].gemini_models.remove(0);
         migrate(&mut s);
         assert_eq!(s.profiles[0].gemini_models, ["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn orion_tuning_import_respects_model() {
+        use MusicDisplayStyle::*;
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            for style in [OrionSpectrum, OrionColumns, OrionMirror, OrionPulse, OrionWave] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display("station3"));
+                assert_eq!(s.led.music_display, style);
+                assert!(s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, Bars);
+                assert!(!s.normalize_music_display(model));
+            }
+            for style in [Off, Bars, Eyes, Title, Elapsed, Remaining] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, style);
+            }
+        }
     }
 
     #[test]

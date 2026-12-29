@@ -54,6 +54,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let mut tick = tokio::time::interval(Duration::from_millis(400));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let own_display = crate::hardware::station_model().id == "midi";
+    let orion = crate::hardware::station_model().id == "station3";
     let has_midi_music = leds.music_available() || leds.display_available();
     let has_clock = leds.clock_display_available();
     let mut last_cover = None;
@@ -75,6 +76,11 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             .and_then(|d| d.text.as_deref())
             .map(str::trim)
             .is_some_and(|t| !t.is_empty());
+        if orion {
+            let eq = playing_now && settings.music_display.orion_eq() && !custom_text
+                && plugin_display.as_ref().and_then(|d| d.mode).is_none();
+            leds.set_orion_playing(eq.then_some(settings.music_display));
+        }
         let effective_display = plugin_display
             .as_ref()
             .and_then(|d| d.mode)
