@@ -954,7 +954,7 @@ static int str_contains_ci(const char *haystack, const char *needle) {
 typedef struct {
     char preset[64], device[64], models[512];
     char legacy[4][64];
-    unsigned int mics, speakers, rate, period, bytes;
+    unsigned int mics, unknown, speakers, rate, period, bytes;
     int has_speakers;
 } audio_profile_t;
 static audio_profile_t profile;
@@ -1024,6 +1024,7 @@ static void read_audio_profile(void) {
     member_string(dev, "deviceName", profile.device, sizeof(profile.device));
     if (!valid_audio_name(profile.device)) profile.device[0] = 0;
     member_uint(dev, "micChannels", 16, &profile.mics);
+    member_uint(dev, "micUnknownChannels", 8, &profile.unknown);
     profile.has_speakers = member_uint(dev, "spkChannels", 8, &profile.speakers);
     member_uint(dev, "inRate", 192000, &profile.rate);
     member_uint(dev, "periodSize", 16384, &profile.period);
@@ -1708,6 +1709,20 @@ static void probe_capture(snd_pcm_t *p, int fmt, unsigned int ch, unsigned int m
     }
 }
 
+/* Между микрофонами и динамиком бывают неиспользуемые каналы (Мини 1: 4 + 2 + 2). */
+static unsigned int wide_channels(unsigned int mics, unsigned int spks) {
+    return mics + (spks ? profile.unknown : 0) + spks;
+}
+
+static unsigned int speaker_offset(unsigned int channels, unsigned int mics, unsigned int spks) {
+    return spks && channels >= wide_channels(mics, spks) ? mics + profile.unknown : mics;
+}
+
+static unsigned int speaker_count(unsigned int channels, unsigned int mics, unsigned int spks) {
+    unsigned int at = speaker_offset(channels, mics, spks);
+    return channels > at ? channels - at : 0;
+}
+
 /* Preserve the native mic + speaker layout for the Yandex filter. A valid
  * hw_params result is not proof of capture: some Mini images accept six
  * channels on default yet return constant zeros, even with live loopback. */
@@ -1727,16 +1742,17 @@ static snd_pcm_t *open_native_capture(const char *device, unsigned int rate, uns
         {"mics", 1},
     };
     const char *silent = NULL;
-    unsigned int silent_ch = mics + spks;
+    const unsigned int wide = wide_channels(mics, spks);
+    unsigned int silent_ch = wide;
     unsigned int period = profile.period ? profile.period : chunk;
     for (size_t i = 0; g_running && i < sizeof(cands) / sizeof(*cands); ++i) {
         const char *name = cands[i].name;
         if (!name || !*name) continue;
         int direct = cands[i].direct;
-        unsigned int ch = direct ? mics : mics + spks;
+        unsigned int ch = direct ? mics : wide;
         int duplicate = 0;
         for (size_t j = 0; j < i; ++j) {
-            unsigned int prev_ch = cands[j].direct ? mics : mics + spks;
+            unsigned int prev_ch = cands[j].direct ? mics : wide;
             if (cands[j].name && !strcmp(name, cands[j].name) && ch == prev_ch) {
                 duplicate = 1;
                 break;
@@ -1744,6 +1760,10 @@ static snd_pcm_t *open_native_capture(const char *device, unsigned int rate, uns
         }
         if (duplicate) continue;
         snd_pcm_t *p = open_alsa_capture(name, &rate, ch, period, format);
+        if (!p && !direct && wide > mics + spks) {
+            ch = mics + spks;
+            p = open_alsa_capture(name, &rate, ch, period, format);
+        }
         if (!p) continue;
         unsigned int pick = 0;
         uint32_t peak = 0;
@@ -1831,7 +1851,7 @@ static int reopen_native_alsa(const char *pref_dev, const char *why,
     *raw_bytes_per_sample = (next_fmt == ALSA_FORMAT_S32_LE) ? 4 : 2;
     st->device = next_dev;
     st->channels = next_ch;
-    st->speaker_channels = next_ch > mics ? (next_ch - mics) : 0;
+    st->speaker_channels = speaker_count(next_ch, mics, spks);
     st->reason = (spks > 0 && next_ch <= mics) ? "no_reference" : "ok";
     st->reopens++;
     st->silent_ms = 0;
@@ -1941,7 +1961,7 @@ int main(int argc, char **argv) {
     uint32_t probed_peak = 0;
 
     if (vqe) {
-        fprintf(stderr, "jarvis-vqe: открываю ALSA %s (ch=%u rate=%u)\n", device, total_ch, in_rate);
+        fprintf(stderr, "jarvis-vqe: открываю ALSA %s (ch=%u rate=%u)\n", device, wide_channels(mics, spks), in_rate);
         pcm = open_native_capture(device, in_rate, mics, spks, chunk, 0, &used_dev, &total_ch, &alsa_fmt);
     }
 
@@ -2084,7 +2104,9 @@ int main(int argc, char **argv) {
 
     size_t raw_bytes_per_sample = (alsa_fmt == ALSA_FORMAT_S32_LE) ? 4 : 2;
     unsigned int mic_stat_ch = vqe ? mics : (total_ch < STAT_MAX_MICS ? total_ch : STAT_MAX_MICS);
-    unsigned int buf_ch = total_ch > (mics + spks) ? total_ch : (mics + spks);
+    /* После переоткрытия раскладка может стать шире: буфер сразу под самую широкую. */
+    const unsigned int widest = wide_channels(mics, spks);
+    unsigned int buf_ch = total_ch > widest ? total_ch : widest;
     uint8_t *alsa_buf = malloc((size_t)chunk * buf_ch * sizeof(int32_t));
     float *mic_buf = malloc((size_t)(vqe ? mics : mic_stat_ch) * chunk * sizeof(float));
     float *spk_buf = spks ? malloc((size_t)spks * chunk * sizeof(float)) : NULL;
@@ -2102,7 +2124,7 @@ int main(int argc, char **argv) {
         .reason = reason,
         .channels = total_ch,
         .mic_channels = vqe ? mics : total_ch,
-        .speaker_channels = (vqe && total_ch > mics) ? (total_ch - mics) : 0,
+        .speaker_channels = vqe ? speaker_count(total_ch, mics, spks) : 0,
         .rate = in_rate,
         .pick = raw_ch,
         .volume = 5,
@@ -2207,6 +2229,7 @@ int main(int argc, char **argv) {
                         continue;
                     }
             }
+            const uint32_t spk_at = speaker_offset(total_ch, mics, spks);
             const float inv16 = 1.0f / 32768.0f;
             const float inv32 = 1.0f / 2147483648.0f;
             if (alsa_fmt == ALSA_FORMAT_S32_LE) {
@@ -2215,7 +2238,7 @@ int main(int argc, char **argv) {
                     for (uint32_t c = 0; c < mics; c++)
                         mic_buf[(size_t)i * mics + c] = (float)src[(size_t)i * total_ch + c] * inv32;
                     for (uint32_t c = 0; c < spks; c++)
-                        spk_buf[(size_t)i * spks + c] = (mics + c < total_ch) ? (float)src[(size_t)i * total_ch + mics + c] * inv32 : 0.0f;
+                        spk_buf[(size_t)i * spks + c] = (spk_at + c < total_ch) ? (float)src[(size_t)i * total_ch + spk_at + c] * inv32 : 0.0f;
                 }
             } else {
                 const int16_t *src = (const int16_t *)alsa_buf;
@@ -2223,7 +2246,7 @@ int main(int argc, char **argv) {
                     for (uint32_t c = 0; c < mics; c++)
                         mic_buf[(size_t)i * mics + c] = (float)src[(size_t)i * total_ch + c] * inv16;
                     for (uint32_t c = 0; c < spks; c++)
-                        spk_buf[(size_t)i * spks + c] = (mics + c < total_ch) ? (float)src[(size_t)i * total_ch + mics + c] * inv16 : 0.0f;
+                        spk_buf[(size_t)i * spks + c] = (spk_at + c < total_ch) ? (float)src[(size_t)i * total_ch + spk_at + c] * inv16 : 0.0f;
                 }
             }
 
