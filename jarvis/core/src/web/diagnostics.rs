@@ -747,7 +747,7 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     let _ = writeln!(out, "разговор_идёт: {}", app.engine.talking());
     let _ = writeln!(out, "музыка_играет: {}", app.engine.music_playing());
     let _ = writeln!(out, "перебивание_голосом: {}", s.voice_barge_in);
-    let _ = writeln!(out, "молчать_когда_говорят_о_нём: {}, шёпот_на_шёпот: {}", s.ignore_mentions, s.whisper_reply);
+    let _ = writeln!(out, "молчать_когда_говорят_о_нём: {}, не_отвлекаться_на_чужие_имена: {}, шёпот_на_шёпот: {}", s.ignore_mentions, s.keep_assistant, s.whisper_reply);
     let _ = writeln!(out, "быстрый_отклик: {}", serde_json::to_string(&app.engine.wake_reply_status()).unwrap_or_default());
     let _ = writeln!(out, "таймеров: {}", app.timers.list().len());
     if app.engine.music.phone.playing() {

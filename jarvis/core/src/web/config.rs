@@ -48,6 +48,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_interrupt",
         "voice_barge_in",
         "ignore_mentions",
+        "keep_assistant",
         "whisper_reply",
         "end_chime",
         "wake_reply_enabled",
@@ -847,16 +848,17 @@ mod tests {
     }
 
     #[test]
-    fn whisper_and_mentions_are_on_until_switched_off() {
+    fn wake_switches_are_on_until_switched_off() {
+        let on = |s: &Settings| [s.ignore_mentions, s.whisper_reply, s.keep_assistant];
         for old in ["{}", r#"{"wake_enabled":true}"#] {
             let s: Settings = serde_json::from_str(old).unwrap();
-            assert!(s.ignore_mentions && s.whisper_reply, "{old}");
+            assert_eq!(on(&s), [true; 3], "{old}");
         }
         let mut s = Settings::default();
-        assert!(s.ignore_mentions && s.whisper_reply);
-        patch_settings(&mut s, &json!({"ignore_mentions": false, "whisper_reply": false})).unwrap();
+        assert_eq!(on(&s), [true; 3]);
+        patch_settings(&mut s, &json!({"ignore_mentions": false, "whisper_reply": false, "keep_assistant": false})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
-        assert!(!s.ignore_mentions && !s.whisper_reply, "выбор переживает перезапуск");
+        assert_eq!(on(&s), [false; 3], "выбор переживает перезапуск");
     }
 
     #[test]

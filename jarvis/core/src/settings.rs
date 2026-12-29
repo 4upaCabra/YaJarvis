@@ -907,6 +907,9 @@ pub struct Settings {
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,
+    /// Имена других ассистентов не срабатывают, пока идёт разговор с одним из них.
+    #[serde(default = "default_true")]
+    pub keep_assistant: bool,
     /// На шёпот отвечать шёпотом.
     #[serde(default = "default_true")]
     pub whisper_reply: bool,
@@ -1144,6 +1147,7 @@ impl Default for Settings {
             wake_interrupt: true,
             voice_barge_in: true,
             ignore_mentions: true,
+            keep_assistant: true,
             whisper_reply: true,
             end_chime: false,
             wake_reply_enabled: true,

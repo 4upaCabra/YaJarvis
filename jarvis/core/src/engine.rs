@@ -288,6 +288,19 @@ fn switch_wake(current: Option<&str>, target: &str, blocked: bool, recent: bool,
     blocked && !recent && prob >= WAKE_INTERRUPT_MIN_PROB
 }
 
+/// Имя другого ассистента посреди разговора: «Джарвис опять тупит», сказанное Яндексу, не зовёт Джарвиса.
+fn foreign_name(keep: bool, current: Option<&str>, target: &str) -> bool {
+    keep && current.is_some_and(|id| id != target)
+}
+
+#[test]
+fn another_assistant_is_not_called_in_the_middle_of_a_dialog() {
+    assert!(foreign_name(true, Some("yandex"), "jarvis"));
+    assert!(!foreign_name(true, Some("jarvis"), "jarvis"), "своё имя перебивает ответ как раньше");
+    assert!(!foreign_name(true, None, "jarvis"), "разговора нет — имена работают у всех");
+    assert!(!foreign_name(false, Some("yandex"), "jarvis"), "переключатель выключен");
+}
+
 /// «Яндекс» прошивки ложно срабатывает на само слово «Джарвис», на 0,2 с позже своей модели:
 /// это то же слово, а не просьба позвать другого ассистента.
 fn echoes_own_word(since_own: Option<Duration>) -> bool {
@@ -2626,7 +2639,9 @@ impl Engine {
                             let target_id = h.profile_id.clone().unwrap_or_else(|| e.store.with(|s| s.active.clone()));
                             let target_id = e.st.lock().unwrap().same_dialog(target_id);
                             let wake_prob = h.prob;
-                            if switch_wake(current_id.as_deref(), &target_id, live.dialog().followups_blocked(),
+                            if e.keeps_talking(current_id.as_deref(), &target_id, &h.phrase) {
+                                det.reset();
+                            } else if switch_wake(current_id.as_deref(), &target_id, live.dialog().followups_blocked(),
                                 recent, playback_started_at.is_some(), wake_prob)
                             {
                                 det.reset();
@@ -2713,6 +2728,13 @@ impl Engine {
             && self.is_plugin_word_free(&fastcmd::norm_text(word))
     }
 
+    /// Идёт разговор с одним ассистентом, а прозвучало имя другого: фраза остаётся первому.
+    fn keeps_talking(&self, current: Option<&str>, target: &str, phrase: &str) -> bool {
+        let ignored = foreign_name(self.store.with(|s| s.keep_assistant), current, target);
+        if ignored { log::info!("Джарвис: «{phrase}» — имя другого ассистента, разговор не прерываю"); }
+        ignored
+    }
+
     fn switch_live_dialog(&self, live: &Arc<dyn Session>, next: PendingWake) {
         log::info!(
             "Джарвис: переключение на другого ассистента («{}», уверенность {:.2})",
@@ -2775,6 +2797,7 @@ impl Engine {
         let wake_prob = 0.99;
         if let Some(live) = live {
             let resolved_target = self.st.lock().unwrap().same_dialog(target_profile_id.clone().unwrap_or(active_id));
+            if self.keeps_talking(current_id.as_deref(), &resolved_target, phrase) { return; }
             if switch_wake(current_id.as_deref(), &resolved_target, live.dialog().followups_blocked(),
                 recent, playback_started_at.is_some(), wake_prob) {
                 self.switch_live_dialog(
@@ -8684,6 +8707,9 @@ mod tests {
         let mut st = super::St { dialog_profile_id: Some("spare".into()), asked_profile_id: Some("main".into()), ..Default::default() };
         assert_eq!(st.same_dialog("main".into()), "spare");
         assert_eq!(st.same_dialog("third".into()), "third");
+        // Имя основного для запасного — своё: оно перебивает ответ, а не пропускается.
+        assert!(!super::foreign_name(true, st.dialog_profile_id.as_deref(), &st.same_dialog("main".into())));
+        assert!(super::foreign_name(true, st.dialog_profile_id.as_deref(), &st.same_dialog("third".into())));
         st.asked_profile_id = None;
         assert_eq!(st.same_dialog("main".into()), "main");
     }
