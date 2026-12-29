@@ -32,7 +32,7 @@
   let devices = $state.raw({});
   let splitDevices = $state.raw([]);
   let categoryLayout = $state.raw(null);
-  let categories = $derived(panelCategories(categoryLayout?.custom));
+  let categories = $derived(panelCategories(categoryLayout?.custom, categoryLayout?.icons));
   let categoryEditor;
   let categoryBusy = $state(false);
   let categorySeq = 0;

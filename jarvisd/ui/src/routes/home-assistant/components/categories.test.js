@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildUnits, CATS } from "./model.js";
-import { groupCards, panelCategories } from "./categories.js";
+import { buildUnits, CATS, svg } from "./model.js";
+import { CATEGORY_ICONS, groupCards, panelCategories } from "./categories.js";
 
 const kettle = { device_id: "dev", entity_id: "water_heater.kettle", area: "Кухня", name: "Чайник" };
 const heat = { device_id: "dev", entity_id: "switch.heat", name: "Подогрев" };
@@ -32,4 +32,19 @@ test("пустые категории скрыты, незнакомые наз�
   const [auto] = group(buildUnits([sensor]), { "e:sensor.temp": "missing" });
   assert.equal(auto.id, "sensor");
   assert.equal(auto.items.length, 1);
+});
+
+test("у каждой иконки есть рисунок, неизвестные ключи сохраняют стандартный вид", () => {
+  const values = Object.keys(CATEGORY_ICONS).map((id) => svg(id));
+  assert.equal(new Set(values).size, values.length);
+  for (const c of CATS) assert.ok(CATEGORY_ICONS[c.icon]);
+  const custom = { "custom-1": "Техника" };
+  const changed = panelCategories(custom, { "custom-1": "coffee", light: "sun" });
+  assert.equal(changed.at(-1).icon, "coffee");
+  assert.equal(changed.find((c) => c.id === "light").icon, "sun");
+  for (const icon of ["missing", "__proto__", "<svg>", null]) {
+    const fallback = panelCategories(custom, { "custom-1": icon, light: icon });
+    assert.equal(fallback.at(-1).icon, "folder");
+    assert.equal(fallback.find((c) => c.id === "light").icon, "bulb");
+  }
 });

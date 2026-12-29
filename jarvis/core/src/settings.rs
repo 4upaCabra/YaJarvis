@@ -676,12 +676,14 @@ fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 #[serde(default)]
 pub struct HaCategories {
     pub custom: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
     pub assignments: BTreeMap<String, String>,
 }
 
 impl HaCategories {
     fn is_empty(&self) -> bool {
-        self.custom.is_empty() && self.assignments.is_empty()
+        self.custom.is_empty() && self.icons.is_empty() && self.assignments.is_empty()
     }
 }
 
