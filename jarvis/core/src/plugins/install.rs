@@ -271,6 +271,16 @@ pub fn unpack(raw: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, Manifest), Strin
     Ok((files, plan.manifest))
 }
 
+/// Запас, который остаётся колонке после установки плагина, МБ.
+const SPARE_MB: u64 = 3;
+
+fn no_room(free: u64, size: u64) -> Option<String> {
+    let need = (size >> 20) + SPARE_MB;
+    (free > 0 && free < need).then(|| format!(
+        "Мало места: на колонке свободно {free} МБ, а нужно {need} МБ, чтобы после установки остался запас. Удалите ненужный плагин, тему или свои звуки"
+    ))
+}
+
 pub fn free_mb(dir: &Path) -> u64 {
     #[cfg(unix)]
     {
@@ -545,8 +555,8 @@ impl Host {
             None
         };
         let free = free_mb(&self.data_dir);
-        if free > 0 && free < (plan.total_hint >> 20) + 3 {
-            return Err(format!("мало места на колонке: свободно {free} МБ, плагину нужно {} МБ", (plan.total_hint >> 20) + 1));
+        if let Some(error) = no_room(free, plan.total_hint) {
+            return Err(error);
         }
         let dst = self.dir().join(&m.id);
         let tmp = self.dir().join(format!("{}.tmp", m.id));
@@ -1005,6 +1015,15 @@ fn replace_package(tmp: &Path, dst: &Path, backup: &Path) -> std::io::Result<()>
 pub(super) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// #457: «свободно 4 МБ, плагину нужно 3 МБ».
+    #[test]
+    fn refusal_names_the_space_that_is_really_needed() {
+        let error = no_room(4, 2 * 1024 * 1024 + 7).unwrap();
+        assert!(error.contains("свободно 4 МБ") && error.contains("нужно 5 МБ"), "{error}");
+        assert_eq!(no_room(5, 2 * 1024 * 1024 + 7), None);
+        assert_eq!(no_room(0, 1 << 30), None, "место узнать не удалось");
+    }
 
     pub fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));

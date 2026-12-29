@@ -280,7 +280,7 @@ const VERBS: &[(&str, &str)] = &[
     ("опусти", "опустить"), ("подними", "поднять"), ("задерни", "задернуть"), ("раздвинь", "раздвинуть"),
 ];
 
-fn is_verb(word: &str) -> bool {
+pub(crate) fn is_verb(word: &str) -> bool {
     VERBS.iter().any(|(a, b)| word == *a || word == *b)
 }
 

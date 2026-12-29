@@ -16,6 +16,8 @@ const NEAR: f32 = 40.0;
 const LOUDER: f64 = 3.2;
 /// Тише этого в комнате ничего не играет и не шумит.
 const QUIET_ROOM: f32 = 30.0;
+/// С такой долей звонких отрезков это точно голос: у шёпота больше 35% не бывает.
+const ALOUD: f32 = 0.5;
 
 /// Во сколько раз громче обычного шёпота отвечать тому, чей шёпот слышен с громкостью `level`.
 pub fn loudness(level: Option<f32>) -> f64 {
@@ -75,6 +77,8 @@ pub struct Ear {
     pub meter: Meter,
     /// Говорят шёпотом, и слышно его с такой громкостью.
     level: Option<f32>,
+    /// Эту реплику точно сказали в голос. Пока колонка думает, шорох в комнате её шёпотом не делает.
+    aloud: bool,
     hum: Hum,
     /// Громкость комнаты за 3 с.
     room: VecDeque<f32>,
@@ -109,15 +113,19 @@ impl Ear {
         }
         if own {
             self.meter.playing();
+            self.aloud = false;
             return Heard::default();
         }
         self.meter.feed(pcm);
         match self.meter.whispering(self.level.is_some()) {
             // Среди шороха, воды и остатков своей музыки шёпот не отличить: посреди разговора верим ему
             // только в тихой комнате.
-            Some(true) if self.level.is_none() && (music || !self.quiet_room()) => {}
+            Some(true) if self.level.is_none() && (self.aloud || music || !self.quiet_room()) => {}
             Some(true) => self.level = self.meter.level(),
-            Some(false) => self.level = None,
+            Some(false) => {
+                self.level = None;
+                self.aloud = self.aloud || self.meter.voiced().is_some_and(|share| share > ALOUD);
+            }
             None => {}
         }
         let gain = self.level.map(gain);
@@ -150,6 +158,7 @@ impl Ear {
         self.before = self.recent.iter().copied().collect();
         self.meter = Meter::default();
         self.level = None;
+        self.aloud = false;
         let name = by_word.then(|| name(self.recent.make_contiguous()))?;
         if name.whispering(false) == Some(true) {
             self.level = name.level();
@@ -251,12 +260,34 @@ mod tests {
         assert!(ear.hear(&[9000; 320], true, false, false, true).whisper.is_none());
     }
 
-    #[test]
-    fn a_voice_goes_the_usual_way() {
-        let voice: Vec<i16> = (0..RATE * 2).map(|i| {
+    fn voice() -> Vec<i16> {
+        (0..RATE * 2).map(|i| {
             let t = i as f32 / RATE as f32 * std::f32::consts::TAU * 130.0;
             if i > RATE && i % (RATE * 3 / 10) < RATE / 5 { ((1..12).map(|k| (t * k as f32).sin() / k as f32).sum::<f32>() * 300.0) as i16 } else { 0 }
-        }).collect();
+        }).collect()
+    }
+
+    /// Спросили в голос, модель думает 8 с, а в комнате шуршат.
+    #[test]
+    fn rustle_while_thinking_does_not_make_the_answer_a_whisper() {
+        let mut ear = Ear::default();
+        hear(&mut ear, &whisper(0.0), false, false);
+        ear.wake(false);
+        hear(&mut ear, &voice(), false, true);
+        for _ in 0..4 {
+            hear(&mut ear, &whisper(60.0), false, true);
+        }
+        assert_eq!(ear.meter.whispering(false), Some(true), "вопрос уже забыт, слышен только шорох");
+        assert_eq!(ear.level(), None, "спросили в голос");
+        // Колонка ответила, дальше человек шепчет сам.
+        ear.hear(&[9000; 320], true, false, false, true);
+        hear(&mut ear, &whisper(60.0), false, true);
+        assert!(ear.level().is_some(), "новую реплику сказали шёпотом");
+    }
+
+    #[test]
+    fn a_voice_goes_the_usual_way() {
+        let voice = voice();
         let mut ear = Ear::default();
         hear(&mut ear, &whisper(60.0), false, false);
         ear.wake(true);

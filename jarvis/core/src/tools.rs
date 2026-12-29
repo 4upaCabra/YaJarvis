@@ -244,6 +244,22 @@ fn fast_answer_is_error(answer: &str) -> bool {
         || answer.starts_with("Xiaomi не")
 }
 
+/// Столько обычная фраза разговора ждёт умный дом. Пока он решает, его ли это команда, готовый ответ
+/// модели не звучит: «как дела» с медленным Home Assistant стоило 8 с тишины.
+const TALK_WAIT: Duration = Duration::from_secs(2);
+
+/// Команду дому ждём, сколько нужно, а разговор — недолго.
+async fn unless_talking(text: &str, reply: impl Future<Output = Option<FastHomeReply>>) -> Option<FastHomeReply> {
+    let reply = Box::pin(reply);
+    if crate::fastcmd::home_request(text) {
+        return reply.await;
+    }
+    tokio::time::timeout(TALK_WAIT, reply).await.unwrap_or_else(|_| {
+        log::info!("умный дом: долго думает, отвечаю без него");
+        None
+    })
+}
+
 pub(crate) fn parse_fast_reply(route: &'static str, v: &Value) -> Option<FastHomeReply> {
     if !v.get("handled").and_then(Value::as_bool).unwrap_or(false) {
         return None;
@@ -614,7 +630,7 @@ impl Tools {
 
     /// Локальный быстрый путь умного дома без Яндекса/Алисы: HA -> Smart Life -> Xiaomi (+ безопасный split по «и»).
     pub async fn fast_local_smart_home(&self, text: &str) -> Option<FastHomeReply> {
-        let reply = self.fast_local_smart_home_inner(text).await;
+        let reply = unless_talking(text, self.fast_local_smart_home_inner(text)).await;
         home_light_event(text, reply.as_ref());
         reply
     }
@@ -644,7 +660,7 @@ impl Tools {
 
     /// Последовательный локальный быстрый путь умного дома без LLM: HA -> Smart Life -> Xiaomi -> Яндекс.
     pub async fn fast_smart_home(&self, text: &str) -> Option<FastHomeReply> {
-        let reply = self.fast_smart_home_inner(text).await;
+        let reply = unless_talking(text, self.fast_smart_home_inner(text)).await;
         home_light_event(text, reply.as_ref());
         reply
     }
@@ -2008,6 +2024,23 @@ mod tests {
         assert_eq!(home_event_from_args(&json!({"action": "turn_on", "entity": "light.kitchen"})), Some("home_on"));
         assert_eq!(home_event_from_args(&json!({"commands": {"switch_led": false}})), Some("home_off"));
         assert_eq!(home_event_from_args(&json!({"op": "status"})), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_talk_does_not_wait_for_a_slow_smart_home() {
+        let slow = |ms: u64| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Some(FastHomeReply { route: "Home Assistant", answer: "Готово.".into(), ok: true, silent: true })
+        };
+        for talk in ["как дела у тебя", "да серьёзно", "расскажи про кошек и собак", "кто написал войну и мир"] {
+            let at = tokio::time::Instant::now();
+            assert!(unless_talking(talk, slow(6000)).await.is_none(), "{talk}");
+            assert_eq!(at.elapsed(), TALK_WAIT, "{talk}");
+            assert!(unless_talking(talk, slow(1500)).await.is_some(), "своё название сценария: {talk}");
+        }
+        for command in ["выключи свет", "Джарвис, сделай потеплее", "приглуши торшер", "какая температура в спальне", "подними шторы"] {
+            assert!(unless_talking(command, slow(5500)).await.is_some(), "{command}");
+        }
     }
 
     fn test_voice_ctx(

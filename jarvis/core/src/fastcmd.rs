@@ -403,6 +403,12 @@ pub fn home_like(n: &str) -> bool {
     FAST_CMD.is_match(n) || COLOR.is_match(n)
 }
 
+/// Похоже на просьбу к умному дому: есть действие или домашняя вещь. Остальное — просто разговор.
+pub fn home_request(text: &str) -> bool {
+    let n = norm_text(text);
+    home_like(&n) || HOME_WORDS.is_match(&n) || n.split_whitespace().any(crate::delayed::is_verb)
+}
+
 pub fn strip_lead(n: &str) -> String {
     LEAD_RE.replace(n, "").into_owned()
 }
