@@ -569,7 +569,7 @@ async fn run(f: Flags, store: settings::Store) {
     if cfg!(unix) {
         // Check the physical latch before the first frame can reach wake recognition.
         let hardware = buttons::mic_switch();
-        let saved = std::fs::read(f.data.join("mic-muted")).is_ok_and(|v| v == b"1");
+        let saved = buttons::saved_mute(&f.data, hardware);
         let muted = buttons::boot_muted(hardware::station_model().id, hardware, saved);
         if muted && !saved { buttons::persist_mic_muted(&f.data, hardware, true); }
         mic.set_muted(muted);
