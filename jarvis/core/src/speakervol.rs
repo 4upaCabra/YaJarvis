@@ -264,6 +264,7 @@ fn native_logs() -> String {
 /// Только для коротких команд распознавателя при музыке. Команды из панели,
 /// ночной режим и громкость голоса ассистента не меняются.
 pub fn voice_step(dir: i64) {
+    note_user_volume_change();
     if is_alarm_vol_active() || !is_alice_available() {
         step_volume(dir);
         return;
@@ -327,6 +328,7 @@ static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default)
 /// Шаг кнопками громкости по 5 % (полуровня: 5, 10, 15 … 100). Возвращает уровень 0.0..10.0.
 /// С Алисой или во время будильника — обычный шаг на целый уровень.
 pub fn step_volume_fine(dir: i64) -> f64 {
+    note_user_volume_change();
     if is_alarm_vol_active() || is_alice_available() {
         return step_volume(dir) as f64;
     }
@@ -376,14 +378,45 @@ pub fn speaker_percent() -> Option<i64> {
 /// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
 /// по её шкале 0..10. Возвращает выставленный процент.
 pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
-    let applied = set_volume_percent_from_sync(pct)?;
+    let applied = apply_volume_percent(pct)?;
     crate::multiroom::house::on_local_volume_changed(applied);
     Ok(applied)
 }
 
+fn normalize_volume_percent(pct: i64) -> i64 {
+    (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5
+}
+
+/// В ночном режиме входящая синхронизация не должна поднимать громкость этой колонки.
+/// Возвращает текущую громкость, если повышение нужно отклонить; current читается лениво.
+fn sync_raise_blocked(
+    active: bool,
+    dismissed: bool,
+    current: impl FnOnce() -> Option<i64>,
+    target: i64,
+) -> Option<i64> {
+    if !active || dismissed {
+        return None;
+    }
+    let current = current()?;
+    (target > current).then_some(current)
+}
+
 /// Установить громкость без обратного оповещения других колонок (используется синхронизацией).
+/// В активном ночном режиме по громкости повышение игнорируется, понижение применяется.
 pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
-    let pct = (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5;
+    let target = normalize_volume_percent(pct);
+    let active = NIGHT_ACTIVE.get().is_some_and(|night| night());
+    let dismissed = NIGHT_VOLUME.lock().unwrap().dismissed;
+    if let Some(current) = sync_raise_blocked(active, dismissed, speaker_percent, target) {
+        log::debug!("ночной режим: синхронизация {target}% отклонена, остаётся {current}%");
+        return Ok(current);
+    }
+    apply_volume_percent(pct)
+}
+
+fn apply_volume_percent(pct: i64) -> Result<i64, String> {
+    let pct = normalize_volume_percent(pct);
     let level = pct as f64 / 10.0;
     let _write = VOLUME_WRITE.lock().unwrap();
     if is_alarm_vol_active() || is_alice_available() {
@@ -406,6 +439,7 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
 /// Громкость кольца Orion: дробный уровень 0..10, шкала идёт за пальцем без ступенек.
 /// Без Алисы пишем ALSA Master напрямую, поэтому уровень не округляется до 5 %.
 pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
+    note_user_volume_change();
     let level = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
     let _write = VOLUME_WRITE.lock().unwrap();
     if is_alarm_vol_active() || is_alice_available() {
@@ -451,6 +485,7 @@ pub fn current_fine_level() -> f64 {
 
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
+    note_user_volume_change();
     let _write = VOLUME_WRITE.lock().unwrap();
     let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
     if let Err(e) = apply_volume_level(next) {
@@ -1552,11 +1587,26 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
 /// в панели просто меняют цель. Шаги — «громче»/«тише»: их Алиса выполняет на колонке сама, без облака
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
+    note_user_volume_change();
+    set_volume_internal(lvl, false, true)
+}
+
+/// Служебная запись громкости (анонс HA, возврат после него): ночной режим не отменяет.
+pub(crate) fn set_alice_volume_quiet(lvl: i64) -> Result<(), String> {
+    set_volume_internal(lvl, false, true)
+}
+
+fn set_volume_internal(lvl: i64, refuse_alarm: bool, sync: bool) -> Result<(), String> {
     let clamped = lvl.clamp(0, 10);
     let _write = VOLUME_WRITE.lock().unwrap();
+    if refuse_alarm && is_alarm_vol_active() {
+        return Err("громкость сейчас у будильника".into());
+    }
     apply_volume_level(clamped)?;
     drop(_write);
-    crate::multiroom::house::on_local_volume_changed(clamped * 10);
+    if sync {
+        crate::multiroom::house::on_local_volume_changed(clamped * 10);
+    }
     Ok(())
 }
 
@@ -1697,28 +1747,132 @@ pub fn speaker_level() -> f64 {
     v.pct.unwrap_or(TRIM_FROM) // ещё не знаем — без поправки
 }
 
-/// Ночью громкость колонки (Алиса, музыка) не выше заданной.
-pub fn night_cap(store: &Store) {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NightVolume {
+    restore: Option<i64>,
+    dismissed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NightVolumeAction {
+    None,
+    Cap { from: i64, to: i64 },
+    Restore { to: i64 },
+}
+
+impl NightVolume {
+    /// Пользователь сам изменил громкость: цель возврата больше не нужна,
+    /// до конца ночного окна ограничение и возврат не применяются.
+    fn dismiss(&mut self) -> bool {
+        let changed = self.restore.take().is_some() | !self.dismissed;
+        self.dismissed = true;
+        changed
+    }
+
+    fn action(&self, night: bool, cap: i64, current: Option<i64>, alarm: bool) -> NightVolumeAction {
+        if alarm {
+            return NightVolumeAction::None;
+        }
+        if night {
+            if self.dismissed {
+                return NightVolumeAction::None;
+            }
+            let Some(current) = current else { return NightVolumeAction::None };
+            if current <= cap {
+                return NightVolumeAction::None;
+            }
+            return NightVolumeAction::Cap { from: current, to: cap };
+        }
+        match self.restore {
+            Some(to) => NightVolumeAction::Restore { to },
+            None => NightVolumeAction::None,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        night: bool,
+        cap: i64,
+        alarm: bool,
+        current: impl Fn() -> Option<i64>,
+        apply: impl FnOnce(i64) -> Result<(), String>,
+    ) -> NightVolumeAction {
+        if !night {
+            self.dismissed = false;
+        }
+        let current = if night && !alarm && !self.dismissed { current() } else { None };
+        let action = self.action(night, cap, current, alarm);
+        match action {
+            NightVolumeAction::None => {}
+            NightVolumeAction::Cap { from, to } => {
+                let remember = self.restore.is_none();
+                match apply(to) {
+                    Ok(()) => {
+                        if remember {
+                            self.restore = Some(from);
+                        }
+                        log::info!("ночной режим: громкость колонки {from} → {to}");
+                    }
+                    Err(e) => log::warn!(
+                        "ночной режим: не удалось ограничить громкость колонки до {to}: {e}"
+                    ),
+                }
+            }
+            NightVolumeAction::Restore { to } => match apply(to) {
+                Ok(()) => {
+                    self.restore = None;
+                    log::info!("ночной режим: громкость колонки возвращена к {to}");
+                }
+                Err(e) => log::warn!(
+                    "ночной режим: не удалось вернуть громкость колонки к {to}: {e}"
+                ),
+            },
+        }
+        action
+    }
+}
+
+static NIGHT_VOLUME: Mutex<NightVolume> = Mutex::new(NightVolume { restore: None, dismissed: false });
+
+/// Активен ли сейчас ночной режим; задаётся в `watch_night`.
+static NIGHT_ACTIVE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// Явное изменение громкости пользователем на самой колонке. Ночью отменяет
+/// ночной режим по громкости до конца окна; служебные записи его не вызывают.
+/// Должен вызываться до захвата `VOLUME_WRITE`.
+pub fn note_user_volume_change() {
     if is_alarm_vol_active() {
         return;
     }
+    let Some(night) = NIGHT_ACTIVE.get() else { return };
+    if !night() {
+        return;
+    }
+    let changed = NIGHT_VOLUME.lock().unwrap().dismiss();
+    if changed {
+        log::info!("ночной режим: громкость изменена пользователем — ограничение и возврат до конца ночи отключены");
+    }
+}
+
+/// Ночью громкость колонки (Алиса, музыка) не выше заданной; после ночи — возврат
+/// запомненного до первого ограничения уровня. Cap и возврат локальные, без синхронизации.
+pub fn night_cap(store: &Store) {
     let (night, cap) = store.with(|s| (s.is_night(), s.night.speaker));
-    if !night {
-        return;
-    }
-    let Some(v) = speaker_volume() else { return };
-    if v <= cap {
-        return;
-    }
-    if let Err(e) = set_alice_volume(cap) {
-        log::info!("ночной режим: громкость: {e}");
-        return;
-    }
-    log::info!("ночной режим: громкость колонки {v} → {cap}");
+    let mut state = NIGHT_VOLUME.lock().unwrap();
+    let _ = state.sync(
+        night,
+        cap,
+        is_alarm_vol_active(),
+        || speaker_volume(),
+        |lvl| set_volume_internal(lvl, true, false),
+    );
 }
 
 /// Следить за ночью раз в минуту; на переходе день↔ночь перенастроить кольцо.
+/// Синхронизация громкости идёт и днём: так возвращается запомненный уровень.
 pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
+    let night_store = store.clone();
+    let _ = NIGHT_ACTIVE.set(Box::new(move || night_store.is_night()));
     tokio::spawn(async move {
         let mut was = false;
         loop {
@@ -1731,10 +1885,8 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
                     log::info!("ночной режим: начался ({from}–{to})");
                 }
             }
-            if night {
-                let s = store.clone();
-                let _ = tokio::task::spawn_blocking(move || night_cap(&s)).await;
-            }
+            let s = store.clone();
+            let _ = tokio::task::spawn_blocking(move || night_cap(&s)).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -1966,6 +2118,301 @@ pcm.dmix_spk {
         let st = hardware_status();
         assert!(st["backend"].is_string());
         assert!(st["muted"].is_boolean());
+    }
+
+    #[test]
+    fn night_volume_caps_once_then_restores_once() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+
+        // Повторная проверка не меняет 3 и не перезаписывает цель.
+        let action = state.sync(true, 3, false, || Some(3), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+
+        let action = state.sync(false, 3, false, || Some(3), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3, 6]);
+
+        let action = state.sync(false, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3, 6]);
+    }
+
+    #[test]
+    fn night_volume_leaves_quiet_speaker_alone() {
+        let mut state = NightVolume::default();
+        let mut applied = 0;
+        let action = state.sync(true, 3, false, || Some(2), |_| {
+            applied += 1;
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, 0);
+
+        let action = state.sync(
+            true,
+            3,
+            false,
+            || -> Option<i64> { None },
+            |_| -> Result<(), String> { panic!("неизвестную громкость не трогаем") },
+        );
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+    }
+
+    #[test]
+    fn night_volume_user_change_dismisses_until_next_night() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Пользователь сам изменил громкость: цель очищена, до конца ночи ночь не вмешивается.
+        assert!(state.dismiss());
+        assert_eq!(state.restore, None);
+        assert!(state.dismissed);
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                false,
+                || -> Option<i64> { panic!("после отмены ночь не читает громкость") },
+                |_| -> Result<(), String> { panic!("после отмены ночь не пишет громкость") },
+            ),
+            NightVolumeAction::None
+        );
+
+        // День сбрасывает отмену, возвращать нечего.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                false,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("возвращать нечего") },
+            ),
+            NightVolumeAction::None
+        );
+        assert!(!state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Следующей ночью режим снова ограничивает и запоминает уровень 5.
+        assert_eq!(
+            state.sync(true, 3, false, || Some(5), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 5, to: 3 }
+        );
+        assert_eq!(state.restore, Some(5));
+        assert_eq!(applied, vec![3, 3]);
+    }
+
+    #[test]
+    fn night_volume_user_change_before_first_cap() {
+        let mut state = NightVolume::default();
+        // Пользователь изменил громкость до первой минутной проверки.
+        assert!(state.dismiss());
+        assert!(state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Ночь не ограничивает до конца окна.
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                false,
+                || -> Option<i64> { panic!("после отмены ночь не читает громкость") },
+                |_| -> Result<(), String> { panic!("после отмены ночь не пишет громкость") },
+            ),
+            NightVolumeAction::None
+        );
+
+        // День сбрасывает отмену.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                false,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("возвращать нечего") },
+            ),
+            NightVolumeAction::None
+        );
+        assert!(!state.dismissed);
+
+        // Следующей ночью снова ограничивает и запоминает.
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+    }
+
+    #[test]
+    fn night_volume_dismiss_is_idempotent() {
+        let mut state = NightVolume::default();
+        assert!(state.dismiss());
+        assert!(!state.dismiss());
+        assert!(state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Повторная отмена при сохранённой цели чистит её и сообщает об изменении.
+        state.restore = Some(6);
+        assert!(state.dismiss());
+        assert_eq!(state.restore, None);
+        assert!(state.dismissed);
+        assert!(!state.dismiss());
+    }
+
+    #[test]
+    fn sync_raise_blocked_checks_raise_and_night_state() {
+        let never = || -> Option<i64> { panic!("current не читается, когда ночь не блокирует") };
+        // Неактивный ночной режим и отмена ночи: current не читается, sync применяется.
+        assert_eq!(sync_raise_blocked(false, false, never, 60), None);
+        assert_eq!(sync_raise_blocked(true, true, never, 60), None);
+        assert_eq!(sync_raise_blocked(false, true, never, 60), None);
+        // Активный ночной режим: повышение отклоняется с возвратом текущей громкости.
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 60), Some(30));
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 20), None);
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 30), None);
+        // Текущая громкость неизвестна: не блокируем.
+        assert_eq!(sync_raise_blocked(true, false, || None, 60), None);
+    }
+
+    #[test]
+    fn night_volume_alarm_defers_cap_and_restore() {
+        let mut state = NightVolume::default();
+        // При активном будильнике не снижаем и не запоминаем.
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                true,
+                || -> Option<i64> { panic!("при будильнике не читаем громкость") },
+                |_| -> Result<(), String> { panic!("при будильнике не пишем громкость") },
+            ),
+            NightVolumeAction::None
+        );
+        assert_eq!(state.restore, None);
+
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                assert_eq!(lvl, 3);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Ночь закончилась при активном будильнике: цель сохранена.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                true,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("при будильнике не пишем громкость") },
+            ),
+            NightVolumeAction::None
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Будильник завершился: следующая проверка возвращает цель.
+        assert_eq!(
+            state.sync(false, 3, false, || Some(3), |lvl| {
+                assert_eq!(lvl, 6);
+                Ok(())
+            }),
+            NightVolumeAction::Restore { to: 6 }
+        );
+        assert_eq!(state.restore, None);
+    }
+
+    #[test]
+    fn night_volume_restore_error_keeps_target_and_retries() {
+        let mut state = NightVolume { restore: Some(6), dismissed: false };
+        let mut applied = Vec::new();
+        let action = state.sync(
+            false,
+            3,
+            false,
+            || -> Option<i64> { panic!("день не читает громкость") },
+            |lvl| {
+                applied.push(lvl);
+                Err("amixer: нет связи".into())
+            },
+        );
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![6]);
+
+        let action = state.sync(
+            false,
+            3,
+            false,
+            || -> Option<i64> { panic!("день не читает громкость") },
+            |lvl| {
+                applied.push(lvl);
+                Ok(())
+            },
+        );
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![6, 6]);
+    }
+
+    #[test]
+    fn night_volume_cap_error_does_not_save_target() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Err("amixer: нет связи".into())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3]);
+
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3, 3]);
     }
 }
 
