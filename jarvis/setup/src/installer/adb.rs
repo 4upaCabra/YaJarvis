@@ -1,4 +1,4 @@
-use super::{Scratch, token};
+use super::{Scratch, fetch, token};
 use std::{
     collections::HashSet,
     env, fs,
@@ -167,30 +167,13 @@ async fn download(cache: &Path) -> Result<PathBuf, String> {
     };
     let url =
         format!("https://dl.google.com/android/repository/platform-tools-latest-{platform}.zip");
-    let mut response = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())?
-        .get(url)
-        .send()
+    let bytes = fetch::download(&fetch::client(reqwest::redirect::Policy::none())?, &url, MAX_ARCHIVE, Duration::from_secs(3), |_, _| {})
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("Не удалось скачать ADB с сайта Google: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Не удалось скачать ADB. Google ответил {}",
-            response.status()
-        ));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if bytes.len() + chunk.len() > MAX_ARCHIVE {
-            return Err("Архив Android Platform Tools слишком большой".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|failure| match failure {
+            fetch::Failure::Refused(status) => format!("Не удалось скачать ADB. Google ответил {status}"),
+            fetch::Failure::TooBig => "Архив Android Platform Tools слишком большой".into(),
+            fetch::Failure::Broken(error) => format!("Не удалось скачать ADB с сайта Google: {error}"),
+        })?;
     let cache = cache.to_path_buf();
     tokio::task::spawn_blocking(move || install(&cache, &bytes))
         .await

@@ -25,6 +25,7 @@ use std::{
 
 mod adb;
 mod discovery;
+mod fetch;
 
 include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
 
@@ -1142,45 +1143,50 @@ async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
     }
     app.log("Скачиваю прошивку с GitHub…");
     let mut url = option_env!("JARVIS_SETUP_ASSETS").map_or_else(|| release_url(REPO), str::to_owned);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(100))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let get = |url: &str| client.get(format!("{url}/{name}")).send();
-    let mut response = get(&url).await.map_err(|e| format!("Не удалось скачать {name}: {e}"))?;
-    if let Some(spare) = spare_release(&url, response.status().as_u16())
-        && let Ok(answer) = get(&spare).await
-        && answer.status().is_success()
+    let client = fetch::client(reqwest::redirect::Policy::default())?;
+    let mut answer = fetch_package(app, &client, &url, &name).await;
+    if let Err(fetch::Failure::Refused(status)) = &answer
+        && let Some(spare) = spare_release(&url, status.as_u16())
+        && let Ok(bytes) = fetch_package(app, &client, &spare, &name).await
     {
-        app.log("Основной адрес на GitHub недоступен, беру прошивку у организации YaJarvis");
-        (response, url) = (answer, spare);
+        app.log("Основной адрес на GitHub недоступен, прошивка взята у организации YaJarvis");
+        (answer, url) = (Ok(bytes), spare);
     }
-    let mut response = response
-        .error_for_status()
-        .map_err(|_| "Пакет для вашей колонки недоступен")?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let bytes = answer.map_err(|failure| package_failure(&name, failure))?;
+    let sums = fetch::download(&client, &format!("{url}/SHA256SUMS"), 64 << 10, RETRY_PAUSE, |_, _| {})
         .await
-        .map_err(|e| format!("Скачивание {name} с GitHub оборвалось: {e}"))?
-    {
-        if bytes.len() + chunk.len() > MAX_PAYLOAD {
-            return Err("Пакет больше допустимого размера".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let sums = client
-        .get(format!("{url}/SHA256SUMS"))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|_| "Контрольные суммы пакета недоступны")?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    verify_payload(&bytes, &sums, &name)?;
+        .map_err(|_| "Контрольные суммы пакета недоступны. Повторите установку")?;
+    verify_payload(&bytes, &String::from_utf8_lossy(&sums), &name)?;
     Ok(bytes)
+}
+
+/// Перед новой попыткой даём связи прийти в себя.
+const RETRY_PAUSE: Duration = Duration::from_secs(3);
+
+async fn fetch_package(app: &Setup, client: &reqwest::Client, url: &str, name: &str) -> Result<Vec<u8>, fetch::Failure> {
+    fetch::download(client, &format!("{url}/{name}"), MAX_PAYLOAD, RETRY_PAUSE, |have, whole| {
+        app.log(&broken_link(have, whole));
+    })
+    .await
+}
+
+fn broken_link(have: usize, whole: Option<usize>) -> String {
+    let mb = |bytes: usize| format!("{:.1}", bytes as f64 / 1048576.0).replace('.', ",");
+    match whole {
+        Some(whole) if have > 0 => format!("Связь с GitHub оборвалась, продолжаю с {} из {} МБ…", mb(have), mb(whole)),
+        _ => "Связи с GitHub нет, пробую ещё раз…".into(),
+    }
+}
+
+fn package_failure(name: &str, failure: fetch::Failure) -> String {
+    match failure {
+        fetch::Failure::Refused(_) => "Пакет для вашей колонки недоступен".into(),
+        fetch::Failure::TooBig => "Пакет больше допустимого размера".into(),
+        fetch::Failure::Broken(error) => format!(
+            "Скачать {name} с GitHub не получилось, связь обрывается: {error}. Включите VPN на компьютере и повторите. \
+             Или скачайте {name} и SHA256SUMS со страницы релиза на GitHub и положите рядом с установщиком"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1201,6 +1207,14 @@ mod address_tests {
             assert_eq!(address.adb_address, expected);
             assert_eq!(install.adb_address, expected);
         }
+    }
+
+    #[test]
+    fn a_broken_download_says_what_to_do() {
+        assert_eq!(super::broken_link(3 << 20, Some(9 << 20)), "Связь с GitHub оборвалась, продолжаю с 3,0 из 9,0 МБ…");
+        assert_eq!(super::broken_link(0, None), "Связи с GitHub нет, пробую ещё раз…");
+        let text = super::package_failure("station-arm64.zip", super::fetch::Failure::Broken("нет ответа".into()));
+        assert!(text.contains("VPN") && text.contains("SHA256SUMS") && text.contains("рядом с установщиком"), "{text}");
     }
 
     #[test]
