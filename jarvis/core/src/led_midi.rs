@@ -286,6 +286,12 @@ impl<const PIXELS: usize> Strip<PIXELS> {
         Some(Self { file, channels, physical_pixels, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None, sent: Vec::new() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &Path) -> Self {
+        let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        Self { file, channels: [0, 1, 2], physical_pixels: PIXELS, dirty: false, dim: 1.0, shown: [[0.0; 3]; PIXELS], from: None, sent: Vec::new() }
+    }
+
     /// Что сейчас горит: линейные цвета 0..1 после яркости и перехода.
     pub fn shown(&self) -> &[Rgb; PIXELS] {
         &self.shown
