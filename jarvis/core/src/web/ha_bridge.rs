@@ -1107,8 +1107,11 @@ mod tests {
             .update(|s| -> std::io::Result<()> {
                 s.ha_bridge_token = "bridge-secret-token-1234".into();
                 s.night.enabled = true;
-                s.night.from = "00:00".into();
-                s.night.to = "23:59".into();
+                // Ночь вокруг текущей минуты: с полуночи до 23:59 тест падал в последнюю минуту суток.
+                let now = s.now();
+                let hhmm = |t: jiff::Zoned| format!("{:02}:{:02}", t.hour(), t.minute());
+                s.night.from = hhmm(&now - jiff::ToSpan::hours(1));
+                s.night.to = hhmm(&now + jiff::ToSpan::hours(1));
                 Ok(())
             })
             .unwrap();

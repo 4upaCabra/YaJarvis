@@ -1289,11 +1289,14 @@ impl Display {
             });
             (vec![pickle], channels)
         } else {
-            let prefix = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
-                .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file())?;
-            let sync = [0, 1].map(|i| base.join(format!("{prefix}:sync:clock-{i}/brightness")));
+            let committed = ["cucumber", "pickle", "mini3pro", "orion"].into_iter()
+                .find(|p| base.join(format!("{p}:sync:clock-0/brightness")).is_file());
+            // Заводская прошивка Миди (factory-6): узлов общей записи нет, сегменты пишутся сразу (#383).
+            let prefix = committed.or_else(|| base.join("cucumber:white:clock-a1/brightness").is_file().then_some("cucumber"))?;
+            let sync: Vec<_> = committed.map(|p| [0, 1].map(|i| base.join(format!("{p}:sync:clock-{i}/brightness"))))
+                .into_iter().flatten().collect();
             let channels = SEGMENTS.map(|segment| Some(base.join(format!("{prefix}:white:clock-{segment}/brightness"))));
-            (sync.to_vec(), channels)
+            (sync, channels)
         };
         let drive = base.join("cucumber:sync:clock-0/brightness").is_file()
             .then(|| Drive::at(Path::new("/sys/bus/i2c/devices"))).flatten();
@@ -1525,6 +1528,34 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(node("sync:clock")).unwrap(), "0");
         display.restore();
         assert_eq!(fs::read_to_string(node("white:clockA0")).unwrap(), "0");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)] // имена светодиодов с двоеточием
+    #[test]
+    fn factory_midi_without_commit_nodes_still_has_a_display() {
+        let dir = std::env::temp_dir().join(format!("factory-clock-{}", std::process::id()));
+        let node = |name: &str| dir.join(format!("cucumber:{name}/brightness"));
+        let create = |name: &str| {
+            let path = node(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "0").unwrap();
+        };
+        for segment in &SEGMENTS[..44] {
+            create(&format!("white:clock-{segment}"));
+        }
+        assert!(Display::discover_at(&dir).is_none(), "не все сегменты на месте");
+        create("white:clock-deg");
+        let mut display = Display::discover_at(&dir).unwrap();
+        assert!(display.live([100; SEGMENTS.len()], Instant::now()));
+        assert_eq!(fs::read_to_string(node("white:clock-g4")).unwrap(), "255");
+        display.restore();
+        assert_eq!(fs::read_to_string(node("white:clock-g4")).unwrap(), "0");
+        // Один узел общей записи из двух — неизвестная схема, не трогаем.
+        create("sync:clock-0");
+        assert!(Display::discover_at(&dir).is_none());
+        create("sync:clock-1");
+        assert!(Display::discover_at(&dir).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

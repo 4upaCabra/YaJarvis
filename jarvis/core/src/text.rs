@@ -535,6 +535,32 @@ fn voice_messages_use_models_that_still_answer() {
     assert_eq!(stt_gemini_models("gemini-transcribe-1").len(), 2);
 }
 
+#[tokio::test]
+async fn a_silent_model_passes_the_voice_message_to_the_next_one() {
+    let path = std::env::temp_dir().join(format!("jarvis-stt-{}.json", crate::settings::rand_hex(6)));
+    let pool = crate::gemini_pool::GeminiPool::load(path.clone());
+    let s = Settings { gemini_key: "first-key-123456".into(), ..Default::default() };
+    let keys = vec![s.gemini_key.clone(), "second-key-123456".into()];
+    let models = ["new", "steady", "old"].map(String::from);
+    let says = |text: &str| Ok(json!({"candidates": [{"content": {"parts": [{"text": text}]}}]}));
+    let asked = std::sync::Mutex::new(vec![]);
+    let heard = first_transcript(&pool, &s, &keys, &models, |_, model| {
+        asked.lock().unwrap().push(model.clone());
+        std::future::ready(if model == "new" { says(" \n") } else { says("включи свет") })
+    }).await;
+    assert_eq!(heard.as_deref(), Ok("включи свет"));
+    assert_eq!(*asked.lock().unwrap(), ["new", "steady"], "ту же модель на втором ключе не спрашиваем");
+    // Все промолчали: так и говорим, а не «лимит» или «сервис недоступен».
+    asked.lock().unwrap().clear();
+    let heard = first_transcript(&pool, &s, &keys, &models, |_, model| {
+        asked.lock().unwrap().push(model.clone());
+        std::future::ready(if model == "old" { Err("503 UNAVAILABLE".into()) } else { says("") })
+    }).await;
+    assert_eq!(heard, Err("Речь не распознана".into()));
+    assert_eq!(*asked.lock().unwrap(), ["new", "steady", "old"], "каждую модель спрашиваем один раз");
+    let _ = std::fs::remove_file(path);
+}
+
 async fn stt_gemini(
     host: &crate::plugins::Host,
     pool: &crate::gemini_pool::GeminiPool,
@@ -545,7 +571,6 @@ async fn stt_gemini(
     language: Option<&str>,
     configured_model: &str,
 ) -> Result<String, String> {
-    let models = stt_gemini_models(configured_model);
     let prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."
@@ -561,27 +586,37 @@ async fn stt_gemini(
             ]
         }]
     });
+    let provider = host.provider("gemini")?;
+    first_transcript(pool, s, all_keys, &stt_gemini_models(configured_model), |key, model| {
+        provider.request("gemini", json!({"op": "text", "key": key, "model": model, "body": body}), Duration::from_secs(25))
+    })
+    .await
+}
+
+/// Спросить модели по очереди, пока одна не вернёт текст. Новые модели иногда отвечают пустотой там,
+/// где соседняя слышит речь (#423).
+async fn first_transcript<F: Future<Output = Result<Value, String>>>(
+    pool: &crate::gemini_pool::GeminiPool,
+    s: &Settings,
+    all_keys: &[String],
+    models: &[String],
+    ask: impl Fn(String, String) -> F,
+) -> Result<String, String> {
+    const SILENCE: &str = "Речь не распознана";
     let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-    let cands = pool.candidates(all_keys, &s.gemini_key, &models, crate::gemini_pool::now_unix());
+    let cands = pool.candidates(all_keys, &s.gemini_key, models, crate::gemini_pool::now_unix());
     if cands.is_empty() {
-        let f = pool.all_exhausted_failure(all_keys, &models, crate::gemini_pool::now_unix(), &tz);
+        let f = pool.all_exhausted_failure(all_keys, models, crate::gemini_pool::now_unix(), &tz);
         return Err(f.detail);
     }
-    let provider = host.provider("gemini")?;
+    let mut silent = false;
     let mut overloaded_models = std::collections::HashSet::new();
     let mut last_err: Option<String> = None;
     for (i, cand) in cands.iter().enumerate() {
         if overloaded_models.contains(&cand.model) {
             continue;
         }
-        match provider
-            .request(
-                "gemini",
-                json!({"op": "text", "key": &cand.key, "model": &cand.model, "body": body}),
-                Duration::from_secs(25),
-            )
-            .await
-        {
+        match ask(cand.key.clone(), cand.model.clone()).await {
             Ok(val) => {
                 pool.record_success(&cand.key, &cand.model);
                 let mut answer = String::new();
@@ -593,11 +628,12 @@ async fn stt_gemini(
                     }
                 }
                 let clean = answer.trim();
-                return if clean.is_empty() {
-                    Err("Речь не распознана".into())
-                } else {
-                    Ok(clean.to_string())
-                };
+                if !clean.is_empty() {
+                    return Ok(clean.to_string());
+                }
+                log::info!("STT (gemini): {} речи не услышала", cand.model);
+                silent = true;
+                overloaded_models.insert(cand.model.clone()); // с другим ключом услышит то же
             }
             Err(err) => {
                 log::warn!("STT (gemini): {} — {err}", cand.model);
@@ -631,9 +667,12 @@ async fn stt_gemini(
                     if i + 1 < cands.len() {
                         continue;
                     }
+                    if silent {
+                        break;
+                    }
                     let final_f = pool.all_exhausted_failure(
                         all_keys,
-                        &models,
+                        models,
                         crate::gemini_pool::now_unix(),
                         &tz,
                     );
@@ -642,6 +681,9 @@ async fn stt_gemini(
                 return Err(err);
             }
         }
+    }
+    if silent {
+        return Err(SILENCE.into());
     }
     Err(last_err.unwrap_or_else(|| "Все ключи Gemini в лимите".into()))
 }
