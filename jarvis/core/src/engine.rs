@@ -165,6 +165,11 @@ impl St {
         self.keep_replay = false;
         let heard = match self.replay.take() {
             Some(replay) => {
+                // A provider can call a tool before realtime.open returns.
+                // Check here so a failed open and a dropped stream share the guard.
+                if self.live.as_ref()?.dialog().acted() {
+                    return None;
+                }
                 self.hold_echo = replay.echo;
                 self.hold = replay.into_pcm();
                 self.hold_clean.clear();
@@ -859,6 +864,16 @@ pub fn loud(pcm: &[i16]) -> bool {
 }
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
+
+/// Открыть плеер под новую реплику. Если посреди разговора сменили колонку, реплика идёт уже на неё:
+/// в отключённую ушло бы начало ответа.
+pub(crate) fn resume_output(player: &Player, session: &dyn Session, loud: bool, speaking: bool) -> Result<(), &'static str> {
+    if (loud || session.addressed_audio()) && (!player.playing() || !speaking && player.moved()) {
+        player.start(session.rate()).map_err(|_| "не удалось открыть плеер")?;
+        player.set_boost(session.out_boost());
+    }
+    Ok(())
+}
 
 fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
     if pcm.is_empty() {
@@ -2359,6 +2374,10 @@ impl Engine {
                     let closing = live.as_ref().is_some_and(|session| {
                         session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
                     });
+                    let suppress_echo = hides_answer_echo(barge_enabled, muted_input);
+                    if let Some(session) = &live {
+                        session.input_state(heard, mic_muted, closing || suppress_echo);
+                    }
                     if let Some(v) = e.human_vad.get() {
                         if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
                             v.feed_multi(&clean, if playback_active { None } else { multi.as_deref() });
@@ -2392,7 +2411,7 @@ impl Engine {
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
-                            } else if hides_answer_echo(barge_enabled, muted_input) {
+                            } else if suppress_echo {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
                             } else if playback_active && barge_enabled {
@@ -4958,7 +4977,10 @@ impl Engine {
         let mut tick = Instant::now();
         let mut output_error = false;
         loop {
-            let received = out.recv_timeout(Duration::from_millis(20));
+            let mut received = out.recv_timeout(Duration::from_millis(20));
+            // Отменённое убираем из очереди раньше, чем его заберёт шёпот: счёт кусков идёт по очереди.
+            let cut = x.cut_output(&out, &mut received);
+            let cut_whisper = cut && whisper.take().is_some();
             let received = match (whisper.as_mut(), received) {
                 (Some(reply), Ok(pcm)) => {
                     reply.keep(pcm);
@@ -4973,6 +4995,31 @@ impl Engine {
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("stop");
                 return None;
+            }
+            let interrupt = |speaking: &mut bool, events: &mut DialogEvents| {
+                if *speaking {
+                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
+                    log::info!(
+                        "разговор: перебивание, сброс очереди ответа (защита от эха {})",
+                        if muted { "активна" } else { "неактивна" }
+                    );
+                }
+                x.playback("cut");
+                self.player.interrupt_now();
+                let mut st = self.st.lock().unwrap();
+                st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
+                st.playback_started_at = None;
+                st.playback_ends_at = None;
+                drop(st);
+                if *speaking {
+                    *speaking = false;
+                    events.speaking_end(true);
+                }
+                self.leds.set(Mode::Listening);
+                events.listening("interrupt", None);
+            };
+            if cut && (speaking || cut_whisper || self.player.playing() || !self.player.lag().is_zero()) {
+                interrupt(&mut speaking, &mut events);
             }
             match received {
                 Err(RecvTimeoutError::Disconnected) => {
@@ -4997,7 +5044,6 @@ impl Engine {
                         close(&sess);
                         return None;
                     }
-                    if x.dialog().acted() { self.st.lock().unwrap().replay = None; }
                     if let Some(failure) = x.last_failure() {
                         events.ended("error");
                         x.dialog().finish_turn(&failure.detail);
@@ -5055,14 +5101,14 @@ impl Engine {
                     if !x.dialog().muted() {
                         // Шёпот и тихий голос до обычного порога громкости не дотягивают.
                         let is_loud = if whisper.is_some() { peak(&pcm) > 60.0 } else { loud(&pcm) };
-                        // После перебивания плеер остановлен. А если посреди разговора сменили колонку,
-                        // новая реплика идёт уже на неё: в отключённую ушло бы начало ответа.
-                        if is_loud && (!self.player.playing() || !speaking && self.player.moved()) {
-                            let _ = self.start_voice(&*x);
-                        }
+                        // Перебивание закрывает плеер. Для помеченного ответа открываем его с первого куска,
+                        // даже тихого: пороги речи и эха при этом прежние.
+                        let start = resume_output(&self.player, &*x, is_loud, speaking);
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.
-                        let written = if p.engine == "chatgpt" && !p.is_classic() {
+                        let written = if let Err(e) = start {
+                            Err(e)
+                        } else if p.engine == "chatgpt" && !p.is_classic() {
                             self.player.write_rtc(&pcm, is_loud && !speaking)
                         } else {
                             self.player.write(&pcm).map(|()| true)
@@ -5075,6 +5121,7 @@ impl Engine {
                         // Failed writes and intentionally skipped silence are not speech.
                         let is_loud = is_loud && wrote;
                         if wrote {
+                            x.playback("pending");
                             output_error = false;
                             let now = Instant::now();
                             let delay = self.player.delay();
@@ -5112,6 +5159,7 @@ impl Engine {
                         if is_loud && !speaking {
                             speaking = true;
                             self.leds.set(Mode::Speaking);
+                            x.playback("active_est");
                             events.speaking_start();
                         } else if !is_loud && speaking {
                             let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
@@ -5123,6 +5171,7 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
+                                x.playback("drained_est");
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
                                     self.leds.set(Mode::Listening);
@@ -5150,26 +5199,8 @@ impl Engine {
             }
             if x.interrupted() {
                 whisper = None;
-                if speaking {
-                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
-                    log::info!(
-                        "разговор: перебивание, сброс очереди ответа (защита от эха {})",
-                        if muted { "активна" } else { "неактивна" }
-                    );
-                }
-                while out.try_recv().is_ok(){}
-                self.player.interrupt_now();
-                let mut st = self.st.lock().unwrap();
-                st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
-                st.playback_started_at = None;
-                st.playback_ends_at = None;
-                drop(st);
-                if speaking {
-                    speaking = false;
-                    events.speaking_end(true);
-                }
-                self.leds.set(Mode::Listening);
-                events.listening("interrupt", None);
+                while out.try_recv().is_ok() {}
+                interrupt(&mut speaking, &mut events);
             }
             if not_called_flag.load(Ordering::SeqCst) {
                 self.player.stop(true);
@@ -5230,6 +5261,7 @@ impl Engine {
                 continue;
             }
             tick = Instant::now();
+            if x.wants_playback() && self.player.lag().is_zero() { x.playback("empty"); }
             if speaking
                 && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + PLAYBACK_TAIL_GRACE)
             {
@@ -5239,6 +5271,7 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
+                x.playback("drained_est");
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
                     self.leds.set(Mode::Listening);
@@ -6782,7 +6815,7 @@ impl Engine {
     /// «Джарвис» посреди ответа: замолчать сразу, слушать новую фразу.
     fn interrupt(&self, sess: &Arc<dyn Session>, prob: f32) {
         log::info!("Джарвис: перебили словом (уверенность {prob:.2}) — замолкаю");
-        sess.dialog().mute();
+        sess.wake_interrupt();
         self.player.stop(true);
         let mut st = self.st.lock().unwrap();
         st.echo.stopped(Instant::now());
@@ -7965,6 +7998,20 @@ mod tests {
         let mut st = super::St { holding: true, hold: vec![800; 1600], keep_replay: true, ..Default::default() };
         assert_eq!(st.rewind(), Some(false));
         assert_eq!(st.hold.len(), 1600);
+    }
+
+    #[test]
+    fn spare_does_not_repeat_a_command_if_open_fails_after_a_tool_call() {
+        let now = std::time::Instant::now();
+        let session: std::sync::Arc<dyn crate::session::Session> = SpySession::new(now);
+        let mut st = super::St {
+            holding: true, hold: vec![800; 1600], keep_replay: true, ..Default::default()
+        };
+        super::handoff_initial_audio(&mut st, "provider", &[], now, 0, false, &session);
+        session.dialog().note_tool_call();
+        session.dialog().finish_turn("open failed");
+        assert_eq!(st.rewind(), None);
+        assert!(st.hold.is_empty());
     }
 
     #[test]
