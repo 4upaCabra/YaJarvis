@@ -396,17 +396,12 @@ impl Host {
                 && let Ok(plan) = inspect_archive(&mut zr)
                 && plan.manifest.kind != "module"
                 && !super::modules::is_embedded(&plan.manifest.id)
-                && super::modules::built_in(&plan.manifest.id)
+                && (super::modules::built_in(&plan.manifest.id) || published_sum(&plan.manifest, KNOWN_SUMS) == Some(digest(raw)))
             {
-                use sha2::{Digest, Sha256};
                 let id = plan.manifest.id.clone();
                 let ver = plan.manifest.version.clone();
-                let asset = if plan.manifest.kind == "rust" {
-                    format!("jarvis-plugin-{}.zip", super::arch())
-                } else {
-                    "jarvis-plugin.zip".to_owned()
-                };
-                let actual = hex::encode(Sha256::digest(raw));
+                let asset = release_asset(&plan.manifest);
+                let actual = digest(raw);
                 let base = official_release(&id, Some(&ver));
                 // Only an explicitly pinned test kit can install a bundled
                 // YouTube build before its public release checksums exist.
@@ -929,6 +924,16 @@ async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path:
 /// Суммы выпущенных официальных плагинов (scripts/plugin-checksums.py).
 const KNOWN_SUMS: &str = include_str!("../../../../plugins/checksums.txt");
 
+/// Имя архива в релизе плагина для этой колонки.
+fn release_asset(m: &Manifest) -> String {
+    if m.kind == "rust" { format!("jarvis-plugin-{}.zip", super::arch()) } else { "jarvis-plugin.zip".to_owned() }
+}
+
+/// Сумма выпущенного архива этой версии. По ней узнаём и плагины без зарезервированного имени, например «Яндекс Музыку».
+fn published_sum(m: &Manifest, known: &str) -> Option<String> {
+    jarvis_station::checksum(known, &format!("{}/{}/{}", m.id, m.version, release_asset(m)))
+}
+
 /// Оригинальный ли это архив официального плагина. Знакомую версию узнаём без сети: VPN ставят из файла
 /// как раз тогда, когда колонка не достаёт до GitHub.
 async fn is_original(m: &Manifest, asset: &str, actual: &str, known: &str, base: &str) -> Result<bool, String> {
@@ -1024,6 +1029,24 @@ pub(super) mod tests {
         // Незнакомую версию без GitHub не проверить: говорим об этом прямо и называем ту, что поставится.
         let error = is_original(&vpn("0.5.0"), "jarvis-plugin-arm64.zip", &ours, &known, nowhere).await.unwrap_err();
         assert!(error.contains("GitHub") && error.contains("0.4.0"), "{error}");
+    }
+
+    #[test]
+    fn official_lua_file_is_known_by_its_sum() {
+        // «Яндекс Музыка» не в списке зарезервированных имён, но её архив с нашего GitHub — официальный.
+        let plugin = |id: &str, version: &str, kind: &str| Manifest { id: id.into(), version: version.into(), kind: kind.into(), ..Default::default() };
+        let (ours, native) = ("a".repeat(64), "b".repeat(64));
+        let known = format!("{ours}  yandex-music/1.1.6/jarvis-plugin.zip\n{native}  vpn/0.5.0/jarvis-plugin-{}.zip\n", crate::plugins::arch());
+        assert_eq!(published_sum(&plugin("yandex-music", "1.1.6", "lua"), &known), Some(ours));
+        assert_eq!(published_sum(&plugin("vpn", "0.5.0", "rust"), &known), Some(native));
+        // Другая версия, чужой плагин и подмена типа официальными не становятся.
+        assert_eq!(published_sum(&plugin("yandex-music", "1.1.7", "lua"), &known), None);
+        assert_eq!(published_sum(&plugin("dice", "1.1.6", "lua"), &known), None);
+        assert_eq!(published_sum(&plugin("yandex-music", "1.1.6", "rust"), &known), None);
+        // Правленый архив с тем же именем и версией: сумма другая, поэтому он идёт как плагин из файла.
+        let changed = make_zip(&[("plugin.json", r#"{"id":"yandex-music","version":"1.1.6"}"#)]);
+        assert_ne!(published_sum(&plugin("yandex-music", "1.1.6", "lua"), KNOWN_SUMS), Some(digest(&changed)));
+        assert!(published_sum(&plugin("yandex-music", "1.1.6", "lua"), KNOWN_SUMS).is_some());
     }
 
     fn owner_host() -> (Arc<Host>, std::path::PathBuf) {
