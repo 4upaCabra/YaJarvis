@@ -20,6 +20,7 @@ mod wake_profiles;
 mod yandex_login;
 mod training;
 mod ha_bridge;
+mod ha_categories;
 mod homeassistant;
 mod home;
 mod home_vendor;
@@ -254,6 +255,7 @@ pub fn router(app: App) -> Router {
         .route("/api/home-assistant/sounds/play", post(homeassistant::play_sound))
         .route("/api/home-assistant/sounds/{id}", delete(homeassistant::delete_sound))
         .route("/api/home-assistant/panel", get(homeassistant::panel))
+        .route("/api/home-assistant/categories", post(ha_categories::update))
         .route("/api/home-assistant/control", post(homeassistant::control))
         .route("/api/home-assistant/phrases", get(homeassistant::phrases))
         .route("/api/home-assistant/vosk", get(homeassistant::vosk_status))

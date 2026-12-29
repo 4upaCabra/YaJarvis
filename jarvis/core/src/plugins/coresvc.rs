@@ -216,7 +216,7 @@ impl CoreServices {
                                 }
                                 return Ok(());
                             }
-                            "homeassistant" => st.home_assistant = after.clone(),
+                            "homeassistant" => st.set_home_assistant(after.clone()),
                             "xiaomi" => st.xiaomi = norm(&after),
                             "smartlife" => st.tuya = norm(&after),
                             _ => return Err(std::io::Error::other("настройки сервиса недоступны")),
