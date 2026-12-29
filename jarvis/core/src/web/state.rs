@@ -340,7 +340,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "mic_gain_db": s.mic_gain_db, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
                      "context": &s.context,
                      "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "home_via": s.home_via,
-                     "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "led": s.led, "train_mode": s.train_mode,
+                     "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "dns_servers": &s.dns_servers, "dns_mode": crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers).as_str(), "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
@@ -375,6 +375,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "repo": crate::PLUGINS_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,
     });
+    out["dns"] = crate::dns::info(&app.data_dir);
     let o = out.as_object_mut().unwrap();
     for (k, v) in catalog() {
         o.insert(k.clone(), v.clone());

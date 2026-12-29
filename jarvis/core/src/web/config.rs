@@ -81,6 +81,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "double_tap_scene",
         "alarm_prep",
         "local_domain",
+        "dns_servers",
+        "dns_mode",
         "dev_mode",
         "language",
         "led",
@@ -121,7 +123,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "zigbee_enabled" {
+        if k == "dns_servers" {
+            let text = v
+                .as_str()
+                .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
+            out[k] = json!(crate::dns::normalize_text(text).map_err(invalid)?);
+        } else if k == "dns_mode" {
+            let mode = v.as_str().ok_or_else(|| invalid("Режим DNS должен быть строкой"))?.trim().to_ascii_lowercase();
+            if !["", "auto", "dhcp", "custom"].contains(&mode.as_str()) {
+                return Err(invalid("Неизвестный режим DNS"));
+            }
+            out[k] = json!(mode);
+        } else if k == "zigbee_enabled" {
             let on = v
                 .as_bool()
                 .ok_or_else(|| invalid("zigbee_enabled должен быть true/false"))?;
@@ -250,6 +263,14 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
             out[k] = v.clone();
         }
     }
+    // Старый клиент шлёт только dns_servers: непустые серверы включают режим custom.
+    if input.contains_key("dns_servers") && !input.contains_key("dns_mode") {
+        let custom = out["dns_servers"].as_str().is_some_and(|s| !s.is_empty());
+        out["dns_mode"] = json!(if custom { "custom" } else { "auto" });
+    }
+    if touches_dns(v) && out["dns_mode"] == "custom" && out["dns_servers"].as_str().unwrap_or_default().is_empty() {
+        return Err(invalid("Укажите хотя бы один DNS-сервер"));
+    }
     let mut next: Settings = serde_json::from_value(out)?;
     timezone(&next.timezone)?;
     if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
@@ -334,7 +355,34 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     *s = next;
     Ok(())
 }
+fn touches_dns(v: &Value) -> bool {
+    v.get("dns_servers").is_some() || v.get("dns_mode").is_some()
+}
+
+/// DNS применяется до записи настроек: если сеть его не приняла, настройка остаётся прежней.
+/// Unbound при этом перезапускается, поэтому работаем в отдельном потоке и без замка настроек.
+async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
+    let mut next = app.store.get();
+    patch_settings(&mut next, v).map_err(|e| e.to_string())?;
+    let data_dir = app.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mode = crate::dns::Mode::effective(&next.dns_mode, &next.dns_servers);
+        let entries = crate::dns::servers(&next.dns_servers);
+        if mode == crate::dns::Mode::Custom {
+            crate::dns::answers(&entries)?;
+        }
+        crate::dns::apply(&data_dir, mode, &entries)
+    })
+    .await
+    .map_err(|_| "внутренняя ошибка".to_string())?
+}
+
 pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    if touches_dns(&v)
+        && let Err(e) = apply_dns(&app, &v).await
+    {
+        return bad(e);
+    }
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
     }

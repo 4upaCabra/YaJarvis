@@ -36,6 +36,7 @@ mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
+mod dns;
 mod mini1;
 mod home;
 mod jlog;
@@ -167,7 +168,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("core-info") {
         let image = jarvis_station::Image { format: jarvis_station::IDENTITY.into(), version: version().into(),
             arch: jarvis_station::arch().into(), modules: plugins::compiled_modules() };
-        println!("{}", serde_json::to_string(&image).unwrap());
+        let mut info = serde_json::to_value(&image).unwrap();
+        info["dns_filter"] = true.into();
+        println!("{}", serde_json::to_string(&info).unwrap());
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("patch-launch") {
@@ -182,6 +185,58 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("modules") {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-sync") {
+        // старый хук 20-jarvis-dns мог вызвать dns-sync до обновления; не поднимаем демон из dhcpcd
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-filter") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Some(dir) = args.first() {
+            let data_dir = std::path::Path::new(dir);
+            jlog::init();
+            if let Ok(data) = std::fs::read(data_dir.join("settings.json"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&data)
+                && let Some(tz) = settings.get("timezone").and_then(|v| v.as_str())
+            {
+                jlog::set_timezone(tz);
+            }
+            logkeep::start(data_dir);
+        }
+        let result = match (args.first(), args.get(1), args.get(2)) {
+            (Some(dir), Some(conf), Some(uservers)) => dns::cli_filter(
+                std::path::Path::new(dir),
+                std::path::Path::new(conf),
+                uservers,
+            ),
+            _ => Err("usage: jarvis dns-filter <data_dir> <conf> <uservers>".into()),
+        };
+        match result {
+            Ok(Some(warning)) => {
+                log::warn!("DNS: {warning}");
+                logkeep::flush();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("DNS: {e}");
+                logkeep::flush();
+                eprintln!("DNS: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-restore-hook") {
+        let dir = std::env::args().nth(2);
+        let result = match dir.as_deref() {
+            Some(dir) => dns::restore_hook(std::path::Path::new(dir)),
+            None => Err("usage: jarvis dns-restore-hook <data_dir>".into()),
+        };
+        if let Err(e) = result {
+            eprintln!("DNS: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version" | "-v" | "-V")) {
@@ -1100,6 +1155,7 @@ async fn run(f: Flags, store: settings::Store) {
     log::info!("запуск: включаю распознавание");
     engine.run(det);
     mic_stats::spawn_watch(store.clone());
+    dns::init(store.clone(), f.data.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");

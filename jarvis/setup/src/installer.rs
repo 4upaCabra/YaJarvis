@@ -1920,6 +1920,9 @@ if [ "$manual" = 1 ]; then
     cp "$s/S98jarvisd" "$d/S98jarvisd"
     chmod 755 "$d/S98jarvisd"
 fi
+if [ -x "$d/jarvisd" ] && "$d/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
+    "$d/jarvisd" dns-restore-hook "$d"
+fi
 {STOP_OLD_JARVIS_SH}
 for manifest in "$s"/module-*.json; do
     if [ -f "$manifest" ]; then
@@ -2083,6 +2086,8 @@ mod mic_and_script_tests {
         assert!(plain.contains("jarvis-vqe-arm64"));
         assert!(plain.contains("jarvis-bio-arm64"));
         assert!(!plain.contains("$s/backup"));
+        let hook_cleanup = plain.find("\"$d/jarvisd\" dns-restore-hook \"$d\"").unwrap();
+        assert!(hook_cleanup < plain.find("if [ -x \"$d/jarvisd.sh\" ]").unwrap());
 
         let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();
         assert!(with_backup.contains("cp -rf \"$s/backup/.\" \"$d/\""));

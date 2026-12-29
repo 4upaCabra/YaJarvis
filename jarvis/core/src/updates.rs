@@ -560,6 +560,7 @@ impl Updater {
                     .into(),
             );
         }
+        crate::dns::restore_hook(&self.data)?;
         if std::env::var_os("JARVIS_READY_PATH").is_some() {
             let pending = Pending {
                 version: image.version,
