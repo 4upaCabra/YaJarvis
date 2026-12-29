@@ -539,6 +539,7 @@ async fn run(f: Flags, store: settings::Store) {
         let host = host.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
+            home::save_now();
             host.stop_all().await;
             led::release_for_exit();
             std::process::exit(0);
@@ -551,6 +552,7 @@ async fn run(f: Flags, store: settings::Store) {
             if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
+                home::save_now();
                 host.stop_all().await;
                 led::release_for_exit();
                 std::process::exit(0);
@@ -1048,7 +1050,7 @@ async fn run(f: Flags, store: settings::Store) {
     memory.set_summarizer(Some(engine.summarizer()));
     log::info!("запуск: включаю распознавание");
     engine.run(det);
-    mic_stats::spawn_watch();
+    mic_stats::spawn_watch(store.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");
