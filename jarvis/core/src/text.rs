@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl Engine {
     pub async fn text_turn(self: Arc<Self>, text: String, speak: bool) {

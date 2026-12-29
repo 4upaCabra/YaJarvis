@@ -1774,8 +1774,6 @@ pub(crate) fn normalize_music_control_command(command: &str, user_text: Option<&
     fixed.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
-/// или просят лайки либо плейлист.
 tokio::task_local! {
     /// Просьба из текстового чата. В разговоре голосом её хранит `session_ctx`.
     pub(crate) static ASKED: String;
@@ -1793,6 +1791,8 @@ fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user:
     (wave && !user.trim().is_empty() && !fastcmd::norm_text(user).contains("волн")).then_some(false)
 }
 
+/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
+/// или просят лайки либо плейлист.
 fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &str, user_text: Option<&str>) -> bool {
     crate::music::parse_query_intent(query).is_none()
         && !query.contains("://")

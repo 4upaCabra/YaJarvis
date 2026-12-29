@@ -13,7 +13,7 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn parse_alarm_volume(v: &Value) -> Result<u8, &'static str> {
     let Some(n) = v.as_i64() else {

@@ -8489,25 +8489,25 @@ mod tests {
         let watch = &timers.stopwatch;
         let now = engine.store.get().now();
 
-        engine.on_command("продолжи", None);
+        engine.on_command("продолжи", None, super::Ear::Keen);
         assert!(!watch.active());
         let reset = watch.snapshot();
         watch.apply(Action::Start);
-        engine.on_command("стоп", Some(0.20));
+        engine.on_command("стоп", Some(0.20), super::Ear::Keen);
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("пауза", Some(0.95));
+        engine.on_command("пауза", Some(0.95), super::Ear::Keen);
         assert_eq!(watch.snapshot()["paused"], true);
         assert!(watch.active());
-        engine.on_command("продолжи", None);
+        engine.on_command("продолжи", None, super::Ear::Keen);
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("стоп", None);
+        engine.on_command("стоп", None, super::Ear::Keen);
         assert_eq!(watch.snapshot(), reset);
-        engine.on_command("продолжи", None);
-        engine.on_command("продолжай", None);
+        engine.on_command("продолжи", None, super::Ear::Keen);
+        engine.on_command("продолжай", None, super::Ear::Keen);
         assert_eq!(watch.snapshot(), reset);
 
         watch.apply(Action::Start);
-        engine.on_command("пауза", None);
+        engine.on_command("пауза", None, super::Ear::Keen);
         let pause = watch.paused_at().unwrap();
         for other in ["не продолжай", "продолжай музыку", "стоп"] {
             assert!(engine.stopwatch_short_command(other, Some(pause)).is_none());
@@ -8515,17 +8515,17 @@ mod tests {
         assert_eq!(watch.paused_at(), Some(pause));
         assert!(engine.stopwatch_short_command("Продолжай!", Some(pause)).is_some());
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("пауза", None);
-        engine.on_command("стоп", None);
+        engine.on_command("пауза", None, super::Ear::Keen);
+        engine.on_command("стоп", None, super::Ear::Keen);
         assert_eq!(watch.snapshot(), reset);
 
         watch.apply(Action::Start);
-        engine.on_command("пауза", None);
+        engine.on_command("пауза", None, super::Ear::Keen);
         assert!(engine.stopwatch_short_command("продолжай", Some(pause)).is_none());
         assert_eq!(watch.snapshot()["paused"], true);
-        engine.on_command("продолжай", None);
+        engine.on_command("продолжай", None, super::Ear::Keen);
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("стоп", None);
+        engine.on_command("стоп", None, super::Ear::Keen);
 
         watch.apply(Action::Start);
         assert_eq!(timers.handle_voice("Джарвис, сбрось таймер", &now).unwrap(), "Секундомер сброшен.");
@@ -8538,10 +8538,10 @@ mod tests {
         assert_eq!(watch.snapshot()["running"], true);
         timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
         timers.check_due(now.timestamp().as_second(), &now).unwrap();
-        engine.on_command("стоп", None);
+        engine.on_command("стоп", None, super::Ear::Keen);
         assert!(!timers.is_ringing());
         assert_eq!(watch.snapshot()["running"], true);
-        engine.on_command("пауза", None);
+        engine.on_command("пауза", None, super::Ear::Keen);
         assert_eq!(watch.snapshot()["paused"], true);
         let _ = std::fs::remove_dir_all(dir);
     }

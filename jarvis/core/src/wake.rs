@@ -33,6 +33,7 @@ pub struct Detector {
     multi_oww: Option<(MultiOww, Vec<WakeSlot>)>,
     extra_kws: Vec<(Kws, WakeSlot)>,
     last_prob: f32,
+    default_prob: f32,
     // ID of the selected wake model, distinct from the assistant's profile_id.
     training: Option<(String, String)>,
     near_wake: Option<NearWake>,
@@ -44,6 +45,7 @@ impl Detector {
             multi_oww: None,
             extra_kws: Vec::new(),
             last_prob: 0.0,
+            default_prob: 0.0,
             training: None,
             near_wake: None,
         }
@@ -81,6 +83,7 @@ impl Detector {
         })
     }
 
+    /// Насколько уверенно в последнем куске слышно основное слово.
     pub fn default_prob(&self) -> f32 {
         self.default_prob
     }
@@ -114,6 +117,7 @@ impl Detector {
     pub fn feed_in(&mut self, pcm: &[i16], tuning: Option<WakeTuning>) -> Option<WakeHit> {
         let mut oww_hit: Option<WakeHit> = None;
         let mut max_p = 0.0f32;
+        let mut default_p = 0.0f32;
         self.near_wake = None;
 
         if let Some((oww, slots)) = &mut self.multi_oww {
@@ -135,6 +139,7 @@ impl Detector {
             }
             max_p = max_p.max(oww.last_prob());
             if let Some(idx) = default_slot {
+                default_p = oww.head_last_prob(idx);
                 self.near_wake = oww.head_near_wake(idx);
             }
         }
@@ -148,8 +153,11 @@ impl Detector {
             };
             let lp = kws.last_prob();
             max_p = max_p.max(lp);
-            if slot.is_default && let Some(score) = kws.near_wake() {
-                self.near_wake = Some(score);
+            if slot.is_default {
+                default_p = default_p.max(lp);
+                if let Some(score) = kws.near_wake() {
+                    self.near_wake = Some(score);
+                }
             }
             if hit {
                 let wp = kws.wake_prob();
@@ -169,6 +177,7 @@ impl Detector {
         }
 
         self.last_prob = max_p;
+        self.default_prob = default_p;
 
         match (oww_hit, kws_hit) {
             (Some(oh), Some((win_idx, kh))) => {
@@ -425,6 +434,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
         multi_oww,
         extra_kws,
         last_prob: 0.0,
+        default_prob: 0.0,
         training: training_key.map(|key| (s.wake_profile.clone(), key)),
         near_wake: None,
     };
