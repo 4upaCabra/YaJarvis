@@ -1,7 +1,7 @@
 //! Полнодуплексная диагностика речи и детекция перебивания поверх WebRTC AEC3 + NS.
 //! Модели активации остаются на своих исходных каналах.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::{Duration, Instant}};
 
 use jarvis_dsp::echo::CaptureStats;
 
@@ -69,11 +69,74 @@ pub(super) fn detector_gain(mic_gain: Option<f32>) -> f32 {
     mic_gain.map_or(1.0, |gain| gain.clamp(1.0, crate::cloud_voice::GEMINI_GAIN_OVER_REPLY))
 }
 
+/// Сколько собственного голоса колонка слышит сквозь эхоподавление. Уровни здесь приведены к условиям замера:
+/// громкость 75 %, усиление микрофона 12 дБ. На других колонках и настройках они растут и падают вместе со `scale`.
+#[derive(Default)]
+pub(super) struct OwnVoice {
+    learned: f64,
+    stopped: Option<(Instant, f64)>,
+}
+
+impl OwnVoice {
+    /// Обрывки ответа на Миди доходят до 160, голос хозяина через комнату — 160–1300.
+    const SURE: f64 = 220.0;
+    const VOLUME: f64 = 7.5;
+    const MIC_DB: i64 = 12;
+    const TOP: f64 = 900.0;
+    /// Детектор речи находит человека не позже чем через 1,2 с, расшифровка приходит ещё позже.
+    const VAD_WAIT: Duration = Duration::from_millis(1500);
+    const WORDS_WAIT: Duration = Duration::from_millis(2500);
+
+    /// Во сколько раз обрывки сильнее замеренных при этом усилении микрофона и громкости.
+    /// Без детектора речи громкость порог не поднимает, иначе громкий ответ будет не перебить.
+    pub(super) fn scale(mic_db: i64, volume: f64, vad: bool) -> f64 {
+        let volume = if vad { volume } else { volume.min(Self::VOLUME) };
+        let db = (mic_db - Self::MIC_DB) as f64 + crate::speakervol::voice_louder_db(volume, Self::VOLUME);
+        10f64.powf(db / 20.0)
+    }
+
+    /// С какого уровня верим голосу без детектора речи. `boosted`: звук для детектора усилен, и обрывки вместе с ним.
+    pub(super) fn sure(&self, boosted: bool) -> f64 {
+        if boosted { self.learned.max(Self::SURE) } else { self.learned }
+    }
+
+    /// Во сколько раз ослабить обрывок для модели, чтобы на любой колонке он был не громче, чем при замере.
+    pub(super) fn hush(&self, scale: f64) -> f32 {
+        (Self::SURE / (self.sure(true) * scale)).min(1.0) as f32
+    }
+
+    /// Ответ прерван, а детектор речи молчит. Человек это был или мы сами, покажут следующие секунды.
+    pub(super) fn stopped(&mut self, now: Instant, level: f64) { self.stopped = Some((now, level)); }
+
+    pub(super) fn forget(&mut self) { self.stopped = None; }
+
+    pub(super) fn waiting(&self) -> bool { self.stopped.is_some() }
+
+    /// Детектор речи промолчал и слов не было — ответ прервал наш же голос. Запоминаем его уровень, и такой звук
+    /// больше не прерывает. `words`: сколько прошло с последних слов человека. Возвращает новый порог.
+    pub(super) fn learn(&mut self, now: Instant, human: bool, words: Duration) -> Option<f64> {
+        let (at, level) = self.stopped?;
+        let passed = now.saturating_duration_since(at);
+        if (human && passed < Self::VAD_WAIT) || words <= passed {
+            self.stopped = None;
+        } else if passed >= Self::WORDS_WAIT {
+            self.stopped = None;
+            let level = (level * 1.5).min(Self::TOP);
+            if level > self.learned {
+                self.learned = level;
+                return Some(level);
+            }
+        }
+        None
+    }
+}
+
 /// Детектор встречной речи (double-talk) на очищенном после AEC3+NS сигнале.
 /// Не режет поток во время пауз и работает только для мгновенного сброса хвоста ответа при перебивании.
 pub(super) struct DoubleTalkDetector {
     recent: Vec<i16>,
     frames: VecDeque<(usize, bool, bool)>,
+    loudest: f64,
     samples: usize,
     floor: f64,
     triggered: bool,
@@ -96,6 +159,7 @@ impl Default for DoubleTalkDetector {
         Self {
             recent: Vec::new(),
             frames: VecDeque::new(),
+            loudest: 0.0,
             samples: 0,
             floor: 35.0,
             triggered: false,
@@ -195,7 +259,17 @@ impl DoubleTalkDetector {
     }
 
     /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
+    #[cfg(test)]
     pub(super) fn observe(&mut self, clean: &[i16], human: bool, stats: CaptureStats) -> bool {
+        self.observe_over(clean, 0.0, human, stats)
+    }
+
+    /// Самый громкий звук фразы, которая прервала ответ.
+    pub(super) fn loudest(&self) -> f64 { self.loudest }
+
+    /// То же, но звуку тише `sure` верим, только когда детектор речи слышит человека: это может быть наш же голос.
+    pub(super) fn observe_over(&mut self, clean: &[i16], sure: f64, human: bool, stats: CaptureStats) -> bool {
+        let sure = if human { 0.0 } else { sure };
         if clean.is_empty() {
             return false;
         }
@@ -229,8 +303,13 @@ impl DoubleTalkDetector {
             } else if self.echo_leaking(stats) {
                 threshold = threshold.max(if human { 165.0 } else { 190.0 });
             }
-            let active = !residual_echo && level > threshold;
+            let active = !residual_echo && level > threshold.max(sure);
             let pulse = active && voiced(&self.recent);
+            if active {
+                self.loudest = level.max(self.loudest * 0.9);
+            } else {
+                self.loudest *= 0.9;
+            }
 
             // Пол поднимается только от ровного остаточного фона, но не от голоса пользователя.
             if !pulse && level < self.floor * 2.5 {
@@ -442,6 +521,104 @@ mod tests {
         }
         let at = found.expect("distant speech must stop the reply");
         assert!((60..75).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn scraps_of_our_own_voice_do_not_stop_the_reply() {
+        // Прошивка Миди убирает эхо, но пропускает обрывки. Усиление для ИИ 10 дБ и тихий микрофон — ещё вдвое.
+        let gain = 10f64.powf(0.5) * 2.0;
+        let stats = |level| CaptureStats { firmware_clean: true, echo_active: false, ..converged_stats(level, level) };
+        // Обрывок 120 мс каждые 0,8 с; на каком кадре ответ оборвётся.
+        let stopped_at = |level: f32, human: bool, sure: f64| {
+            let mut det = DoubleTalkDetector::default();
+            (0..400).find(|i| {
+                let amp = if i % 80 < 12 { level / 0.45 } else { 15.0 };
+                let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, amp)).collect();
+                let raw = rms(&frame) as f32;
+                det.observe_over(&crate::cloud_voice::louder(&frame, gain as f32), sure * gain, human, stats(raw))
+            })
+        };
+        let own = OwnVoice::default();
+        let stopped = |level, human| stopped_at(level, human, own.sure(true) * OwnVoice::scale(12, 7.5, true));
+        for level in [62.0, 133.0, 160.0] {
+            assert_eq!(stopped(level, false), None, "обрывок {level} оборвал ответ");
+        }
+        assert!(stopped(62.0, true).is_some_and(|i| i < 12), "тихий человек перебивает");
+        assert!(stopped(400.0, false).is_some_and(|i| i < 12), "громкий голос перебивает и без детектора речи");
+
+        // Полная громкость и микрофон +15 дБ: те же обрывки в три раза сильнее.
+        let loud = own.sure(true) * OwnVoice::scale(15, 10.0, true);
+        assert_eq!(stopped_at(160.0 * 3.1, false, loud), None);
+        assert!(stopped_at(160.0, true, loud).is_some_and(|i| i < 12), "человека детектор речи слышит и на полной громкости");
+    }
+
+    #[test]
+    fn own_voice_scale_follows_the_microphone_and_the_volume() {
+        let scale = OwnVoice::scale;
+        assert!((scale(12, 7.5, true) - 1.0).abs() < 0.001);
+        assert!((scale(0, 7.5, true) - 0.251).abs() < 0.002, "без усиления микрофона тихий голос не теряем");
+        assert!((scale(18, 7.5, true) - 1.995).abs() < 0.01);
+        let by_volume: Vec<_> = (0..=10).map(|v| scale(12, f64::from(v), true)).collect();
+        assert!(by_volume.windows(2).all(|p| p[0] < p[1]), "{by_volume:?}");
+        assert!((2.0..2.5).contains(&by_volume[10]) && by_volume[4] < 0.36, "{by_volume:?}");
+        assert_eq!(scale(12, 10.0, false), scale(12, 7.5, false), "без детектора речи выше не поднимаем");
+        assert!(scale(12, 4.0, false) < 0.36);
+
+        // Модель слышит обрывок не громче, чем при замере, на любой громкости и с любым микрофоном.
+        let own = OwnVoice::default();
+        for (mic, volume) in [(0, 3.0), (12, 7.5), (15, 10.0), (42, 10.0)] {
+            let scale = scale(mic, volume, true);
+            let heard = 160.0 * scale * f64::from(own.hush(scale));
+            assert!(heard <= 160.5, "{mic} дБ, громкость {volume}: {heard}");
+        }
+        assert_eq!(own.hush(0.25), 1.0, "тихий звук не трогаем");
+    }
+
+    #[test]
+    fn a_false_stop_teaches_the_speaker_its_own_voice() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let silent = Duration::MAX;
+        // (через сколько мс детектор речи услышал человека, через сколько пришли слова)
+        let after = |own: &mut OwnVoice, level: f64, human: Option<u64>, words: Option<u64>| {
+            own.stopped(t0, level);
+            (0..400u64).map(|i| i * 10).filter_map(|ms| {
+                let said = words.filter(|w| ms >= *w).map_or(silent, |w| Duration::from_millis(ms - w));
+                own.learn(at(ms), human.is_some_and(|h| ms >= h), said).map(|_| ms)
+            }).next()
+        };
+        let mut own = OwnVoice::default();
+        assert_eq!(own.sure(false), 0.0, "другим сервисам порог нужен, только если колонка ошиблась");
+        assert_eq!(after(&mut own, 300.0, Some(1200), None), None, "человека услышал детектор речи");
+        assert_eq!(after(&mut own, 300.0, None, Some(2000)), None, "пришли слова");
+        assert_eq!(own.sure(false), 0.0);
+        assert_eq!(after(&mut own, 300.0, Some(1900), None), Some(2500), "человек удивился уже после обрыва");
+        assert_eq!((own.sure(false), own.sure(true)), (450.0, 450.0));
+        assert_eq!(after(&mut own, 200.0, None, None), None, "тише известного");
+        assert!(after(&mut own, 9000.0, None, None).is_some());
+        assert_eq!(own.sure(false), OwnVoice::TOP, "человека всё равно можно услышать");
+
+        let mut own = OwnVoice::default();
+        own.stopped(t0, 300.0);
+        own.forget();
+        assert_eq!(own.learn(at(5000), false, silent), None, "разговор закончили раньше: вывода нет");
+
+        // Тот же обрывок после урока ответ не прерывает, человек прерывает.
+        let mut own = OwnVoice::default();
+        let stats = |level| CaptureStats { firmware_clean: true, echo_active: false, ..converged_stats(level, level) };
+        let run = |own: &OwnVoice, level: f64, human: bool| {
+            let mut det = DoubleTalkDetector::default();
+            (0..30).any(|i| {
+                let frame: Vec<i16> = (i * 160..(i + 1) * 160).map(|n| speech(n, (level / 0.45) as f32)).collect();
+                det.observe_over(&frame, own.sure(false), human, stats(level as f32))
+            }).then(|| det.loudest())
+        };
+        let level = run(&own, 200.0, false).expect("первый раз ошиблась");
+        assert!((120.0..320.0).contains(&level), "{level}");
+        assert!(after(&mut own, level, None, None).is_some());
+        assert_eq!(run(&own, 200.0, false), None);
+        assert!(run(&own, 200.0, true).is_some());
+        assert!(run(&own, 700.0, false).is_some());
     }
 
     #[test]

@@ -1867,6 +1867,16 @@ pub fn voice_trim(level: f64) -> f64 {
     10f64.powf(-cut / 20.0)
 }
 
+/// На сколько децибел голос Джарвиса на громкости `level` слышнее, чем на громкости `than`.
+pub fn voice_louder_db(level: f64, than: f64) -> f64 {
+    let db = |level: f64| {
+        let level = level.clamp(0.0, 10.0);
+        let low = (level as usize).min(9);
+        MIDI_DB[low] + (MIDI_DB[low + 1] - MIDI_DB[low]) * (level - low as f64) + 20.0 * voice_trim(level).log10()
+    };
+    db(level) - db(than)
+}
+
 /// Громкость колонки 0..10 для поправки голоса: читается в фоне не чаще раза в 3 с — звук не ждёт amixer.
 pub fn speaker_level() -> f64 {
     if let Some(level) = alarm_active_level() {
