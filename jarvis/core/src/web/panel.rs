@@ -103,14 +103,16 @@ fn default_bg_opacity() -> f32 {
 struct BuiltinTheme {
     id: &'static str,
     name: &'static str,
+    description: &'static str,
     scheme: &'static str,
     vars: &'static [(&'static str, &'static str)],
 }
 
-/// В ядре одна тема, остальные ставятся из каталога, как плагины.
+/// Четыре лёгкие темы прямо в ядре: стандартная, светлая, AMOLED и изумруд. Остальные ставятся из каталога.
 const DEFAULT_THEME: BuiltinTheme = BuiltinTheme {
     id: "default",
     name: "Стандартная",
+    description: "Стандартная тёмная тема панели YaJarvis.",
     scheme: "dark",
     vars: &[
         ("--bg0", "#121218"),
@@ -143,10 +145,11 @@ const DEFAULT_THEME: BuiltinTheme = BuiltinTheme {
     ],
 };
 
-/// Основа светлых тем: недостающие в файле темы цвета берутся отсюда. Сама по себе в списке не показывается.
+/// Встроенная светлая тема и основа для недостающих оттенков других светлых тем.
 const LIGHT_BASE: BuiltinTheme = BuiltinTheme {
     id: "light",
     name: "Светлая",
+    description: "Светлая панель с тёплым оранжевым акцентом. Хорошо видна днём.",
     scheme: "light",
     vars: &[
         ("--bg0", "#eef1f6"),
@@ -179,7 +182,79 @@ const LIGHT_BASE: BuiltinTheme = BuiltinTheme {
     ],
 };
 
-const BUILTIN_THEMES: &[BuiltinTheme] = &[DEFAULT_THEME];
+const OLED_THEME: BuiltinTheme = BuiltinTheme {
+    id: "oled",
+    name: "AMOLED",
+    description: "Чистый чёрный фон: на экранах OLED чёрные места не светятся.",
+    scheme: "dark",
+    vars: &[
+        ("--bg0", "#000000"),
+        ("--bg", "#000000"),
+        ("--card", "#0b0b0f"),
+        ("--raise", "#14141b"),
+        ("--raise2", "#1e1e28"),
+        ("--line", "#22222d"),
+        ("--line2", "#2c2c3a"),
+        ("--line3", "#3e3e50"),
+        ("--soft-line", "rgb(255 255 255 / 0.08)"),
+        ("--soft", "#0b0b0f"),
+        ("--fg", "#f7f7fa"),
+        ("--fg2", "#a2a2b0"),
+        ("--fg3", "#7a7a89"),
+        ("--ink2", "#d2d2dc"),
+        ("--acc", "#ff8c43"),
+        ("--acc-ink", "#ffb680"),
+        ("--acc-soft", "#2e1d14"),
+        ("--on-acc", "#211309"),
+        ("--ok", "#4ccf86"),
+        ("--ok-soft", "#13291d"),
+        ("--warn", "#e2a336"),
+        ("--bad", "#ff8a80"),
+        ("--bad-soft", "#331818"),
+        ("--radius", "16px"),
+        ("--bg-glow", "rgb(255 140 67 / 0.08)"),
+        ("--side-bg", "#050507"),
+        ("--chat-bg", "#060609"),
+    ],
+};
+
+const EMERALD_THEME: BuiltinTheme = BuiltinTheme {
+    id: "emerald",
+    name: "Изумруд",
+    description: "Тёмно-зелёная панель с зелёным акцентом.",
+    scheme: "dark",
+    vars: &[
+        ("--bg0", "#0c1311"),
+        ("--bg", "#101916"),
+        ("--card", "#16221e"),
+        ("--raise", "#1e2e29"),
+        ("--raise2", "#283d36"),
+        ("--line", "#283b34"),
+        ("--line2", "#334b42"),
+        ("--line3", "#46665b"),
+        ("--soft-line", "rgb(110 231 183 / 0.10)"),
+        ("--soft", "#16221e"),
+        ("--fg", "#edf7f3"),
+        ("--fg2", "#9fbdb2"),
+        ("--fg3", "#78998d"),
+        ("--ink2", "#c6ded5"),
+        ("--acc", "#3ccf7a"),
+        ("--acc-ink", "#8ceab3"),
+        ("--acc-soft", "#173626"),
+        ("--on-acc", "#082013"),
+        ("--ok", "#45e08a"),
+        ("--ok-soft", "#153827"),
+        ("--warn", "#e6b445"),
+        ("--bad", "#ff847c"),
+        ("--bad-soft", "#3b1f21"),
+        ("--radius", "16px"),
+        ("--bg-glow", "rgb(60 207 122 / 0.14)"),
+        ("--side-bg", "#0e1613"),
+        ("--chat-bg", "#121c18"),
+    ],
+};
+
+const BUILTIN_THEMES: &[BuiltinTheme] = &[DEFAULT_THEME, LIGHT_BASE, OLED_THEME, EMERALD_THEME];
 
 fn themes_root(data_dir: &FsPath) -> PathBuf {
     data_dir.join("panel").join("themes")
@@ -613,7 +688,9 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
              .b.him { background: var(--raise); color: var(--fg); }\n\
              .b.me { background: color-mix(in srgb, var(--acc) 18%, var(--card)); color: var(--fg); }\n\
              .svc { background: var(--raise); color: var(--fg2); }\n\
-             .tg-f input[type=text], .np-form input, input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], input[type=search], select, textarea { background: var(--card); border-color: var(--line); color: var(--fg); }\n\
+             .tg-f input[type=text], .np-form input, input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], input[type=search], textarea { background: var(--card); border-color: var(--line); color: var(--fg); }\n\
+             select { background-color: var(--card); border-color: var(--line); color: var(--fg); }\n\
+             select:hover { background-color: var(--raise); }\n\
              .seg, .app .section-pills { background: var(--raise); border-color: var(--soft-line); }\n\
              .seg button.on, .seg-pill, .app .section-pills button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 3px rgb(15 23 42 / 0.08); }\n\
              .settings-frame.overlay { background: var(--bg); box-shadow: 0 24px 80px rgb(15 23 42 / 0.22); }\n\
@@ -733,7 +810,7 @@ pub fn sanitize_screenshots(raw: &[String]) -> Vec<String> {
 }
 
 fn theme_summary(t: &ThemeManifest, builtin: bool) -> Value {
-    json!({
+    let mut v = json!({
         "id": t.id,
         "name": t.name,
         "author": t.author,
@@ -749,7 +826,11 @@ fn theme_summary(t: &ThemeManifest, builtin: bool) -> Value {
         "screenshots": t.screenshots,
         "icon_pack": t.icon_pack,
         "font": t.font,
-    })
+    });
+    if builtin && let Some(b) = BUILTIN_THEMES.iter().find(|b| b.id == t.id) {
+        v["description"] = json!(b.description);
+    }
+    v
 }
 
 /// Название темы и её набор иконок (пусто — стандартные).
@@ -1745,14 +1826,27 @@ mod tests {
     }
 
     #[test]
+    fn builtin_themes_contain_four_standard_themes() {
+        let ids: Vec<&str> = BUILTIN_THEMES.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["default", "light", "oled", "emerald"]);
+        let dir = temp_dir("builtin4");
+        let (light, is_builtin) = find_theme(&dir, "light").unwrap();
+        assert!(is_builtin);
+        assert_eq!(light.scheme, "light");
+        assert!(theme_summary(&light, true)["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(find_theme(&dir, "oled").is_some_and(|(_, b)| b));
+        assert!(find_theme(&dir, "emerald").is_some_and(|(_, b)| b));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn light_theme_css_generates_light_color_scheme() {
         let dir = std::env::temp_dir().join(format!("jarvis-panel-test-{}", rand_hex(6)));
         fs::create_dir_all(&dir).unwrap();
-        let plain = ThemeManifest { id: "day".into(), name: "День".into(), scheme: "light".into(), ..Default::default() };
-        save_custom_theme(&dir, plain, None).unwrap();
-        let css = build_theme_css(&dir, "day", &BTreeMap::new(), 1);
+        let css = build_theme_css(&dir, "light", &BTreeMap::new(), 1);
         assert!(css.contains("color-scheme: light;"));
         assert!(css.contains("--card: #ffffff;"));
+        assert!(css.contains("select { background-color: var(--card);"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1767,7 +1861,6 @@ mod tests {
         let catalog: Value = serde_json::from_str(include_str!("../../../../themes/index.json")).unwrap();
         let mut themes: Vec<(String, BTreeMap<String, String>)> = BUILTIN_THEMES
             .iter()
-            .chain([&LIGHT_BASE])
             .map(|t| (t.id.to_string(), t.vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()))
             .collect();
         for t in catalog["themes"].as_array().unwrap() {

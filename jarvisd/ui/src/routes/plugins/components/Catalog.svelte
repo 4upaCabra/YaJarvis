@@ -171,7 +171,7 @@
 <style>
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
   .cat-tools {display:grid;grid-template-columns:minmax(0,1fr);grid-auto-flow:column;grid-auto-columns:auto;gap:8px}
-  .cat-tools select {padding-inline:12px;text-align:center;text-align-last:center;width:auto;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
+  .cat-tools select {padding:0 32px 0 12px;text-align:left;text-align-last:left;width:auto;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
   .cat-sources {margin:0;width:fit-content;max-width:100%;flex-wrap:wrap;border-radius:var(--pref-r,8px)}
   .cat-sources button {height:calc(var(--pref-h,34px) - 6px);min-height:0;padding:0 12px;border-radius:calc(var(--pref-r,8px) - 2px);font-size:13px}
   .cat-sources small {margin-left:6px;color:var(--fg2)}
@@ -200,7 +200,7 @@
     .cat-sources button {height:40px;padding:0 6px;white-space:nowrap}
     .cat-search,.cat-type {grid-column:1/-1}
     .cat-type {order:1}
-    .cat-tools select {width:100%;height:42px;padding-inline:6px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .cat-tools select {width:100%;height:42px;padding:0 28px 0 10px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
     .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}
   }

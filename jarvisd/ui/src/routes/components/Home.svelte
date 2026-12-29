@@ -1,8 +1,24 @@
 <script>
   import { onMount } from "svelte";
+  import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import { api, icon, TELEGRAM_URL, toast } from "#helpers/core.js";
   import { askLeave, trackDraft } from "#helpers/drafts.js";
   import { COLS, MAX_H, clamp, resizeBox, shrinkNeighbours } from "#helpers/homeGrid.js";
+  import {
+    BUILTIN_WIDGETS,
+    DEFAULT_MOBILE_PLACEMENTS,
+    DEFAULT_PLACEMENTS,
+    MAX_ROW,
+    SIZE_TO_W,
+    moveWidgetInList,
+    normalizePlacements,
+    reflowColumns,
+    resolveCollisions,
+    serializePlacements,
+    toggleWidgetInList,
+    wToSize,
+  } from "#helpers/homeWidgets.js";
   import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
   import { household } from "#state/house.js";
@@ -21,38 +37,6 @@
   import WeatherWidget from "./HomeWidgets/WeatherWidget.svelte";
 
   const ROW_PX = 64;
-  const MAX_ROW = 120;
-
-  const BUILTIN_WIDGETS = [
-    { id: "metrics", title: "Метрики колонки", defaultW: 12, defaultH: 2 },
-    { id: "chat", title: "Чат с ассистентом", defaultW: 8, defaultH: 7 },
-    { id: "player", title: "Плеер", defaultW: 4, defaultH: 4 },
-    { id: "schedule", title: "Расписание", defaultW: 4, defaultH: 3 },
-    { id: "logs", title: "Журнал", defaultW: 12, defaultH: 3 },
-    { id: "clock", title: "Часы", defaultW: 4, defaultH: 3 },
-    { id: "weather", title: "Погода", defaultW: 4, defaultH: 4 },
-    { id: "smart_home", title: "Умный дом", defaultW: 6, defaultH: 4 },
-    { id: "notes", title: "Заметки", defaultW: 6, defaultH: 4 },
-  ];
-
-  const DEFAULT_PLACEMENTS = [
-    { id: "metrics", kind: "builtin", enabled: true, size: "full", col: 1, row: 1, w: 12, h: 2 },
-    { id: "chat", kind: "builtin", enabled: true, size: "lg", col: 1, row: 3, w: 8, h: 7 },
-    { id: "player", kind: "builtin", enabled: true, size: "sm", col: 9, row: 3, w: 4, h: 4 },
-    { id: "schedule", kind: "builtin", enabled: true, size: "sm", col: 9, row: 7, w: 4, h: 3 },
-    { id: "logs", kind: "builtin", enabled: true, size: "full", col: 1, row: 10, w: 12, h: 3 },
-  ];
-
-  const DEFAULT_MOBILE_PLACEMENTS = [
-    { id: "player", kind: "builtin", enabled: true, size: "full", col: 1, row: 1, w: 12, h: 4 },
-    { id: "schedule", kind: "builtin", enabled: true, size: "full", col: 1, row: 5, w: 12, h: 3 },
-    { id: "chat", kind: "builtin", enabled: true, size: "full", col: 1, row: 8, w: 12, h: 6 },
-    { id: "logs", kind: "builtin", enabled: true, size: "full", col: 1, row: 14, w: 12, h: 3 },
-    { id: "metrics", kind: "builtin", enabled: true, size: "full", col: 1, row: 17, w: 12, h: 4 },
-  ];
-
-  const SIZE_TO_W = { sm: 4, md: 6, lg: 8, full: 12 };
-  const HEIGHT_TO_H = { sm: 3, md: 5, lg: 7, xl: 9 };
   const MOBILE_H_ORDER = [2, 3, 4, 5, 7];
   const MOBILE_H_LABELS = { 2: "S", 3: "M", 4: "L", 5: "XL", 7: "XXL" };
   // Высоты слота на телефоне в режиме правки (см. .is-mobile-grid .hw-slot.is-editing).
@@ -60,95 +44,6 @@
   const mobileHLabel = (h) => MOBILE_H_LABELS[h] || (h <= 2 ? "S" : h <= 3 ? "M" : h <= 4 ? "L" : h <= 6 ? "XL" : "XXL");
   const snapMobileH = (px) => MOBILE_H_ORDER.reduce((best, h) =>
     Math.abs(MOBILE_H_PX[h] - px) < Math.abs(MOBILE_H_PX[best] - px) ? h : best);
-
-  const wToSize = (w) => (w <= 4 ? "sm" : w <= 6 ? "md" : w <= 9 ? "lg" : "full");
-  const defaultDims = (w) => {
-    const def = BUILTIN_WIDGETS.find((b) => b.id === w.id);
-    return {
-      w: clamp(Number(w.w) || SIZE_TO_W[w.size] || def?.defaultW || 6, 3, COLS),
-      h: clamp(Number(w.h) || HEIGHT_TO_H[w.height] || def?.defaultH || 4, 2, MAX_H),
-    };
-  };
-
-  function overlaps(a, b) {
-    return a.col < b.col + b.w && a.col + a.w > b.col && a.row < b.row + b.h && a.row + a.h > b.row;
-  }
-
-  function findFreeSpot(placed, w, h, startRow = 1) {
-    for (let r = Math.max(1, startRow); r <= MAX_ROW; r++) {
-      for (let c = 1; c <= COLS - w + 1; c++) {
-        const cand = { col: c, row: r, w, h };
-        if (!placed.some((p) => overlaps(p, cand))) return { col: c, row: r };
-      }
-    }
-    const maxR = placed.reduce((m, p) => Math.max(m, p.row + p.h), 1);
-    return { col: 1, row: clamp(maxR, 1, MAX_ROW) };
-  }
-
-  function normalizePlacements(raw) {
-    const out = [];
-    for (const item of raw || []) {
-      const dims = defaultDims(item);
-      let col = Number(item.col) || 0;
-      let row = Number(item.row) || 0;
-      if (col >= 1 && row >= 1) {
-        col = clamp(col, 1, COLS - dims.w + 1);
-        row = clamp(row, 1, MAX_ROW);
-      } else {
-        const spot = findFreeSpot(out, dims.w, dims.h);
-        col = spot.col;
-        row = spot.row;
-      }
-      out.push({ ...item, col, row, w: dims.w, h: dims.h, size: wToSize(dims.w) });
-    }
-    return resolveCollisions(out, null);
-  }
-
-  function resolveCollisions(list, anchorId) {
-    const items = list.map((x) => ({ ...x }));
-    const anchor = anchorId ? items.find((x) => x.id === anchorId) : null;
-    // Сначала сдвигаем тех, кто пересекается с перетащенным виджетом
-    for (let pass = 0; pass < 16; pass++) {
-      let moved = false;
-      if (anchor) {
-        for (const other of items) {
-          if (other.id === anchor.id) continue;
-          if (overlaps(anchor, other)) {
-            other.row = clamp(anchor.row + anchor.h, 1, MAX_ROW);
-            moved = true;
-          }
-        }
-      }
-      items.sort((a, b) => (a.row - b.row) || (a.col - b.col));
-      for (let i = 0; i < items.length; i++) {
-        for (let j = i + 1; j < items.length; j++) {
-          if (overlaps(items[i], items[j])) {
-            const mover = items[j].id === anchorId ? items[i] : items[j];
-            const blocker = mover === items[j] ? items[i] : items[j];
-            mover.row = clamp(blocker.row + blocker.h, 1, MAX_ROW);
-            moved = true;
-          }
-        }
-      }
-      if (!moved) break;
-    }
-    // Сохраняем стабильный порядок по строкам/колонкам
-    return items.sort((a, b) => (a.row - b.row) || (a.col - b.col));
-  }
-
-  function reflowColumns(list, cols) {
-    const span = cols === 2 ? 6 : cols === 3 ? 4 : 0;
-    if (!span) return normalizePlacements(DEFAULT_PLACEMENTS.filter((d) => list.some((x) => x.id === d.id))
-      .concat(list.filter((x) => !DEFAULT_PLACEMENTS.some((d) => d.id === x.id)).map((x) => ({ ...x, col: 0, row: 0 }))));
-    const placed = [];
-    for (const item of list) {
-      const w = item.id === "metrics" ? 12 : span;
-      const h = defaultDims(item).h;
-      const spot = findFreeSpot(placed, w, h);
-      placed.push({ ...item, col: spot.col, row: spot.row, w, h, size: wToSize(w) });
-    }
-    return placed;
-  }
 
   const star = "yajarvis.star.dismissed";
   const telegram = "yajarvis.telegram.dismissed";
@@ -294,8 +189,9 @@
     };
   });
 
-  function startEdit() {
-    editTarget = isMobileViewport ? "mobile" : "desktop";
+  function startEdit(requestedTarget = "") {
+    const want = requestedTarget === "mobile" || isMobileViewport ? "mobile" : "desktop";
+    editTarget = want;
     draftColumns = Number(savedHome.columns || 0);
     draftDesktopWidgets = normalizePlacements(savedHome.widgets?.length ? savedHome.widgets : DEFAULT_PLACEMENTS);
     draftMobileWidgets = normalizePlacements(savedHome.mobile_widgets?.length ? savedHome.mobile_widgets : DEFAULT_MOBILE_PLACEMENTS);
@@ -306,6 +202,14 @@
     editing = true;
     void loadPluginWidgets();
   }
+
+  $effect(() => {
+    if (page.url.searchParams.get("edit") === "widgets" && !editing) {
+      const requested = page.url.searchParams.get("target") || "";
+      startEdit(requested);
+      void goto("/", { replaceState: true });
+    }
+  });
 
   const layoutChanged = () => editing && (desktopDirty || mobileDirty);
   onMount(() => trackDraft(layoutChanged));
@@ -319,16 +223,37 @@
     mobResize = null;
   }
 
-  function serializePlacements(list, forMobile) {
-    return list.map((w, idx) => ({
-      ...w,
-      size: forMobile ? "full" : wToSize(w.w || 6),
-      col: forMobile ? 1 : clamp(w.col || 1, 1, COLS),
-      row: forMobile ? idx + 1 : clamp(w.row || 1, 1, MAX_ROW),
-      w: forMobile ? 12 : clamp(w.w || 6, 3, COLS),
-      h: clamp(w.h || 4, 2, MAX_H),
-    }));
+  function moveWidgetOrder(idx, delta) {
+    const next = moveWidgetInList(draftWidgets, idx, delta, activeMobileMode);
+    if (next !== draftWidgets) setDraftWidgets(next);
   }
+
+  function addSelectedWidget(event) {
+    const value = event.currentTarget.value;
+    event.currentTarget.value = "";
+    if (!value) return;
+    if (value.startsWith("plugin:")) {
+      const pw = pluginWidgets.find((p) => p.id === value);
+      if (pw) setDraftWidgets(toggleWidgetInList(draftWidgets, pw.id, { mobile: activeMobileMode, plugin: pw }));
+      return;
+    }
+    setDraftWidgets(toggleWidgetInList(draftWidgets, value, { mobile: activeMobileMode }));
+  }
+
+  function removeWidget(idx) {
+    setDraftWidgets(draftWidgets.filter((_, i) => i !== idx));
+  }
+
+  function cycleMobileHeight(idx) {
+    const cur = draftWidgets[idx];
+    const pos = MOBILE_H_ORDER.indexOf(cur.h);
+    const nextH = MOBILE_H_ORDER[(pos + 1) % MOBILE_H_ORDER.length];
+    const updated = draftWidgets.map((w, i) => (i === idx ? { ...w, h: nextH } : w));
+    setDraftWidgets(activeMobileMode ? updated : resolveCollisions(updated, cur.id));
+  }
+
+  // Вид обложки хранится в настройках самого виджета, поэтому у ПК и телефона он свой.
+  const coverOf = (w) => (w.config?.cover === "full" ? "full" : "card");
 
   async function saveEdit() {
     savingLayout = true;
@@ -570,94 +495,6 @@
     mobResize = null;
   }
 
-  function moveWidgetOrder(idx, delta) {
-    const next = idx + delta;
-    if (next < 0 || next >= draftWidgets.length) return;
-    const copy = [...draftWidgets];
-    if (activeMobileMode) {
-      [copy[idx], copy[next]] = [copy[next], copy[idx]];
-      setDraftWidgets(copy);
-      return;
-    }
-    const a = copy[idx];
-    const b = copy[next];
-    copy[idx] = { ...b, col: a.col, row: a.row };
-    copy[next] = { ...a, col: b.col, row: b.row };
-    setDraftWidgets(resolveCollisions(copy, a.id));
-  }
-
-  function cycleMobileHeight(idx) {
-    const cur = draftWidgets[idx];
-    const pos = MOBILE_H_ORDER.indexOf(cur.h);
-    const nextH = MOBILE_H_ORDER[(pos + 1) % MOBILE_H_ORDER.length];
-    const updated = draftWidgets.map((w, i) => (i === idx ? { ...w, h: nextH } : w));
-    setDraftWidgets(activeMobileMode ? updated : resolveCollisions(updated, cur.id));
-  }
-
-  // Вид обложки хранится в настройках самого виджета, поэтому у ПК и телефона он свой.
-  const coverOf = (w) => (w.config?.cover === "full" ? "full" : "card");
-  function toggleCover(idx) {
-    setDraftWidgets(draftWidgets.map((w, i) => (i === idx
-      ? { ...w, config: { ...w.config, cover: coverOf(w) === "full" ? "card" : "full" } } : w)));
-  }
-
-  function removeWidget(idx) {
-    setDraftWidgets(draftWidgets.filter((_, i) => i !== idx));
-  }
-
-  function addBuiltinWidget(def) {
-    if (draftWidgets.some((w) => w.id === def.id)) return;
-    if (activeMobileMode) {
-      setDraftWidgets([
-        ...draftWidgets,
-        { id: def.id, kind: "builtin", enabled: true, size: "full", col: 1, row: draftWidgets.length + 1, w: 12, h: def.defaultH },
-      ]);
-      return;
-    }
-    const spot = findFreeSpot(draftWidgets, def.defaultW, def.defaultH);
-    setDraftWidgets([
-      ...draftWidgets,
-      {
-        id: def.id,
-        kind: "builtin",
-        enabled: true,
-        size: wToSize(def.defaultW),
-        col: spot.col,
-        row: spot.row,
-        w: def.defaultW,
-        h: def.defaultH,
-      },
-    ]);
-  }
-
-  function addPluginWidget(pw) {
-    if (draftWidgets.some((w) => w.id === pw.id)) return;
-    const w = activeMobileMode ? 12 : (SIZE_TO_W[pw.default_size] || 6);
-    const h = 4;
-    if (activeMobileMode) {
-      setDraftWidgets([
-        ...draftWidgets,
-        { id: pw.id, kind: "plugin", plugin_id: pw.plugin_id, enabled: true, size: "full", col: 1, row: draftWidgets.length + 1, w: 12, h },
-      ]);
-      return;
-    }
-    const spot = findFreeSpot(draftWidgets, w, h);
-    setDraftWidgets([
-      ...draftWidgets,
-      {
-        id: pw.id,
-        kind: "plugin",
-        plugin_id: pw.plugin_id,
-        enabled: true,
-        size: wToSize(w),
-        col: spot.col,
-        row: spot.row,
-        w,
-        h,
-      },
-    ]);
-  }
-
   function widgetTitle(w) {
     if (w.kind === "plugin") {
       const found = pluginWidgets.find((p) => p.id === w.id);
@@ -685,12 +522,9 @@
     <p class="sub" id="home-sub">{[$household?.name !== "Колонка" && $household?.name, overview.summary].filter(Boolean).join(" · ")}</p>
   </div>
   <div class="home-head-actions">
-    <a class="btn sm ghost home-head-btn home-hide-edit-mob" href="/themes" title="Темы и оформление">{@html icon("palette")}<span>Темы</span></a>
     {#if editing}
       <button type="button" class="btn sm primary home-edit-act" disabled={savingLayout} onclick={saveEdit}>{savingLayout ? "Сохраняю…" : "Сохранить"}</button>
       <button type="button" class="btn sm ghost home-edit-act" disabled={savingLayout} onclick={cancelEdit}>Отмена</button>
-    {:else}
-      <button type="button" class="btn sm ghost home-head-btn" onclick={startEdit} title="Настроить виджеты главной">{@html icon("grid")}<span>Виджеты</span></button>
     {/if}
     <a class="device-status home-hide-edit-mob" href="/speaker">
       <i class:online={overview.micOnline && !overview.micMuted}></i>
@@ -705,25 +539,28 @@
     <div class="he-top">
       <div class="he-group">
         {#if !isMobileViewport}
-          <span class="he-target-ctl">
-            <span>Устройство:</span>
-            <div class="seg" role="tablist" aria-label="Для какого устройства настраивать">
-              <button type="button" role="tab" aria-selected={editTarget === "desktop"} class:on={editTarget === "desktop"} onclick={() => { editTarget = "desktop"; pointerOp = null; ghost = null; }}>ПК</button>
-              <button type="button" role="tab" aria-selected={editTarget === "mobile"} class:on={editTarget === "mobile"} onclick={() => { editTarget = "mobile"; pointerOp = null; ghost = null; }}>Телефон</button>
-            </div>
-          </span>
-        {:else}
-          <span class="badge">Раскладка телефона</span>
+          <div class="seg sm" role="tablist" aria-label="Для какого устройства настраивать">
+            <button type="button" role="tab" aria-selected={editTarget === "desktop"} class:on={editTarget === "desktop"} onclick={() => { editTarget = "desktop"; pointerOp = null; ghost = null; }}>ПК</button>
+            <button type="button" role="tab" aria-selected={editTarget === "mobile"} class:on={editTarget === "mobile"} onclick={() => { editTarget = "mobile"; pointerOp = null; ghost = null; }}>Телефон</button>
+          </div>
         {/if}
         {#if !activeMobileMode}
-          <span class="he-grid-ctl">
-            <span>Сетка:</span>
-            <div class="seg">
-              <button type="button" class:on={draftColumns === 0} onclick={() => applyColumnsPreset(0)}>Авто</button>
-              <button type="button" class:on={draftColumns === 2} onclick={() => applyColumnsPreset(2)}>2 кол.</button>
-              <button type="button" class:on={draftColumns === 3} onclick={() => applyColumnsPreset(3)}>3 кол.</button>
-            </div>
-          </span>
+          <div class="seg sm" role="group" aria-label="Сетка">
+            <button type="button" class:on={draftColumns === 0} onclick={() => applyColumnsPreset(0)}>Авто</button>
+            <button type="button" class:on={draftColumns === 2} onclick={() => applyColumnsPreset(2)}>2 кол.</button>
+            <button type="button" class:on={draftColumns === 3} onclick={() => applyColumnsPreset(3)}>3 кол.</button>
+          </div>
+        {/if}
+        {#if availableBuiltins.length || availablePlugins.length}
+          <select class="he-add-select" aria-label="Добавить виджет" onchange={addSelectedWidget}>
+            <option value="">+ Добавить виджет</option>
+            {#each availableBuiltins as def (def.id)}
+              <option value={def.id}>{def.title}</option>
+            {/each}
+            {#each availablePlugins as pw (pw.id)}
+              <option value={pw.id}>{pw.title} ({pw.plugin_name})</option>
+            {/each}
+          </select>
         {/if}
       </div>
       <button type="button" class={["btn sm he-reset", confirmReset ? "danger" : "ghost danger"]} disabled={savingLayout} onclick={resetLayout}>
@@ -732,23 +569,9 @@
     </div>
     <p class="he-hint">
       {!activeMobileMode
-        ? "Перетаскивайте виджет в любую клетку сетки, тяните любой край или угол для размера."
-        : "Отдельно от ПК: за точки слева от названия меняют порядок, за нижнюю полосу — высоту."}
+        ? "Перетаскивайте карточки и тяните за края для размера. Тонкая настройка — в «Темы и оформление»."
+        : "За точки слева меняйте порядок, за полосу внизу — высоту."}
     </p>
-
-    {#if availableBuiltins.length || availablePlugins.length}
-      <div class="he-add">
-        <small>Добавить виджет:</small>
-        <div class="he-chips">
-          {#each availableBuiltins as def (def.id)}
-            <button type="button" class="btn sm" onclick={() => addBuiltinWidget(def)}>{@html icon("plus")} {def.title}</button>
-          {/each}
-          {#each availablePlugins as pw (pw.id)}
-            <button type="button" class="btn sm" onclick={() => addPluginWidget(pw)}>{@html icon("puzzle")} {pw.title} ({pw.plugin_name})</button>
-          {/each}
-        </div>
-      </div>
-    {/if}
   </section>
 {/if}
 
@@ -774,8 +597,8 @@
     role="list"
     bind:this={gridEl}
   >
-    {#if editing && !activeMobileMode}
-      <!-- Фоновая сетка-разметка: показывает доступные клетки, включая пустые зоны -->
+    {#if editing && !activeMobileMode && pointerOp?.moved}
+      <!-- Фоновая сетка-разметка: показывается только во время перетаскивания или изменения размера -->
       {#each Array(guideRows) as _, rIdx}
         {#each Array(COLS) as __, cIdx}
           <div class={["hw-cell", `gc-${cIdx + 1}`]} style:grid-row-start={rIdx + 1} aria-hidden="true"></div>
@@ -830,16 +653,10 @@
                 <circle cx="3.5" cy="13" r="1.3"/><circle cx="8.5" cy="13" r="1.3"/>
               </svg>
               <b>{widgetTitle(w)}</b>
-              <span class="hw-dim">{w.w}×{w.h}</span>
             </span>
             <div class="hw-bar-btns">
-              {#if w.id === "player"}
-                <button type="button" class="btn sm ghost hw-cover-btn" onclick={() => toggleCover(idx)}
-                  title="Обложка в большом виджете: с краями или во весь виджет">Обложка: {coverOf(w) === "full" ? "во весь виджет" : "с краями"}</button>
-              {/if}
               <button type="button" class="btn sm ghost hw-mob-btn" disabled={idx === 0} onclick={() => moveWidgetOrder(idx, -1)} aria-label="Выше">{@html icon("up")}</button>
               <button type="button" class="btn sm ghost hw-mob-btn" disabled={idx === activeWidgets.length - 1} onclick={() => moveWidgetOrder(idx, 1)} aria-label="Ниже">{@html icon("down")}</button>
-              <button type="button" class="btn sm hw-mob-btn" onclick={() => cycleMobileHeight(idx)} title="Изменить высоту">↕ {mobileHLabel(w.h)}</button>
               <button type="button" class="btn sm ghost danger" onclick={() => removeWidget(idx)} aria-label="Убрать виджет">{@html icon("x")}</button>
             </div>
           </div>
@@ -942,9 +759,7 @@
   .he-reset { white-space: nowrap; flex: none; }
   .he-target-ctl, .he-grid-ctl { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
   .he-hint { margin: 0; font-size: 12px; line-height: 1.35; color: var(--fg3); }
-  .he-add { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--soft-line); }
-  .he-add small { font-size: 12.5px; color: var(--fg2); white-space: nowrap; }
-  .he-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .he-add-select { width: auto; min-width: 170px; max-width: 240px; height: 34px; min-height: 34px; font-size: 13px; border-radius: 10px; }
 
   .dashboard.custom-grid {
     display: grid;
@@ -1423,7 +1238,7 @@
     .overview-heading.is-editing .home-edit-act { flex: 1; min-height: 40px; justify-content: center; }
     .home-editor { padding: 10px 12px; gap: 8px; }
     .he-hint { display: none; }
-    .he-chips .btn { min-height: 34px; font-size: 12.5px; }
+    .he-add-select { width: 100%; max-width: none; height: 40px; }
     .dashboard.custom-grid.is-mobile-grid { max-width: none; margin-inline: 0; }
     .hw-bar-btns .btn { min-width: 36px; min-height: 36px; padding: 0 8px; }
     .update-links { grid-column: 1; flex-direction: column; }

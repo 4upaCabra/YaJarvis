@@ -1,6 +1,7 @@
 <script>
   import { tick } from "svelte";
   import { ask } from "#helpers/ask.js";
+  import Fold from "#components/Fold.svelte";
   import { CATS, svg } from "./model.js";
   import { CATEGORY_ICONS } from "./categories.js";
 
@@ -114,10 +115,11 @@
     <p>Выберите категорию в настройках карточки. Пустые разделы в списке устройств скрыты.</p>
     <button type="button" class="btn primary" disabled={busy} onclick={() => edit()}>{@html svg("plus")} Создать категорию</button>
     {#each custom as category (category.id)}{@render row(category)}{/each}
-    <details>
-      <summary>Иконки встроенных категорий</summary>
-      {#each categories.filter((c) => !c.custom) as category (category.id)}{@render row(category)}{/each}
-    </details>
+    <div class="builtin-fold">
+      <Fold title="Иконки встроенных категорий" kind="group">
+        {#each categories.filter((c) => !c.custom) as category (category.id)}{@render row(category)}{/each}
+      </Fold>
+    </div>
   {/if}
 </dialog>
 
@@ -127,9 +129,9 @@
   dialog::backdrop { background: rgb(5 5 8 / .6); backdrop-filter: blur(2px); }
   header, .line { display: flex; align-items: center; gap: 8px; }
   h2 { font-size: 18px; margin: 0 auto 0 0; }
-  p, label, legend, summary { font-size: 13px; color: var(--fg2); line-height: 1.5; }
+  p, label, legend { font-size: 13px; color: var(--fg2); line-height: 1.5; }
   p { margin: 8px 0 16px; }
-  summary { margin-top: 16px; cursor: pointer; }
+  .builtin-fold { margin-top: 16px; }
   .err { color: var(--bad); }
   form { display: grid; gap: 6px; margin-top: 12px; }
   input, span { flex: 1; min-width: 0; overflow-wrap: anywhere; }

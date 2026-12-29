@@ -645,9 +645,16 @@ h2 { font-size: 17px; line-height: 22px; font-weight: 800; }
 .ib:hover { background: var(--raise); border-color: var(--acc); color: var(--fg); }
 .ib:active { transform: scale(.92); }
 .ib.on { color: var(--acc-ink); background: var(--acc-soft); border-color: transparent; }
-input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea {
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], textarea {
   background: var(--bg0); border: 1px solid var(--line2); border-radius: 10px; padding: 0 12px; height: 40px; width: 100%; outline: none; font-weight: 500;
   transition: border-color .15s, box-shadow .15s; }
+select {
+  appearance: none; background-color: var(--raise); border: 1px solid var(--line2); border-radius: 10px;
+  padding: 0 34px 0 12px; height: 40px; width: 100%; outline: none; font-weight: 550; color: var(--fg);
+  background-repeat: no-repeat; background-position: right 10px center; background-size: 16px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239898a5' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  transition: background-color .15s, border-color .15s, box-shadow .15s; }
+select:hover { background-color: var(--raise2); border-color: var(--line3); }
 textarea { height: auto; padding: 10px 12px; }
 :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea):focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
 /* acc-ink контрастен карточке; со светлым акцентом браузер сам рисует тёмную дорожку на светлой теме. */
@@ -800,7 +807,7 @@ progress.bar::-moz-progress-bar { background: var(--acc); }
 .sec { margin-bottom: 16px; }
 .conn { background: var(--soft); border-color: var(--soft-line); border-radius: 18px; }
 .opt, .voice, .vpn, .nr, .upd, .bg-run, .play-led, .rvp { background: var(--bg0); border-color: var(--soft-line); }
-input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], select, textarea { background: var(--bg0); border-color: var(--line); }
+input[type=text], input[type=password], input[type=number], input[type=url], input[type=time], textarea { background: var(--bg0); border-color: var(--line); }
 .seg { background: var(--raise); }
 .nav a:where(:not(.prof)):hover, .navbtn:hover, .prof:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
 

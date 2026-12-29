@@ -144,7 +144,19 @@ class Fixture:
             "/api/console/input": dict(ok=True),
             "/api/console/resize": dict(ok=True),
             "/api/console/close": dict(ok=True),
+            "/api/panel/themes": dict(active="default", revision=1, overrides={}, themes=[
+                dict(id="default", name="Стандартная", description="Стандартная тёмная тема панели YaJarvis.", scheme="dark", builtin=True, vars={}),
+                dict(id="light", name="Светлая", description="Светлая панель.", scheme="light", builtin=True, vars={}),
+                dict(id="oled", name="AMOLED", description="Чистый чёрный фон.", scheme="dark", builtin=True, vars={}),
+                dict(id="emerald", name="Изумруд", description="Тёмно-зелёная панель.", scheme="dark", builtin=True, vars={}),
+            ]),
+            "/api/panel/themes/catalog": dict(scope="official", items=[], error=""),
+            "/api/panel/fonts": dict(active="", fonts=[], theme=dict(name="Стандартная", font="")),
+            "/api/panel/icons": dict(active="", packs=[], theme=dict(name="Стандартная", icon_pack="")),
+            "/api/panel/widgets": dict(home=dict(columns=0, widgets=[], mobile_widgets=[]), plugin_widgets=[]),
         }
+        state["panel"] = dict(theme=dict(active="default", revision=1, overrides={}), home=dict(columns=0, widgets=[], mobile_widgets=[]))
+        self.home_puts = []
 
         ids = ["spotter_start", "spotter_cancel", "volume_up", "volume_down", "on", "off", "error", "notification",
                "timer", "bluetooth_on", "bluetooth_off"]
@@ -185,6 +197,14 @@ class Fixture:
             cursor = int(parse_qs(url.query)["before"][0])
             older = [t for t in self.older_turns if t["id"] < cursor]
             return route.fulfill(json=dict(items=older[:50], has_more=len(older)>50))
+        if path == "/api/panel/theme.css":
+            return route.fulfill(body="html:root { color-scheme: dark; }", content_type="text/css; charset=utf-8")
+        if path == "/api/panel/home" and req.method == "PUT":
+            body = req.post_data_json or {}
+            self.home_puts.append(body)
+            home = self.routes["/api/state"]["panel"]["home"]
+            home.update(body)
+            return route.fulfill(json=dict(ok=True, home=home))
         if path == "/api/bluetooth" and req.method == "POST":
             action = req.post_data_json["action"]
             if action == "connect":
@@ -1571,8 +1591,28 @@ def check(browser, width):
     page.locator("[data-section=light]").wait_for()
     assert not page.locator('[data-section=light] h3:text-is("Экран"),[data-section=light] h3:text-is("Ночник")').count()
     if mobile: click(".pref-back")
-    click('.preferences a[href="/speaker#system"]')
+    visit("/speaker#system")
     assert not page.get_by_text("Распознавать команды на колонке", exact=True).count()
+    # Home has no Темы or Виджеты header buttons; /themes holds 4 built-ins, styled selects and widget settings.
+    visit("/")
+    expect(page.locator('.home-head-actions :is(a,button):has-text("Темы")')).to_have_count(0)
+    expect(page.locator('.home-head-actions :is(a,button):has-text("Виджеты")')).to_have_count(0)
+    visit("/themes")
+    expect(page.locator("#widgets")).to_be_visible()
+    for name in ("Стандартная", "Светлая", "AMOLED", "Изумруд"):
+        expect(page.locator(".cat-row").get_by_role("button", name=name, exact=True)).to_be_visible()
+    for sel in ("#font-pick", "#icons-pick", 'select[aria-label="Схема"]', 'select[aria-label="Сортировка"]'):
+        bg_img = page.locator(sel).evaluate("el => getComputedStyle(el).backgroundImage")
+        assert bg_img and bg_img != "none", (sel, bg_img)
+    page.locator('#widgets input[aria-label="Показывать «Часы»"]').locator("..").click()
+    page.wait_for_function("() => true")
+    assert any(any(w.get("id") == "clock" for w in (p.get("widgets") or p.get("mobile_widgets") or [])) for p in fixture.home_puts), fixture.home_puts
+    page.locator("#hw-arrange-btn").click()
+    page.wait_for_selector(".home-editor")
+    expect(page.locator(".hw-dim")).to_have_count(0)
+    page.keyboard.press("Escape")
+    if page.locator("dialog.ask[open]").count():
+        page.locator("dialog.ask [data-yes]").click()
     page.close()
     print(f"Panel {width}px OK", flush=True)
 

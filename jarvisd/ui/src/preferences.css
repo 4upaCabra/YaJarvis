@@ -17,8 +17,8 @@
 /* Кнопки справа в соседних строках одной ширины: края стоят ровно друг под другом. */
 @media (min-width:561px) {
   :is(#view.settings-list) .sec-b .btn.even.even {min-width:152px}
-  /* Список по длине выбранного названия, без пустого места справа от текста. */
-  :is(#view.settings-list) .sec-b>.f>select.fit.fit {width:auto;min-width:152px;max-width:280px;field-sizing:content}
+  /* Список по длине выбранного названия, без пустого места справа от текста, с запасом под стрелку. */
+  :is(#view.settings-list) .sec-b>.f>select.fit.fit {width:auto;min-width:152px;max-width:280px;field-sizing:content;padding-right:34px}
 }
 .menu-edit {display:flex;align-items:center;gap:10px;width:100%;min-height:36px;margin-top:14px;padding:4px 10px;border:0;border-radius:7px;background:none;color:var(--fg2);font:500 13px/1.35 var(--sans);text-align:left;cursor:pointer}
 .menu-edit:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 5%,transparent)}
