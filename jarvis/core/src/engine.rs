@@ -9,6 +9,7 @@ mod voice_input;
 use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
 use crate::cmdspot::Ear;
 use crate::{
+    addressed::{Said, said},
     alice,
     audio::{Mic, Player},
     chatgpt, fastcmd,
@@ -125,6 +126,8 @@ struct St {
     /// То же, что в `hold`, и звук до слова, но уже без эха отклика и шума: это слышит модель.
     hold_clean: Vec<i16>,
     preroll_clean: Vec<i16>,
+    /// Имя прозвучало внутри фразы: столько звука до срабатывания она занимает.
+    in_phrase: Option<usize>,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
@@ -360,6 +363,68 @@ impl InitialAudioDiag {
     }
 }
 
+/// Фразу с упоминанием договорили: расшифровка приходит кусками, и конец может всё изменить.
+const ABOUT_SETTLED: Duration = Duration::from_millis(700);
+/// Имя прозвучало внутри фразы, а модель столько молчит: она поняла, что говорят не с ней.
+const UNANSWERED_MENTION: Duration = Duration::from_secs(5);
+/// Люди говорят между собой дольше этого, и ни просьбы, ни вопроса к нам так и не было.
+const LONG_TALK: Duration = Duration::from_secs(10);
+
+/// Первая фраза разговора, пока модель на неё не ответила.
+struct FirstPhrase {
+    said: Said,
+    /// Расшифровка закончена.
+    finished: bool,
+    /// Сколько назад договорили и сколько говорят всего.
+    since: Duration,
+    lasts: Duration,
+    /// Имя прозвучало внутри фразы, а не после паузы.
+    in_phrase: bool,
+    /// Модель пропустила фразу молча, а люди говорят дальше.
+    moved_on: bool,
+    /// Модель отвечает или работает инструмент.
+    acting: bool,
+}
+
+/// После ответа люди говорят между собой, а модель молчит. Шум этот разговор продлевал бы без конца.
+#[derive(Default)]
+struct Aside {
+    since: Option<Instant>,
+    heard: (i64, usize),
+}
+
+impl Aside {
+    /// Дольше одной просьбы к нам: на неё модель ответила бы в первой же паузе.
+    const LONG: Duration = Duration::from_secs(15);
+
+    /// `turn` — реплика и длина её расшифровки, `acting` — модель отвечает или работает инструмент.
+    fn over(&mut self, now: Instant, turn: (i64, usize), acting: bool) -> bool {
+        let more = turn != self.heard && turn.1 > 0;
+        self.heard = turn;
+        if acting {
+            self.since = None;
+        } else if more {
+            return now.saturating_duration_since(*self.since.get_or_insert(now)) >= Self::LONG;
+        }
+        false
+    }
+}
+
+/// Пора закончить разговор молча: звали не нас.
+fn talk_is_over(p: &FirstPhrase) -> bool {
+    match p.said {
+        Said::Called => false,
+        Said::About => p.finished || p.moved_on || p.since >= ABOUT_SETTLED,
+        Said::Unclear => p.in_phrase && !p.acting
+            && (p.moved_on || p.since >= UNANSWERED_MENTION || p.lasts >= LONG_TALK),
+    }
+}
+
+/// Первая реплика разговора — рассказ об ассистенте, а не обращение к нему.
+fn talked_about(dialog: &crate::session::Dialog, wake_phrase: &str) -> bool {
+    dialog.user_turns() <= 1 && said(&dialog.utterance().1, wake_phrase) == Said::About
+}
+
 /// Сколько отсчётов с конца буфера взять, чтобы слово активации попало в разговор целиком.
 /// Обрывок слова («…арвис») модель склеивает с началом команды: «Джарвис, выключи» превращалось
 /// в «жарюсь. Включи». Ищем паузу перед словом по громкости: не ближе 0,8 с и не дальше 2 с
@@ -453,9 +518,11 @@ fn handoff_initial_audio(
         &[]
     } else {
         let before = match engine {
+            // Без начала фразы упоминание («смотрели кино, там Джарвис…») звучит для модели как обращение.
+            "gemini" => preroll.len().saturating_sub(st.in_phrase.unwrap_or_else(|| wake_word_tail(preroll))),
             // после имени пауза: модель ждёт саму фразу, имя целиком она приняла бы за вопрос
             "chatgpt" | "classic" if !heard_input => preroll.len().saturating_sub(RATE / 4),
-            "chatgpt" | "classic" | "gemini" => preroll.len().saturating_sub(wake_word_tail(preroll)),
+            "chatgpt" | "classic" => preroll.len().saturating_sub(wake_word_tail(preroll)),
             _ => 0,
         };
         &preroll[before..]
@@ -3227,6 +3294,7 @@ impl Engine {
             st.hold.clear();
             st.hold_clean.clear();
             st.preroll_clean.clear();
+            st.in_phrase = None;
             st.hold_echo = 0;
             st.holding = true;
             // Reserve the epoch with the turn so mute can cancel it before the worker starts.
@@ -3243,6 +3311,10 @@ impl Engine {
             self.leds.set_doa(deg);
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
+        // Музыка из колонки звучит без пауз и сошла бы за речь.
+        if by_word && !self.music_playing() {
+            self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);
+        }
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
         if by_word && source == "слово" && !self.store.with(|s| s.standalone_no_alice) {
             // Alice may still be listening for a follow-up after answering.
@@ -3562,6 +3634,7 @@ impl Engine {
 
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
+        let hints = rules::addressing(phrase) + if self.st.lock().unwrap().in_phrase.is_some() { rules::MENTIONED } else { "" };
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -3570,7 +3643,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 phrase.to_owned(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
@@ -3600,7 +3673,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
@@ -3619,7 +3692,7 @@ impl Engine {
                     plugin: p.engine.clone(),
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
-                    instructions: self.instructions_with_wake(s, p, phrase),
+                    instructions: self.instructions_with_wake(s, p, phrase) + &hints,
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
@@ -3636,7 +3709,7 @@ impl Engine {
                 host: self.host.clone(),
                 voice: p.voice.clone(),
                 thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
-                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
+                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) + &hints },
                 brain: (!dot).then(|| self.brain(p)),
                 timers: Some(self.timers.clone()),
                 journal: self.journal.clone(),
@@ -4439,6 +4512,9 @@ impl Engine {
         let mut was_working = false;
         let mut answered = false;
         let mut user_spoke = !by_word;
+        let mut first_heard: Option<Instant> = None;
+        let mut first_said = Said::Unclear;
+        let mut aside = Aside::default();
         let mut checked = 0i64;
         let mut checked_text = String::new();
         let mut pre_checked = 0i64;
@@ -4452,6 +4528,8 @@ impl Engine {
         let mut close_armed_at: Option<Instant> = None;
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
+        let not_called_flag = Arc::new(AtomicBool::new(false));
+        let in_phrase = self.st.lock().unwrap().in_phrase.is_some();
         let active_session: Arc<Mutex<Option<std::sync::Weak<dyn Session>>>> = Arc::default();
         let wake_ctx = (by_word
             && source == "слово"
@@ -4532,6 +4610,21 @@ impl Engine {
                     })
                 })
             }),
+            not_called: (by_word && !p.is_classic() && p.engine != "chatgpt").then(|| {
+                let flag = not_called_flag.clone();
+                let active = active_session.clone();
+                let wake_phrase = wake_phrase.clone();
+                Arc::new(move || {
+                    let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
+                    let turn = s.dialog().user_turn_snapshot();
+                    if said(&turn.text, &wake_phrase) == Said::Called {
+                        return false;
+                    }
+                    s.dialog().mute();
+                    flag.store(true, Ordering::SeqCst);
+                    true
+                }) as Arc<dyn Fn() -> bool + Send + Sync>
+            }),
             wake: wake_ctx,
             speaker: Some(speaker_slot.clone()),
         });
@@ -4551,7 +4644,8 @@ impl Engine {
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
             let mut reply_played = cue_played;
             // «Мгновенно» — звук вместе с кольцом, даже если фраза слитная.
-            if by_word && sure && !cue_played && s.wake_reply_enabled
+            // Посреди чужого разговора отклик мешает: сначала поймём, звали ли нас.
+            if by_word && sure && !cue_played && !in_phrase && s.wake_reply_enabled
                 && let Some(cue) = self.wake_cue(&s, &p)
                 && if s.wake_reply_instant {
                     !self.st.lock().unwrap().aborted
@@ -4733,6 +4827,11 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
+                    // Модель собралась отвечать, а по тексту видно, что говорили о ней.
+                    if by_word && !answered && loud(&pcm) && talked_about(x.dialog(), &wake_phrase) {
+                        x.dialog().mute();
+                        not_called_flag.store(true, Ordering::SeqCst);
+                    }
                     if !x.dialog().muted() {
                         let is_loud = loud(&pcm);
                         // После перебивания плеер остановлен. А если посреди разговора сменили колонку,
@@ -4770,6 +4869,9 @@ impl Engine {
                         }
                         if is_loud {
                             if !answered {
+                                if in_phrase {
+                                    log::info!("Джарвис: имя прозвучало внутри фразы, модель отвечает (по тексту: {first_said:?})");
+                                }
                                 self.pauses.answered(&p.id);
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
@@ -4831,6 +4933,21 @@ impl Engine {
                 }
                 self.leds.set(Mode::Listening);
                 events.listening("interrupt", None);
+            }
+            if not_called_flag.load(Ordering::SeqCst) {
+                self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                if answered {
+                    log::info!("Джарвис: люди говорят между собой — заканчиваю разговор молча");
+                    events.ended("idle");
+                } else {
+                    log::info!("Джарвис: говорили о нём, а не с ним — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})");
+                    events.ended("false_wake");
+                    x.dialog().annotate("ложное срабатывание", "");
+                }
+                x.dialog().finish_turn("");
+                close(&sess);
+                return None;
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
@@ -4956,6 +5073,37 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
+            if by_word && !answered && !text.is_empty() {
+                let turn = x.dialog().user_turn_snapshot();
+                let began = *first_heard.get_or_insert_with(Instant::now);
+                if turn.user_turns <= 1 {
+                    first_said = said(&text, &wake_phrase);
+                }
+                let phrase = FirstPhrase {
+                    said: first_said,
+                    finished: turn.user_finalized || turn.turn_complete,
+                    since,
+                    lasts: began.elapsed(),
+                    in_phrase,
+                    moved_on: turn.user_turns > 1,
+                    acting: speaking || x.dialog().acted() || x.dialog().delegations() > 0,
+                };
+                if talk_is_over(&phrase) {
+                    not_called_flag.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if first_said == Said::About {
+                    continue; // «я сказал Джарвису включить свет» — не команда
+                }
+            }
+            let acting = speaking || working || x.dialog().awaiting_tool_reply();
+            if answered && aside.over(Instant::now(), (id, text.len()), acting)
+                && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::dictating(&text)
+            {
+                x.dialog().mute();
+                not_called_flag.store(true, Ordering::SeqCst);
+                continue;
+            }
             if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
                 if by_word && checked == 0 && fastcmd::norm_text(&wake_phrase) == "джарвис"
@@ -7566,6 +7714,62 @@ mod tests {
         assert_eq!(engine.hand_over("main", &failure), None, "уже позвали другого");
         engine.host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_talk_between_people_ends_the_conversation() {
+        let (start, s) = (std::time::Instant::now(), std::time::Duration::from_secs);
+        // Ответили, дальше говорят люди: реплики идут, модель молчит.
+        let mut aside = super::Aside::default();
+        assert!(!aside.over(start, (1, 20), true), "ещё отвечает");
+        assert!(!aside.over(start + s(20), (1, 20), false), "тишина, а не разговор");
+        for (at, turn) in [(21, (2, 10)), (27, (2, 40)), (33, (3, 15))] {
+            assert!(!aside.over(start + s(at), turn, false), "{at}");
+        }
+        assert!(!aside.over(start + s(40), (3, 15), false), "замолчали: разговор кончится по тишине");
+        assert!(aside.over(start + s(41), (3, 60), false));
+        // Ответ посередине начинает отсчёт заново.
+        let mut aside = super::Aside::default();
+        aside.over(start, (1, 10), false);
+        aside.over(start + s(10), (1, 10), true);
+        assert!(!aside.over(start + s(16), (2, 10), false));
+        assert!(aside.over(start + s(31), (3, 10), false));
+    }
+
+    #[test]
+    fn conversation_ends_silently_only_when_they_talk_about_him() {
+        use super::{FirstPhrase, Said, talk_is_over};
+        let ms = std::time::Duration::from_millis;
+        let phrase = |said, since, in_phrase| FirstPhrase {
+            said, finished: false, since: ms(since), lasts: ms(since + 1500), in_phrase, moved_on: false, acting: false,
+        };
+        let called = FirstPhrase { finished: true, moved_on: true, lasts: ms(60_000), ..phrase(Said::Called, 20_000, true) };
+        assert!(!talk_is_over(&called));
+        // Расшифровка ещё идёт: «про Джарвиса…» может кончиться просьбой.
+        assert!(!talk_is_over(&phrase(Said::About, 300, true)));
+        assert!(talk_is_over(&phrase(Said::About, 700, false)));
+        assert!(talk_is_over(&FirstPhrase { finished: true, ..phrase(Said::About, 0, false) }));
+        // По тексту неясно: ждём ответа модели, а её молчание — тоже ответ.
+        assert!(!talk_is_over(&FirstPhrase { finished: true, ..phrase(Said::Unclear, 3000, true) }));
+        assert!(talk_is_over(&phrase(Said::Unclear, 5000, true)));
+        assert!(!talk_is_over(&FirstPhrase { acting: true, ..phrase(Said::Unclear, 5000, true) }), "ответ или инструмент в работе");
+        // Модель промолчала, а люди говорят дальше, или говорят без остановки: не встреваем в конце.
+        assert!(talk_is_over(&FirstPhrase { moved_on: true, ..phrase(Said::Unclear, 0, true) }));
+        assert!(talk_is_over(&FirstPhrase { lasts: ms(10_000), ..phrase(Said::Unclear, 200, true) }));
+        // После паузы звали: человек думает над вопросом, и длинный вопрос не обрываем.
+        assert!(!talk_is_over(&FirstPhrase { moved_on: true, lasts: ms(30_000), ..phrase(Said::Unclear, 9000, false) }));
+    }
+
+    #[test]
+    fn gemini_hears_the_phrase_around_the_name() {
+        let preroll = vec![500i16; super::RATE * 3];
+        for (in_phrase, fed) in [(Some(super::RATE * 5 / 2), super::RATE * 5 / 2), (None, super::RATE * 3 / 2)] {
+            let mut st = super::St { in_phrase, holding: true, hold: vec![500; 1600], ..Default::default() };
+            let sess: std::sync::Arc<dyn super::Session> = SpySession::new(std::time::Instant::now());
+            let (_, stats) = super::handoff_initial_audio(&mut st, "gemini", &preroll, std::time::Instant::now(), 0, false, &sess);
+            assert_eq!(stats.preroll_fed_samples, fed);
+            assert_eq!(stats.fed_samples, fed + 1600);
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod mp3_stream;
 mod music;
 mod multiroom;
 mod acoustics;
+mod addressed;
 mod engine;
 mod fallback;
 mod fastcmd;
