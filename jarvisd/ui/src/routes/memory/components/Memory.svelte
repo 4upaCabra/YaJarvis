@@ -110,6 +110,17 @@
     save("/api/memory", { summary: draft }, "Конспект сохранён");
   }
 
+  function saveFamily(event) {
+    event.preventDefault();
+    if (busy || draft === editor.original) return;
+    save("/api/memory", { family: draft }, draft.trim() ? "Семейная память сохранена" : "Семейная память очищена");
+  }
+
+  function clearFamily() {
+    if (busy || !confirm("Очистить семейную память? Она общая для всех ассистентов.")) return;
+    save("/api/memory", { family: "" }, "Семейная память очищена");
+  }
+
   function saveMonth(event, month) {
     event.preventDefault();
     if (busy || draft.trim() === editor.original.trim()) return;
@@ -193,7 +204,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента." : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1><p class="sub">{settings.people ? "Своя память у каждого узнанного человека и общая семейная." : settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -214,10 +225,12 @@
     <div class="sec-b">
       <div class="f">
         <label for="mem-mode">Запоминать разговоры</label>
-        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
-          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["off", "Не запоминать"]]}
+        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.people ? "people" : settings.separate ? "separate" : "shared"}
+          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["people", "Своя у каждого человека (по голосу)"], ["off", "Не запоминать"]]}
           disabled={busy || !!editor} onchange={(mode) => changeSettings({
-            off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
+            off: mode === "off",
+            separate: mode === "separate" || (mode === "off" ? !!settings.separate : false),
+            people: mode === "people" || (mode === "off" ? !!settings.people : false)
           })} />
         <small>
           {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.
@@ -288,6 +301,33 @@
           maxlength="300" bind:value={newFact} disabled={busy}>
         <span class="ctl"><button class="btn" type="submit" disabled={busy}>Добавить</button></span>
       </form>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2>Семейная память</h2><p>Общая для всех ассистентов и людей дома: связи, общие события и договорённости. Пополняется при сжатии разговоров; личные факты остаются в досье {settings.separate ? "выбранного ассистента" : "ассистентов"}.</p></div>
+    <div class="sec-b">
+      {#if editor?.kind === "family"}
+        <form class={styles.editText} onsubmit={saveFamily}>
+          <textarea rows="8" aria-label="Семейная память" bind:value={draft} use:focus disabled={busy}></textarea>
+          {@render editorActions()}
+        </form>
+      {:else if memory.family}
+        <div class={styles.text}>{memory.family}</div>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", memory.family)}>Изменить</button>
+            <button class="btn ghost danger" type="button" disabled={busy} onclick={clearFamily}>Очистить</button>
+          </span>
+        </div>
+      {:else}
+        <p class="muted">Пока пусто: общие факты о семье и связях появятся после сжатия разговоров — или добавьте сами.</p>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", "")}>Добавить</button>
+          </span>
+        </div>
+      {/if}
     </div>
   </section>
 

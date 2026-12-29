@@ -629,6 +629,9 @@ impl Default for ContextSettings {
 pub struct MemorySettings {
     #[serde(skip_serializing_if = "is_false")]
     pub separate: bool,
+    /// Своя память у каждого уверенно узнанного по голосу человека (по слепку), а не по ассистенту.
+    #[serde(skip_serializing_if = "is_false")]
+    pub people: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub off: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1442,6 +1445,8 @@ struct Hot {
     train_limit_mb: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
+    /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
+    dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
 }
 
 impl Hot {
@@ -1465,6 +1470,7 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
+            dialog_speaker: RwLock::new(None),
         }
     }
 
@@ -1546,11 +1552,22 @@ impl Store {
         self.with(|s| s.is_night_in(&tz))
     }
     pub fn set_dialog_profile(&self, id: Option<String>) {
+        if id.is_none() {
+            *self.hot.dialog_speaker.write().unwrap() = None;
+        }
         *self.hot.dialog_profile.write().unwrap() = id;
     }
 
     pub fn dialog_profile_id(&self) -> Option<String> {
         self.hot.dialog_profile.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_speaker(&self, speaker: Option<crate::bio::SpeakerMatch>) {
+        *self.hot.dialog_speaker.write().unwrap() = speaker;
+    }
+
+    pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
+        self.hot.dialog_speaker.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
