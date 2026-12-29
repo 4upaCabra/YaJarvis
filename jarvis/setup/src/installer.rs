@@ -1183,8 +1183,8 @@ fn package_failure(name: &str, failure: fetch::Failure) -> String {
         fetch::Failure::Refused(_) => "Пакет для вашей колонки недоступен".into(),
         fetch::Failure::TooBig => "Пакет больше допустимого размера".into(),
         fetch::Failure::Broken(error) => format!(
-            "Скачать {name} с GitHub не получилось, связь обрывается: {error}. Включите VPN на компьютере и повторите. \
-             Или скачайте {name} и SHA256SUMS со страницы релиза на GitHub и положите рядом с установщиком"
+            "Скачать {name} с GitHub не получилось, связь обрывается: {error}. Повторите установку. Не поможет: \
+             скачайте {name} и SHA256SUMS со страницы релиза на GitHub (можно через VPN) и положите рядом с установщиком"
         ),
     }
 }
