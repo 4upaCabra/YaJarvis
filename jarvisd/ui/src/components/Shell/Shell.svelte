@@ -42,7 +42,7 @@
     }
   });
 
-  let desktop=$state(false), filter=$state(""), previous=$state("/"), backdrop, panel=$state();
+  let desktop=$state(false), filter=$state(""), filterInput=$state(null), previous=$state("/"), backdrop, panel=$state();
   let current=$derived(settingFor(route.url));
   let index=$derived(active && !desktop && route.url.pathname==="/speaker" && !route.url.hash);
   let selected=$derived(index ? "" : current?.[2]);
@@ -298,7 +298,7 @@
         {#if editingMenu}
           <MenuEditor entries={menuEntries} menu={sidebar?.menu} {desktop} {pinPos} onPinPos={setPinPos} onDone={()=>editingMenu=false}/>
         {:else}
-        <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
+        <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter} bind:this={filterInput}/>{#if filter}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{filter="";filterInput?.focus()}}>{@html icon("x")}</button>{/if}</label>
         {#each groups as group (group.key)}
           <h3>{group.title}</h3>
           {#each group.links as [,title,url,glyph,,hasUpdate] (url)}
