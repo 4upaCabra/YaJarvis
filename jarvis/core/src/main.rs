@@ -561,7 +561,7 @@ async fn run(f: Flags, store: settings::Store) {
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             home::save_now();
-            host.stop_all().await;
+            tokio::join!(home::stop_station2(), host.stop_all());
             led::release_for_exit();
             std::process::exit(0);
         });
@@ -574,7 +574,7 @@ async fn run(f: Flags, store: settings::Store) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
                 home::save_now();
-                host.stop_all().await;
+                tokio::join!(home::stop_station2(), host.stop_all());
                 led::release_for_exit();
                 std::process::exit(0);
             }
