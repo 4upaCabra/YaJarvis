@@ -1583,10 +1583,12 @@ mod tests {
 }
 
 /// Кольцевой буфер сырого микрофона (ch0 из raw_mic.sock) для контрактивации.
+/// Используется и как вход AEC3: там линейное эхо, а канал vqe_0 уже нелинейно очищен VQE.
 pub struct RawMicBuf {
     count: AtomicU64,
     samples: Mutex<VecDeque<i16>>,
     cap: usize,
+    last_ms: AtomicU64,
 }
 
 impl RawMicBuf {
@@ -1595,6 +1597,7 @@ impl RawMicBuf {
             count: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::with_capacity(cap)),
             cap,
+            last_ms: AtomicU64::new(0),
         })
     }
 
@@ -1606,10 +1609,35 @@ impl RawMicBuf {
             }
             g.push_back(s);
         }
+        drop(g);
+        self.last_ms.store(now_ms(), Ordering::Relaxed);
         self.count.fetch_add(pcm.len() as u64,Ordering::Release);
     }
 
     pub fn count(&self)->u64 { self.count.load(Ordering::Acquire) }
+
+    /// Сырой микрофон идёт прямо сейчас (датаграмма была меньше 500 мс назад).
+    pub fn online(&self) -> bool {
+        let last = self.last_ms.load(Ordering::Relaxed);
+        last != 0 && now_ms().saturating_sub(last) < 500
+    }
+
+    /// Отдать все отсчёты, пришедшие после позиции `cursor` (абсолютный счётчик с запуска).
+    /// Если курсор отстал больше кольца, старые отсчёты пропускаются.
+    pub fn take_since(&self, cursor: &mut u64, out: &mut Vec<i16>) {
+        let total = self.count.load(Ordering::Acquire);
+        if total <= *cursor {
+            return;
+        }
+        let g = self.samples.lock().unwrap();
+        let avail = g.len() as u64;
+        let ring_start = total.saturating_sub(avail);
+        let skip = cursor.saturating_sub(ring_start) as usize;
+        if skip < g.len() {
+            out.extend(g.iter().skip(skip));
+        }
+        *cursor = total;
+    }
 
     pub fn recent(&self, n: usize) -> Vec<i16> {
         let g = self.samples.lock().unwrap();
