@@ -10056,7 +10056,7 @@ end}"#).unwrap();
         let helper = dir.join("mini1-pcm");
         fs::write(&helper, "#!/bin/sh\ncat >/dev/null\n").unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let e = new_test_engine(&dir);
+        let e = test_engine_with_player(&dir, &dir);
         e.host.load().await;
         e.host.set_dialog_start_allowed("my-llm", true).unwrap();
         e.store.update::<std::io::Error>(|s| {

@@ -263,7 +263,9 @@ fn lua_calls(code: &str) -> (BTreeSet<&'static str>, bool) {
             Some((first, next)) => used.extend(needed(first, part(next).map(|(second, _)| second))),
             // Само присваивание второго имени уже учтено, проверка `if jarvis then` ничего не открывает.
             None => {
-                let assigned = at >= 2 && matches!((&words[at - 1], &words[at - 2]), (Token::Sign('='), Token::Name(_)));
+                let assigned = at >= 2
+                    && matches!((&words[at - 1], &words[at - 2]), (Token::Sign('='), Token::Name(_)))
+                    && !matches!(words.get(at + 1), Some(Token::Sign('[' | '(' | '.')));
                 let defined = matches!(words.get(at + 1), Some(Token::Sign('='))) && !matches!(words.get(at + 2), Some(Token::Sign('=')));
                 let checked = matches!(words.get(at + 1), Some(Token::Name("then" | "and" | "or")));
                 hidden |= !(assigned || defined || checked);

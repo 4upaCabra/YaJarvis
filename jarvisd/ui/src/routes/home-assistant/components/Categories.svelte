@@ -1,5 +1,6 @@
 <script>
   import { tick } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { CATS, svg } from "./model.js";
   import { CATEGORY_ICONS } from "./categories.js";
 
@@ -58,7 +59,7 @@
   }
 
   async function remove(category) {
-    if (!confirm(`Удалить категорию «${category.label}»? Её карточки вернутся в автоматические разделы.`)) return;
+    if (!await ask(`Удалить категорию «${category.label}»? Её карточки вернутся в автоматические разделы.`)) return;
     error = await onsave({ op: "delete", id: category.id });
   }
 </script>
