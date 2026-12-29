@@ -13,6 +13,7 @@
   import Categories from "./Categories.svelte";
   import Tile from "./Tile.svelte";
   import DeviceSheet from "./DeviceSheet.svelte";
+  import AssistVisibilityPreview from "./AssistVisibilityPreview.svelte";
   import Connect from "./Connect.svelte";
   import Scenarios from "./Scenarios.svelte";
 
@@ -272,6 +273,51 @@
       if (hidden) filtersOpen = true;
       await loadPanel({ quiet: true });
     } catch (err) {
+      toast(err.message, true);
+    } finally {
+      visibilityBusy = false;
+    }
+  }
+
+  let assistPlan = $state.raw(null);
+  let assistEntities = $state.raw(null);
+  let assistError = $state("");
+
+  async function importAssistVisibility() {
+    if (visibilityBusy) return;
+    visibilityBusy = true;
+    try {
+      const [plan, panel] = await Promise.all([
+        api("POST", "/api/home-assistant/assist/visibility", {}),
+        api("GET", "/api/home-assistant/panel").catch(() => null),
+      ]);
+      assistEntities = Array.isArray(panel?.entities) && panel.entities.length
+        && panel.entities.every((e) => typeof e?.entity_id === "string" && e.entity_id.length)
+        ? panel.entities : null;
+      assistError = "";
+      assistPlan = plan;
+    } catch (err) {
+      if (assistPlan) assistError = err.message;
+      else toast(err.message, true);
+    } finally {
+      visibilityBusy = false;
+    }
+  }
+
+  async function applyAssistVisibility() {
+    if (visibilityBusy || !assistPlan || (!assistPlan.show.length && !assistPlan.hide.length)) return;
+    visibilityBusy = true;
+    assistError = "";
+    try {
+      await api("POST", "/api/home-assistant/assist/visibility", { plan: assistPlan });
+      assistPlan = null;
+      assistEntities = null;
+      lastHidden = [];
+      await loadPanel({ quiet: true });
+      void reload().catch(() => {});
+      toast("Доступ Assist импортирован");
+    } catch (err) {
+      assistError = err.message;
       toast(err.message, true);
     } finally {
       visibilityBusy = false;
@@ -539,12 +585,23 @@
   {#if pluginMissing || !ha.configured}
     {@render setup()}
   {:else}
-    <HomeAssistant state={snapshot} refresh={refreshAll} embedded={true} initialSection={section} onsaved={() => loadPanel()} />
+    <HomeAssistant state={snapshot} refresh={refreshAll} embedded={true} initialSection={section}
+      onImportAssistVisibility={importAssistVisibility} assistVisibilityBusy={visibilityBusy}
+      onsaved={() => loadPanel()} />
   {/if}
   {@render settingsExtra?.()}
 {/if}
 
 <Categories bind:this={categoryEditor} {categories} busy={categoryBusy} onsave={saveCategory} />
+<AssistVisibilityPreview
+  plan={assistPlan}
+  entities={assistEntities}
+  busy={visibilityBusy}
+  error={assistError}
+  onclose={() => { assistPlan = null; assistEntities = null; assistError = ""; }}
+  onapply={applyAssistVisibility}
+  onrefresh={importAssistVisibility}
+/>
 
 <DeviceSheet
   unit={categoryLayout && openedUnit}

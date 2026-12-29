@@ -6,7 +6,8 @@
   import { trackDraft } from "#helpers/drafts.js";
 
   /** embedded — настройки внутри страницы «Умный дом»; иначе карточка в «Подключениях» ведёт на страницу. */
-  let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {} } = $props();
+  let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {},
+    onImportAssistVisibility = () => {}, assistVisibilityBusy = false } = $props();
   let current = $derived(snapshot.home_assistant || {});
   let address = $state(untrack(() => current.url || ""));
   let token = $state("");
@@ -464,6 +465,14 @@
     <a href={current.url + "/config/integrations/dashboard"} target="_blank" rel="noopener">Открыть Home Assistant</a>
   {/if}
 </div>
+{#if current.configured}
+  <p class="note">Джарвис покажет только те устройства и сценарии Home Assistant, которые доступны голосовому ассистенту Assist. Если список изменится, повторите импорт.</p>
+  <div class="row">
+    <button type="button" class="btn ghost sm" disabled={assistVisibilityBusy} onclick={onImportAssistVisibility}>
+      {assistVisibilityBusy ? "Подождите…" : "Импортировать из Home Assistant"}
+    </button>
+  </div>
+{/if}
 
 {:else if section === "Уборка"}
 <div class="f"><label for="ha-default-vacuum">Какой пылесос отвечает на «выключи пылесос»</label>
