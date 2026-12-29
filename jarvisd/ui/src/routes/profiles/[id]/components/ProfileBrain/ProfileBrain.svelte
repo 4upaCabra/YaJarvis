@@ -4,7 +4,7 @@
   import { api, tip } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
   import { pluginModels, spareAssistants, usesOpenAiModel } from "../profileDraft.js";
-  import { brainOptions, geminiTextModels, modelKind } from "./options.js";
+  import { brainOptions, geminiTextModels, liveDelegateOptions, modelKind } from "./options.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
@@ -38,6 +38,7 @@
   );
   // Плагины-провайдеры, которые отдают панели свой список моделей (select-настройка model/stt_model).
   let textPlugins = $derived(S.text_plugins || []);
+  let delegates = $derived(liveDelegateOptions(profile, textPlugins));
   let sttPlugins = $derived(S.stt_plugins || []);
   let llmPlugin = $derived(pluginModels(textPlugins, profile.llm_engine));
   let sttPlugin = $derived(pluginModels(sttPlugins, profile.stt_engine));
@@ -166,8 +167,26 @@
             oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
           <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
         </div>
-      {:else}
-        <p class="note">GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.</p>
+      {:else if delegates.length}
+        <div class="f">
+          <label for="p-live-delegate">Кому GPT-Live передаёт вопросы</label>
+          <SettingSelect id="p-live-delegate" label="Кому GPT-Live передаёт вопросы" description="p-live-delegate-hint"
+            value={profile.live_delegate_plugin || ""} options={delegates}
+            onchange={(id) => onedit({ live_delegate_plugin: id })} />
+          <small class="meta" id="p-live-delegate-hint">
+            {#if profile.live_delegate_plugin}
+              GPT-Live получает инструкцию передавать вопросы плагину. Плагин получает текст задачи без журнала колонки и сам ведёт контекст. При сбое переключения на штатную модель нет.
+              {#if !textPlugins.some(({ id }) => id === profile.live_delegate_plugin)}
+                Включите плагин в <a href="/connections/plugins">«Подключениях»</a> или выберите штатную модель.
+              {/if}
+            {:else}
+              GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.
+              {#if !textPlugins.length}
+                Для выбора другого обработчика включите текстовый плагин в <a href="/connections/plugins">«Подключениях»</a>.
+              {/if}
+            {/if}
+          </small>
+        </div>
       {/if}
     {/if}
 
@@ -330,7 +349,7 @@
           <option value="">По настройкам ассистента</option>
           {@render options(providers.text)}
         </select>
-        <small>Используется в переписке и при ответе голосовому плагину.</small>
+        <small>{delegates.length ? "Для переписки. Обработчик голосовых вопросов GPT-Live выбирается отдельно выше." : "Используется в переписке и при ответе голосовому плагину."}</small>
       </div>
     {/if}
     {#if engineReady && classic}

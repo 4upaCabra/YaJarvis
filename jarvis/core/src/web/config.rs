@@ -416,6 +416,7 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.llm_engine = p.llm_engine.trim().into();
     p.tts_engine = p.tts_engine.trim().into();
     p.llm_plugin = p.llm_plugin.trim().into();
+    p.live_delegate_plugin = p.live_delegate_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
     if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
@@ -428,6 +429,7 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         (&p.llm_engine, "Неверный идентификатор текстового провайдера"),
         (&p.tts_engine, "Неверный идентификатор плагина озвучки"),
         (&p.llm_plugin, "Неверный идентификатор текстового плагина"),
+        (&p.live_delegate_plugin, "Неверный идентификатор обработчика GPT-Live"),
     ] {
         if !id.is_empty() && !crate::plugins::valid_id(id) {
             return bad(msg);

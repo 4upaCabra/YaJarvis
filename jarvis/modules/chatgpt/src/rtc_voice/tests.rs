@@ -24,6 +24,40 @@ fn legacy_user_transcripts_with_deltas_are_still_finalized_by_added() {
 }
 
 #[test]
+fn client_delegations_are_consumed_once_across_wire_formats() {
+    let mut seen = std::collections::HashSet::new();
+    let item = json!({
+        "type": "delegation", "target": "client", "id": "d1",
+        "content": [{"type":"input_text","text":"Какой "}, {"text":"сегодня день?"}]
+    });
+    let request = json!({"type":"delegation.created", "item":item});
+    assert_eq!(take_delegation(&request, &mut seen), Some(("d1".into(), "Какой сегодня день?".into())));
+    let replay = json!({"type":"session.delegation.created", "delegation":item});
+    assert_eq!(take_delegation(&replay, &mut seen), None);
+    let legacy = json!({"type":"delegation.created", "id":"d2", "content":[{"text":"Вопрос"}]});
+    assert_eq!(take_delegation(&legacy, &mut seen), Some(("d2".into(), "Вопрос".into())));
+    let wrapped = json!({"type":"session.delegation.created", "delegation":{"id":"d3","content":[{"text":"Ещё"}]}});
+    assert_eq!(take_delegation(&wrapped, &mut seen), Some(("d3".into(), "Ещё".into())));
+}
+
+#[test]
+fn invalid_or_other_delegations_do_not_claim_an_id() {
+    let mut seen = std::collections::HashSet::new();
+    for item in [
+        json!({"id":"d", "target":"server", "content":[{"text":"skip"}]}),
+        json!({"id":"d", "type":"message", "content":[{"text":"skip"}]}),
+        json!({"id":" ", "content":[{"text":"skip"}]}),
+        json!({"id":"d", "content":[{"text":"  "}]}),
+        json!({"id":"d", "content":[]}),
+    ] {
+        assert_eq!(take_delegation(&json!({"type":"delegation.created","item":item}), &mut seen), None);
+    }
+    assert!(seen.is_empty());
+    let valid = json!({"type":"delegation.created", "item":{"id":"d","content":[{"text":"ok"}]}});
+    assert_eq!(take_delegation(&valid, &mut seen), Some(("d".into(), "ok".into())));
+}
+
+#[test]
 fn uses_the_high_quality_bitrate_but_respects_the_remote_limit() {
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 useinbandfec=1"), 64_000);
     assert_eq!(audio_bitrate("m=audio 9 UDP/TLS/RTP/SAVPF 111\na=fmtp:111 minptime=10; maxaveragebitrate = 32000\r\n"), 32_000);
@@ -503,7 +537,10 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
                 assert_eq!(body["instant_connect"], true);
                 assert!(body.get("session").is_none());
             } else {
+                assert_eq!(body["session"]["delegation"]["type"], "client");
+                assert_eq!(body["session"]["instructions"], "You are Jarvis");
                 assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
+                assert_eq!(body["session"]["initial_items"][0]["content"][0]["text"], "You are Jarvis");
                 assert_eq!(body["session"]["model"], model);
                 assert_eq!(body["session"]["audio"]["output"]["voice"], "aube");
             }
@@ -552,7 +589,17 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"hello"}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"turn.done","turn":{"role":"user","id":"u1","transcript":"Hello!"}}).to_string()).await.unwrap();
         channel.send_text(&json!({"type":"delegation.created","item":{"id":"d1","content":[{"text":"test task"}]}}).to_string()).await.unwrap();
-        loop{if let Some(DataChannelEvent::OnMessage(message))=channel.poll().await{let result:Value=serde_json::from_slice(&message.data).unwrap();if result["type"]=="delegation.context.append"{assert_eq!(result["content"][0]["text"],"done");break;}}}
+        loop {
+            if let Some(DataChannelEvent::OnMessage(message)) = channel.poll().await {
+                let result: Value = serde_json::from_slice(&message.data).unwrap();
+                if result["type"] == "delegation.context.append" {
+                    assert_eq!(result["delegation_item_id"], "d1");
+                    assert_eq!(result["channel"], "speakable");
+                    assert_eq!(result["content"], json!([{"type":"input_text","text":"done"}]));
+                    break;
+                }
+            }
+        }
         let mut confirmed = false;
         let mut heard=false;while let Some(event)=event_rx.recv().await{
             if event["kind"]=="model" { assert_eq!(event["value"], actual); confirmed = true; }

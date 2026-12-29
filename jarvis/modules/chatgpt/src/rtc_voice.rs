@@ -163,6 +163,31 @@ impl UserTranscripts {
     }
 }
 
+// Вызов voice.brain разрешает только событие делегирования. В старых
+// сообщениях нет type/target у item, а id и content бывают на верхнем уровне.
+fn take_delegation(event: &Value, seen: &mut std::collections::HashSet<String>) -> Option<(String, String)> {
+    let nested = event.get("item").or_else(|| event.get("delegation"));
+    if nested.and_then(|item| item.get("type")).is_some_and(|kind| kind != "delegation") {
+        return None;
+    }
+    let item = nested.unwrap_or(event);
+    if item.get("target").is_some_and(|target| target != "client") {
+        return None;
+    }
+    let id = item["id"].as_str()?;
+    if id.trim().is_empty() || seen.contains(id) {
+        return None;
+    }
+    let task = item["content"].as_array()?.iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    if task.trim().is_empty() {
+        return None;
+    }
+    seen.insert(id.to_owned());
+    Some((id.to_owned(), task))
+}
+
 fn selected_voice(value: &Value) -> Result<&str, String> {
     let voice = value.as_str().filter(|voice| !voice.is_empty()).unwrap_or("cove");
     CHATGPT_VOICES
@@ -1173,8 +1198,8 @@ impl RtcVoice {
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
                                 if is_dot { continue; }
-                                let item=event.get("item").unwrap_or(&event);let task=item["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<String>();let delegation=item["id"].as_str().unwrap_or("").to_string();
-                                if task.is_empty() || delegation.is_empty() || !seen.insert(delegation.clone()){continue;}if seen.len()>1024 || work.len()>=8{break;}
+                                let Some((delegation, task)) = take_delegation(&event, &mut seen) else { continue; };
+                                if seen.len()>1024 || work.len()>=8{break;}
                                 let services=services.clone();let id=event_id.clone();let dc=channel.clone();emit(&services,&id,"working",json!(1)).await;
                                 work.spawn(async move{let answer=tokio::time::timeout(Duration::from_secs(55),(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
                                     let text=answer.as_str().unwrap_or("");for chunk in chunks(text,500){if dc.send_text(&json!({"type":"delegation.context.append","delegation_item_id":delegation,"channel":"speakable","content":[{"type":"input_text","text":chunk}]}).to_string()).await.is_err(){break;}}emit(&services,&id,"working",json!(-1)).await;});

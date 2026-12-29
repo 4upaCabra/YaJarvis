@@ -3265,6 +3265,16 @@ impl Engine {
     }
 
     fn voice_instructions_with_wake(&self, s: &Settings, p: &Profile, phrase: &str) -> String {
+        if p.live_delegate().is_some() {
+            // Никаких общих подсказок «ответь сам», журнала или памяти других профилей.
+            let mut out = format!("Ты — голосовой интерфейс «{phrase}». ");
+            let language = lang_name(&s.language);
+            if !language.is_empty() {
+                out += &format!("Говори на {language} языке. ");
+            }
+            out += rules::CHATGPT_PLUGIN_DELEGATION_RULES;
+            return out;
+        }
         let mut out = self.instructions_with_wake(s, p, phrase);
         if crate::multiroom::house::linked(){
             out.push_str("\nКоманды «передай Маше», «позвони Паше», таймеры и напоминания для другой колонки выполняет локально Джарвис. Не делегируй их и не сообщай об успехе сам. Telegram используй для отправки только по прямой просьбе именно про Telegram.");
@@ -3278,10 +3288,13 @@ impl Engine {
         out
     }
 
-    /// Кто думает и управляет домом, когда голосовая модель передаёт задачу: модель подписки ChatGPT.
+    /// Обработчик выбирается на весь звонок, в том числе если плагин временно выключен.
     fn brain(&self, p: &Profile) -> chatgpt::Brain {
+        if let Some(id) = p.live_delegate() {
+            return chatgpt::Brain::plugin(self.host.clone(), id);
+        }
         let (host, tools, p) = (self.host.clone(), self.tools.clone(), p.clone());
-        Arc::new(move |task: String| {
+        chatgpt::Brain::Subscription(Arc::new(move |task: String| {
             let (host, tools, p) = (host.clone(), tools.clone(), p.clone());
             Box::pin(async move {
                 // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
@@ -3293,7 +3306,7 @@ impl Engine {
                 let instr = format!("{}{ctx}", rules::BACKEND_RULES);
                 chatgpt::ask_codex_with_history_detail(&host, auth?, &p, &instr, &[], &task, Some(&tools), defs).await
             })
-        })
+        }))
     }
 
     fn chat_thread(&self, scope: Option<&str>) -> String {
@@ -3388,7 +3401,7 @@ impl Engine {
                 speaker,
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                thread: if dot || p.live_delegate().is_some() { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
                 instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) },
                 brain: (!dot).then(|| self.brain(p)),
                 journal: self.journal.clone(),
@@ -8744,6 +8757,39 @@ end}"#).unwrap();
         assert!(engine.claim_voice_music_transport("pause"));
         assert!(!engine.claim_voice_music_transport("pause"));
         assert!(engine.claim_voice_music_transport("next"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn live_plugin_only_handles_subscription_calls_when_selected() {
+        use crate::{chatgpt::Brain, settings::Profile};
+        let dir = std::env::temp_dir().join(format!("jarvis-live-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let mut s = engine.store.get();
+        s.city = "private-test-city".into();
+        let mut p: Profile = serde_json::from_str(r#"{"engine":"chatgpt","mode":"live"}"#).unwrap();
+        assert!(serde_json::to_value(&p).unwrap().get("live_delegate_plugin").is_none());
+        assert!(matches!(engine.brain(&p), Brain::Subscription(_)));
+
+        p.live_delegate_plugin = "example-llm".into();
+        let mut p: Profile = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        assert_eq!(p.live_delegate(), Some("example-llm"));
+        // A missing provider must not select the built-in fallback.
+        assert!(matches!(engine.brain(&p), Brain::Plugin { .. }));
+        let prompt = engine.voice_instructions(&s, &p);
+        assert!(prompt.ends_with(crate::rules::CHATGPT_PLUGIN_DELEGATION_RULES));
+        assert!(!prompt.contains("private-test-city"));
+        assert!(!prompt.contains(crate::rules::CHATGPT_LIVE_DELEGATION_RULES));
+        p.chatgpt_dot_id = "example-dot".into();
+        assert_eq!(p.live_delegate(), None);
+        p.chatgpt_dot_id.clear();
+        for (engine_id, mode) in [("chatgpt", "classic"), ("openai", "live"), ("gemini", "live")] {
+            p.engine = engine_id.into();
+            p.mode = mode.into();
+            assert_eq!(p.live_delegate(), None);
+            assert!(!engine.voice_instructions(&s, &p).contains(crate::rules::CHATGPT_PLUGIN_DELEGATION_RULES));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
