@@ -59,6 +59,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let has_clock = leds.clock_display_available();
     let mut last_cover = None;
     let mut last_title = String::new();
+    let mut was_playing = false;
     let mut palette = None::<Palette>;
     let mut pending = None::<tokio::task::JoinHandle<Option<Palette>>>;
     let mut retry_at = Instant::now();
@@ -66,6 +67,8 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         tick.tick().await;
         let settings = store.led_for();
         let playing_now = music.playing();
+        if was_playing && !playing_now { leds.release_plugin_on_playback_stop(); }
+        was_playing = playing_now;
         // С анимациями Алисы кольцо под её музыку и блютуз рисует прошивка, наше — только для плагинов.
         // Экран Миди прошивка под музыку не занимает (часы Алисы выключены), там эквалайзер всегда наш.
         let hers = crate::alice::draws_ring() && !music.plugin_playing();

@@ -10,6 +10,7 @@ pub mod install;
 mod builtin;
 pub mod bridge;
 mod process;
+mod ring;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]

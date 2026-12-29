@@ -57,6 +57,12 @@ impl Mode {
     }
 }
 
+#[path = "led_plugin_ring.rs"]
+mod plugin_ring;
+pub(crate) use plugin_ring::{MAX_TTL_MS, MIN_TTL_MS, plugin_ring_capabilities, plugin_ring_frame, plugin_ring_release};
+#[cfg(all(test, unix))]
+pub(crate) use tests::{plum_fixture, cleanup_plum_fixture};
+
 struct Chan {
     path: PathBuf,
     color: String, // red | green | blue | white; у часов — имя сегмента
@@ -288,6 +294,7 @@ struct Midi {
     music_last: Option<([crate::led_midi::Rgb; crate::led_midi::RING], [crate::led_midi::Rgb; crate::led_midi::LOGO])>,
     /// A validated Plum sysfs overlay only; no ownership of clocks or mute LEDs.
     plum_owned: bool,
+    plugin_ring: plugin_ring::Ring,
     plum_retry_at: Option<Instant>,
     /// Штатный звонок будильника и таймера на кольце (загружается при первом звонке).
     logo_pattern: Option<Arc<crate::led_pattern::LedPattern>>,
@@ -1315,9 +1322,17 @@ impl St {
     }
 
     fn finish_idle_overlay(&mut self) {
+        let plugin_owned = self.midi.plugin_ring.lease.take().is_some();
         self.midi.plum_owned = false;
         if let Some(saved) = self.idle_overlay.take() {
             for (c, value) in self.chans.iter_mut().zip(saved) {
+                // Firmware can retake an individual trigger between two plugin
+                // frames. Never blank or restore over its new hardware owner.
+                if plugin_owned && !plugin_ring::detached(c) {
+                    c.trig.clear();
+                    c.last = -1;
+                    continue;
+                }
                 let val = if c.trig.is_empty() && !STANDALONE_RING.load(std::sync::atomic::Ordering::Acquire) {
                     value.max(0)
                 } else {
@@ -1409,28 +1424,37 @@ impl St {
     }
 
     fn paint_sysfs_ring(&mut self, pixels: &[crate::led_midi::Rgb; crate::led_midi::RING], brightness: f64) {
-        let plum = self.plum_ring();
-        let projected = if plum {
-            if !self.begin_plum_overlay() { return; }
-            Some(plum_project(pixels))
-        } else {
-            self.begin_idle_overlay();
-            None
-        };
-        let dim=if plum {ring_factor(self.dim,self.lamp.is_some())} else {self.dim};
-        let mut failed=false;
+        if self.plum_ring() {
+            self.paint_plum_zones(plum_project(pixels), brightness);
+            return;
+        }
+        self.begin_idle_overlay();
         for c in &mut self.chans {
             if c.color_idx >= 3 { continue; }
-            let pixel = if let Some(zones)=projected { zones[c.group] }
-                else { pixels[c.group * pixels.len() / self.groups.max(1) % pixels.len()] };
-            let v = gamma_brightness(pixel[c.color_idx] * brightness * dim, c.max);
-            c.write_segment(v, false);
-            failed |= c.last==Chan::FAILED;
+            let pixel = pixels[c.group * pixels.len() / self.groups.max(1) % pixels.len()];
+            c.write_segment(gamma_brightness(pixel[c.color_idx] * brightness * self.dim, c.max), false);
         }
-        if plum && failed {
+    }
+
+    /// The one hardware path used by built-in effects and by permissioned plugin frames.
+    fn paint_plum_zones(&mut self, zones: [crate::led_midi::Rgb; 3], brightness: f64) -> bool {
+        if !self.begin_plum_overlay() { return false; }
+        self.write_plum_zones(zones, brightness)
+    }
+
+    fn write_plum_zones(&mut self, zones: [crate::led_midi::Rgb; 3], brightness: f64) -> bool {
+        let dim = ring_factor(self.dim, self.lamp.is_some());
+        let mut ok = true;
+        for c in &mut self.chans {
+            let level = zones[c.group][c.color_idx] * brightness * dim;
+            c.write_segment(gamma_brightness(level, c.max), false);
+            ok &= c.last != Chan::FAILED;
+        }
+        if !ok {
             self.finish_idle_overlay();
-            self.midi.plum_retry_at=Some(Instant::now()+Duration::from_secs(2));
+            self.midi.plum_retry_at = Some(Instant::now() + Duration::from_secs(2));
         }
+        ok
     }
 
     /// Музыкальная подсветка кольца и логотипа Миди.
@@ -1743,7 +1767,9 @@ impl St {
     }
 
     fn next_frame_wait(&self, usual: Duration) -> Duration {
-        self.midi.display.as_ref().and_then(|d| d.until_next_frame(Instant::now()))
+        let now = Instant::now();
+        let usual = self.plugin_ring_wait(now, usual);
+        self.midi.display.as_ref().and_then(|d| d.until_next_frame(now))
             .map_or(usual, |display| usual.min(display))
     }
 
@@ -2460,7 +2486,9 @@ impl St {
     }
 
     fn frame(&mut self) {
-        self.dim = self.ambient_dim(Instant::now());
+        let now = Instant::now();
+        self.expire_plugin_ring(now);
+        self.dim = self.ambient_dim(now);
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
             let alice = crate::alice::present();
@@ -2599,6 +2627,10 @@ impl St {
                         }
                     }
                 }
+            } else if self.midi.plugin_ring.lease.is_some() {
+                // The three physical zones latch the last accepted frame. Only
+                // the ring is overridden; keep updating the normal display/clock.
+                if let Some(sound) = &sound { crate::plugin_feed::publish_sound(sound); }
             } else if self.sysfs_ring() && self.lamp.is_some() {
                 let (ring, _) = self.lamp.as_ref().unwrap().frame(now);
                 self.paint_sysfs_ring(&self.calibrate(ring), 1.0);
@@ -2939,6 +2971,15 @@ impl Leds {
                                 st = inner.wake.wait_timeout(st, wait).unwrap().0;
                                 continue;
                             }
+                            if st.midi.plugin_ring.lease.is_some() {
+                                st.frame();
+                                if st.midi.plugin_ring.lease.is_some() {
+                                    let wait = st.plugin_ring_wait(Instant::now(), Duration::from_millis(100));
+                                    let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
+                                    st = guard;
+                                }
+                                continue;
+                            }
                             let auto = st.auto_dim && st.ambient.available();
                             if auto || (st.clock_fn.is_some() && (!st.clock.is_empty() || st.station3.is_some())) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
                                 st.frame();
@@ -3058,6 +3099,7 @@ impl Leds {
         let mut st = self.inner.st.lock().unwrap();
         if st.midi.alice_timer != shown {
             st.midi.alice_timer = shown;
+            if shown { st.drop_plugin_ring(); }
             self.inner.wake.notify_one();
         }
     }
@@ -3288,8 +3330,12 @@ impl Leds {
     /// иначе эквалайзер и часы рисуются поверх него.
     pub fn alice_volume(&self, level: f64, dir: i64) {
         let mut st = self.inner.st.lock().unwrap();
-        if !st.firmware || st.midi.display.is_none() || st.clock_fn.as_ref().and_then(|f| f()).is_none() { return; }
         let now = Instant::now();
+        if st.firmware && st.plum_ring() {
+            st.drop_plugin_ring();
+            st.midi.plugin_ring.volume_until = Some(now + ALICE_VOLUME_END);
+        }
+        if !st.firmware || st.midi.display.is_none() || st.clock_fn.as_ref().and_then(|f| f()).is_none() { return; }
         let mut flash = VolumeFlash::new(level, None, now);
         flash.fade = (ALICE_VOLUME_FADE_START, ALICE_VOLUME_END);
         st.vol_flash = Some(flash);
@@ -3421,6 +3467,7 @@ impl Leds {
                 }
             }
             if !s.enabled {
+                st.drop_plugin_ring();
                 st.mood = None;
             }
             if st.stopwatch.is_some() && st.mode == Mode::Off { st.frame(); }
@@ -3510,6 +3557,13 @@ impl Leds {
     /// Кто рисует кольцо, громкость и музыку: прошивка Алисы или Джарвис.
     pub fn set_firmware(&self, draws: bool, alice_music: bool) {
         let mut st = self.inner.st.lock().unwrap();
+        // Preserve the user's stock Alice playback even if built-in LED ownership
+        // is configured differently. This extra guard is only for plugin overlays.
+        // This first snapshot is taken after microphone and timer sources are
+        // initialized in main. Plugins may already be running during boot.
+        st.midi.plugin_ring.initialized = true;
+        st.midi.plugin_ring.alice_music = alice_music;
+        if alice_music { st.drop_plugin_ring(); }
         if st.firmware == draws && st.firmware_music == (draws && alice_music) {
             return;
         }
@@ -3616,7 +3670,10 @@ pub fn transport_event(op:&str) {
         station3_clip(clip);
     }
     match op {
-        "pause" | "stop" => station_event("player_pause"),
+        "pause" | "stop" => {
+            plugin_ring::transport_stopped();
+            station_event("player_pause");
+        }
         "resume" | "resume_saved" => station_event("player_continue"),
         "next" | "related" | "queue_play" => {
             ring_swipe(true);
@@ -3762,6 +3819,7 @@ impl Inner {
             return false;
         }
         if st.lamp.as_ref().map(|l| l.lamp) != lamp {
+            if lamp.is_some() { st.drop_plugin_ring(); }
             st.lamp = lamp.map(crate::led_scene::LampShow::new);
             if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.sysfs_ring() {
                 st.finish_idle_overlay();
@@ -5089,7 +5147,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn plum_fixture() -> (PathBuf, Arc<Leds>) {
+    pub(crate) fn plum_fixture() -> (PathBuf, Arc<Leds>) {
         let dir = std::env::temp_dir().join(format!("plum-led-{}", crate::settings::rand_hex(8)));
         std::fs::create_dir(&dir).unwrap();
         for group in 1..=3 {
@@ -5108,7 +5166,26 @@ mod tests {
             std::fs::write(node.join("trigger"),"[none]").unwrap();
         }
         let leds=Leds::new_at(Box::new(|| LedSettings { auto_brightness:false,..crate::settings::default_led() }),&dir);
+        leds.set_firmware(false, false);
         (dir,leds)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn cleanup_plum_fixture(dir: PathBuf, leds: Arc<Leds>) {
+        // Leds::drop signals the detached renderer, but it may still be
+        // restoring fixture channels. The renderer owns an Arc<Inner> for
+        // its entire lifetime; wait for that reference to be dropped before
+        // deleting regular files that stand in for sysfs.
+        assert_eq!(Arc::strong_count(&leds), 1, "fixture still owns Leds references");
+        let inner = leds.inner.clone();
+        drop(leds);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&inner) != 1 {
+            assert!(Instant::now() < deadline, "fixture LED renderer did not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5150,7 +5227,7 @@ mod tests {
             assert_eq!(read_int(&c.path),if c.color_idx==0 {23} else {0});
         }
         assert_eq!(std::fs::read_to_string(node.join("trigger")).unwrap(),"none [timer]");
-        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        drop(st);cleanup_plum_fixture(dir,leds);
     }
 
     #[cfg(unix)]
@@ -5200,7 +5277,7 @@ mod tests {
         }
         for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
         eprintln!("Lite2 synthetic PCM: {beats} beats; red max {peak_red}, blue max {peak_blue}; intensity total {min_total}..{max_total}");
-        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        drop(st);cleanup_plum_fixture(dir,leds);
     }
 
     #[cfg(unix)]
@@ -5238,7 +5315,7 @@ mod tests {
             assert!(st.idle_overlay.is_none() && !st.midi.plum_owned,"silence must not capture RGB triggers");
         }
         for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
-        drop(leds);std::fs::remove_dir_all(dir).unwrap();
+        cleanup_plum_fixture(dir,leds);
     }
 
     pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {
