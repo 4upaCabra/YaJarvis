@@ -15,6 +15,7 @@ mod chatgpt;
 mod config;
 mod console;
 pub(crate) mod diagnostics;
+pub(crate) mod firmware_info;
 mod device;
 mod wake_profiles;
 mod yandex_login;
