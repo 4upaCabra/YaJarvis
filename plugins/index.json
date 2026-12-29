@@ -41,8 +41,8 @@
       "category": "home",
       "types": ["home"],
       "name": "Home Assistant",
-      "version": "1.2.6",
-      "size": 1510667,
+      "version": "1.2.7",
+      "size": 1513052,
       "icon": "home",
       "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
       "min_core": "0.10.0"

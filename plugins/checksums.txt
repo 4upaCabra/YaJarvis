@@ -1,8 +1,8 @@
 6635484f333e9075603b705f73ad30d0a3551198a785883369f8c1f041e97e99  weather/1.2.0/jarvis-plugin.zip
 7e2e70bbeaf74097a4e795ae2f6cef134d39b1da50bc59e69b90aa0dd5320500  currency/1.1.0/jarvis-plugin.zip
 40549fd71888e7da5cb3f03584ec4c351a2d3025b6bafc03948049f81af17cd6  dice/1.1.0/jarvis-plugin.zip
-77d61170d9e4d79174704a3826c9e678adbcf1df4e7227a94a06d972b3beebae  homeassistant/1.2.6/jarvis-plugin-arm64.zip
-287ad82383618f682da91415ceb6838ce4a5834d86048d9c0eaa184e9ff31c51  homeassistant/1.2.6/jarvis-plugin-armv7.zip
+2aa39fa103466a7bd04c0a95ee4d955fcf3ec80fdcae786fa11a1a36a7668bbf  homeassistant/1.2.7/jarvis-plugin-arm64.zip
+b66998ed2317b596faa7419e4c4a9ff208eb19ad365ed72e740bfbb0c8039826  homeassistant/1.2.7/jarvis-plugin-armv7.zip
 17932d4ebf0a2b37a97ab37eeb5ac0fd79af15b5473545b64eee8008a9cb9823  vosk/1.0.2/jarvis-plugin-arm64.zip
 37a18177a396eb9d44d79b3b3d35301ebbd9d930981a128523fdb8add08a699a  vosk/1.0.2/jarvis-plugin-armv7.zip
 a5c9a311abd9b60849b702e393dd58ac3e4ef29837f75d1369dd1104d9ea331f  yandexhome/1.2.0/jarvis-plugin.zip
