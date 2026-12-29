@@ -917,6 +917,8 @@ pub struct Engine {
     /// Необработанный микрофон: там слышно шёпот и как далеко человек.
     ear: Mutex<crate::faint::Ear>,
     human_until: Mutex<Option<Instant>>,
+    /// Когда Джарвис последний раз отвечал голосом в разговоре.
+    answered_at: Mutex<Option<Instant>>,
     /// Ассистент последнего разговора — чат на главной показывает его.
     last_profile: Mutex<Option<String>>,
     pub pauses: crate::fallback::Pauses,
@@ -1723,7 +1725,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -1968,6 +1970,18 @@ impl Engine {
 
     fn human_speaking(&self) -> bool {
         self.human_until.lock().unwrap().is_some_and(|t| t > Instant::now())
+    }
+
+    fn note_answering(&self) {
+        if self.leds.phase() == Mode::Speaking {
+            *self.answered_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    /// Джарвис говорит или только что замолчал: между фразами ответа есть паузы, а «стоп» приходит с задержкой.
+    fn answering(&self) -> bool {
+        self.leds.phase() == Mode::Speaking
+            || self.answered_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
     pub fn yandex_wake_available(&self) -> bool {
@@ -2375,6 +2389,7 @@ impl Engine {
                             if !spot_pcm.is_empty() {
                                 // С имени, а не с открытия разговора: иначе модель запускалась бы дважды подряд.
                                 let talking = busy || live.is_some() || e.saying.load(Ordering::Relaxed);
+                                if talking { e.note_answering(); }
                                 c.feed(&spot_pcm, Ear::now(talking, e.timers.is_ringing(), || e.music_playing()));
                             }
                         } else {
@@ -3363,7 +3378,7 @@ impl Engine {
         if let Some(plugin) = prompt_plugin {
             // Локальный распознаватель тоже не должен выполнять команды в этой сессии.
             if (fastcmd::is_stop(phrase) || fastcmd::norm_text(phrase) == "пауза")
-                && spot_stop_accepted(phrase, conf, ear, true, false)
+                && spot_stop_accepted(phrase, conf, ear, true, self.answering(), false)
             {
                 self.cancel_plugin_dialog_if(&plugin, |prompt| prompt);
             }
@@ -3383,7 +3398,9 @@ impl Engine {
             let live = if talking { self.st.lock().unwrap().live.clone() } else { None };
             live.is_some_and(|live| !live.dialog().followups_blocked() && says_stop(&live.dialog().spoken().1))
         };
-        if maybe_echo || !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
+        // Вне разговора голос колонки — это озвучка: напоминание, объявление, сводка.
+        let answering = timer_ringing || self.answering() || (!talking && active_talk);
+        if maybe_echo || !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, answering, music_playing) {
             if let Some(c) = conf {
                 log::info!(
                     "команды: пропустил «{phrase}» с низкой уверенностью ({c:.2}; разговор={active_talk}, таймер={timer_ringing}, музыка={music_playing})"
@@ -8341,7 +8358,7 @@ fn cmd_spot_input<'a>(
 
 /// `ear` — с какими порогами модель это услышала. Если они не мягче нужных сейчас, её решения достаточно:
 /// уверенность всегда чуть выше порога, и вторая планка отсекала почти каждое «стоп» и «пауза» (#409).
-fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, music_playing: bool) -> bool {
+fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, answering: bool, music_playing: bool) -> bool {
     let Some(c) = conf else { return true; };
     if !c.is_finite() { return false; }
     let needed = if urgent { Ear::Keen } else if music_playing { Ear::Music } else { Ear::Factory };
@@ -8349,7 +8366,9 @@ fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, m
     let min = match (fastcmd::norm_text(phrase).as_str(), needed) {
         // Порог самой модели. На Лайте сказанное поверх ответа «стоп» даёт 0,30–0,33: планка 0,34
         // отбрасывала каждое второе, и повторять приходилось по три раза.
-        ("стоп", Ear::Keen) => 0.30,
+        ("стоп", Ear::Keen) if answering => 0.30,
+        // Джарвис слушает: чуткая модель только запустилась и иногда слышит «стоп» в случайном шуме.
+        ("стоп", Ear::Keen) => 0.34,
         // На Мини 2 у «пауза» и заводской порог ниже: 0,429.
         ("пауза", Ear::Keen) => 0.42,
         ("стоп" | "пауза", Ear::Music) => 0.55,
@@ -9417,6 +9436,25 @@ mod tests {
         assert!(!super::session_stuck_silent(true, true, true, 0, 2, s(60), Some(s(50))));
         assert!(!super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(44))));
         assert!(super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(45))));
+    }
+
+    #[tokio::test]
+    async fn quiet_stop_is_trusted_only_around_the_answer() {
+        let dir = std::env::temp_dir().join(format!("jarvis-answering-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.leds.set(super::Mode::Listening);
+        engine.note_answering();
+        assert!(!engine.answering(), "Джарвис только слушает");
+        engine.leds.set(super::Mode::Speaking);
+        assert!(engine.answering());
+        engine.note_answering();
+        // Пауза между фразами ответа.
+        engine.leds.set(super::Mode::Listening);
+        assert!(engine.answering());
+        *engine.answered_at.lock().unwrap() = super::Instant::now().checked_sub(super::Duration::from_secs(2));
+        assert!(!engine.answering(), "ответ давно кончился");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -11339,7 +11377,7 @@ end}"#).unwrap();
             e.on_command("стоп", Some(0.31), super::Ear::Keen);
             assert!(!e.timers.is_ringing());
         }).await.unwrap();
-        assert!(!super::spot_stop_accepted("стоп", Some(0.31), super::Ear::Keen, false, true));
+        assert!(!super::spot_stop_accepted("стоп", Some(0.31), super::Ear::Keen, false, false, true));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11358,6 +11396,7 @@ end}"#).unwrap();
         }
         let stopped = || { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
         assert!(engine.talking());
+        engine.leds.set(super::Mode::Speaking);
         spy.dialog().on_bot("Скажите «стоп», и я замолчу");
         engine.on_command("стоп", Some(0.32), super::Ear::Keen);
         assert!(!stopped(), "это могло быть эхо ответа");
@@ -11389,6 +11428,7 @@ end}"#).unwrap();
                 st.live = Some(spy.clone());
                 st.busy = true;
             }
+            engine.leds.set(super::Mode::Speaking);
             spy.dialog().on_bot(reply);
             engine.on_command("стоп", Some(heard), super::Ear::Keen);
             let stopped = { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
@@ -11399,11 +11439,15 @@ end}"#).unwrap();
 
     #[test]
     fn spot_stop_accepted_applies_context_thresholds() {
-        use super::{Ear, spot_stop_accepted as ok};
+        use super::{Ear, spot_stop_accepted};
+        let ok = |phrase: &str, conf, ear, urgent, music| spot_stop_accepted(phrase, conf, ear, urgent, true, music);
         // Разговор или звонок таймера: модель слушает чутко.
         // Со Станции Лайт: девять настоящих «стоп» поверх ответа дали от 0,30 до 0,33.
         assert!(ok("стоп", Some(0.30), Ear::Keen, true, false) && !ok("стоп", Some(0.29), Ear::Keen, true, false));
         assert!(ok("пауза", Some(0.43), Ear::Keen, true, false) && !ok("пауза", Some(0.40), Ear::Keen, true, false));
+        // Джарвис слушает, а не отвечает: на Лайте шум в начале разговора дал «стоп» 0,30 и оборвал его.
+        let listening = |conf| spot_stop_accepted("стоп", Some(conf), Ear::Keen, true, false, false);
+        assert!(!listening(0.30) && !listening(0.33) && listening(0.34) && listening(0.92));
         // Музыка: из отчёта с Мини 2 (заводской порог «пауза» 0,429), раньше не проходило ни одно слово.
         for heard in [0.43, 0.44, 0.45, 0.46, 0.47, 0.49, 0.50] {
             assert!(ok("пауза", Some(heard), Ear::Music, false, true), "{heard}");

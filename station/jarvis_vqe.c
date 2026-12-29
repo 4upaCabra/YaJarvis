@@ -640,6 +640,13 @@ static int use_soft_ref(ref_pick_t *p, int hw_active, const float *soft, uint32_
     return p->alone_us >= SOFT_REF_AFTER_US;
 }
 
+/* Микрофоны выключены кнопкой, а колонка звучит. Обработка слышит динамик без эха, решает, что его
+ * не бывает, и после включения микрофона уже не узнаёт голос колонки: она перебивала сама себя
+ * до перезапуска. Пока микрофоны молчат, звук динамика ей не показываем. */
+static void hide_speaker_from_dead_mics(float *spk, size_t samples, uint64_t silent_ms) {
+    if (spk && silent_ms) memset(spk, 0, samples * sizeof(*spk));
+}
+
 static int16_t f32_to_s16(float x) {
     if (x != x) return 0;
     if (x >= 1.0f) return 32767;
@@ -2306,6 +2313,7 @@ int main(int argc, char **argv) {
             }
 
             mic_stat_feed(&g_mic_stat, mic_buf, mics, spk_buf, spks, chunk, in_rate);
+            hide_speaker_from_dead_mics(spk_buf, (size_t)spks * chunk, st.silent_ms);
 
             if (hw_spk_active || st.ref_active || ref_samples || st.asr_mode)
                 echo_until = now_ref_ms + 600;
