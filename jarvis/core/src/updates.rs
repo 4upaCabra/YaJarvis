@@ -414,11 +414,8 @@ impl Updater {
             let path = std::env::temp_dir()
                 .join(format!("jarvis-update-{}", crate::settings::rand_hex(6)));
             let result = async {
-                let mut response = net::direct()
-                    .get(&candidate.url)
-                    // Ядро весит 11 МБ, общей минуты медленному интернету не хватает.
-                    .timeout(std::time::Duration::from_secs(900))
-                    .send()
+                // Ядро весит 11 МБ, общей минуты медленному интернету не хватает.
+                let mut response = net::fetch(&candidate.url, std::time::Duration::from_secs(900), None)
                     .await
                     .map_err(|e| net::short(&e))?
                     .error_for_status()

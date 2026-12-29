@@ -111,6 +111,9 @@ pub const PLUGINS_REPO: &str = match option_env!("JARVIS_PLUGINS_REPO") {
     None => "newfpv/YaJarvis",
 };
 
+/// Организация автора с теми же именами репозиториев. Туда идём, только если основной адрес пропал.
+pub const SPARE_OWNER: &str = "YaJarvis";
+
 pub fn version() -> &'static str {
     option_env!("JARVIS_VERSION").unwrap_or("dev")
 }

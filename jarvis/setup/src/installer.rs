@@ -32,6 +32,9 @@ const REPO: &str = match option_env!("JARVIS_REPO") {
     Some(s) => s,
     None => "newfpv/YaJarvis",
 };
+/// Организация автора: оттуда берём пакет, если основной репозиторий пропал. Форкам она не запасная.
+const MAIN_REPO: &str = "newfpv/YaJarvis";
+const SPARE_REPO: &str = "YaJarvis/YaJarvis";
 const VERSION: &str = match option_env!("JARVIS_VERSION") {
     Some(s) => s,
     None => "dev",
@@ -1108,6 +1111,19 @@ fn payload_dir() -> (Option<PathBuf>, bool) {
     }
 }
 
+fn release_url(repo: &str) -> String {
+    if VERSION == "dev" {
+        format!("https://github.com/{repo}/releases/latest/download")
+    } else {
+        format!("https://github.com/{repo}/releases/download/v{VERSION}")
+    }
+}
+
+/// Откуда брать пакет, если основной репозиторий удалён, перенесён или закрыт.
+fn spare_release(url: &str, code: u16) -> Option<String> {
+    (matches!(code, 404 | 410 | 451) && url == release_url(MAIN_REPO)).then(|| release_url(SPARE_REPO))
+}
+
 async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
     let name = format!("station-{arch}.zip");
     let (dir, explicit) = payload_dir();
@@ -1125,22 +1141,21 @@ async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
         }
     }
     app.log("Скачиваю прошивку с GitHub…");
-    let url = if let Some(url) = option_env!("JARVIS_SETUP_ASSETS") {
-        url.to_owned()
-    } else if VERSION == "dev" {
-        format!("https://github.com/{REPO}/releases/latest/download")
-    } else {
-        format!("https://github.com/{REPO}/releases/download/v{VERSION}")
-    };
+    let mut url = option_env!("JARVIS_SETUP_ASSETS").map_or_else(|| release_url(REPO), str::to_owned);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(100))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut response = client
-        .get(format!("{url}/{name}"))
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось скачать {name}: {e}"))?
+    let get = |url: &str| client.get(format!("{url}/{name}")).send();
+    let mut response = get(&url).await.map_err(|e| format!("Не удалось скачать {name}: {e}"))?;
+    if let Some(spare) = spare_release(&url, response.status().as_u16())
+        && let Ok(answer) = get(&spare).await
+        && answer.status().is_success()
+    {
+        app.log("Основной адрес на GitHub недоступен, беру прошивку у организации YaJarvis");
+        (response, url) = (answer, spare);
+    }
+    let mut response = response
         .error_for_status()
         .map_err(|_| "Пакет для вашей колонки недоступен")?;
     let mut bytes = Vec::new();
@@ -1186,6 +1201,20 @@ mod address_tests {
             assert_eq!(address.adb_address, expected);
             assert_eq!(install.adb_address, expected);
         }
+    }
+
+    #[test]
+    fn package_comes_from_the_organisation_only_when_the_repository_is_gone() {
+        let main = super::release_url("newfpv/YaJarvis");
+        for code in [404, 410, 451] {
+            assert_eq!(super::spare_release(&main, code), Some(super::release_url("YaJarvis/YaJarvis")));
+        }
+        for code in [200, 302, 403, 429, 500] {
+            assert_eq!(super::spare_release(&main, code), None, "{code}");
+        }
+        // Форк и свой адрес пакетов при проверках не подменяем.
+        assert_eq!(super::spare_release(&super::release_url("author/YaJarvis"), 404), None);
+        assert_eq!(super::spare_release("http://127.0.0.1:8000", 404), None);
     }
 
     #[test]

@@ -297,10 +297,7 @@ async fn download_to_temp(url: &str, max: usize, path: &Path) -> Result<String, 
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
-    let mut resp = crate::net::direct()
-        .get(url)
-        .timeout(std::time::Duration::from_secs(300))
-        .send()
+    let mut resp = crate::net::fetch(url, std::time::Duration::from_secs(300), None)
         .await
         .map_err(|e| crate::net::short(&e))?;
     let code = resp.status().as_u16();
