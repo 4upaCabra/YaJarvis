@@ -2053,7 +2053,7 @@ impl Engine {
                         far = None;
                         wake_trace = crate::wake::WakeTrace::default();
                     }
-                    // три канала Яндекса для этого же кадра (только в режиме без Алисы, от jarvis-vqe)
+                    // три канала Яндекса для этого же кадра: от jarvis-vqe, а рядом с Алисой — от vqe_tap
                     let mic_muted = e.mic.is_muted();
                     let (multi, raw_alsa) = if mic_muted || e.mic.is_external_override() {
                         None
@@ -2247,7 +2247,7 @@ impl Engine {
                                 in_dialog,
                                 e.store.mic_gain_db(),
                                 quiet_music,
-                                multi.is_some(),
+                                multi.is_some() && crate::vqe_ctl::is_standalone_vqe(),
                             );
                             if !spot_pcm.is_empty() {
                                 // С имени, а не с открытия разговора: иначе модель запускалась бы дважды подряд.
