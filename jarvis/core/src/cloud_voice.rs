@@ -101,6 +101,16 @@ fn gemini_candidates(
     candidates
 }
 
+/// Состояние входящего звука Gemini. Расшифровка может запаздывать или
+/// опережать звук, поэтому границу ответа определяем по событиям сервера.
+#[derive(Default, PartialEq)]
+enum GeminiAudio {
+    #[default]
+    Idle,
+    Streaming,
+    Discarding,
+}
+
 pub struct Voice {
     id: String,
     dialog: Arc<Dialog>,
@@ -113,12 +123,18 @@ pub struct Voice {
     cancelled: AtomicBool,
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
+    gemini_audio: Mutex<GeminiAudio>,
     last_failure: Mutex<Option<VoiceFailure>>,
     mic_level: Mutex<MicLevel>,
     prompt_access: Option<PromptAccess>,
 }
 
-/// Усиление тихого микрофона для ElevenLabs и ChatGPT. Конец фразы там ищет сервер, и на тихой записи он слышит
+/// Предел усиления тихого голоса для Gemini: выше поднимается уже шум комнаты.
+const GEMINI_MIC_GAIN: f32 = 10.0;
+/// То же, пока звучит ответ и новая фраза не подтверждена: остаток эха не должен её начать.
+pub(crate) const GEMINI_GAIN_OVER_REPLY: f32 = 2.0;
+
+/// Усиление тихого микрофона для ElevenLabs, ChatGPT и Gemini. Конец фразы там ищет сервер, и на тихой записи он слышит
 /// только её начало: разговор молча висит до тайм-аута. Мерка — первый голос в записи, обычно само слово активации.
 #[derive(Default)]
 pub(crate) struct MicLevel {
@@ -127,6 +143,10 @@ pub(crate) struct MicLevel {
 }
 
 impl MicLevel {
+    /// Уже найденное усиление; нового звука не слушает.
+    fn known(&self) -> Option<f32> {
+        self.gain
+    }
     pub(crate) fn gain(&mut self, who: &str, pcm: &[i16]) -> f32 {
         if let Some(gain) = self.gain {
             return gain;
@@ -278,6 +298,7 @@ impl Voice {
             cancelled: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
+            gemini_audio: Mutex::default(),
             last_failure: Mutex::new(None),
             mic_level: Default::default(),
             prompt_access,
@@ -1077,7 +1098,11 @@ impl Voice {
                         }
                         // Gemini ends the interrupted turn on the wire. Muting until a
                         // transcript arrives can swallow the next short reply entirely.
-                        if !gemini { self.dialog.mute(); }
+                        if gemini {
+                            self.finish_gemini_audio();
+                        } else {
+                            self.dialog.mute();
+                        }
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
                         gemini_turn_interrupted = true;
@@ -1139,6 +1164,7 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
+                            gemini_turn_interrupted |= self.finish_gemini_audio();
                             let has_wire_tool_calls = event
                                 .pointer("/toolCall/functionCalls")
                                 .and_then(Value::as_array)
@@ -1318,6 +1344,10 @@ impl Voice {
         }
     }
 
+    fn finish_gemini_audio(&self) -> bool {
+        std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
+    }
+
     async fn audio(&self, data: &str) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
@@ -1345,7 +1375,19 @@ impl Voice {
                     if self.cancelled.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    match output.try_send(pcm) {
+                    // Синхронизируем проверку и отправку с потоком микрофона.
+                    // После сброса очереди ни один старый фрагмент не должен запустить плеер.
+                    let sent = if self.id == "gemini" {
+                        let mut state = self.gemini_audio.lock().unwrap();
+                        if *state == GeminiAudio::Discarding {
+                            return Ok(());
+                        }
+                        *state = GeminiAudio::Streaming;
+                        output.try_send(pcm)
+                    } else {
+                        output.try_send(pcm)
+                    };
+                    match sent {
                         Ok(()) => break,
                         Err(TrySendError::Full(pending)) if tokio::time::Instant::now() < deadline => pcm = pending,
                         Err(TrySendError::Full(_)) => return Err("Динамик не успевает принять голос".into()),
@@ -1810,24 +1852,132 @@ mod tests {
         assert_eq!(config["instructions"], "Jarvis");
     }
 
-    #[tokio::test]
-    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
-        let voice = Voice {
-            id: "gemini".into(),
-            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "gemini", "test")),
+    fn test_voice(id: &str) -> Voice {
+        let (tx, rx) = sync_channel(4);
+        Voice {
+            id: id.into(),
+            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), id, "test")),
             rt: tokio::runtime::Handle::current(),
             pending: Mutex::default(),
-            output: Mutex::default(),
-            audio: Mutex::default(),
+            output: Mutex::new(Some(tx)),
+            audio: Mutex::new(Some(rx)),
             ready: Mutex::default(),
             commands: tokio::sync::mpsc::channel(1).0,
             cancelled: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
+            gemini_audio: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_local_onset_stops_streaming_and_discards_late_audio() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        assert_eq!(out.try_recv().unwrap(), [1]);
+        voice.speech_onset();
+        assert!(voice.interrupted(), "local speech must stop playback before turnComplete");
+        assert!(!voice.interrupted());
+        voice.audio(&B64.encode([2, 0])).await.unwrap();
+        assert!(out.try_recv().is_err(), "late PCM restarted the old answer");
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        assert!(voice.finish_gemini_audio());
+        voice.dialog.provider_turn_complete();
+        // Не ждём расшифровки новой фразы, она может прийти позже звука.
+        voice.audio(&B64.encode([3, 0])).await.unwrap();
+        assert_eq!(out.try_recv().unwrap(), [3]);
+        assert!(!voice.dialog.muted());
+    }
+
+    #[tokio::test]
+    async fn music_does_not_cut_a_reply_that_is_still_coming() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        voice.speech_onset_over_music();
+        assert!(!voice.interrupted(), "под музыку ответ обрывает только сервер");
+        voice.audio(&B64.encode([2, 0])).await.unwrap();
+        assert_eq!(out.try_iter().flatten().collect::<Vec<_>>(), [1, 2]);
+        voice.dialog.provider_turn_complete();
+        voice.speech_onset_over_music();
+        assert!(voice.interrupted(), "сервер закончил: хвост в плеере сбрасываем, как раньше");
+    }
+
+    #[tokio::test]
+    async fn gemini_interrupt_discards_pcm_waiting_for_queue_space() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        // Четыре пакета заполняют очередь. Пятый ждёт, пока плеер освободит место.
+        let data = B64.encode(vec![1; 5 * 2400]);
+        let writing = voice.audio(&data);
+        tokio::pin!(writing);
+        tokio::select! {
+            biased;
+            _ = &mut writing => panic!("the fifth packet should still be pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        voice.speech_onset();
+        assert!(voice.interrupted());
+        assert_eq!(out.try_iter().count(), 4);
+        writing.await.unwrap();
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn gemini_raises_a_quiet_voice_by_the_wake_word_but_less_over_the_reply() {
+        let tone = |amp: f32, n: usize| -> Vec<i16> { (0..n).map(|i| (amp * (i as f32 * 0.3).sin()) as i16).collect() };
+        let rms = |pcm: &[i16]| (pcm.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / pcm.len() as f32).sqrt();
+        let mut wake = tone(2.0, 16_000);
+        wake.extend(tone(176.0, 8_000)); // голос издалека: RMS около 125 после +12 дБ
+        let phrase = tone(176.0, 1_600);
+        let sent = |voice: &Voice| rms(&std::mem::take(&mut *voice.pending.lock().unwrap()));
+
+        let voice = test_voice("gemini");
+        voice.feed_over_reply(&wake);
+        assert_eq!(voice.mic_gain(), None, "по остатку ответа громкость не меряется");
+        voice.pending.lock().unwrap().clear();
+        voice.calibrate_mic(&wake);
+        assert!(voice.pending.lock().unwrap().is_empty(), "слово активации модели не уходит");
+        assert!(voice.mic_gain().is_some_and(|gain| gain > GEMINI_MIC_GAIN));
+        voice.feed_over_reply(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - GEMINI_GAIN_OVER_REPLY).abs() < 0.1);
+        voice.feed(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - GEMINI_MIC_GAIN).abs() < 0.3);
+
+        let loud = test_voice("gemini");
+        wake.truncate(16_000);
+        wake.extend(tone(6_000.0, 8_000));
+        loud.calibrate_mic(&wake);
+        loud.feed(&phrase);
+        assert_eq!(*loud.pending.lock().unwrap(), phrase, "громкий голос не трогаем");
+
+        let other = test_voice("openai");
+        other.calibrate_mic(&wake);
+        other.feed(&phrase);
+        assert_eq!(*other.pending.lock().unwrap(), phrase);
+    }
+
+    #[tokio::test]
+    async fn local_onset_does_not_stop_other_providers() {
+        let voice = test_voice("openai");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        assert!(!voice.needs_settled_playback());
+    }
+
+    #[tokio::test]
+    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
+        let voice = test_voice("gemini");
         voice.dialog.on_user("Вопрос");
         voice.dialog.on_bot("Ответ");
         voice.speech_onset();
@@ -1980,6 +2130,17 @@ async fn send(socket: &Link, value: Value) -> Result<(), String> {
         .map(|_| ())
 }
 
+impl Voice {
+    fn queue(&self, pcm: &[i16], gain: f32) {
+        let mut pending = self.pending.lock().unwrap();
+        if gain > 1.0 {
+            queue_mic(&mut pending, &louder(pcm, gain));
+        } else {
+            queue_mic(&mut pending, pcm);
+        }
+    }
+}
+
 impl Session for Voice {
     fn out_boost(&self) -> f64 {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
@@ -1989,16 +2150,28 @@ impl Session for Voice {
             self.pending.lock().unwrap().clear();
             return;
         }
-        let gain = if boosts_quiet_mic(&self.id) {
-            self.mic_level.lock().unwrap().gain(&self.id, pcm)
-        } else {
-            1.0
+        let gain = match self.id.as_str() {
+            "gemini" => self.mic_level.lock().unwrap().gain("Gemini", pcm).min(GEMINI_MIC_GAIN),
+            id if boosts_quiet_mic(id) => self.mic_level.lock().unwrap().gain(id, pcm),
+            _ => 1.0,
         };
-        if gain > 1.0 {
-            queue_mic(&mut self.pending.lock().unwrap(), &louder(pcm, gain));
+        self.queue(pcm, gain);
+    }
+    fn feed_over_reply(&self, pcm: &[i16]) {
+        if self.id == "gemini" {
+            // Громкость здесь не мерим: в звуке может быть остаток нашего же ответа.
+            self.queue(pcm, self.mic_gain().unwrap_or(1.0).min(GEMINI_GAIN_OVER_REPLY));
         } else {
-            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+            self.feed(pcm);
         }
+    }
+    fn calibrate_mic(&self, wake: &[i16]) {
+        if self.id == "gemini" {
+            self.mic_level.lock().unwrap().gain("Gemini", wake);
+        }
+    }
+    fn mic_gain(&self) -> Option<f32> {
+        if self.id == "gemini" { self.mic_level.lock().unwrap().known() } else { None }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.audio.lock().unwrap().take()
@@ -2026,9 +2199,26 @@ impl Session for Voice {
     fn dialog(&self) -> &Dialog {
         &self.dialog
     }
+    fn needs_settled_playback(&self) -> bool {
+        self.id == "gemini"
+    }
     fn speech_onset(&self) {
-        // Once turnComplete has arrived, Gemini no longer has a running
-        // response to interrupt, but the speaker can still be draining it.
+        if self.id != "gemini" {
+            return;
+        }
+        let mut state = self.gemini_audio.lock().unwrap();
+        match *state {
+            GeminiAudio::Streaming => {
+                *state = GeminiAudio::Discarding;
+                log::info!("gemini: локальное перебивание во время генерации");
+            }
+            // Сервер уже закончил, но в плеере остался звук.
+            GeminiAudio::Idle if self.dialog.is_turn_complete() => {}
+            _ => return,
+        }
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+    fn speech_onset_over_music(&self) {
         if self.id == "gemini" && self.dialog.is_turn_complete() {
             self.interrupted.store(true, Ordering::SeqCst);
         }
