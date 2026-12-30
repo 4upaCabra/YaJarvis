@@ -532,6 +532,13 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
     }
     p.llm_model = p.llm_model.trim().into();
+    p.gemini_thinking_level = p.gemini_thinking_level.trim().to_ascii_lowercase();
+    if !matches!(
+        p.gemini_thinking_level.as_str(),
+        "" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) {
+        return bad("Неверный уровень размышлений Gemini");
+    }
     p.tts_model = p.tts_model.trim().into();
     p.drop_foreign_text_model();
     for (id, msg) in [

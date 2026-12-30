@@ -448,6 +448,9 @@ pub struct Profile {
     pub llm_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub llm_plugin: String,
+    /// Уровень размышлений текстовой модели Gemini (`""` / `"minimal"` — минимум по умолчанию, `"auto"` — по умолчанию модели, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gemini_thinking_level: String,
     pub tts_voice: String,
     pub tts_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
