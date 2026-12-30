@@ -639,7 +639,7 @@ impl Classic {
                 self.dialog.request_close();
                 return Ok(());
             }
-            if crate::fastcmd::is_stop_all(command) {
+            if crate::fastcmd::stop_pauses_music(command, context.settings.stop_pauses_music) {
                 self.dialog.request_stop_all();
             }
             self.dialog.annotate("стоп", "");
@@ -731,6 +731,8 @@ impl Classic {
                     self.speak(context, &answer, generation).await?;
                 }
                 self.dialog.finish_turn("");
+                // «Останови музыку» первой же фразой — это вся просьба, слушать дальше незачем.
+                if self.dialog.user_turns()==1 && matches!(answer.as_str(), "Пауза." | "Выключил.") { self.dialog.request_close(); }
                 return Ok(());
             }
         }
