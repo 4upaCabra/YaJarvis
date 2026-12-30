@@ -6387,6 +6387,7 @@ impl Engine {
                 let question = (!set_alarm_music)
                     .then(|| fastcmd::clarification(&command))
                     .flatten();
+                let voice_prefix = self.host.has_voice_prefix(&command);
                 let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                 let local_pending = local_timers && crate::timers::parse_voice_command(&command, &self.store.now())
                     .is_some_and(|cmd| cmd.needs_details());
@@ -6399,7 +6400,8 @@ impl Engine {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = self.timers.stopwatch.command(&command).is_some()
+                    let should_pre_mute = voice_prefix
+                        || self.timers.stopwatch.command(&command).is_some()
                         || crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
@@ -6463,12 +6465,15 @@ impl Engine {
                     checked = id;
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);
-                    if !is_stop && !local && x.dialog().tool_called_on_turn(id) {
+                    if voice_prefix {
+                        log::info!("Джарвис: «{text}» — голосовая команда плагина (перехват до модели)");
+                    }
+                    if !is_stop && !local && !voice_prefix && x.dialog().tool_called_on_turn(id) {
                         if pre_muted {
                             x.dialog().unmute();
                             pre_muted = false;
                         }
-                    } else if let Some(question) = question.filter(|_| !local) {
+                    } else if let Some(question) = question.filter(|_| !local && !voice_prefix) {
                         pre_muted = false;
                         x.dialog().annotate("уточнение", question);
                         x.dialog().finish_for_readback();

@@ -114,9 +114,23 @@ impl Host {
         self.save_voice_access(&mut g, id, state)
     }
 
+    /// Whether the transcript starts with an approved plugin prefix and its plugin is ready.
+    /// Used before the model turn settles: a tool call must not bypass local plugin commands.
+    pub fn has_voice_prefix(&self, text: &str) -> bool {
+        let text = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(text));
+        let g = self.inner.lock().unwrap();
+        g.state.iter().any(|(id, state)| {
+            if !state.enabled { return false; }
+            let Some(p) = g.plugins.get(id) else { return false; };
+            if !p.rt.as_ref().is_some_and(Runtime::running) { return false; }
+            state.approved_prefixes.iter()
+                .any(|s| p.manifest.command_prefixes.contains(s) && starts_with_phrase(&text, s))
+        })
+    }
+
     /// The caller already has a transcript. Do not start STT or forward the audio.
     pub async fn voice_prefix_command(&self, text: &str, profile: &str) -> Option<(String, String)> {
-        let text = crate::fastcmd::norm_text(text);
+        let text = crate::fastcmd::strip_lead(&crate::fastcmd::norm_text(text));
         let (id, prefix, owner) = {
             let g = self.inner.lock().unwrap();
             g.state.iter().find_map(|(id, state)| {
@@ -195,6 +209,14 @@ mod tests {
         assert!(host.voice_prefix_command("включи песню лето", "p2").await.is_none());
         host.set_voice_prefixes("music", prefixes.clone()).unwrap();
         assert!(host.set_voice_prefixes("other", prefixes).is_err());
+        assert!(host.has_voice_prefix("включи песню Лето"));
+        assert!(!host.has_voice_prefix("включи свет"));
+        assert!(!host.has_voice_prefix("включи песнюшку"));
+        let wake_named = crate::fastcmd::command_for_phrase("Жарвис, включи песню лето", "Джарвис");
+        assert_eq!(wake_named, "джарвис включи песню лето");
+        assert!(host.has_voice_prefix(&wake_named));
+        assert_eq!(host.voice_prefix_command(&wake_named, "p2").await,
+            Some(("music".into(), "p2:включи песню лето".into())));
         assert_eq!(host.voice_prefix_command("включи песню Лето", "p2").await,
             Some(("music".into(), "p2:включи песню лето".into())));
         assert_eq!(host.voice_prefix_command("включи песню Лето", "p1").await,
@@ -202,6 +224,7 @@ mod tests {
         assert!(host.voice_prefix_command("включи свет", "p2").await.is_none());
         assert!(host.voice_prefix_command("включи песнюшку", "p2").await.is_none());
         host.set_voice_prefixes("music", Vec::new()).unwrap();
+        assert!(!host.has_voice_prefix("включи песню лето"));
         assert!(host.voice_prefix_command("включи песню лето", "p2").await.is_none());
         host.set_wake_access("music", None).unwrap();
         assert!(host.wake_recipient(&music).is_none());
