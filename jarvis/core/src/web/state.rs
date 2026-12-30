@@ -352,7 +352,7 @@ pub async fn state(
                      "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
-                     "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
+                     "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "gemini_tts_stream_allowed": s.gemini_tts_stream_allowed, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded},
         "panel": &s.panel,
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,

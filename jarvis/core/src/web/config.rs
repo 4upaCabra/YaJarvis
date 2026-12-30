@@ -111,6 +111,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
+        "gemini_tts_stream_allowed",
         "bt_name",
         "bt_mode",
         "bt_codec_quality",

@@ -455,6 +455,9 @@ pub struct Profile {
     pub tts_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tts_engine: String,
+    /// В «Своём пайплайне» с Gemini TTS дробить потоковый ответ LLM по предложениям (если разрешено в настройках ключа Gemini).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gemini_tts_stream: bool,
     pub stt_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
@@ -1125,6 +1128,9 @@ pub struct Settings {
     /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gemini_voice_likes: Vec<LikedVoice>,
+    /// Разрешить потоковый LLM→TTS по предложениям для Gemini TTS (увеличивает число обращений к API).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gemini_tts_stream_allowed: bool,
 
     pub led: LedSettings,
     pub dev_mode: bool,
@@ -1291,6 +1297,7 @@ impl Default for Settings {
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
+            gemini_tts_stream_allowed: false,
             led: default_led(),
             dev_mode: false,
             onboarded: false,
