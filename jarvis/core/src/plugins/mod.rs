@@ -899,6 +899,8 @@ pub struct Hooks {
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     /// Начать разговор с первой реплики плагина (id, текст, необязательные инструкции). При отказе вернуть причину.
     pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions) -> Result<(), &'static str> + Send + Sync>,
+    /// Добавить в ленту чата запись от плагина (id, имя, метка, текст) без истории и памяти LLM.
+    pub journal_append: Box<dyn Fn(&str, &str, &str, &str) -> Result<i64, String> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     /// Минимальный список ассистентов (`id`, `name`, `active`) без ключей и текстов характеров.
@@ -923,6 +925,7 @@ impl Default for Hooks {
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
             dialog_start: Box::new(|_, _, _, _| Err("unavailable")),
+            journal_append: Box::new(|_, _, _, _| Err("Журнал недоступен".into())),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
             profiles: Box::new(Vec::new),
@@ -1820,6 +1823,12 @@ impl Host {
         }
         self.tts_clients.lock().unwrap().clear();
         self.tts_stream_plugins.lock().unwrap().clear();
+    }
+
+    /// Добавить подписанную запись плагина в ленту чата веб-панели.
+    pub fn append_journal(&self, m: &Manifest, text: &str, label: Option<&str>) -> Result<i64, String> {
+        let name = if m.name.trim().is_empty() { m.id.as_str() } else { m.name.as_str() };
+        (self.hooks.journal_append)(&m.id, name, label.unwrap_or_default(), text)
     }
 
     /// Запущенные плагины по алфавиту id (при одинаковых именах инструментов побеждает первый).

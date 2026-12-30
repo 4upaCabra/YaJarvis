@@ -368,6 +368,14 @@ impl Host {
             "dialog.listen" if has("dialog") && has("dialog.listen") => {
                 (self.hooks.listen)(&m.id).map(Value::Bool)
             }
+            "journal.append" if has("journal.write") => {
+                let text = params["text"].as_str().ok_or("Нужен текст записи")?;
+                let label = match params.get("label") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().ok_or("Метка должна быть строкой")?),
+                };
+                self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
+            }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -641,6 +649,44 @@ mod tests {
         assert_eq!(route["socks"], "127.0.0.1:1080");
         assert_eq!(route["user"], "u");
         assert_eq!(route["pass"], "p");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn journal_append_requires_permission_and_uses_manifest_author() {
+        let dir = std::env::temp_dir().join(format!("jarvis-journal-rpc-{}", std::process::id()));
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+        let log = seen.clone();
+        let hooks = super::super::Hooks {
+            journal_append: Box::new(move |id, name, label, text| {
+                log.lock().unwrap().push((id.into(), name.into(), label.into(), text.into()));
+                Ok(42)
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+
+        let no_perm = Manifest { id: "note".into(), name: "Заметки".into(), api: 2, ..Default::default() };
+        assert!(host.plugin_rpc(&no_perm, "journal.append", json!({"text": "привет"})).await.is_err());
+
+        let allowed = Manifest {
+            id: "note".into(),
+            name: "Заметки".into(),
+            api: 2,
+            permissions: vec!["journal.write".into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc(&allowed, "journal.append", json!({"label": "x"})).await.is_err());
+        assert!(host.plugin_rpc(&allowed, "journal.append", json!({"text": "hi", "label": 123})).await.is_err());
+        let res = host
+            .plugin_rpc(&allowed, "journal.append", json!({"text": "Раунд 1", "label": "Алиса", "plugin": "Подделка"}))
+            .await
+            .unwrap();
+        assert_eq!(res, json!({"ok": true, "id": 42}));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("note".into(), "Заметки".into(), "Алиса".into(), "Раунд 1".into())]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

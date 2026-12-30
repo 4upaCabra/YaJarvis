@@ -501,7 +501,7 @@ fn info(store: &settings::Store) -> Value {
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
                "model": hardware::station_model().id, "assistant": p.name, "voice_command_profile": true,
                "dialog_prompt": true, "dialog_prompt_options": true,
-               "dialog_rephrase": true, "dialog_cancel_announcement": true, "profiles_list": true})
+               "dialog_rephrase": true, "dialog_cancel_announcement": true, "profiles_list": true, "journal_append": true})
     })
 }
 
@@ -631,6 +631,13 @@ async fn run(f: Flags, store: settings::Store) {
                 Box::new(move |plugin, text, prompt, options| {
                     let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("unavailable")?;
                     e.start_dialog_by_plugin(plugin, text, prompt, options)
+                })
+            },
+            journal_append: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin_id, plugin_name, label, text| {
+                    let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
+                    e.journal.append_plugin(plugin_id, plugin_name, label, text)
                 })
             },
             info: {

@@ -2844,6 +2844,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journal_append_requires_permission_in_lua() {
+        let src = r#"
+            return { tools = {{
+                name = 'note', description = 'note', parameters = {type='object', properties={}},
+                handler = function()
+                    if not jarvis.journal then return 'no_access' end
+                    local r = jarvis.journal.append('Привет из плагина', 'Раунд 1')
+                    return tostring(r.ok) .. ':' .. tostring(r.id)
+                end,
+            }}}
+        "#;
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+        let log = seen.clone();
+        let hooks = super::super::Hooks {
+            journal_append: Box::new(move |id, name, label, text| {
+                log.lock().unwrap().push((id.into(), name.into(), label.into(), text.into()));
+                Ok(7)
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "journal.write"], hooks).await;
+        assert_eq!(host.call_tool("note", "{}").await.unwrap(), "true:7");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("demo".into(), "Lua demo".into(), "Раунд 1".into(), "Привет из плагина".into())]
+        );
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("note", "{}").await.unwrap(), "no_access");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn delivers_dialog_events_with_permission() {
         let src = r#"
             local log = {}

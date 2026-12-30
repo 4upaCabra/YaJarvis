@@ -912,6 +912,25 @@ pub fn install(
         )?;
         api.set("profiles", table)?;
     }
+    if m.permissions.iter().any(|p| p == "journal.write") {
+        let table = lua.create_table()?;
+        let (h, stop, manifest) = (host.clone(), stopped.clone(), m.clone());
+        table.set(
+            "append",
+            lua.create_function(move |lua, (text, label): (String, Option<String>)| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let id = host.append_journal(&manifest, &text, label.as_deref()).map_err(fail)?;
+                let out = lua.create_table()?;
+                out.set("ok", true)?;
+                out.set("id", id)?;
+                Ok(out)
+            })?,
+        )?;
+        api.set("journal", table)?;
+    }
     let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
         let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
         let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(

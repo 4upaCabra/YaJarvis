@@ -86,6 +86,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.tools" => ("dialog.tools", Danger, "Инструменты ассистента", "Может использовать инструменты ассистента в разговоре со своим стилем, включая действия сторонних плагинов. Включается отдельно"),
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
+        "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
         _ => return None,
     })
@@ -252,6 +253,7 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
         ("music", Some("spectrum")) => "spectrum",
         ("dialog", Some("start")) => "dialog.start",
         ("dialog", Some("close" | "active")) => "dialog",
+        ("journal", Some("append")) => "journal.write",
         _ => return None,
     })
 }
@@ -318,6 +320,7 @@ const TRACES: &[(&str, Level, &str, &str, &[&str])] = &[
 const CALLS: &[(&str, &str)] = &[
     ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
     ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
+    ("journal.append", "journal.write"),
 ];
 
 /// Адреса из библиотек и документации, к работе плагина отношения не имеют.
