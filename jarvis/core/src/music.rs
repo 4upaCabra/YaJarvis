@@ -2519,6 +2519,58 @@ fn onto_source(t: &str) -> bool {
         .is_some_and(|to| !to.starts_with("следующ") && !to.starts_with("друг") && !to.ends_with('е'))
 }
 
+/// Команда паузы без перехвата вопросов и составных слов вроде «стоп-кран…»,
+/// «пауза в музыке…» или «приостановка…».
+fn is_pause_command(raw: &str, t: &str) -> bool {
+    if raw.trim_end().ends_with('?') {
+        return false;
+    }
+    if matches!(t, "пауза" | "стоп" | "stop" | "приостанови" | "приостановить") {
+        return true;
+    }
+    let normalized = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.starts_with("на паузу")
+        || normalized.starts_with("поставь на паузу")
+        || normalized.starts_with("останови музыку")
+    {
+        return true;
+    }
+    let mut words = normalized.split_whitespace();
+    let (Some(first), Some(second)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let third = words.next().unwrap_or("");
+    let deferred_time = matches!(second, "через" | "спустя")
+        || (second == "после"
+            && ["песн", "трек", "сери", "видео", "ролик", "этой", "этого"]
+                .iter()
+                .any(|p| third.starts_with(p)))
+        || (second == "в"
+            && (third.starts_with(|c: char| c.is_ascii_digit())
+                || ["секунд", "минут", "полчаса", "полтора", "час", "полночь", "полдень", "утра", "вечера", "ночи"]
+                    .iter()
+                    .any(|p| third.starts_with(p))));
+    matches!(first, "стоп" | "пауза" | "приостанови" | "приостановить")
+        && (deferred_time
+            || [
+                "музык",
+                "трек",
+                "песн",
+                "видео",
+                "ролик",
+                "подкаст",
+                "плеер",
+                "радио",
+                "воспроизвед",
+                "книг",
+                "аудиокниг",
+                "ютуб",
+                "youtube",
+            ]
+            .iter()
+            .any(|p| second.starts_with(p)))
+}
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -2605,15 +2657,7 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return simple("resume", "Продолжаю.");
     }
-    if starts(&[
-        "пауза",
-        "на паузу",
-        "поставь на паузу",
-        "останови музыку",
-        "приостанов",
-        "стоп",
-    ]) || t == "stop"
-    {
+    if is_pause_command(text, &t) {
         return simple("pause", "Пауза.");
     }
     if starts(&["выключи музыку", "выключи песню", "выруби музыку"])
@@ -4770,8 +4814,34 @@ mod tests {
             "следующий вопрос",
             "сначала включи свет",
             "продолжи рассказ",
+            "Стоп-кран в машине какого цвета?",
+            "Стоп-кран в самолёте какого цвета",
+            "Стоп, кран в машине какого цвета?",
+            "Стоп-сигнал не работает",
+            "Пауза в музыке называется фермата?",
+            "Приостановка работы сервиса",
         ] {
             assert!(command(non_music).is_none(), "must NOT treat as music control: {non_music}");
+        }
+
+        for pause_phrase in [
+            "пауза",
+            "Стоп.",
+            "Джарвис, стоп",
+            "Стоп, музыка",
+            "стоп трек",
+            "на паузу",
+            "поставь на паузу",
+            "останови музыку",
+            "приостанови",
+            "приостанови музыку",
+            "приостановить воспроизведение",
+            "пауза через 2 минуты",
+            "стоп через 10 минут",
+            "пауза в 23:00",
+            "пауза после этой песни",
+        ] {
+            assert_eq!(command(pause_phrase).map(|(op, _, _)| op), Some("pause"), "{pause_phrase}");
         }
     }
 
