@@ -2807,6 +2807,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profiles_list_exposes_only_minimal_live_entries_with_permission() {
+        let src = r#"
+            return { tools = {{
+                name = 'who', description = 'who', parameters = {type='object', properties={}},
+                handler = function()
+                    if not jarvis.profiles then return 'no_access' end
+                    local out = {}
+                    for _, p in ipairs(jarvis.profiles.list()) do
+                        table.insert(out, p.id .. ':' .. p.name .. ':' .. tostring(p.active))
+                    end
+                    return table.concat(out, ',')
+                end,
+            }}}
+        "#;
+        let name = Arc::new(Mutex::new("Гладос".to_string()));
+        let current = name.clone();
+        let hooks = super::super::Hooks {
+            profiles: Box::new(move || vec![
+                json!({"id": "p1", "name": "Джарвис", "active": true}),
+                json!({"id": "p2", "name": current.lock().unwrap().clone(), "active": false}),
+            ]),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "profiles.read"], hooks).await;
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "p1:Джарвис:true,p2:Гладос:false");
+        *name.lock().unwrap() = "Орион".into();
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "p1:Джарвис:true,p2:Орион:false");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "no_access");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn delivers_dialog_events_with_permission() {
         let src = r#"
             local log = {}

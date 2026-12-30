@@ -900,6 +900,18 @@ pub fn install(
     if m.permissions.iter().any(|p| p == "plugins") {
         install_plugins(lua, api, m, &host, &stopped, &runtime, &cpu, &wall, mailbox, callbacks)?;
     }
+    if m.permissions.iter().any(|p| p == "profiles.read") {
+        let table = lua.create_table()?;
+        let h = host.clone();
+        table.set(
+            "list",
+            lua.create_function(move |lua, ()| {
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                lua.to_value(&host.profile_directory())
+            })?,
+        )?;
+        api.set("profiles", table)?;
+    }
     let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
         let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
         let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(

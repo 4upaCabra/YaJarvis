@@ -303,6 +303,7 @@ impl Host {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
+            "profiles.list" if has("profiles.read") => Ok(json!(self.profile_directory())),
             "plugins.call" if has("plugins") => {
                 let target = params["id"].as_str().ok_or("Нужен id плагина")?;
                 let tool = params["tool"].as_str().ok_or("Нужно имя инструмента")?;
@@ -534,6 +535,29 @@ mod tests {
         let args = json!({"prompt":"Коротко", "text":"Второй вариант"});
         assert!(host.plugin_rpc(&plugin, "dialog.rephrase", args).await.unwrap_err().contains("недоступен плагину"));
         assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn profiles_list_requires_permission_and_returns_minimal_entries() {
+        let dir = std::env::temp_dir().join(format!("jarvis-profiles-rpc-{}", crate::settings::rand_hex(8)));
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            profiles: Box::new(|| vec![
+                json!({"id": "p1", "name": "Джарвис", "active": true}),
+                json!({"id": "p2", "name": "Орион", "active": false}),
+            ]),
+            ..Default::default()
+        });
+        let mut m = Manifest { id: "demo".into(), permissions: vec![], ..Default::default() };
+        assert!(host.plugin_rpc(&m, "profiles.list", Value::Null).await.is_err());
+        m.permissions.push("profiles.read".into());
+        assert_eq!(
+            host.plugin_rpc(&m, "profiles.list", Value::Null).await,
+            Ok(json!([
+                {"id": "p1", "name": "Джарвис", "active": true},
+                {"id": "p2", "name": "Орион", "active": false}
+            ]))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

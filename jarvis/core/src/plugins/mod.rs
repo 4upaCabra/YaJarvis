@@ -901,6 +901,8 @@ pub struct Hooks {
     pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions) -> Result<(), &'static str> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Минимальный список ассистентов (`id`, `name`, `active`) без ключей и текстов характеров.
+    pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
 }
@@ -923,6 +925,7 @@ impl Default for Hooks {
             dialog_start: Box::new(|_, _, _, _| Err("unavailable")),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
+            profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
         }
@@ -1820,6 +1823,10 @@ impl Host {
     }
 
     /// Запущенные плагины по алфавиту id (при одинаковых именах инструментов побеждает первый).
+    pub fn profile_directory(&self) -> Vec<Value> {
+        (self.hooks.profiles)()
+    }
+
     pub fn running(&self) -> Vec<Runtime> {
         self.inner.lock().unwrap().plugins.values().filter_map(|p| p.rt.clone()).collect()
     }

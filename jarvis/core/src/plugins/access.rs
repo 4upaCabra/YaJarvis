@@ -71,6 +71,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "ask" | "dialog.rephrase" => ("ask", Warn, "Ваша нейросеть", "Может сам задавать ей вопросы: это расходует ваш лимит или деньги на счёте"),
         "transcribe" => ("transcribe", Info, "Распознавание речи", "Может превращать в текст свои аудиофайлы. Микрофон не слышит"),
         "plugins" => ("plugins", Danger, "Другие плагины", "Может вызывать их функции: например, включать свет или музыку"),
+        "profiles.read" => ("profiles.read", Warn, "Список ассистентов",
+            "Видит только идентификаторы и имена настроенных ассистентов. Ключи, модели и тексты характеров не передаются"),
         "spectrum" => ("spectrum", Info, "Ритм музыки", "Видит громкость и частоты того, что играет"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
@@ -243,6 +245,7 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
         ("transcribe", _) => "transcribe",
         ("udp", _) => "udp",
         ("plugins", _) => "plugins",
+        ("profiles", _) => "profiles.read",
         ("led", _) => "led.rgb",
         ("display", _) => "display",
         ("station_diagnostics", _) => "station_diagnostics",
@@ -313,7 +316,7 @@ const TRACES: &[(&str, Level, &str, &str, &[&str])] = &[
 
 /// Вызовы ядра, по которым видно необъявленное право.
 const CALLS: &[(&str, &str)] = &[
-    ("plugins.call", "plugins"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
+    ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
     ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
 ];
 
@@ -574,5 +577,17 @@ mod tests {
         let mut m = manifest("lua", &["tools", "network"]);
         m.network_allow = vec!["a.com".into()];
         assert_eq!(scan(&m, &[]).keys(), ["network", "network:a.com"]);
+    }
+
+    #[test]
+    fn profiles_read_is_new_access_and_detected_when_undeclared() {
+        let old = manifest("lua", &["tools"]);
+        let mut new = old.clone();
+        new.permissions.push("profiles.read".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["profiles.read"]);
+        assert_eq!(extra.access[0].level, Warn);
+        let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
+        assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
     }
 }
