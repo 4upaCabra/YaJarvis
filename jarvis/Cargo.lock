@@ -1282,6 +1282,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tower",
  "zip",
 ]

@@ -23,6 +23,7 @@ enum Request {
     Call(String, Value, Value, Reply),
     /// Ответ на `jarvis.plugins.call_async`: (номер колбэка, результат).
     Deliver(u64, Value),
+    Socket(u64, api::ws::Event, oneshot::Sender<()>),
     Configure(Map<String, Value>),
     Event(Value),
     Stop,
@@ -69,6 +70,7 @@ struct Vm {
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
     callbacks: api::Callbacks,
+    sockets: api::ws::Sockets,
     ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
@@ -127,6 +129,7 @@ impl Vm {
         )?;
         let api = lua.create_table()?;
         let callbacks = api::Callbacks::default();
+        let sockets = api::ws::Sockets::default();
         let (timers, audio) = api::install(
             &lua,
             &api,
@@ -139,6 +142,7 @@ impl Vm {
             wall.clone(),
             mailbox,
             callbacks.clone(),
+            &sockets,
             ring.clone(),
         )?;
         extra::install(&lua, &api, &host, root.clone(), source.len())?;
@@ -298,6 +302,7 @@ impl Vm {
             wall,
             timers,
             callbacks,
+            sockets,
             ring,
             audio: audio.clone(),
         };
@@ -530,6 +535,14 @@ impl Script {
                             }
                         }
                         Request::Deliver(id, value) => vm.deliver(id, value),
+                        Request::Socket(id, event, done) => {
+                            vm.budget();
+                            if api::ws::deliver(&vm.lua, &vm.sockets, id, event).is_err() {
+                                vm.ring.release();
+                                log::info!("Ошибка обработчика WebSocket в Lua, соединение закрыто");
+                            }
+                            let _ = done.send(());
+                        }
                         Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
@@ -817,6 +830,10 @@ pub(crate) fn user_error(raw: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "lua_ws_tests.rs"]
+mod ws_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Hooks, Host};
@@ -861,7 +878,7 @@ mod tests {
         assert!(host.tools().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
-    async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
+    pub(super) async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
     async fn fixture_hooks(
