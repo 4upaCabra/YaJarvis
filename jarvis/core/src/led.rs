@@ -2712,7 +2712,12 @@ impl St {
             }
             let watch = self.stopwatch_light().filter(|_| sound.is_none());
             if let Some(panel) = &mut self.station2 {
-                if self.muted || (watch.is_none() && !panel.exiting()) {
+                let music = self.midi.music.filter(|look| look.ring_enabled).zip(sound.as_ref());
+                if self.muted || self.off {
+                    panel.release();
+                } else if let Some((look, sound)) = music {
+                    panel.paint_music(sound, look, self.dim, now);
+                } else if watch.is_none() && !panel.exiting() {
                     panel.release();
                 } else {
                     panel.step_exit(now);
@@ -2746,7 +2751,7 @@ impl St {
                 if let Some(mini1) = &mut self.mini1 {
                     mini1.release();
                 }
-                if let Some(sound) = &sound {
+                if let Some(sound) = &sound && self.station2.is_none() {
                     self.midi_music_frame(sound);
                 }
             }
@@ -3056,7 +3061,10 @@ impl Leds {
                                 || st.station3.as_ref().is_some_and(|s| s.animating() || s.face_active());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some() || st.midi.show.is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
-                            let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
+                            let station2_exit = st.station2.as_mut().is_some_and(|p| {
+                                p.refresh_black(Instant::now());
+                                p.exiting() || p.pending_refresh()
+                            });
                             if station2_exit || clock_animation || st.orion_music() || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
@@ -3172,6 +3180,8 @@ impl Leds {
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
             "station2_panel": st.station2.is_some(),
+            "station2_music_active": st.station2.as_ref().is_some_and(station2::Panel::music_active),
+            "station2_black_refreshes": st.station2.as_ref().map_or(0, |p| p.black_refreshes),
             "station2_frames": st.station2.as_ref().map_or(0, |p| p.frames),
             "station2_errors": st.station2.as_ref().map_or(0, |p| p.errors),
             "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
@@ -3191,7 +3201,8 @@ impl Leds {
     }
 
     pub fn music_available(&self) -> bool {
-        self.inner.st.lock().unwrap().supports_ring()
+        let st = self.inner.st.lock().unwrap();
+        st.station2.is_some() || st.supports_ring()
     }
 
     pub fn display_available(&self) -> bool {
@@ -3280,6 +3291,17 @@ impl Leds {
         }
     }
 
+    // Не ждём следующего опроса плеера после принятой голосовой паузы.
+    pub(crate) fn stop_station2_music(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.midi.music.is_some_and(|look| look.ring_enabled)
+            && let Some(panel) = &mut st.station2
+        {
+            panel.stop_music(Instant::now());
+            self.inner.wake.notify_one();
+        }
+    }
+
     pub fn set_music(&self, effect: Option<crate::led_midi::MusicLook>) {
         let mut st = self.inner.st.lock().unwrap();
         let effect = effect.filter(|look| look.brightness > 0 && (look.ring_enabled || look.display != crate::music::PluginDisplayMode::Off));
@@ -3290,6 +3312,12 @@ impl Leds {
         if effect.is_some_and(|next| st.midi.music.is_none_or(|old| old.mode != next.mode
             || (next.count > 0 && (old.colors != next.colors || old.count != next.count)))) {
             st.midi.music_last = None;
+        }
+        // После остановки поток анимации может уснуть без следующего кадра.
+        if !effect.is_some_and(|look| look.ring_enabled)
+            && let Some(panel) = &mut st.station2
+        {
+            panel.music_stopped();
         }
         st.midi.music = effect;
         if started
@@ -3534,6 +3562,9 @@ impl Leds {
             st.style = s.effective_style().to_string();
             st.bright_k = s.brightness.clamp(0, 100) as f64 / 100.0;
             st.off = !s.enabled;
+            if (!s.enabled || !s.music) && let Some(panel) = &mut st.station2 {
+                panel.release_music();
+            }
             st.eyes = s.eyes;
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
@@ -5564,6 +5595,45 @@ mod tests {
     }
 
     #[test]
+    fn station2_music_stops_without_another_render_tick_and_keeps_voice_exit() {
+        let (dir, fb) = station2_fixture();
+        let mut st = state_with_clock(vec![]);
+        st.station2 = station2::Panel::open("station2", &dir, &fb);
+        let leds = Leds { inner: Arc::new(inner_of(st)) };
+        let look = crate::led_midi::MusicLook {
+            colors: [[1., 0., 0.]; 3],
+            count: 1,
+            brightness: 100,
+            ring_enabled: true,
+            mode: MusicLedMode::CoverOne,
+            display: crate::music::PluginDisplayMode::Off,
+            alice_preset: Default::default(),
+        };
+        // Нет фонового потока. Пауза должна погасить последний кадр сама.
+        for _ in 0..2 {
+            leds.set_music(Some(look));
+            leds.inner.st.lock().unwrap().frame();
+            assert_eq!(leds.hardware_status()["station2_music_active"], true);
+            assert_eq!(leds.hardware_status()["station2_lit_pixels"], 89);
+            leds.set_music(None);
+            assert_eq!(leds.hardware_status()["station2_music_active"], false);
+            assert_eq!(std::fs::read(&fb).unwrap(), [0; 356]);
+        }
+
+        leds.set_music(Some(look));
+        leds.inner.st.lock().unwrap().frame();
+        leds.set(Mode::Listening);
+        leds.set(Mode::Off);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        leds.set_music(None);
+        assert_eq!(leds.hardware_status()["station2_exiting"], true);
+        leds.inner.st.lock().unwrap().station2.as_mut().unwrap()
+            .step_exit(Instant::now() + Duration::from_millis(60));
+        assert_eq!(std::fs::read(&fb).unwrap(), [0; 356]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn station2_validates_panel_and_returns_it_to_alice_after_dialogue() {
         let (dir, fb) = station2_fixture();
         let original = [9u8; 356];
@@ -5590,7 +5660,7 @@ mod tests {
         };
         let read = || std::fs::read(&fb).unwrap();
         assert!(leds.available());
-        assert!(!leds.music_available());
+        assert!(leds.music_available());
         assert_eq!(leds.hardware_status()["station2_panel"], true);
         assert_eq!(read(), original);
         leds.set(Mode::Listening);

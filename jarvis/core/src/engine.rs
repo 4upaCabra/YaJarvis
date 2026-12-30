@@ -3387,6 +3387,9 @@ impl Engine {
     }
 
     fn run_music_transport(self: &Arc<Self>, op: &'static str, phrase: &str, source: &str) {
+        if matches!(op, "pause" | "stop") {
+            self.leds.stop_station2_music();
+        }
         let me = self.clone();
         let phrase_owned = phrase.to_owned();
         let source_owned = source.to_owned();
@@ -7783,6 +7786,7 @@ impl Engine {
         if self.alarm_blocks_voice() { return; }
         self.music.cancel_voice_resume();
         self.end_chat(reason);
+        self.leds.stop_station2_music();
         let (music, host) = (self.music.clone(), self.host.clone());
         self.rt.spawn(async move { music.pause_all(&host).await; });
     }
