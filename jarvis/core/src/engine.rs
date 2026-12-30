@@ -6716,7 +6716,7 @@ impl Engine {
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
         }
-        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
+        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd, &profile.id)) {
             quiet();
             note(&id, &answer);
             return HandleResult::DoneSay(answer);
