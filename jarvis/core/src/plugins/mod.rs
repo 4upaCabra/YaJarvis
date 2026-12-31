@@ -2658,6 +2658,13 @@ impl Host {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
             }).map_err(|error| error.to_string())?;
         }
+        // Недокачанный архив этого плагина: стартовая уборка убрала бы его только после перезагрузки.
+        // Ошибка здесь не должна срывать завершение удаления уже стёртой папки и рассинхронизировать plugins.json.
+        if let Err(error) = std::fs::remove_file(self.dir().join(format!("{id}.dl.zip")))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("плагин {id}: не удалось удалить недокачанный архив: {error}");
+        }
         self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
