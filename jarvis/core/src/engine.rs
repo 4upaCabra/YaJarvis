@@ -1776,6 +1776,8 @@ pub fn tts_missing(host: &Host, s: &Settings, p: &Profile) -> String {
         return key_missing(host, s, &p.engine);
     }
     match p.effective_tts_engine() {
+        "alice" if s.standalone_no_alice || !alice::present() => "Включите штатную Алису на колонке".into(),
+        "alice" => String::new(),
         "none" => String::new(),
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
@@ -5512,9 +5514,15 @@ impl Engine {
     fn play_plugin_opening(&self, opening: &PluginOpening, p: &Profile, epoch: u64) -> Option<Instant> {
         let cancelled = || self.speech_generation() != epoch || self.mic.is_muted();
         if cancelled() || self.plugin_opening_available(opening).is_err() { return None; }
-        let Ok(sample) = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled, true) else {
-            if !cancelled() { log::warn!("плагин: не удалось озвучить первую реплику"); }
-            return None;
+        let sample = if p.is_classic() && p.effective_tts_engine() == "alice" {
+            // Quasar plays in place. There is no PCM sample to export.
+            None
+        } else {
+            let Ok(sample) = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled, true) else {
+                if !cancelled() { log::warn!("плагин: не удалось озвучить первую реплику"); }
+                return None;
+            };
+            Some(sample)
         };
         if cancelled() || self.plugin_opening_available(opening).is_err() { return None; }
         {
@@ -5522,7 +5530,17 @@ impl Engine {
             struct Speaking<'a>(&'a AtomicBool);
             impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
             let _speaking = Speaking(&self.saying);
-            self.play_sample(&sample, epoch, None, true).ok()?;
+            if let Some(sample) = sample {
+                self.play_sample(&sample, epoch, None, true).ok()?;
+            } else {
+                if !alice::present() || self.store.with(|s| s.standalone_no_alice) { return None; }
+                let interrupted = || cancelled() || self.st.lock().unwrap().aborted;
+                if alice::vocalize(&opening.text, Duration::from_secs(20), interrupted).is_err() {
+                    log::warn!("плагин: не удалось озвучить первую реплику Алисой");
+                    return None;
+                }
+                if interrupted() { return None; }
+            }
             // Облачные движки не поддерживают expect_reply_echo. Отсечь общий
             // акустический хвост до включения прослушивания и смены индикации.
             std::thread::sleep(ECHO_TAIL);
@@ -7592,6 +7610,9 @@ impl Engine {
         &self, profile: &Profile, trimmed: &str, limit: Duration, cancelled: &impl Fn() -> bool, for_dialog: bool,
     ) -> Result<voice_preview::Sample, String> {
         let s = self.store.get();
+        if profile.is_classic() && profile.effective_tts_engine() == "alice" {
+            return Err("Алиса говорит прямо на колонке и не возвращает аудиофайл".into());
+        }
         if profile.is_classic() && profile.effective_tts_engine() == "none" {
             return Err("У выбранного ассистента отключена озвучка".into());
         }
@@ -7704,6 +7725,10 @@ impl Engine {
             return Err(missing);
         }
         let t0 = Instant::now();
+        if p.is_classic() && p.effective_tts_engine() == "alice" {
+            let _ = started.send(());
+            return alice::vocalize(text, Duration::from_secs(40), || self.speech_epoch.load(Ordering::SeqCst) != epoch);
+        }
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         if let Err(err) = sess.ready(Duration::from_secs(10)) {
             sess.close();
@@ -7801,6 +7826,10 @@ impl Engine {
             return Err(missing);
         }
         let t0 = Instant::now();
+        if p.is_classic() && p.effective_tts_engine() == "alice" {
+            alice::vocalize(text, limit, || self.speech_epoch.load(Ordering::SeqCst) != epoch)?;
+            return Ok(false);
+        }
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         let max_record_secs = if matches!(cache, SayCache::HomeAssistant) { 21 } else { 5 };
         // A second read request could arrive while the first answer is still in flight.
