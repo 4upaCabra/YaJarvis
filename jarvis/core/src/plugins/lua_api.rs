@@ -408,6 +408,28 @@ impl Fetcher {
     }
 }
 
+// Только внутри jarvis.audio музыкального плагина. Право на события
+// speaker.volume само по себе не даёт плагину доступа к микшеру.
+fn install_volume_sync(lua: &Lua, audio: &Table, m: &Manifest, stopped: Arc<AtomicBool>) -> mlua::Result<()> {
+    if !m.permissions.iter().any(|p| p == "speaker.volume.sync") {
+        return Ok(());
+    }
+    let stop = stopped.clone();
+    audio.set("speaker_volume", lua.create_function(move |_, ()| {
+        let level = if stop.load(Ordering::Relaxed) { None } else { crate::speakervol::player_volume() };
+        Ok(level.map_or((None, 0), |(pct, steps)| (Some(pct), steps)))
+    })?)?;
+    audio.set("sync_volume", lua.create_function(move |_, (pct, expected): (mlua::Value, mlua::Value)| {
+        let (mlua::Value::Integer(pct), mlua::Value::Integer(expected)) = (pct, expected) else {
+            return Ok(None);
+        };
+        if stopped.load(Ordering::Relaxed) || !(0..=100).contains(&pct) || !(0..=100).contains(&expected) {
+            return Ok(None);
+        }
+        crate::speakervol::sync_player_volume(pct, expected).map_err(fail)
+    })?)
+}
+
 pub fn install(
     lua: &Lua,
     api: &Table,
@@ -1026,6 +1048,7 @@ pub fn install(
             "state",
             lua.create_function(move |lua, ()| lua.to_value(&p_state.state()))?,
         )?;
+        install_volume_sync(lua, &table, m, stopped.clone())?;
         api.set("audio", table)?;
         Some(player)
     } else {
@@ -1254,6 +1277,38 @@ fn read_store(path: &std::path::Path, data_dir: &std::path::Path) -> mlua::Resul
         crate::secrets::write_encrypted(data_dir, path, &value, true).map_err(fail)?;
     }
     serde_json::from_value(value).map_err(fail)
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn sync_volume_is_opt_in_and_stops_with_the_plugin() {
+        let lua = Lua::new();
+        let audio = lua.create_table().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut m = Manifest { permissions: vec!["events".into(), "speaker.volume".into()], ..Default::default() };
+        install_volume_sync(&lua, &audio, &m, stopped.clone()).unwrap();
+        assert!(!audio.contains_key("speaker_volume").unwrap());
+        assert!(!audio.contains_key("sync_volume").unwrap());
+
+        m.permissions.push("speaker.volume.sync".into());
+        install_volume_sync(&lua, &audio, &m, stopped.clone()).unwrap();
+        lua.globals().set("audio", audio).unwrap();
+        lua.load(r#"
+            assert(audio.sync_volume(40) == nil)
+            assert(audio.sync_volume("40", 20) == nil)
+            assert(audio.sync_volume(42.5, 20) == nil)
+            assert(audio.sync_volume(200, 20) == nil)
+        "#).exec().unwrap();
+        stopped.store(true, Ordering::Relaxed);
+        lua.load(r#"
+            local pct, steps = audio.speaker_volume()
+            assert(pct == nil and steps == 0)
+            assert(audio.sync_volume(25, 30) == nil)
+        "#).exec().unwrap();
+    }
 }
 
 #[cfg(test)]

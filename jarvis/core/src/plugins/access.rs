@@ -75,6 +75,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "profiles.read" => ("profiles.read", Warn, "Список ассистентов",
             "Видит только идентификаторы и имена настроенных ассистентов. Ключи, модели и тексты характеров не передаются"),
         "spectrum" => ("spectrum", Info, "Ритм музыки", "Видит громкость и частоты того, что играет"),
+        "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
+            "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
         "display" => ("display", Info, "Часы колонки", "Может ненадолго показать на часах свой текст"),
@@ -254,6 +256,7 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
         ("led", _) => "led.rgb",
         ("display", _) => "display",
         ("station_diagnostics", _) => "station_diagnostics",
+        ("audio", Some("speaker_volume" | "sync_volume")) => "speaker.volume.sync",
         ("music", Some("spectrum")) => "spectrum",
         ("dialog", Some("start")) => "dialog.start",
         ("dialog", Some("close" | "active")) => "dialog",
@@ -607,6 +610,21 @@ mod tests {
         let mut m = manifest("lua", &["tools", "network"]);
         m.network_allow = vec!["a.com".into()];
         assert_eq!(scan(&m, &[]).keys(), ["network", "network:a.com"]);
+    }
+
+    #[test]
+    fn volume_control_requires_new_access_even_for_volume_listeners() {
+        let old = manifest("lua", &["network", "events", "speaker.volume"]);
+        let mut new = old.clone();
+        new.permissions.push("speaker.volume.sync".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["speaker.volume.sync"]);
+        assert_eq!(extra.access[0].level, Warn);
+        for call in ["jarvis.audio.speaker_volume()", "jarvis.audio.sync_volume(25, 30)"] {
+            let code = [("main.lua", call.as_bytes())];
+            assert_eq!(ids(&scan(&old, &code).found), ["undeclared.speaker.volume.sync"]);
+            assert!(scan(&new, &code).found.is_empty());
+        }
     }
 
     #[test]
