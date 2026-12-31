@@ -4055,7 +4055,26 @@ impl Engine {
         } else {
             wake_phrase.to_owned()
         };
-        let _ = self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None);
+        // Только KWS-активации без явного получателя и без звенящего будильника/таймера участвуют в арбитраже дома.
+        let arb_level = (matches!(source, "слово" | "алиса" | "яндекс")
+            && target.is_none()
+            && !self.timers.is_ringing())
+        .then(|| {
+            let clip = self.st.lock().unwrap().ring.make_contiguous().to_vec();
+            let tail = phrase_audio(&clip);
+            let rms = if tail.is_empty() {
+                0.0
+            } else {
+                (tail.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / tail.len() as f64).sqrt()
+            };
+            if rms <= 0.0 { -80.0 } else { (20.0 * (rms / 32768.0).log10()) as f32 }
+        });
+        if self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None).is_ok() {
+            if let Some(level) = arb_level {
+                let wake_epoch = self.speech_epoch.load(Ordering::SeqCst);
+                crate::multiroom::house::on_wake(prob, level, wake_epoch);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8446,6 +8465,41 @@ impl Engine {
         if self.st.lock().unwrap().claim_cancel() { self.cancel_cue(); }
     }
 
+    /// Тихая капитуляция wake-арбитража: отбросить только свой `expected_epoch`, без кью и без `dismiss_timer`.
+    pub(crate) fn surrender_wake_arb(&self, expected_epoch: u64) {
+        if self.speech_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return;
+        }
+        let active = {
+            let st = self.st.lock().unwrap();
+            st.busy && !st.aborted && st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        };
+        if !active {
+            return;
+        }
+        if self
+            .speech_epoch
+            .compare_exchange(expected_epoch, expected_epoch + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        self.speech_notify.notify_waiters();
+        self.player.interrupt_now();
+        let sess = {
+            let mut st = self.st.lock().unwrap();
+            st.claim_cancel();
+            st.aborted = true;
+            st.take_session()
+        };
+        self.leds.set(Mode::Off);
+        log::info!("Джарвис: уступил слово другой колонке дома (wake-арбитраж)");
+        if let Some(sess) = sess {
+            sess.dialog().mute();
+            self.rt.spawn_blocking(move || sess.close());
+        }
+    }
+
     /// One cancellation path for physical switches, momentary keys and Home Assistant.
     pub fn set_mic_muted(&self, muted: bool) {
         self.mic.set_muted(muted);
@@ -12306,6 +12360,30 @@ return {
         assert!(super::named_spotter_phrase_allowed("yandex", ""));
         assert!(!super::named_spotter_phrase_allowed("yandex", "<speech_started>"));
         assert!(!super::named_spotter_phrase_allowed("yandex", "алиса"));
+    }
+
+    #[tokio::test]
+    async fn surrender_wake_arb_ignores_wrong_epoch() {
+        let dir = std::env::temp_dir().join(format!("jarvis-wake-arb-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = new_test_engine(&dir);
+        let epoch = e.speech_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut st = e.st.lock().unwrap();
+            st.busy = true;
+            st.aborted = false;
+            st.last_wake = Some(std::time::Instant::now());
+        }
+        e.surrender_wake_arb(epoch + 1);
+        assert_eq!(e.speech_epoch.load(std::sync::atomic::Ordering::SeqCst), epoch);
+        {
+            let st = e.st.lock().unwrap();
+            assert!(st.busy && !st.aborted);
+        }
+        e.surrender_wake_arb(epoch);
+        assert_eq!(e.speech_epoch.load(std::sync::atomic::Ordering::SeqCst), epoch + 1);
+        assert!(e.st.lock().unwrap().aborted);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

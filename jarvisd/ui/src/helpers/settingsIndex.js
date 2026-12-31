@@ -33,6 +33,7 @@ export const settingsIndex = [
   ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек", "", undefined, "display"],
   ["Имя колонки", "/speaker#house", "переименовать назвать"],
   ["Объединить колонки", "/speaker#house", "дом звонки стереопара"],
+  ["Отвечать одной колонкой", "/speaker#house", "дом одна колонка слово активации wake арбитраж"],
   ["Локальный домен", "/speaker#bluetooth", ".local адрес панели"],
   ["Другая сеть Wi-Fi", "/speaker#bluetooth", "вайфай подключить"],
   ["DNS", "/speaker#bluetooth", "днс сервер имён dhcp роутер", "", undefined, "dns"],
