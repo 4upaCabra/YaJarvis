@@ -141,8 +141,9 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/talk`, `POST /api/stop` | Без тела |
 | `POST /api/talk?mode=chat` | `0.11.10+`: режим общения — начать долгий разговор или включить его в идущем |
 | `GET`, `POST /api/mcp`, `PUT`, `DELETE /api/mcp/{id}` | `0.11.10+`: серверы MCP, подробнее в [MCP.md](MCP.md) |
-| `GET /api/music` | Что играет, очередь и источники |
+| `GET /api/music` | Что играет, очередь, источники и исключения из рекомендаций в `blocked.artists` и `blocked.tracks` |
 | `POST /api/music` | `action`: `play` и `queue` с `query`, `pause`, `resume`, `next`, `prev`, `stop`, `seek` с `sec`, `repeat` с `mode`. Необязательное `source` выбирает сервис |
+| `POST /api/music` | `action` равен `dont_recommend` или `allow_recommend`, `kind` равен `track` или `artist`. Без имени команда относится к текущему треку. При исключении из плеера передавайте `id` текущего трека, `source` и `account` из снимка, чтобы обнаружить смену трека или аккаунта. Для возврата передайте `id` и `name` самого исключения. В ответе обновлённый снимок и `message` |
 | `GET /api/music/search?q=` | Поиск |
 
 ### Таймеры и будильники

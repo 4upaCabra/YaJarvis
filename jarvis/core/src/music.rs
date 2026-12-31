@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recommendations;
+use recommendations::{Exclusions, parse_dont_recommend_command};
+
 tokio::task_local! {
     // Сервис выбирает сам плеер, в том числе по текущему треку и настройкам.
     // Ограничение действует только в вызове инструмента, не во всём плеере.
@@ -178,7 +181,6 @@ const PROGRESS_STALE: f64 = 20.0;
 const RECENT_HISTORY_FILE: &str = "music-history.json";
 const RECENT_HISTORY_MAX: usize = 60;
 const UNIFIED_HISTORY_MAX: usize = 50;
-
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 struct RecentEntry {
     source: String,
@@ -207,6 +209,7 @@ pub struct Music {
     data_dir: OnceLock<PathBuf>,
     provider_names: Mutex<HashMap<String, String>>,
     recent: Mutex<RecentLedger>,
+    exclusions: Arc<Mutex<Exclusions>>,
     pub alice: Mutex<AliceMusic>,
     button: Mutex<Button>,
     cancel: tokio::sync::watch::Sender<u64>,
@@ -235,6 +238,7 @@ impl Default for Music {
             data_dir: OnceLock::new(),
             provider_names: Mutex::default(),
             recent: Mutex::default(),
+            exclusions: Arc::default(),
             alice: Mutex::default(),
             button: Mutex::default(),
             cancel: tokio::sync::watch::channel(0).0,
@@ -570,7 +574,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
         5
     } else if matches!(
         op,
-        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike"
+        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike" | "dont_recommend" | "allow_recommend"
     ) {
         30
     } else {
@@ -583,6 +587,7 @@ impl Music {
     fn set_remote(&self, next: Remote) {
         let playing = next.playing;
         let active = next.active;
+        if !active && !playing { self.exclusions.lock().unwrap().stopped(); }
         let paused = next.paused && !next.playing;
         {
             let mut st = self.state.lock().unwrap();
@@ -1057,7 +1062,7 @@ impl Music {
         if self.phone.selected() {
             match op {
                 "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
-                "like" | "dislike" | "repeat" | "seek" | "upcoming" | "shuffle" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                "like" | "dislike" | "dont_recommend" | "allow_recommend" | "repeat" | "seek" | "upcoming" | "shuffle" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
                 _ => {}
             }
         }
@@ -1074,6 +1079,9 @@ impl Music {
         op: &str,
         args: Value,
     ) -> Result<(), String> {
+        if matches!(op, "dont_recommend" | "allow_recommend") {
+            return self.recommendation(host, source, op, args).await.map(|_| ());
+        }
         let removed_like = op == "like" && args["liked"] == false;
         if source.is_none()
             && self.use_alice()
@@ -1262,11 +1270,14 @@ impl Music {
                 }
             }
         }
-        let mut ledger = self.recent.lock().unwrap();
-        if !ledger.loaded {
-            ledger.entries = load_recent_entries(&data_dir.join(RECENT_HISTORY_FILE));
-            ledger.loaded = true;
+        {
+            let mut ledger = self.recent.lock().unwrap();
+            if !ledger.loaded {
+                ledger.entries = load_recent_entries(&data_dir.join(RECENT_HISTORY_FILE));
+                ledger.loaded = true;
+            }
         }
+        self.load_exclusions(data_dir);
     }
 
     fn resolve_source_name(&self, provider_id: &str) -> String {
@@ -1651,6 +1662,10 @@ impl Music {
         if should_record {
             let state_track = out.get("state").and_then(|s| s.get("cur"));
             let val_track = val.get("track").unwrap_or(&val);
+            let started_id = state_track
+                .map(track_id)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| track_id(val_track));
             if let Some(st_tr) = state_track
                 && !track_id(st_tr).is_empty()
                 && !track_title(st_tr).is_empty()
@@ -1658,6 +1673,9 @@ impl Music {
                 self.record_recent(&target.id, Some(&target.name), st_tr);
             } else {
                 self.record_recent(&target.id, Some(&target.name), val_track);
+            }
+            if switch_active && !enqueue && matches!(op, "play" | "play_id" | "play_album" | "play_playlist" | "play_liked" | "queue_play") {
+                self.exclusions.lock().unwrap().note_play(&target.id, op, &args, started_id);
             }
         }
         Ok(val)
@@ -1857,8 +1875,9 @@ impl Music {
             alice["history"] = Value::Array(merged_history);
             alice["sources"] = Value::Array(sources);
             alice["preferred"] = Value::String(preferred);
-            return alice;
+            music = alice;
         }
+        self.add_exclusions(&mut music);
         music
     }
 
@@ -2186,10 +2205,17 @@ impl Music {
                 None => "Нет активного плеера телефона по Bluetooth.".into(),
             });
         }
-        if let Some((op, _, _)) = &command
+        if let Some((op, args, _)) = &command
             && match_source_hint(&host.music_providers(), text).is_none()
+            && !(matches!(*op, "dont_recommend" | "allow_recommend")
+                && args.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
             && let Some(result) = self.phone_command(op).await {
             return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+        }
+        if let Some((op @ ("dont_recommend" | "allow_recommend"), args, _)) = command {
+            let source_hint = match_source_hint(&host.music_providers(), text);
+            let res = self.recommendation(host, source_hint.as_deref(), op, args).await;
+            return Some(res.unwrap_or_else(|e| e));
         }
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
@@ -2913,6 +2939,9 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return Some(("dislike", Value::Null, "Поставил дизлайк."));
     }
+    if let Some(cmd) = parse_dont_recommend_command(text, &t) {
+        return Some(cmd);
+    }
     None
 }
 
@@ -3417,6 +3446,18 @@ pub fn volume_loop(
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
+                if let Some(ref p) = provider
+                    && active_id.is_some()
+                    && let Some(tid) = music.skip_target(&p.id)
+                {
+                    let (music, host, pid) = (music.clone(), host.clone(), p.id.clone());
+                    tokio::spawn(async move {
+                        let st = music.state();
+                        if st.playing && track_id(&st.cur) == tid && music.active_provider_id().as_ref() == Some(&pid) {
+                            let _ = music.call_provider(&host, &pid, "next", Value::Null).await;
+                        }
+                    });
+                }
                 let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.0, 1.0);
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)

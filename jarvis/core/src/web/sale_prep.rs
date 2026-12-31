@@ -116,6 +116,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "libtflite.so",
     "bio_lingware",
     "music-recent.json",
+    "music-blocklist.json",
     "counter.json",
     "restore-plugins.json",
     ".restore-transaction",
