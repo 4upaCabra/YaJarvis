@@ -116,7 +116,7 @@
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `live_page` (`true`, `0.11.9+`): плагин сам дополняет страницу своих настроек. Нужна функция `page_render`, подробности ниже, в разделе «Живая страница плагина».
 - `widgets`: виджеты для главной страницы панели, до восьми. Объявление, функции `widget_render` и `widget_action` и готовый пример — в [WIDGETS.md](WIDGETS.md).
-- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime`, `panel_state`, `dialog_answer` (`realtime` — только Rust с `api: 2`, `0.11.2+`; `panel_state` и `dialog_answer` — только Rust с `api: 2`, `0.11.9+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
+- `provides`: массив из `tools`, `commands`, `events`, `llm`, `llm_stream` (только Rust API 2 вместе с `llm`), `stt`, `local_stt`, `tts`, `music`, `realtime`, `panel_state`, `dialog_answer` (`realtime` — только Rust с `api: 2`, `0.11.2+`; `panel_state` и `dialog_answer` — только Rust с `api: 2`, `0.11.9+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
 - `permissions` (для Lua): массив из `led.rgb` (см. описание нового API ниже), `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, с `0.11.9+` ещё `dialog.start` и `dialog.prompt` (разговор первым, см. ниже), с `0.11.10+` ещё `speaker.volume` (событие о громкости, см. `events`) и `display` (короткий показ на часах, см. ниже). Для памяти и инструментов в таком разговоре есть отдельные права `dialog.memory` и `dialog.tools`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start`, `dialog.prompt`, `dialog.memory`, `dialog.tools`, `dialog.listen`, `dialog.rephrase`, `dialog.context`, `dialog.complete`, `network` — права обратных вызовов (для записи RGB нужно отдельное `led.rgb`; `network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
 - **Что видит владелец колонки перед установкой (`0.11.9+`).** Ядро читает манифест и сам код и показывает окно «Плагин получит доступ», как при установке приложения на телефоне. Без согласия плагин не ставится.
   - Права берутся из `permissions`, `provides`, `network_allow` и настроек с паролями. Проси только то, что нужно: каждое лишнее право попадёт в это окно.
@@ -451,13 +451,19 @@ strip = true
 | `"voice.command"` | `{ source, phrase, text, profile? }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
 | `"panel.action"` | `{ action, step, value }` | `{ message }` или `{ prompt: { step, type, label, options? } }` | **21 с** |
 | `"tool"` | `params`: `{"name": "...", "arguments": {...}, "caller"?: "id", "request_id"?: "..."}` (`caller`/`request_id` есть, когда зовёт другой плагин, `0.11.2+`) | `Ok(json!("Ответ"))`, любой JSON или `Err(msg)` | **15 с** (от плагинов: их `timeout_ms`, до 60 с) |
-| `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
+| `"llm.chat"` | `{ messages, model, tools, stream_id? }` | строка или `{ text, tool_calls }` | **30 с** |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |
 | `"tts.speak"` | `{ text, voice, model, language }` | `{ audio, rate }` | **45 с** |
 | `"tts.voices"` | `Value::Null` | `[{ "id": "...", "name": "..." }]` | **5 с** |
 | `"music"` | `{ op, args }` *(state, snapshot, play, enqueue, search, library, playlist_items, queue_move, queue_play, repeat, ...)* | `{ value, state }` или `{ error, state }` (`play` не блокируется, звук в `tokio::spawn`) | **10 / 30 / 70 с** |
 | `"volume"` | `{ v: 0.0..=1.0 }` (приглушение при речи) | `Ok(Value::Null)` (опционально) | **3 с** |
 | `"shutdown"` | вызывает `Plugin::stop(&self)` | выход из процесса | **1 с** |
+
+**Потоковый ответ LLM в классическом режиме (Rust API 2).** Укажите `"provides": ["llm", "llm_stream"]`. Ядро добавляет строку `stream_id` в `llm.chat`, только когда доступна потоковая озвучка. Без неё, в том числе на старых ядрах, верните обычный полный ответ. Отдельное право `say` не требуется.
+
+- Передавайте по порядку только новый текст для озвучки через `host.llm_delta(stream_id, text).await?` или RPC `llm.delta` с параметрами `{"stream_id":"…","text":"…"}`. Дождитесь подтверждения `null` перед следующим фрагментом. Сохраняйте пробелы. Мысли модели и аргументы инструментов в поток не отправляйте.
+- Завершите `llm.chat` полным текстом (строкой или полем `text`) и при необходимости `tool_calls`. Отправленные фрагменты должны точно совпадать с началом этого текста. Ядро озвучит оставшийся хвост один раз. После вызова инструмента у следующего шага свой идентификатор. Лимит текста за шаг составляет 32 КиБ, общий тайм-аут вызова остаётся 30 секунд.
+- При отмене или завершении вызова идентификатор становится недействительным. При ошибке `stream_closed` остановите генерацию. Не перезапускайте ответ с другой модели, если уже передали начало для озвучки.
 
 Дополнение API 2 — [SETTINGS-CONDITIONS](SETTINGS-CONDITIONS.ru.md).
 

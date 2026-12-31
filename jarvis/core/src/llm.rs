@@ -293,7 +293,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         // В классическом профиле модель выбирает панель (пусто — модель из настроек плагина).
         // В живом режиме llm_model — это модель OpenAI для разговора, плагину её не передаём.
         let model = if p.is_classic() { p.llm_model.as_str() } else { "" };
-        return ask_plugin_inner(host, explicit, model, instructions, history, text, tools, &defs, access).await;
+        return ask_plugin_inner(host, explicit, model, instructions, history, text, tools, &defs, access, on_delta.as_ref()).await;
     }
     let id = if !explicit.is_empty() {
         let id = if explicit == "live" { "openai" } else { explicit };
@@ -551,13 +551,14 @@ async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str,
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value]) -> Result<AskReply, String> {
-    ask_plugin_inner(host, id, model, instructions, history, text, tools, defs, None).await
+    ask_plugin_inner(host, id, model, instructions, history, text, tools, defs, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn ask_plugin_inner(
     host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str,
     tools: Option<&Tools>, defs: &[Value], access: Option<&crate::plugins::dialog_access::PromptAccess>,
+    on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<AskReply, String> {
     check_prompt_access(access)?;
     let mut messages = Vec::with_capacity(history.len() + 2);
@@ -576,7 +577,7 @@ async fn ask_plugin_inner(
         if !model.is_empty() {
             payload["model"] = json!(model);
         }
-        let response = host.plugin_chat(id, payload).await?;
+        let response = host.plugin_chat(id, payload, on_delta).await?;
         check_prompt_access(access)?;
         let answer = response.as_str().or_else(|| response["text"].as_str()).unwrap_or_default().trim();
         let Some(calls) = response.get("tool_calls").and_then(Value::as_array).filter(|calls| !calls.is_empty()) else {

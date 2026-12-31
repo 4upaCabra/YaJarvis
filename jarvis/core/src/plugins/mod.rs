@@ -16,6 +16,7 @@ pub mod install;
 mod builtin;
 pub mod bridge;
 mod process;
+mod llm_stream;
 mod ring;
 mod official;
 pub(crate) mod modules;
@@ -752,6 +753,9 @@ impl Manifest {
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
         {
             return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
+        }
+        if self.provides("llm_stream") && (self.kind != "rust" || self.api != 2 || !self.provides("llm")) {
+            return Err("Для llm_stream нужен Rust-плагин с API 2 и поддержкой llm".into());
         }
         if self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
             && !self.supports_streaming_stt()
@@ -2033,7 +2037,9 @@ impl Host {
         self.music_providers().into_iter().find(|p| p.id == id)
     }
 
-    pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {
+    pub async fn plugin_chat(
+        &self, id: &str, request: Value, on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<Value, String> {
         let runtime = {
             let installed = self.inner.lock().unwrap();
             installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())
@@ -2041,7 +2047,7 @@ impl Host {
                 .ok_or_else(|| format!("Включите текстовый плагин «{id}» в «Подключениях»"))?
         };
         let result = match runtime {
-            Runtime::Process(plugin) => plugin.request("llm.chat", request, Duration::from_secs(30)).await,
+            Runtime::Process(plugin) => plugin.chat(request, on_delta).await,
             #[cfg(feature = "lua")]
             Runtime::Lua(script) => script.chat(request).await,
             #[cfg(feature = "native-plugins")]
