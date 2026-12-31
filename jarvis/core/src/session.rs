@@ -17,6 +17,7 @@ pub trait Session: Send + Sync {
     /// External callbacks may race the local home command. True means the local
     /// command won and this session is retiring, including during readback.
     fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { None }
+    fn live_home(&self) -> Option<&crate::chatgpt::home::LiveHome> { None }
     fn retry_silent_say(&self) -> bool { true }
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);

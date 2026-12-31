@@ -390,6 +390,15 @@ fn separate_wake_words_leave_a_listening_dot() {
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
 const MAX_UNANSWERED_WAKE: Duration = Duration::from_secs(15);
 
+/// Плагин закончил работу, но голос с окончательным ответом приходит позже.
+/// Предварительное «сейчас посмотрю» могло уже сбросить awaiting_tool_reply.
+fn plugin_audio_pending(finished: Option<Instant>, voice: Option<Instant>, now: Instant) -> bool {
+    finished.is_some_and(|end| {
+        voice.is_none_or(|v| v < end)
+            && now.saturating_duration_since(end) < Duration::from_secs(12)
+    })
+}
+
 fn session_stuck_silent(
     by_word: bool,
     answered: bool,
@@ -4635,7 +4644,7 @@ impl Engine {
     /// или выбранный плагин. Выбор на весь звонок, в том числе если плагин временно выключен.
     fn brain(&self, p: &Profile, opening: Option<&PluginOpening>, tools: Arc<Tools>) -> chatgpt::Brain {
         if let Some(id) = p.live_delegate() {
-            return chatgpt::Brain::plugin(self.host.clone(), id);
+            return chatgpt::Brain::plugin_with_home(self.host.clone(), id, tools);
         }
         let (host, p) = (self.host.clone(), p.clone());
         // Голосовая модель и бэкенд получают контекст независимо друг от друга.
@@ -5762,6 +5771,7 @@ impl Engine {
         let mut out = None;
         let mut speaking = false;
         let mut was_working = false;
+        let mut plugin_finished = None;
         let mut answered = false;
         let mut user_spoke = !by_word && opening.is_none();
         let mut name = NameCheck { called: (!sure).then(Arc::default), ..NameCheck::default() };
@@ -6446,7 +6456,13 @@ impl Engine {
                 rt.emit_event(&serde_json::json!({"type":"dialog.speech_started", "source":source}));
             }
             let waiting_for_reply = x.dialog().waiting_for_plugin_input();
-            let working = !waiting_for_reply && x.dialog().delegations() > 0;
+            let active_tasks = x.dialog().delegations();
+            let working = !waiting_for_reply && active_tasks > 0;
+            let live_plugin = p.live_delegate().is_some();
+            if was_working && active_tasks == 0 && live_plugin {
+                plugin_finished = Some(Instant::now());
+            }
+            let plugin_busy = live_plugin && (working || plugin_audio_pending(plugin_finished, last_voice, Instant::now()));
             if working && !was_working && !speaking {
                 if self.leds.phase() == Mode::Listening {
                     self.leds.set(Mode::Thinking);
@@ -6468,11 +6484,12 @@ impl Engine {
                 self.leds.keep_alive();
             }
             let deferred = &x.dialog().deferred;
-            if !waiting_for_reply && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
+            if !plugin_busy && !waiting_for_reply && !deferred.rendering()
+                && !deferred.delivery_grace() && session_stuck_silent(
                 by_word,
                 answered,
                 speaking || whispering,
-                x.dialog().delegations(),
+                active_tasks,
                 x.dialog().user_turns(),
                 ready_at.elapsed(),
                 last_voice.map(|t| t.elapsed()),
@@ -6486,7 +6503,7 @@ impl Engine {
                 return None;
             }
             // разговор открыт сразу по слову, а человек так ничего и не сказал — слово сработало зря
-            if by_word && checked == 0 && x.dialog().user_turns() == 0
+            if !plugin_busy && by_word && checked == 0 && x.dialog().user_turns() == 0
                 && ready_at.elapsed() > Duration::from_secs(5)
                 && !last_voice.is_some_and(|t| t > ready_at)
                 && !x.dialog().heard_input_since(opening_at)
@@ -6838,7 +6855,9 @@ impl Engine {
             } else {
                 x.dialog().idle(idle)
             };
-            if single_reply_finished || (!speaking && !whispering && !name.pending() && silent && !d.deferred.rendering()) {
+            if !plugin_busy
+                && (single_reply_finished || (!speaking && !whispering && !name.pending() && silent && !d.deferred.rendering()))
+            {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
                 if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
@@ -7215,7 +7234,14 @@ impl Engine {
         let silent_tts = profile.is_classic() && profile.effective_tts_engine() == "none";
         // The plugin can request the very same action between the outer
         // tool_called_on_turn check and the vendor's reply. Reserve only that window.
-        let local_home = rt.block_on(async {
+        let local_home = if let Some(home) = x.live_home().filter(|_| self.tools.local_home_enabled()) {
+            match rt.block_on(home.command(x.dialog(), text.trim(), &cmd, true)) {
+                chatgpt::home::Outcome::Reply(reply) => Some(reply),
+                chatgpt::home::Outcome::Taken => return HandleResult::Pass,
+                chatgpt::home::Outcome::Pass if fastcmd::direct_home_command(&cmd) => return HandleResult::Pass,
+                chatgpt::home::Outcome::Pass => None,
+            }
+        } else { rt.block_on(async {
             let mut route = if let Some(gate) = x.local_home() {
                 let guard = gate.lock().await;
                 let id = x.dialog().user_turn_snapshot().turn_id;
@@ -7231,7 +7257,7 @@ impl Engine {
                 **local = true;
             }
             answer
-        });
+        }) };
         if let Some(r) = local_home {
             quiet();
             log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
@@ -10053,6 +10079,20 @@ mod tests {
         engine.clear_say_leds(true);
         assert_eq!(leds.phase(), super::Mode::Listening);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_waits_for_audio_after_a_long_pause_even_with_a_preamble() {
+        use std::time::{Duration, Instant};
+        let first = Instant::now();
+        let end = first + Duration::from_secs(166);
+        let tick = end + Duration::from_millis(200);
+        assert!(super::plugin_audio_pending(Some(end), Some(first), tick));
+        assert!(super::plugin_audio_pending(Some(end), None, tick));
+        assert!(!super::plugin_audio_pending(Some(end), Some(tick), tick));
+        assert!(!super::plugin_audio_pending(None, Some(first), tick));
+        assert!(!super::plugin_audio_pending(Some(end), Some(first), end + Duration::from_secs(12)));
+        assert!(!super::session_stuck_silent(true, true, false, 1, 1, Duration::from_secs(179), None));
     }
 
     #[test]

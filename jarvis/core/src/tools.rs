@@ -284,6 +284,17 @@ pub(crate) fn parse_fast_reply(route: &'static str, v: &Value) -> Option<FastHom
     })
 }
 
+fn live_home_reply(route: &'static str, result: Result<Value, String>) -> Option<FastHomeReply> {
+    match result {
+        Ok(v) if v["handled"] == false => None,
+        Ok(v) if v["handled"] == true => parse_fast_reply(route, &v),
+        _ => Some(FastHomeReply {
+            route, ok: false, silent: false,
+            answer: format!("Не удалось подтвердить результат в {route}."),
+        }),
+    }
+}
+
 /// Анимация дисплея Миди на включение и выключение света/устройств по быстрой команде.
 fn home_light_event(text: &str, reply: Option<&FastHomeReply>) {
     if let Some(event) = reply.filter(|r| r.ok).and_then(|_| home_event_from_text(text)) {
@@ -630,6 +641,25 @@ impl Tools {
         let v = self.vendor("homeassistant", "fast", text.into(), Duration::from_secs(6)).await
             .inspect_err(|e| log::warn!("Home Assistant: быстрая команда не выполнена: {e}")).ok()?;
         parse_fast_reply("Home Assistant", &v)
+    }
+
+    pub(crate) fn local_home_enabled(&self) -> bool {
+        crate::home::get().is_some() || ["homeassistant", "smartlife", "xiaomi"]
+            .into_iter().any(|ch| self.ready(ch) && self.use_ch(ch))
+    }
+
+    /// A provider can already have switched the device when its response is lost.
+    /// Only a definite miss permits delegation. Never split into partial writes.
+    pub(crate) async fn live_home_command(&self, text: &str) -> Option<FastHomeReply> {
+        let mut reply = self.native_fast(text).await;
+        for (ch, route) in [("homeassistant", "Home Assistant"), ("smartlife", "Smart Life"), ("xiaomi", "Xiaomi Home")] {
+            if reply.is_some() { break; }
+            if !self.ready(ch) || !self.use_ch(ch) { continue; }
+            let result = self.vendor(ch, "fast", text.into(), Duration::from_secs(6)).await;
+            reply = live_home_reply(route, result);
+        }
+        home_light_event(text, reply.as_ref());
+        reply
     }
 
     /// Xiaomi Home без модели.
@@ -3238,4 +3268,14 @@ pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>)
         return true;
     }
     false
+}
+
+#[test]
+fn live_home_only_delegates_definite_misses() {
+    let reply = |v| live_home_reply("Home Assistant", v);
+    assert!(reply(Ok(json!({"handled":false}))).is_none());
+    assert!(reply(Ok(json!({"handled":true,"ok":true,"answer":"Готово."}))).unwrap().ok);
+    for result in [Err("timeout".into()), Ok(Value::Null), Ok(json!({"handled":true,"ok":false,"answer":"Недоступно"}))] {
+        assert!(!reply(result).unwrap().ok);
+    }
 }
