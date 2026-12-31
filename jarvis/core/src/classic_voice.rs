@@ -329,7 +329,11 @@ impl Classic {
                         actor.interrupted.store(true,Ordering::SeqCst);
                         // Потоковое распознавание открывается на первом слышимом куске: его начало вместе
                         // с запасом перед фразой даст обычный детектор речи, иначе поток не откроется.
-                        if !actor.streaming_stt { vad.begin_barge_capture(); }
+                        if !actor.streaming_stt {
+                            // abort_all не ждёт Drop у Sounding. Следующий кадр уже относится к новой фразе.
+                            actor.sounding.store(false, Ordering::SeqCst);
+                            vad.begin_barge_capture(boost_db);
+                        }
                     }
                 },
                 Some(message)=messages.recv()=>match message {
@@ -439,9 +443,10 @@ impl Classic {
                             // Пока ответ льётся в плеер, тихое остаточное эхо после AEC3 не должно
                             // обрывать потоковый TTS и слать пустые куски в STT. Перебивание срабатывает
                             // либо по speech_onset() от double-talk детектора ядра, либо по устойчивой громкой речи.
-                            if vad.feed_during_playback(&pcm, barge) {
+                            if vad.feed_during_playback(&pcm, barge, boost_db) {
                                 tasks.abort_all();
                                 actor.generation.fetch_add(1,Ordering::SeqCst);
+                                actor.sounding.store(false, Ordering::SeqCst);
                                 actor.interrupted.store(true,Ordering::SeqCst);
                                 actor.dialog.confirmed_speech(std::time::Instant::now());
                             }
@@ -1769,6 +1774,7 @@ impl Classic {
 }
 impl Session for Classic {
     fn handles_commands(&self)->bool{true}
+    fn needs_settled_playback(&self) -> bool { !self.streaming_stt }
     fn feed(&self,pcm:&[i16]){
         if self.closed.load(Ordering::SeqCst) || self.prompt_revoked() { return; }
         if !self.streaming_stt {
@@ -1838,6 +1844,8 @@ const TTS_LAG_LOW_MS: u64 = 10_000;
 const TTS_LAG_STAGNATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Сколько звука до начала речи уходит в распознавание: 0,3 с.
 const PREROLL: usize = 4800;
+/// Пока звучит ответ, подтверждение голоса может прийти лишь на ударном слоге.
+const BARGE_PREROLL: usize = 16_000 * 800 / 1000;
 /// Пауза, после которой звук поверх отклика можно выбросить: 0,2 с.
 const ECHO_GAP: usize = 3200;
 /// Полсекунды кусками по 20 мс: за это время громкость речи успевает заметно упасть, а ровного шума — нет.
@@ -1855,8 +1863,9 @@ pub(crate) struct Capture {
     activity: crate::engine::InputActivity,
     echo: usize,   // ещё столько отсчётов может звучать отклик
     quiet: usize,  // тишина подряд перед речью: по ней видно, что поверх отклика никто не говорит
+    barge_confirmed: bool,
     playback_loud_frames: usize, // устойчивые громкие кадры поверх активного TTS для прямого перебивания
-    levels: std::collections::VecDeque<f32>, // громкость последних кусков, только для местных команд
+    levels: std::collections::VecDeque<f32>, // громкость последних кадров для оценки фона
 }
 
 impl Default for Capture {
@@ -1886,6 +1895,7 @@ impl Capture {
             activity: crate::engine::InputActivity::with_background(initial_background),
             echo: 0,
             quiet: ECHO_GAP,
+            barge_confirmed: false,
             playback_loud_frames: 0,
             levels: Default::default(),
         }
@@ -1896,22 +1906,31 @@ impl Capture {
     }
 
     /// Начать захват новой фразы сразу после подтверждённого перебивания (`speech_onset`), сохранив preroll.
-    fn begin_barge_capture(&mut self) {
+    fn begin_barge_capture(&mut self, boost_db: i64) {
+        if self.barge_confirmed {
+            return;
+        }
+        self.barge_confirmed = true;
+        self.levels.clear();
         self.playback_loud_frames = 0;
+        self.silence = 0;
+        self.voiced_frames = self.voiced_frames.max(2);
+        // Плеер ещё звучит после окончания синтеза. VAD уже мог начать эту же фразу.
         if !self.speaking {
             self.speaking = true;
-            self.voiced_frames = 2;
-            self.silence = 0;
             self.speech = std::mem::take(&mut self.preroll);
         }
+        let start = self.speech.len().saturating_sub(BARGE_PREROLL);
+        let prefix = &mut self.speech[start..];
+        let extra = (crate::settings::MIC_BOOST_DB.1 - boost_db).clamp(0, 12);
+        jarvis_dsp::audio::gain_pcm(prefix, extra);
+        log::info!("перебивание: захват до подтверждения {} мс, усиление +{} дБ", prefix.len() / 16, extra);
     }
 
-    /// Подача микрофона, пока динамик активно озвучивает потоковый ответ:
-    /// держит короткий `preroll` (0.3 с) для сохранения начала перебивания, но игнорирует тихое
-    /// остаточное эхо после AEC3 и не запускает STT на собственном голосе колонки.
-    fn feed_during_playback(&mut self, pcm: &[i16], barge: bool) -> bool {
+    fn feed_during_playback(&mut self, pcm: &[i16], barge: bool, boost_db: i64) -> bool {
         const BARGE_MEAN_ABS: f32 = 450.0;
         const BARGE_CONSECUTIVE_FRAMES: usize = 6; // 120 мс устойчивой громкой речи
+        self.barge_confirmed = false;
         self.speaking = false;
         self.speech.clear();
         self.silence = 0;
@@ -1921,10 +1940,11 @@ impl Capture {
             self.preroll.clear();
             return false;
         }
-        for chunk in pcm.chunks(320) {
+        let mut chunks = pcm.chunks(320);
+        while let Some(chunk) = chunks.next() {
             self.preroll.extend_from_slice(chunk);
-            if self.preroll.len() > PREROLL {
-                let drop_n = self.preroll.len() - PREROLL;
+            if self.preroll.len() > BARGE_PREROLL {
+                let drop_n = self.preroll.len() - BARGE_PREROLL;
                 self.preroll.drain(..drop_n);
             }
             if chunk.len() < 64 {
@@ -1934,7 +1954,10 @@ impl Capture {
             if mean_abs >= BARGE_MEAN_ABS {
                 self.playback_loud_frames += 1;
                 if self.playback_loud_frames >= BARGE_CONSECUTIVE_FRAMES {
-                    self.begin_barge_capture();
+                    self.begin_barge_capture(boost_db);
+                    for rest in chunks {
+                        self.speech.extend_from_slice(rest);
+                    }
                     return true;
                 }
             } else {
@@ -1998,11 +2021,13 @@ impl Capture {
     /// Шум, который стал громче запомненного фона (чайник, вентилятор), иначе выглядит как речь без конца:
     /// пока «человек говорит», фон не переучивается, и модель зря ждёт решения распознавателя.
     fn steady_noise(&mut self, chunk: &[i16]) -> bool {
-        if self.use_peak || chunk.len() < 320 { return false; }
+        if chunk.len() < 320 { return false; }
         if self.levels.len() == STEADY_CHUNKS { self.levels.pop_front(); }
         self.levels.push_back(chunk.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / chunk.len() as f32);
         let (min, max) = self.levels.iter().fold((f32::MAX, 0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if self.levels.len() < STEADY_CHUNKS || max >= min * 2.0 { return false; }
+        // Временное усиление при перебивании не должно менять оценку фона следующей команды.
+        if self.barge_confirmed { return max < 240.0; }
         self.activity.settle(self.levels.iter().sum::<f32>() / STEADY_CHUNKS as f32);
         true
     }
@@ -2027,8 +2052,19 @@ impl Capture {
         let mut finished = Vec::new();
         for chunk in pcm.chunks(320) {
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || (self.use_peak && crate::engine::loud(chunk));
-            let steady = self.steady_noise(chunk);
+                || (self.use_peak && !self.barge_confirmed && crate::engine::loud(chunk));
+            let steady = if self.barge_confirmed {
+                // На Миди пакеты могут быть короче кадра в 20 мс.
+                let offset = self.speech.len() % 320;
+                if offset + chunk.len() >= 320 {
+                    let mut frame = [0; 320];
+                    frame[..offset].copy_from_slice(&self.speech[self.speech.len() - offset..]);
+                    frame[offset..].copy_from_slice(&chunk[..320 - offset]);
+                    self.steady_noise(&frame)
+                } else { false }
+            } else {
+                !self.use_peak && self.steady_noise(chunk)
+            };
             let voiced = voiced && !steady;
             let echo = self.echo > 0;
             self.echo = self.echo.saturating_sub(chunk.len());
@@ -2061,6 +2097,7 @@ impl Capture {
             }
             if self.silence >= self.silence_limit || self.speech.len() >= 16000 * 45 {
                 self.speaking = false;
+                self.barge_confirmed = false;
                 self.silence = 0;
                 let vf = std::mem::take(&mut self.voiced_frames);
                 let result = std::mem::take(&mut self.speech);
@@ -2290,6 +2327,67 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&command).0);
         assert!(capture.in_speech());
         assert_eq!(capture.feed_chunks(&noise(35)).1.len(), 1);
+    }
+
+    #[test]
+    fn barge_preserves_quiet_prefix_once_and_limits_gain() {
+        for (boost, extra) in [(5, 12), (20, 4), (24, 0)] {
+            let mut c = Capture::boosted(0.4, 24.0, boost);
+            let mut prefix = vec![0; BARGE_PREROLL];
+            prefix[1600..4800].fill(80);
+            prefix[8000..].fill(120);
+            assert!(!c.feed_during_playback(&[7; 320], true, boost));
+            assert!(!c.feed_during_playback(&prefix, true, boost));
+            assert!(!c.speaking);
+            c.begin_barge_capture(boost);
+            c.begin_barge_capture(boost);
+            jarvis_dsp::audio::gain_pcm(&mut prefix, extra);
+            let tail = vec![900; 3200];
+            assert!(c.feed(&tail).is_none());
+            let silence = vec![0; 6400];
+            assert_eq!(c.feed(&silence).unwrap(), [prefix, tail, silence].concat());
+        }
+    }
+
+    #[test]
+    fn barge_confirms_an_existing_phrase_without_restarting_it() {
+        let mut c = Capture::boosted(0.4, 24.0, 5);
+        for _ in 0..2 {
+            let mut prefix = vec![240; BARGE_PREROLL + 320];
+            assert!(c.feed(&prefix).is_none());
+            assert!(c.speaking);
+            c.begin_barge_capture(5);
+            c.begin_barge_capture(5);
+            jarvis_dsp::audio::gain_pcm(&mut prefix[320..], 12);
+            let tail = vec![950; 3200];
+            assert!(c.feed(&tail).is_none());
+            let silence = vec![0; 6400];
+            assert_eq!(c.feed(&silence).unwrap(), [prefix, tail, silence].concat());
+        }
+    }
+
+    #[test]
+    fn barge_ends_on_amplified_background_with_single_peaks() {
+        for size in [160, 320] {
+            let mut c = Capture::boosted(0.4, 4.0, 5);
+            c.begin_barge_capture(5);
+            assert!(c.feed(&[900; 9600]).is_none());
+            let mut noise = vec![90; size];
+            noise[0] = 800;
+            assert!((0..9600 / size).any(|_| c.feed(&noise).is_some()));
+            assert!(!c.speaking);
+        }
+    }
+
+    #[test]
+    fn loud_barge_keeps_the_rest_of_the_packet() {
+        let mut c = Capture::default();
+        let mut packet = vec![800; 6 * 320];
+        packet.extend_from_slice(&[950; 441]);
+        assert!(!c.feed_during_playback(&packet, false, 24));
+        assert!(c.preroll.is_empty());
+        assert!(c.feed_during_playback(&packet, true, 24));
+        assert_eq!(c.speech, packet);
     }
 
     #[test]
@@ -2708,6 +2806,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn quiet_playback_echo_never_cuts_a_sounding_answer_but_speech_onset_does() {
         let (sess, rx, _journal, host, dir) = noisy_talk(&["погода", ""], 0, 240_000, true).await;
+        assert!(sess.needs_settled_playback(), "первая фраза не должна расходовать перебивание до озвучки");
         phrase(&sess).await;
         assert!(heard_answer(&rx, Duration::from_secs(5)).await);
         tokio::time::sleep(Duration::from_millis(200)).await;
