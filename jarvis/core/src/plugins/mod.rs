@@ -700,6 +700,11 @@ impl Manifest {
         card::validate(&self.actions)?;
         widget::validate(&self.widgets)?;
         validate_settings(&self.settings, 0)?;
+        if self.provides("llm_chatgpt") && (self.kind != "rust" || self.api != 2 || !self.provides("llm")
+            || !self.settings.iter().any(|f| f.key == "use_chatgpt" && f.kind == "bool" && f.default == Some(Value::Bool(false))))
+        {
+            return Err("Для llm_chatgpt нужен Rust-плагин API 2 с llm и выключенным по умолчанию переключателем use_chatgpt".into());
+        }
         self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
@@ -1895,6 +1900,22 @@ impl Host {
         self.wake_training_cached.load(Ordering::Acquire)
     }
 
+    /// Только явный выбор владельца. Токены и запрос остаются у штатного провайдера.
+    pub(crate) fn subscription_model(&self, id: &str) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id)?;
+        if !plugin.manifest.provides("llm_chatgpt") || !plugin.rt.as_ref()?.supports_chat() {
+            return None;
+        }
+        let settings = &g.state.get(id)?.settings;
+        if settings.get("use_chatgpt") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let model = plugin.manifest.settings.iter().find(|f| f.key == "chatgpt_model" && f.kind == "text")
+            .and_then(|_| settings.get("chatgpt_model")?.as_str()).unwrap_or("").trim();
+        Some(model.to_owned())
+    }
+
     pub fn supports_chat(&self, id: &str) -> bool {
         self.inner.lock().unwrap().plugins.get(id)
             .and_then(|plugin| plugin.rt.as_ref())
@@ -2990,6 +3011,27 @@ mod tests {
         }
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subscription_requires_explicit_opt_in() {
+        let mut m = Manifest {
+            id: "sample-llm".into(), name: "Sample".into(), category: "assistant".into(),
+            kind: "rust".into(), api: 2, arch: arch().into(), main: "plugin".into(),
+            provides: vec!["llm".into(), "llm_chatgpt".into()], ..Default::default()
+        };
+        assert!(m.validate().is_err());
+        m.settings.push(Setting { key: "use_chatgpt".into(), kind: "bool".into(),
+            label: "ChatGPT".into(), default: Some(json!(true)), ..Default::default() });
+        assert!(m.validate().is_err());
+        m.settings[0].default = Some(json!(false));
+        m.validate().unwrap();
+        m.api = 1;
+        assert!(m.validate().is_err());
+        m.api = 2;
+        m.provides.remove(0);
+        assert!(m.validate().is_err());
+    }
 
     #[test]
     fn manifest_errors_explain_options_and_actions() {

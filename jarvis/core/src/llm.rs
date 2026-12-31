@@ -299,10 +299,25 @@ async fn send_llm_request(
     tokio::join!(req, fwd)
 }
 
+pub(crate) fn subscription_profile(host: &Host, p: &Profile) -> Option<Profile> {
+    if !p.is_classic() || matches!(p.effective_llm_engine(), "" | "chatgpt" | "openai" | "gemini" | "grok" | "local") {
+        return None;
+    }
+    let model = host.subscription_model(p.effective_llm_engine())?;
+    let mut selected = p.clone();
+    selected.llm_engine = "chatgpt".into();
+    selected.llm_plugin.clear();
+    selected.llm_model = if model.is_empty() { crate::settings::BACKEND_MODELS[0].into() } else { model };
+    selected.effort = "low".into();
+    Some(selected)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,access:Option<&crate::plugins::dialog_access::PromptAccess>,on_delta:Option<tokio::sync::mpsc::UnboundedSender<String>>)->Result<AskReply,String>{
     let private = access.is_some();
     check_prompt_access(access)?;
+    let subscription = subscription_profile(host, p);
+    let p = subscription.as_ref().unwrap_or(p);
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());

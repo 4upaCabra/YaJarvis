@@ -278,6 +278,7 @@ impl Classic {
     }
     #[allow(clippy::too_many_arguments)]
     fn open_inner(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>,opening:Option<&str>,prompt_access:Option<crate::plugins::dialog_access::PromptAccess>)->Arc<Self>{
+        let profile = crate::llm::subscription_profile(&host, &profile).unwrap_or(profile);
         let context_access=prompt_access.clone();
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};

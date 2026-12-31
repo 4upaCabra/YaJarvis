@@ -47,6 +47,7 @@ impl Engine {
         // The text chat follows the selection in the assistant picker.
         // Saying a different wake word only overrides the spoken conversation.
         let p = s.active_profile();
+        let p = crate::llm::subscription_profile(&self.host, &p).unwrap_or(p);
         let llm_engine = p.effective_llm_engine();
         let llm_model = p.effective_llm_model();
         let model = if !llm_model.is_empty() {
