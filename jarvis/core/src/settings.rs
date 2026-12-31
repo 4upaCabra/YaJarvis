@@ -1375,6 +1375,11 @@ impl Settings {
             .unwrap_or_else(|| Settings::default().profiles.remove(0))
     }
 
+    /// В RPC плагина устаревший ID не должен совпасть с именем другого ассистента.
+    pub fn require_profile(&self, id: &str) -> Result<&Profile, &'static str> {
+        self.profiles.iter().find(|p| p.id == id).ok_or("Профиль ассистента не найден")
+    }
+
     /// Найти профиль по ID или названию (без учёта регистра); пустой запрос = активный профиль.
     pub fn find_profile(&self, query: &str) -> Option<Profile> {
         let q = query.trim();

@@ -4064,21 +4064,34 @@ impl Engine {
         opening: Option<PluginOpening>,
     ) -> Result<(), &'static str> {
         // Разговор плагина идёт с тем ассистентом, которого он открыл: голос его не меняет.
-        let allow_voice_switch = opening.is_none() && {
+        let pinned_id = target_profile_id.as_deref().filter(|_| source.starts_with("plugin:"));
+        let pinned = pinned_id.is_some();
+        let allow_voice_switch = !pinned && opening.is_none() && {
             let active_id = self.store.with(|s| s.active.clone());
             let is_default_wake = source == "слово"
                 && wake_phrase.trim().to_lowercase() == self.listener.phrase().trim().to_lowercase();
             voice_switch_allowed(target_profile_id.as_deref(), &active_id, is_default_wake)
         };
-        let (resolved_profile_id, resolved_profile_name) = self.store.with(|s| {
-            let p = target_profile_id
-                .as_deref()
-                .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
-                .unwrap_or_else(|| s.active_profile());
-            (p.id, p.name)
-        });
+        let (resolved_profile_id, resolved_profile_name) = if let Some(id) = pinned_id {
+            let settings = self.store.get();
+            let p = settings.require_profile(id)?;
+            if !profile_missing(&self.host, &settings, p).is_empty() {
+                return Err("Профиль ассистента недоступен");
+            }
+            (p.id.clone(), p.name.clone())
+        } else {
+            self.store.with(|s| {
+                let p = target_profile_id.as_deref()
+                    .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
+                    .unwrap_or_else(|| s.active_profile());
+                (p.id, p.name)
+            })
+        };
+        let wake_phrase = if pinned && !resolved_profile_name.is_empty() {
+            resolved_profile_name.clone()
+        } else { wake_phrase };
         let asked_profile_id = resolved_profile_id;
-        let has_spare = opening.is_none() && self.store.with(|s| crate::fallback::assigned(s, &asked_profile_id).is_some());
+        let has_spare = !pinned && opening.is_none() && self.store.with(|s| crate::fallback::assigned(s, &asked_profile_id).is_some());
         let spare = if has_spare {
             let settings = self.store.get();
             self.pauses.instead_of(&settings, &asked_profile_id, Instant::now(), &|p| profile_missing(&self.host, &settings, p).is_empty())
@@ -4259,7 +4272,7 @@ impl Engine {
                     );
                     match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
                         None => None,
-                        Some(_) if opening.is_some() => {
+                        Some(_) if pinned || opening.is_some() => {
                             log::warn!("плагин: не удалось открыть голосовой диалог");
                             None
                         }
@@ -5523,6 +5536,10 @@ impl Engine {
             .as_deref()
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
+        // Между постановкой запроса и запуском потока ассистента могли удалить.
+        if source.starts_with("plugin:") && target_profile_id.as_deref() != Some(initial_profile.id.as_str()) {
+            return None;
+        }
         let mut profile = ConversationProfile::new(initial_profile);
         if by_word
             && s.counteractivation_enabled
@@ -10940,6 +10957,154 @@ end}"#).unwrap();
         }
         e.host.stop_all().await;
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn plugin_rephrase_uses_current_profile_settings_only_when_requested() {
+        use crate::plugins::Rephrase;
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("jarvis-rephrase-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/echo-model");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("plugin.json"), serde_json::json!({
+            "id":"echo-model", "name":"Test", "version":"1", "category":"assistant",
+            "kind":"lua", "main":"main.lua", "provides":["llm"]
+        }).to_string()).unwrap();
+        fs::write(plugin.join("main.lua"), r#"return {chat=function(req)
+            assert(#req.messages == 2 and #req.tools == 0)
+            if req.messages[2].content == 'boom' then error('secret:' .. req.messages[1].content) end
+            assert(req.messages[2].content == 'text')
+            local prompt = req.messages[1].content
+            if prompt == 'task' then return req.model end
+            return req.model .. ':' .. string.match(prompt, '^[^\n]+')
+        end}"#).unwrap();
+        let e = new_test_engine(&dir);
+        e.host.load().await;
+        e.store.update::<std::io::Error>(|s| {
+            s.profiles = vec![
+                super::Profile {
+                    id: "first".into(), name: "Джарвис".into(), mode: "classic".into(), llm_engine: "echo-model".into(),
+                    llm_model: "first".into(), prompt: "first".into(), ..Default::default()
+                },
+                super::Profile {
+                    id: "second".into(), name: "Ника".into(), mode: "classic".into(), llm_engine: "echo-model".into(),
+                    llm_model: "second".into(), prompt: "second".into(), ..Default::default()
+                },
+                super::Profile {
+                    id: "builtin".into(), name: "Орион".into(), mode: "classic".into(), llm_engine: "echo-model".into(),
+                    llm_model: "builtin".into(), prompt: "jarvis".into(), ..Default::default()
+                },
+            ];
+            s.prompts = ["first", "second"].map(|id| crate::settings::Prompt {
+                id: id.into(), name: id.into(), text: format!("{id}Style")
+            }).into();
+            s.active = "first".into();
+            Ok(())
+        }).unwrap();
+        let ask_text = |id: Option<&str>, use_persona, text: &str| crate::llm::rephrase(&e, Rephrase {
+            profile: id.map(str::to_owned), use_persona, prompt: "task".into(), text: text.into()
+        });
+        assert_eq!(ask_text(None, false, "text").await.unwrap(), "first");
+        assert_eq!(ask_text(Some("second"), false, "text").await.unwrap(), "second");
+        assert_eq!(ask_text(Some("second"), true, "text").await.unwrap(), "second:secondStyle");
+        e.store.update::<std::io::Error>(|s| { s.prompts[1].text = "updated".into(); Ok(()) }).unwrap();
+        assert_eq!(ask_text(Some("second"), true, "text").await.unwrap(), "second:updated");
+        assert!(ask_text(Some("builtin"), true, "text").await.unwrap().contains("Ты — «Орион»"));
+        let masked = ask_text(Some("second"), true, "boom").await.unwrap_err();
+        assert!(!masked.contains("updated") && !masked.contains("secret"));
+        assert!(ask_text(Some("deleted"), false, "text").await.unwrap_err().contains("не найден"));
+        assert!(ask_text(Some("deleted"), true, "text").await.unwrap_err().contains("не найден"));
+        assert_eq!(e.store.get().active, "first");
+        e.host.stop_all().await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "lua"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugin_listen_starts_selected_profile_without_changing_active() {
+        use std::{fs, time::{Duration, Instant}};
+        let dir = std::env::temp_dir().join(format!("jarvis-listen-ok-{}", crate::settings::rand_hex(6)));
+        let talker = dir.join("plugins/talker");
+        let spy = dir.join("plugins/spy");
+        fs::create_dir_all(&talker).unwrap();
+        fs::create_dir_all(&spy).unwrap();
+        fs::write(talker.join("plugin.json"), serde_json::json!({
+            "id":"talker", "name":"Talker", "version":"1", "category":"fun",
+            "kind":"rust", "arch":crate::plugins::arch(), "api":2, "main":"talker", "permissions":["dialog", "dialog.listen"]
+        }).to_string()).unwrap();
+        fs::write(talker.join("talker"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(spy.join("plugin.json"), serde_json::json!({
+            "id":"spy", "name":"Spy", "version":"1", "category":"assistant",
+            "kind":"lua", "main":"main.lua", "provides":["stt","llm","tts","events","commands"], "permissions":["events","commands"]
+        }).to_string()).unwrap();
+        fs::write(spy.join("main.lua"), r#"local seen = ""
+return {
+    transcribe=function() return {text=""} end,
+    chat=function() return "" end,
+    speak=function() return "" end,
+    on_event=function(ev)
+        if ev.type == "dialog.listening" then
+            seen = seen .. (ev.profile or "") .. ":" .. (ev.source or "") .. "\n"
+        end
+    end,
+    command=function() return seen ~= "" and seen or nil end
+}"#).unwrap();
+        let e = new_test_engine(&dir);
+        e.host.load().await;
+        e.host.set_dialog_start_allowed("talker", true).unwrap();
+        e.store.update::<std::io::Error>(|s| {
+            s.profiles = ["main", "second"].map(|id| super::Profile {
+                id: id.into(), name: id.into(), mode: "classic".into(),
+                stt_engine: "spy".into(), llm_engine: "spy".into(), tts_engine: "spy".into(),
+                ..Default::default()
+            }).into();
+            s.active = "main".into();
+            Ok(())
+        }).unwrap();
+        e.mic.publish(vec![1, 2]);
+        assert_eq!(e.listen_by_plugin("talker", Some("second")), Ok(true));
+        assert_eq!(e.store.get().active, "main");
+        assert_eq!(e.st.lock().unwrap().dialog_profile_id.as_deref(), Some("second"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut seen = String::new();
+        while Instant::now() < deadline {
+            if let Some(text) = e.host.command("check").await {
+                seen = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        e.end_chat("test");
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        while e.talking() && Instant::now() < stop_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(seen.contains("second:plugin:talker"), "unexpected events: {seen:?}");
+        assert_eq!(e.store.get().active, "main");
+        e.host.stop_all().await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_listen_never_substitutes_another_assistant() {
+        let dir = std::env::temp_dir().join(format!("jarvis-listen-{}", crate::settings::rand_hex(6)));
+        let e = new_test_engine(&dir);
+        assert!(e.listen_by_plugin("unknown", Some("missing")).unwrap_err().contains("не разрешил"));
+        e.store.update::<std::io::Error>(|s| {
+            s.profiles = vec![
+                super::Profile { id: "main".into(), name: "deleted".into(), ..Default::default() },
+                super::Profile { id: "second".into(), engine: "gemini".into(), fallback: "main".into(), ..Default::default() },
+            ];
+            s.active = "main".into();
+            Ok(())
+        }).unwrap();
+        let start = |id: &str| e.start_voice_turn("plugin:talker", "test".into(), 1.0, None, Some(id.into()), None, None);
+        assert_eq!(start("deleted"), Err("Профиль ассистента не найден"));
+        assert_eq!(start("second"), Err("Профиль ассистента недоступен"));
+        assert!(!e.talking());
+        assert_eq!(e.store.get().active, "main");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "lua")]

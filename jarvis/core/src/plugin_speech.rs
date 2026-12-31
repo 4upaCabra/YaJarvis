@@ -69,15 +69,23 @@ impl Engine {
     }
 
     /// `dialog.listen`: послушать ответ без слова активации. Только с согласия хозяина колонки.
-    pub fn listen_by_plugin(self: &Arc<Self>, plugin: &str) -> Result<bool, String> {
+    pub fn listen_by_plugin(self: &Arc<Self>, plugin: &str, profile: Option<&str>) -> Result<bool, String> {
         if !self.host.dialog_listen_allowed(plugin) {
             return Err("Хозяин колонки не разрешил плагину начинать голосовой диалог".into());
         }
         if self.mic.is_muted() || !self.mic.online() || self.talking() || self.plugin_voice_blocked().is_some() {
             return Ok(false);
         }
-        self.trigger(&format!("plugin:{plugin}"), 1.0);
-        Ok(self.talking())
+        let source = format!("plugin:{plugin}");
+        let Some(id) = profile else {
+            self.trigger(&source, 1.0);
+            return Ok(self.talking());
+        };
+        match self.start_voice_turn(&source, self.listener.phrase(), 1.0, None, Some(id.into()), None, None) {
+            Ok(()) => Ok(true),
+            Err("busy" | "muted") => Ok(false),
+            Err(reason) => Err(reason.into()),
+        }
     }
 }
 

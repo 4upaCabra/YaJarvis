@@ -259,6 +259,12 @@ async fn launch_rpc(
             })
         }),
     );
+    let mut info = info;
+    if let Some(fields) = info.as_object_mut() {
+        let allowed = manifest.permissions.iter().any(|p| p == "dialog.persona")
+            && manifest.permissions.iter().any(|p| p == "dialog.rephrase");
+        fields.insert("dialog_use_persona".into(), json!(allowed));
+    }
     let init = peer
         .call(
             "init",

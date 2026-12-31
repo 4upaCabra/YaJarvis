@@ -664,13 +664,37 @@ pub async fn verify_user_stop_intent(
     Ok(parse_yes_no_verdict(&reply.text))
 }
 
-/// Один ответ модели активного ассистента для плагина: без истории, памяти и инструментов.
-pub(crate) async fn rephrase(e: &crate::engine::Engine, instructions: &str, text: &str) -> Result<String, String> {
+/// Для плагина берём только характер, без памяти, истории, инструментов и сведений о доме.
+pub(crate) async fn rephrase(e: &crate::engine::Engine, req: crate::plugins::Rephrase) -> Result<String, String> {
     let s = e.store.get();
-    let profile = text_only_profile(&s.active_profile());
-    tokio::time::timeout(Duration::from_secs(4),
-        ask_inner(&e.host, &s, &profile, instructions, &[], text, None, vec![], Some(&e.gemini_pool), None, None),
-    ).await.map_err(|_| "Модель не ответила вовремя")?.map(|reply| reply.text)
+    let selected = match req.profile.as_deref() {
+        Some(id) => s.require_profile(id)?.clone(),
+        None => s.active_profile(),
+    };
+    let profile = text_only_profile(&selected);
+    let prompt = req.prompt.trim();
+    let instructions = if req.use_persona {
+        let mut persona = s.prompt_text(&selected.prompt);
+        if matches!(selected.prompt.as_str(), "jarvis" | "bro") && !selected.name.is_empty() {
+            persona = persona.replacen("Ты — Джарвис", &format!("Ты — «{}»", selected.name), 1);
+        }
+        if prompt.is_empty() {
+            format!("{persona}\n\nНе цитируй описание характера.")
+        } else {
+            format!("{persona}\n\nНе цитируй описание характера. Задача плагина для этой реплики:\n{prompt}")
+        }
+    } else {
+        prompt.to_owned()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(4),
+        ask_inner(&e.host, &s, &profile, &instructions, &[], &req.text, None, vec![], Some(&e.gemini_pool), None, None),
+    ).await.map_err(|_| "Модель не ответила вовремя")?;
+    // Провайдер может процитировать инструкции в тексте ошибки.
+    match result {
+        Ok(reply) => Ok(reply.text),
+        Err(_) if req.use_persona => Err("Модель профиля не смогла подготовить реплику".into()),
+        Err(error) => Err(error),
+    }
 }
 
 fn text_only_profile(p: &Profile) -> Profile {

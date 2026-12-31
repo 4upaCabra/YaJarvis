@@ -847,6 +847,13 @@ pub fn now_rfc3339() -> String {
     jiff::Timestamp::now().to_string()
 }
 
+pub struct Rephrase {
+    pub prompt: String,
+    pub text: String,
+    pub profile: Option<String>,
+    pub use_persona: bool,
+}
+
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -902,10 +909,10 @@ pub struct Hooks {
     pub notify: Box<dyn Fn(&str, &str, Note<'_>) -> Result<bool, &'static str> + Send + Sync>,
     /// `dialog.announce` и `dialog.cancel_announcement`.
     pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
-    /// Послушать ответ на объявление плагина (id). `false`: сейчас нельзя.
-    pub listen: Box<dyn Fn(&str) -> Result<bool, String> + Send + Sync>,
-    /// Один запрос к модели активного ассистента: инструкция, текст.
-    pub rephrase: crate::memory::Summarizer,
+    /// Послушать ответ на объявление плагина (id плагина, необязательный id ассистента). `false`: сейчас нельзя.
+    pub listen: Box<dyn Fn(&str, Option<&str>) -> Result<bool, String> + Send + Sync>,
+    /// Один запрос к текстовой модели без истории и инструментов.
+    pub rephrase: Box<dyn Fn(Rephrase) -> BoxFut<Result<String, String>> + Send + Sync>,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
@@ -935,8 +942,8 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             notify: Box::new(|_, _, _| Err("unavailable")),
             announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
-            listen: Box::new(|_| Ok(false)),
-            rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
+            listen: Box::new(|_, _| Ok(false)),
+            rephrase: Box::new(|_| Box::pin(async { Err("Модель недоступна".into()) })),
             dialog_close: Box::new(|_, _| false),
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),

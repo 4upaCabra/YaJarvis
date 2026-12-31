@@ -85,6 +85,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.prompt" => ("dialog.prompt", Warn, "Характер разговора", "Может задать ассистенту роль на один разговор. Включается на странице плагина"),
         "dialog.memory" => ("dialog.memory", Danger, "Память ассистента", "Может использовать сохранённые факты в разговоре со своим стилем. Включается отдельно на странице плагина"),
         "dialog.tools" => ("dialog.tools", Danger, "Инструменты ассистента", "Может использовать инструменты ассистента в разговоре со своим стилем, включая действия сторонних плагинов. Включается отдельно"),
+        "dialog.persona" => ("dialog.persona", Danger, "Характер ассистента",
+            "Может попросить модель отвечать в характере выбранного профиля. Модель получит описание характера и может повторить его в ответе плагину"),
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
@@ -583,6 +585,13 @@ mod tests {
         assert!(wider(&scan(&new, &[]), &before).is_empty(), "убрать доступ можно молча");
         let program = manifest("rust", &["tools", "network"]);
         assert!(ids(&wider(&before, &scan(&program, &[])).access).contains(&"native"));
+    }
+
+    #[test]
+    fn persona_is_new_access_for_an_existing_rephrase_plugin() {
+        let old = scan(&manifest("rust", &["dialog.rephrase"]), &[]);
+        let new = scan(&manifest("rust", &["dialog.rephrase", "dialog.persona"]), &[]);
+        assert_eq!(ids(&wider(&old, &new).access), ["dialog.persona"]);
     }
 
     #[test]
