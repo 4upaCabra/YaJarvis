@@ -6545,7 +6545,8 @@ impl Engine {
                 let settled = if dictating {
                     note_settled(finalized, since, quiet_for)
                 } else {
-                    command_settled_stop(schedule, is_stop, urgent_stop, finalized, since, quiet_for)
+                    (finalized || !crate::music::unfinished_stop(&command))
+                        && command_settled_stop(schedule, is_stop, urgent_stop, finalized, since, quiet_for)
                 };
                 x.dialog().hold_dictation(id, dictating && !settled);
                 if let Some(crate::plugins::Runtime::Process(owner)) = &recipient && !is_stop

@@ -293,7 +293,7 @@ pub(crate) fn wave_query(query: &str) -> bool {
 /// Просят просто музыку, без названия, исполнителя и сервиса. Начало фразы не важно:
 /// распознаватель часто искажает слово активации.
 pub(crate) fn plain_music_query(text: &str) -> bool {
-    let norm = fastcmd::norm_text(text);
+    let norm = fastcmd::norm_text(split_shuffle_suffix(text).0);
     let words: Vec<&str> = norm.split_whitespace().collect();
     let tail = words.iter()
         .rposition(|w| matches!(*w, "включи" | "включай" | "включите" | "поставь" | "запусти" | "вруби" | "сыграй"))
@@ -1057,7 +1057,7 @@ impl Music {
         if self.phone.selected() {
             match op {
                 "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
-                "like" | "dislike" | "repeat" | "seek" | "upcoming" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                "like" | "dislike" | "repeat" | "seek" | "upcoming" | "shuffle" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
                 _ => {}
             }
         }
@@ -1930,6 +1930,7 @@ impl Music {
         } else {
             None
         };
+        let (query, requested_shuffle) = split_shuffle_suffix(query);
         let wave = wave_query(query);
         let effective_source = opts.source.or(inferred_source.as_deref())
             .or_else(|| (wave && providers.iter().any(|p| p.id == "yandex-music")).then_some("yandex-music"));
@@ -1947,11 +1948,11 @@ impl Music {
         if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_options(host, effective_opts, shuffle, queue)
+                    self.play_liked_with_options(host, effective_opts, shuffle || requested_shuffle, queue)
                         .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_options(host, effective_opts, &query, shuffle, queue)
+                    self.play_playlist_with_options(host, effective_opts, &query, shuffle || requested_shuffle, queue)
                         .await
                 }
             };
@@ -1960,7 +1961,9 @@ impl Music {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let autoplay = !queue && (plain_music_query(query) || (wave && provider.id == "youtube"));
+        let autoplay = !queue && (plain_music_query(query)
+            || (requested_shuffle && plain_music_query(&clean_play_tokens(&stripped).0))
+            || (wave && provider.id == "youtube"));
         let query = if autoplay { default_query(&provider.id) } else { query };
         let propose = recommendation(query);
         let mut used_propose = propose && !queue;
@@ -1972,6 +1975,9 @@ impl Music {
             "play"
         };
         let mut args = json!({"query": query});
+        if requested_shuffle && !queue {
+            args["shuffle"] = true.into();
+        }
         if autoplay {
             args["autoplay"] = true.into();
         }
@@ -2188,13 +2194,14 @@ impl Music {
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
             if *op == "upcoming" { return Some("Очередь Алисы мне не видна.".into()); }
+            if *op == "shuffle" { return Some("Я не управляю порядком треков Алисы.".into()); }
             return Some(match self.alice_control(op, args).await {
                 Ok(()) if *op == "related" => "Переключаю трек.".into(),
                 Ok(()) => (*answer).into(),
                 Err(e) => format!("Не получилось: {e}"),
             });
         }
-        if self.state().proposal {
+        if self.state().proposal && !matches!(&command, Some(("shuffle", _, _))) {
             match self.call(host, "respond", json!({"text":text})).await {
                 Ok(v) if v["ok"].as_bool() == Some(true) => {
                     return Some(v["answer"].as_str().unwrap_or("").into());
@@ -2203,10 +2210,10 @@ impl Music {
                 _ => {}
             }
         }
-        if !self.state().active {
-            return None;
-        }
         let (op, args, answer) = command?;
+        if !self.state().active {
+            return (op == "shuffle").then(|| "Сейчас нет активной очереди.".into());
+        }
         if op == "status" {
             return Some(now_playing(&self.state()));
         }
@@ -2220,6 +2227,8 @@ impl Music {
                     Err(err) => format!("Не получилось: {err}"),
                 }
             }
+            Err(e) if op == "shuffle" && is_unsupported_op(&e) =>
+                "Этот источник не умеет перемешивать текущую очередь.".into(),
             Err(e) => format!("Не получилось: {e}"),
             Ok(v) if op == "related" => format_related_reply(v, false, answer),
             Ok(_) => answer.into(),
@@ -2269,6 +2278,8 @@ const PLAY_VERBS: &[&str] = &[
 ];
 
 const SHUFFLE_PHRASES: &[&str] = &[
+    "с перемешиванием",
+    "с перемешиваньем",
     "в случайном порядке",
     "случайном порядке",
     "вперемешку",
@@ -2278,6 +2289,32 @@ const SHUFFLE_PHRASES: &[&str] = &[
     "рандомно",
     "рандом",
 ];
+
+pub(crate) fn requests_playback_shuffle(text: &str) -> bool {
+    if split_shuffle_suffix(text).1 {
+        return true;
+    }
+    let normalized = format!(" {} ", fastcmd::norm_text(text));
+    normalized.contains(" с перемешиванием ") || normalized.contains(" с перемешиваньем ")
+        || matches!(parse_play_intent_any_source(text),
+            Some(PlayIntent::Liked { shuffle: true } | PlayIntent::Playlist { shuffle: true, .. }))
+}
+
+// Сохраняем регистр названия и ссылки, убирая только отдельный модификатор из запроса.
+pub(crate) fn split_shuffle_suffix(query: &str) -> (&str, bool) {
+    let original = query;
+    let query = query.trim().trim_end_matches([',', '.', '!', '?']).trim_end();
+    let lower = query.to_lowercase();
+    for phrase in SHUFFLE_PHRASES {
+        if let Some(prefix) = lower.strip_suffix(phrase)
+            && prefix.ends_with(|c: char| c.is_whitespace() || c == ',')
+            && let Some(prefix) = query.get(..query.len() - phrase.len())
+        {
+            return (prefix.trim_end_matches(|c: char| c.is_whitespace() || c == ','), true);
+        }
+    }
+    (original, false)
+}
 
 const YOUTUBE_PHRASES: &[&str] = &[
     "youtube music",
@@ -2557,6 +2594,17 @@ const STOP_WORDS: &[&str] = &[
     "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
 
+/// У короткого «выключи» ещё может появиться объект команды.
+pub(crate) fn unfinished_stop(text: &str) -> bool {
+    let normalized = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let mut words = normalized.split_whitespace();
+    words.next().is_some_and(is_music_off_verb) && words.all(is_music_off_verb)
+}
+
+fn is_music_off_verb(word: &str) -> bool {
+    matches!(word, "выключи" | "выключить" | "отключи" | "отключить" | "выруби" | "вырубить" | "останови" | "остановить")
+}
+
 /// Время разбирает delayed.rs. Что он не понял («после этой песни»), нельзя выполнять сразу.
 pub const DEFERRED_STOP_REPLY: &str = "Так по времени выключить не смогу. Скажите, через сколько минут или во сколько.";
 
@@ -2653,6 +2701,24 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         .to_string();
     let starts = |s: &[&str]| s.iter().any(|p| t.starts_with(p));
     let simple = |op, answer| Some((op, Value::Null, answer));
+    let shuffle = fastcmd::norm_text(&t);
+    if matches!(shuffle.as_str(),
+        "включи перемешивание" | "включить перемешивание" | "включи перемешивание треков"
+        | "включи перемешивание музыки" | "перемешай очередь" | "перемешай треки"
+        | "перемешай музыку" | "перемешай песни" | "включи шафл" | "шафл")
+    {
+        return Some(("shuffle", json!({"on": true}), "Перемешал очередь со следующего трека."));
+    }
+    let mut words = shuffle.split_whitespace().filter(|w| *w != "пожалуйста");
+    let off = words.next().is_some_and(is_music_off_verb)
+        && matches!(words.skip_while(|w| is_music_off_verb(w)).collect::<Vec<_>>().as_slice(),
+            ["перемешивание"] | ["перемешивание", "треков" | "музыки"] | ["шафл"]);
+    if off || matches!(shuffle.as_str(),
+        "верни исходный порядок" | "верни исходный порядок треков" | "верни оригинальный порядок"
+        | "верни порядок треков" | "играй по порядку" | "продолжай по порядку")
+    {
+        return Some(("shuffle", json!({"on": false}), "Вернул исходный порядок оставшихся треков."));
+    }
     if matches!(t.as_str(), "очередь" | "какая очередь" | "покажи очередь" | "что у тебя в очереди"
         | "что играет дальше" | "что дальше играет" | "что будет играть дальше" | "что дальше по очереди"
         | "какие треки дальше" | "какие песни дальше" | "какой следующий трек" | "какая следующая песня")
@@ -4662,6 +4728,32 @@ mod tests {
         assert_eq!(music.control(&host, "что в очереди").await.unwrap(), "Дальше ничего не стоит: очередь пуста.");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn distinguishes_shuffled_playback_from_shuffling_the_current_queue() {
+        let start = "Джарвис, включи музыку с перемешиванием";
+        assert!(plain_music_query(start));
+        assert!(command(start).is_none());
+        assert_eq!(parse_play_intent("поставь плейлист Джаз с перемешиванием"),
+            Some(PlayIntent::Playlist { query: "джаз".into(), shuffle: true }));
+        assert_eq!(parse_play_intent("включи мои лайки с перемешиванием"),
+            Some(PlayIntent::Liked { shuffle: true }));
+        assert_eq!(split_shuffle_suffix("https://www.youtube.com/playlist?list=PLxY с перемешиванием."),
+            ("https://www.youtube.com/playlist?list=PLxY", true));
+        assert_eq!(command("Джарвис, включи перемешивание").unwrap().0, "shuffle");
+    }
+
+    #[test]
+    fn waits_for_the_object_of_a_voice_stop_verb() {
+        assert!(unfinished_stop("Джарвис, выключи"));
+        assert!(unfinished_stop("Выключи, отключи"));
+        assert!(!unfinished_stop("Стоп"));
+        assert!(!unfinished_stop("Выключи музыку"));
+        let text = "Выключи, отключи перемешивание";
+        assert!(!unfinished_stop(text));
+        let (op, args, _) = command(text).unwrap();
+        assert_eq!((op, args), ("shuffle", json!({"on": false})));
     }
 
     #[test]
