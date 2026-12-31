@@ -937,56 +937,20 @@ impl Classic {
                         let mut chunker = crate::tts_stream::SentenceChunker::default();
                         let mut first = true;
                         let mut saw_first_delta = false;
+                        let mut closed = false;
                         loop {
-                            let mut closed = false;
-                            loop {
-                                match delta_rx.try_recv() {
-                                    Ok(d) => {
-                                        if !saw_first_delta {
-                                            saw_first_delta = true;
-                                            crate::lat::mark("LLM: первый токен");
-                                        }
-                                        chunker.push(&d);
-                                    }
-                                    Err(mpsc::error::TryRecvError::Empty) => break,
-                                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                                        closed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if self.silenced(generation) {
-                                return Ok(());
-                            }
                             if !first && !self.wait_for_player_room(generation, &mut delta_rx, &mut chunker, &mut closed, &mut saw_first_delta).await {
                                 return Ok(());
                             }
-                            if closed {
-                                for seg in chunker.finish() {
-                                    if !first && !self.wait_for_player_room_closed(generation).await {
-                                        return Ok(());
-                                    }
-                                    streamed_any.store(true, Ordering::SeqCst);
-                                    let before = frames_sent;
-                                    let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
-                                    if frames_sent > 0 {
-                                        audio_started.store(true, Ordering::SeqCst);
-                                    }
-                                    if frames_sent > before {
-                                        let mut spoken = spoken_text.lock().unwrap();
-                                        if !spoken.is_empty() {
-                                            spoken.push(' ');
-                                        }
-                                        spoken.push_str(&seg);
-                                    }
-                                    if !keep_going {
-                                        return Ok(());
-                                    }
-                                    first = false;
-                                }
+                            let parts = chunker.next_batch(&mut delta_rx).await;
+                            if parts.is_empty() || self.silenced(generation) {
                                 return Ok(());
                             }
-                            if let Some(seg) = chunker.take_ready() {
+                            saw_first_delta = true;
+                            for seg in parts {
+                                if !first && !self.wait_for_player_room_closed(generation).await {
+                                    return Ok(());
+                                }
                                 streamed_any.store(true, Ordering::SeqCst);
                                 let before = frames_sent;
                                 let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
@@ -1004,41 +968,6 @@ impl Classic {
                                     return Ok(());
                                 }
                                 first = false;
-                                continue;
-                            }
-                            match delta_rx.recv().await {
-                                Some(d) => {
-                                    if !saw_first_delta {
-                                        saw_first_delta = true;
-                                        crate::lat::mark("LLM: первый токен");
-                                    }
-                                    chunker.push(&d);
-                                }
-                                None => {
-                                    for seg in chunker.finish() {
-                                        if !first && !self.wait_for_player_room_closed(generation).await {
-                                            return Ok(());
-                                        }
-                                        streamed_any.store(true, Ordering::SeqCst);
-                                        let before = frames_sent;
-                                        let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
-                                        if frames_sent > 0 {
-                                            audio_started.store(true, Ordering::SeqCst);
-                                        }
-                                        if frames_sent > before {
-                                            let mut spoken = spoken_text.lock().unwrap();
-                                            if !spoken.is_empty() {
-                                                spoken.push(' ');
-                                            }
-                                            spoken.push_str(&seg);
-                                        }
-                                        if !keep_going {
-                                            return Ok(());
-                                        }
-                                        first = false;
-                                    }
-                                    return Ok(());
-                                }
                             }
                         }
                     };
