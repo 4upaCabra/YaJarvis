@@ -844,7 +844,7 @@ pub fn install(
             let (h, id) = (host.clone(), m.id.clone());
             table.set(
                 "start",
-                lua.create_function(move |lua, (text, prompt, options): (mlua::Value, mlua::Value, mlua::Value)| {
+                lua.create_function(move |lua, (text, prompt, options, quiet): (mlua::Value, mlua::Value, mlua::Value, mlua::Value)| {
                     let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
                     let text = match &text {
                         mlua::Value::String(s) => s.to_str().ok(),
@@ -858,25 +858,67 @@ pub fn install(
                         },
                         _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
                     };
+                    let mut quiet_from_opts: Option<serde_json::Value> = None;
                     let options = match options {
                         mlua::Value::Nil => None,
                         mlua::Value::Table(table) => {
                             let mut fields = serde_json::Map::new();
+                            let mut saw_quiet_key = false;
                             for pair in table.pairs::<mlua::Value, mlua::Value>() {
                                 let (key, value) = pair?;
-                                let (mlua::Value::String(key), mlua::Value::Boolean(value)) = (key, value) else {
+                                let mlua::Value::String(key) = key else {
                                     return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
                                 };
                                 let Ok(key) = key.to_str() else {
                                     return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
                                 };
+                                if &*key == "quiet_hours" {
+                                    saw_quiet_key = true;
+                                    match value {
+                                        mlua::Value::Nil => {}
+                                        mlua::Value::Table(qt) => {
+                                            let Ok(v) = lua.from_value::<Value>(mlua::Value::Table(qt)) else {
+                                                return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"}));
+                                            };
+                                            if !v.is_object() {
+                                                return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"}));
+                                            }
+                                            quiet_from_opts = Some(v);
+                                        }
+                                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"})),
+                                    }
+                                    continue;
+                                }
+                                let mlua::Value::Boolean(value) = value else {
+                                    return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
+                                };
                                 fields.insert(key.to_string(), serde_json::Value::Bool(value));
                             }
-                            Some(serde_json::Value::Object(fields))
+                            if fields.is_empty() && saw_quiet_key {
+                                None
+                            } else {
+                                Some(serde_json::Value::Object(fields))
+                            }
                         }
                         _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"})),
                     };
-                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref(), options.as_ref()))
+                    let quiet = match quiet {
+                        mlua::Value::Nil => quiet_from_opts,
+                        mlua::Value::Table(qt) => {
+                            if quiet_from_opts.is_some() {
+                                return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"}));
+                            }
+                            let Ok(v) = lua.from_value::<Value>(mlua::Value::Table(qt)) else {
+                                return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"}));
+                            };
+                            if !v.is_object() {
+                                return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"}));
+                            }
+                            Some(v)
+                        }
+                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"})),
+                    };
+                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref(), options.as_ref(), quiet.as_ref()))
                 })?,
             )?;
         }

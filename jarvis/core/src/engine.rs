@@ -3857,11 +3857,17 @@ impl Engine {
     }
 
     pub fn start_dialog_by_plugin(
-        self: &Arc<Self>, plugin: &str, text: &str, prompt: Option<&str>, options: PromptOptions,
+        self: &Arc<Self>, plugin: &str, text: &str, prompt: Option<&str>, options: PromptOptions, quiet: Option<&serde_json::Value>,
     ) -> Result<(), &'static str> {
         if prompt.is_none() && options != PromptOptions::default() { return Err("invalid_options"); }
         let opening = PluginOpening { plugin: plugin.into(), text: text.into(), prompt: prompt.map(str::to_owned), options };
         self.plugin_opening_available(&opening)?;
+        if let Some(hours) = quiet.filter(|v| v.is_object()) {
+            let params = serde_json::json!({ "quiet_hours": hours });
+            if plugin_speech::too_late(&params, false, &self.store.now(), self.leds.brightness_percent()) {
+                return Err("quiet_hours");
+            }
+        }
         if self.talking() { return Err("busy"); }
         let s = self.store.get();
         let p = s.active_profile();
@@ -10927,7 +10933,7 @@ end}"#).unwrap();
         }).unwrap();
         for answer in [false, true] {
             e.mic.publish(vec![1, 2]);
-            e.start_dialog_by_plugin("my-llm", "Что кислое?", None, Default::default()).unwrap();
+            e.start_dialog_by_plugin("my-llm", "Что кислое?", None, Default::default(), None).unwrap();
             let mut played = false;
             let mut listening = false;
             tokio::time::timeout(Duration::from_secs(12), async {
@@ -11121,7 +11127,7 @@ return {
         }).to_string()).unwrap();
         let e = new_test_engine(&dir);
         e.host.load().await;
-        let start = || e.start_dialog_by_plugin("talker", "Как дела?", None, Default::default());
+        let start = || e.start_dialog_by_plugin("talker", "Как дела?", None, Default::default(), None);
         assert_eq!(start(), Err("permission_denied"));
         e.host.set_dialog_start_allowed("talker", true).unwrap();
         assert_eq!(start(), Err("unavailable")); // нет потока микрофона
@@ -11137,6 +11143,17 @@ return {
         }).unwrap();
         assert_eq!(start(), Err("do_not_disturb"));
         e.store.update::<std::io::Error>(|s| { s.modes.dnd = false; Ok(()) }).unwrap();
+        let all_day_quiet = serde_json::json!({"from": "00:00", "to": "00:00"});
+        assert_eq!(e.start_dialog_by_plugin("talker", "Как дела?", None, Default::default(), Some(&all_day_quiet)), Err("quiet_hours"));
+        // `quiet_hours: null` не включает общий ночной режим и не возвращает `quiet_hours`.
+        e.store.update::<std::io::Error>(|s| {
+            s.night.enabled = true;
+            s.night.from = "00:00".into();
+            s.night.to = "00:00".into();
+            Ok(())
+        }).unwrap();
+        assert_ne!(e.start_dialog_by_plugin("talker", "Как дела?", None, Default::default(), Some(&serde_json::Value::Null)), Err("quiet_hours"));
+        e.store.update::<std::io::Error>(|s| { s.night.enabled = false; Ok(()) }).unwrap();
         assert!(!e.talking());
 
         let epoch = e.speech_generation();

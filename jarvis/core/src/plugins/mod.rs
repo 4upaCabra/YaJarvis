@@ -920,7 +920,7 @@ pub struct Hooks {
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     /// Начать разговор с первой реплики плагина (id, текст, необязательные инструкции). При отказе вернуть причину.
-    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions) -> Result<(), &'static str> + Send + Sync>,
+    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions, Option<&Value>) -> Result<(), &'static str> + Send + Sync>,
     /// Добавить в ленту чата запись от плагина (id, имя, метка, текст) без истории и памяти LLM.
     pub journal_append: Box<dyn Fn(&str, &str, &str, &str) -> Result<i64, String> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
@@ -947,7 +947,7 @@ impl Default for Hooks {
             dialog_close: Box::new(|_, _| false),
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
-            dialog_start: Box::new(|_, _, _, _| Err("unavailable")),
+            dialog_start: Box::new(|_, _, _, _, _| Err("unavailable")),
             journal_append: Box::new(|_, _, _, _| Err("Журнал недоступен".into())),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),

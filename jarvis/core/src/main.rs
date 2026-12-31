@@ -647,9 +647,9 @@ async fn run(f: Flags, store: settings::Store) {
             },
             dialog_start: {
                 let cell = engine_cell.clone();
-                Box::new(move |plugin, text, prompt, options| {
+                Box::new(move |plugin, text, prompt, options, quiet| {
                     let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("unavailable")?;
-                    e.start_dialog_by_plugin(plugin, text, prompt, options)
+                    e.start_dialog_by_plugin(plugin, text, prompt, options, quiet)
                 })
             },
             journal_append: {

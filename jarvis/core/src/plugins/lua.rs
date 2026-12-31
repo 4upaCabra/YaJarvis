@@ -2790,7 +2790,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt, _| {
+            dialog_start: Box::new(move |id, text, prompt, _, _| {
                 assert!(prompt.is_none());
                 log.lock().unwrap().push((id.into(), text.into()));
                 Ok(())
@@ -2826,7 +2826,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, text, prompt, _| {
+            dialog_start: Box::new(move |_, text, prompt, _, _| {
                 log.lock().unwrap().push((text.into(), prompt.unwrap().into()));
                 Ok(())
             }),
@@ -2866,7 +2866,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<super::super::dialog_access::PromptOptions>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, _, _, options| {
+            dialog_start: Box::new(move |_, _, _, options, _| {
                 log.lock().unwrap().push(options);
                 Ok(())
             }),
@@ -2882,6 +2882,57 @@ mod tests {
         host.set_dialog_tools_allowed("demo", true).unwrap();
         assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}ok"));
         assert_eq!(*calls.lock().unwrap(), vec![super::super::dialog_access::PromptOptions {memory:true, tools:true}]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_start_accepts_quiet_hours_in_options_or_fourth_arg() {
+        let src = r#"
+            return {tools = {{
+                name = 'quiet_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local function reason(text, prompt, options, quiet)
+                        local r = jarvis.dialog.start(text, prompt, options, quiet)
+                        return r.ok and 'ok' or r.reason
+                    end
+                    return table.concat({
+                        reason('a', nil, {quiet_hours = {mode = 'brightness', threshold = 10}}),
+                        reason('b', 'style', {memory = true, quiet_hours = {from = '23:00', to = '08:00'}}),
+                        reason('c', nil, nil, {mode = 'brightness', threshold = 15}),
+                        reason('d', nil, {quiet_hours = 42}),
+                        reason('e', nil, {quiet_hours = {mode = 'brightness'}}, {from = '23:00', to = '08:00'}),
+                        reason('f', nil, nil, 'bad'),
+                        reason('g', nil, {quiet_hours = {'arr'}}),
+                    }, ',')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, bool, Option<serde_json::Value>)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, text, _, options, quiet| {
+                log.lock().unwrap().push((text.into(), options.memory, quiet.cloned()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt", "dialog.memory"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        host.set_dialog_memory_allowed("demo", true).unwrap();
+        assert_eq!(
+            host.call_tool("quiet_test", "{}").await.unwrap(),
+            "ok,ok,ok,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("a".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 10}))),
+                ("b".into(), true, Some(serde_json::json!({"from": "23:00", "to": "08:00"}))),
+                ("c".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 15}))),
+            ]
+        );
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

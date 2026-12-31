@@ -253,7 +253,7 @@ impl Host {
 
 impl Host {
     /// Общая для Lua и Rust проверка разрешения и первой реплики.
-    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>, options: Option<&Value>) -> Value {
+    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>, options: Option<&Value>, quiet: Option<&Value>) -> Value {
         if !self.dialog_start_allowed(id) {
             return json!({"ok": false, "reason": "permission_denied"});
         }
@@ -277,7 +277,12 @@ impl Host {
             }
             None => None,
         };
-        match (self.hooks.dialog_start)(id, text, prompt, parsed) {
+        let quiet = match quiet {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => return json!({"ok": false, "reason": "invalid_quiet_hours"}),
+        };
+        match (self.hooks.dialog_start)(id, text, prompt, parsed, quiet) {
             Ok(()) => json!({"ok": true}),
             Err(reason) => json!({"ok": false, "reason": reason}),
         }
@@ -375,7 +380,7 @@ impl Host {
                 if !params["prompt"].is_null() && !params["prompt"].is_string() {
                     return Ok(json!({"ok": false, "reason": "invalid_prompt"}));
                 }
-                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str(), params.get("options")))
+                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str(), params.get("options"), params.get("quiet_hours")))
             },
             "dialog.rephrase" if has("dialog.rephrase") => {
                 let prompt = params["prompt"].as_str().unwrap_or_default().trim();
@@ -489,7 +494,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, super::super::dialog_access::PromptOptions)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt, options| {
+            dialog_start: Box::new(move |id, text, prompt, options, _quiet| {
                 log.lock().unwrap().push((id.into(), text.into(), prompt.map(str::to_owned), options));
                 if text == "busy" { Err("busy") } else { Ok(()) }
             }),
@@ -539,6 +544,12 @@ mod tests {
             assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":text})).await.unwrap(),
                 json!({"ok":false, "reason":"invalid_text"}));
         }
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":42})).await.unwrap(),
+            json!({"ok":false, "reason":"invalid_quiet_hours"}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":null})).await.unwrap(),
+            json!({"ok":true}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":{"mode":"brightness","threshold":10}})).await.unwrap(),
+            json!({"ok":true}));
         let max = "я".repeat(600);
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":max})).await.unwrap(), json!({"ok":true}));
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":" busy "})).await.unwrap(),
@@ -548,6 +559,8 @@ mod tests {
             json!({"ok":false, "reason":"permission_denied"}));
         assert_eq!(*calls.lock().unwrap(), vec![("test".into(), "hello".into(), Some("style".into()), super::super::dialog_access::PromptOptions {memory: true, tools: true}),
             ("test".into(), "hello".into(), Some("style".into()), Default::default()),
+            ("test".into(), "hello".into(), None, Default::default()),
+            ("test".into(), "hello".into(), None, Default::default()),
             ("test".into(), max, None, Default::default()), ("test".into(), "busy".into(), None, Default::default())]);
         let _ = std::fs::remove_dir_all(dir);
     }
