@@ -1209,6 +1209,38 @@ fn deferred_quiet(speaking: bool, since_voice: Option<Duration>) -> bool {
     !speaking && since_voice.is_none_or(|quiet| quiet >= Duration::from_millis(600))
 }
 
+/// Готов ли разговор к мягкому закрытию после подтверждения команды:
+/// ждёт завершения речи (включая случай, когда PCM уже ушёл в плеер до установки флага).
+fn close_after_reply_ready(
+    speaking: bool,
+    saw_speaking: bool,
+    turn_complete: bool,
+    awaiting_tool_reply: bool,
+    armed: Instant,
+    last_voice: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let wait = if turn_complete {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(800)
+    };
+    let spoke = (saw_speaking && turn_complete && !awaiting_tool_reply)
+        || last_voice.is_some_and(|t| t >= armed);
+    let done_speaking = !speaking
+        && !awaiting_tool_reply
+        && spoke
+        && last_voice.is_some_and(|t| now.saturating_duration_since(t) >= wait);
+    let turn_done_silent = !speaking
+        && !awaiting_tool_reply
+        && turn_complete
+        && now.saturating_duration_since(armed) >= Duration::from_secs(3);
+    done_speaking
+        || turn_done_silent
+        || (!speaking && now.saturating_duration_since(armed) >= Duration::from_secs(8))
+        || now.saturating_duration_since(armed) >= Duration::from_secs(20)
+}
+
 fn single_reply_drained(turn_complete: bool, since_voice: Option<Duration>) -> bool {
     match since_voice {
         Some(quiet) => quiet >= Duration::from_millis(if turn_complete { 300 } else { 750 }),
@@ -5623,6 +5655,7 @@ impl Engine {
         let mut last_voice: Option<Instant> = None;
         let mut aloud = AskedAloud::default();
         let mut close_armed_at: Option<Instant> = None;
+        let mut close_saw_speaking = false;
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
@@ -6217,18 +6250,19 @@ impl Engine {
             }
             if !whispering && (close_after_flag.load(Ordering::SeqCst) || x.dialog().close_after_reply_requested()) {
                 let armed = *close_armed_at.get_or_insert_with(Instant::now);
-                let wait = if x.dialog().is_turn_complete() {
-                    Duration::from_millis(300)
-                } else {
-                    Duration::from_millis(800)
-                };
-                let done_speaking = !speaking && last_voice.is_some_and(|t| t >= armed && t.elapsed() >= wait);
-                let turn_done_silent = !speaking && x.dialog().is_turn_complete() && armed.elapsed() >= Duration::from_secs(3);
-                if done_speaking
-                    || turn_done_silent
-                    || (!speaking && armed.elapsed() >= Duration::from_secs(8))
-                    || armed.elapsed() >= Duration::from_secs(20)
-                {
+                let awaiting_tool = x.dialog().awaiting_tool_reply();
+                if speaking && !awaiting_tool {
+                    close_saw_speaking = true;
+                }
+                if close_after_reply_ready(
+                    speaking,
+                    close_saw_speaking,
+                    x.dialog().is_turn_complete(),
+                    awaiting_tool,
+                    armed,
+                    last_voice,
+                    Instant::now(),
+                ) {
                     log::info!("разговор: завершён после подтверждения инструмента");
                     self.player.finish(Duration::from_secs(3));
                     self.player.wait_released(Duration::from_millis(1500));
@@ -12024,4 +12058,91 @@ pub fn volume_tick(level: f64, dir: i64, rate: usize) -> Vec<i16> {
             (phase.sin() * attack * release * 0.32 * f64::from(i16::MAX)) as i16
         })
         .collect()
+}
+
+#[cfg(test)]
+mod close_after_reply_tests {
+    use super::close_after_reply_ready;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waits_for_in_flight_speech_and_closes_promptly_after_drain() {
+        let base = Instant::now();
+        let old_voice = base;
+        let armed = base + Duration::from_millis(200);
+
+        // Live-режим: прошлая реплика была до armed, новая ещё не началась — не закрываем раньше времени.
+        assert!(!close_after_reply_ready(
+            false,
+            false,
+            false,
+            false,
+            armed,
+            Some(old_voice),
+            armed + Duration::from_millis(900),
+        ));
+
+        // Live-режим: пре-туловая речь («Сейчас включу свет») — turn_complete=false или awaiting_tool_reply=true
+        // не должны преждевременно закрывать разговор.
+        assert!(!close_after_reply_ready(
+            false,
+            true,
+            false,
+            false,
+            armed,
+            Some(old_voice),
+            armed + Duration::from_millis(900),
+        ));
+        assert!(!close_after_reply_ready(
+            false,
+            true,
+            true,
+            true,
+            armed,
+            Some(old_voice),
+            armed + Duration::from_secs(4),
+        ));
+
+        // Классический режим: плеер уже играет (last_voice < armed, saw_speaking = true) — ждём окончания.
+        assert!(!close_after_reply_ready(
+            true,
+            true,
+            true,
+            false,
+            armed,
+            Some(old_voice),
+            armed + Duration::from_millis(900),
+        ));
+
+        // Как только speaking сбросился и прошло >= 300 мс — закрываемся сразу без ожидания 3–8 с.
+        assert!(close_after_reply_ready(
+            false,
+            true,
+            true,
+            false,
+            armed,
+            Some(old_voice),
+            armed + Duration::from_millis(100),
+        ));
+
+        // Без звука при завершённом ходе — ждём 3 с.
+        assert!(!close_after_reply_ready(
+            false,
+            false,
+            true,
+            false,
+            armed,
+            None,
+            armed + Duration::from_secs(2),
+        ));
+        assert!(close_after_reply_ready(
+            false,
+            false,
+            true,
+            false,
+            armed,
+            None,
+            armed + Duration::from_secs(3),
+        ));
+    }
 }

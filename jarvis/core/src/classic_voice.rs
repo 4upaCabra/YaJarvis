@@ -562,6 +562,12 @@ impl Classic {
     fn check_prompt_access(&self)->Result<(),String> {
         if self.prompt_revoked() { Err("Разрешение на разговор отозвано".into()) } else { Ok(()) }
     }
+    /// Закрыть разговор после доигрывания уже поставленной в очередь речи или звука,
+    /// не обрывая плеер через `player.stop(true)`.
+    fn close_after_reply(&self) {
+        self.dialog.request_close_after_reply();
+        self.dialog.provider_turn_complete();
+    }
     fn discard_capture(&self, input: &mut mpsc::Receiver<CapturePacket>) {
         for _ in 0..input.len() {
             let Ok(packet) = input.try_recv() else { break };
@@ -628,8 +634,13 @@ impl Classic {
             self.dialog.annotate("колонки",if answer.is_empty(){crate::multiroom::house::ASKED_ALICE}else{&answer});
             if !answer.is_empty(){self.speak(context,&answer,generation).await?;}
             self.dialog.finish_turn("");
-            // Отвечает Алиса: слушать её как человека нельзя.
-            if answer.is_empty() || self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
+            // Отвечает Алиса: слушать её как человека нельзя — закрываем сразу;
+            // если отвечал Джарвис, даём озвучке доиграть.
+            if answer.is_empty() {
+                self.dialog.request_close();
+            } else if self.dialog.user_turns()==1 && !answer.ends_with('?') {
+                self.close_after_reply();
+            }
             return Ok(())
         }
         if let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
@@ -668,7 +679,7 @@ impl Classic {
             self.dialog.annotate("подсветка", &answer);
             if self.dialog.user_turns()==1 {
                 self.play_confirmation(context,command,generation).await?;
-                self.dialog.request_close();
+                self.close_after_reply();
             } else {
                 self.speak(context, &answer, generation).await?;
             }
@@ -703,7 +714,7 @@ impl Classic {
             self.dialog.annotate("секундомер", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
-            if self.dialog.user_turns() == 1 { self.dialog.request_close(); }
+            if self.dialog.user_turns() == 1 { self.close_after_reply(); }
             return Ok(());
         }
         if (context.settings.native_timers || context.settings.standalone_no_alice)
@@ -725,7 +736,7 @@ impl Classic {
                 self.speak(context,&answer,generation).await?;
             }
             self.dialog.finish_turn("");
-            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
+            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.close_after_reply(); }
             return Ok(());
         }
         if let Some(question)=crate::fastcmd::clarification(command) {
@@ -740,7 +751,7 @@ impl Classic {
                 }
                 self.dialog.finish_turn("");
                 // «Останови музыку» первой же фразой — это вся просьба, слушать дальше незачем.
-                if self.dialog.user_turns()==1 && matches!(answer.as_str(), "Пауза." | "Выключил.") { self.dialog.request_close(); }
+                if self.dialog.user_turns()==1 && matches!(answer.as_str(), "Пауза." | "Выключил.") { self.close_after_reply(); }
                 return Ok(());
             }
         }
@@ -816,7 +827,7 @@ impl Classic {
                         self.dialog.on_bot(&answer);
                         self.play_sound(cue, generation).await?;
                         self.dialog.finish_turn("");
-                        if self.dialog.user_turns()==1 { self.dialog.request_close(); }
+                        if self.dialog.user_turns()==1 { self.close_after_reply(); }
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
@@ -841,7 +852,7 @@ impl Classic {
                             self.dialog.on_bot(&r.answer);
                             self.play_confirmation(context,command,generation).await?;
                             self.dialog.finish_turn("");
-                            if self.dialog.user_turns()==1 { self.dialog.request_close(); }
+                            if self.dialog.user_turns()==1 { self.close_after_reply(); }
                         }
                         return Ok(());
                     }
@@ -1077,7 +1088,7 @@ impl Classic {
                     }
                     self.dialog.finish_turn("");
                     if close_after {
-                        self.dialog.request_close();
+                        self.close_after_reply();
                     }
                     return Ok(());
                 }
@@ -1088,7 +1099,7 @@ impl Classic {
         self.speak(context,&answer,generation).await?;
         self.dialog.finish_turn("");
         if close_after {
-            self.dialog.request_close();
+            self.close_after_reply();
         }
         Ok(())
     }
@@ -1131,7 +1142,7 @@ impl Classic {
         self.dialog.on_bot(&reply.text);
         self.speak(context,&reply.text,generation).await?;
         self.dialog.finish_turn("");
-        if reply.close_dialog { self.dialog.request_close(); }
+        if reply.close_dialog { self.close_after_reply(); }
         Ok(())
     }
     async fn play_confirmation(&self, context: &Context, command: &str, generation: u64) -> Result<(), String> {
@@ -3104,6 +3115,33 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(!sess.wait_for_player_room(0, &mut rx, &mut chunker, &mut closed, &mut saw_first).await);
         assert!(!sess.wait_for_player_room_closed(0).await);
         sess.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn close_after_reply_waits_for_playback_instead_of_hard_closing() {
+        let dir = std::env::temp_dir().join(format!("jarvis-classic-close-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Arc::new(Tools::new(host.clone(), crate::settings::Store::open(dir.join("settings.json")).unwrap()));
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools,
+            Arc::new(Journal::default()),
+            Settings::default(),
+            Profile::default(),
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        assert!(!sess.dialog.close_requested());
+        assert!(!sess.dialog.close_after_reply_requested());
+        sess.close_after_reply();
+        assert!(!sess.dialog.close_requested());
+        assert!(sess.dialog.close_after_reply_requested());
+        assert!(sess.dialog.is_turn_complete());
+        sess.close();
+        host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }
