@@ -316,14 +316,6 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
             self.0.engine.leds.configure(&self.0.store.led_for());
         }
     }
-    struct RestoreVol(Option<i64>);
-    impl Drop for RestoreVol {
-        fn drop(&mut self) {
-            if let Some(old) = self.0.take() {
-                let _ = crate::speakervol::set_alice_volume_quiet(old);
-            }
-        }
-    }
     enum AnnounceOutcome {
         Spoken { cached: bool },
         Busy,
@@ -364,13 +356,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         } else {
             None
         };
-        let _vol_guard = if let Some(v) = target_vol {
-            let old = crate::speakervol::speaker_volume();
-            let _ = crate::speakervol::set_alice_volume_quiet(v);
-            Some(RestoreVol(old))
-        } else {
-            None
-        };
+        let _vol_guard = target_vol.and_then(crate::speakervol::announce_vol_begin);
         if let Some(kind) = chime_kind {
             engine.play_sound(kind);
         }
