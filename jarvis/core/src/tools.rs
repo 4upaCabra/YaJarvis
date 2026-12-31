@@ -2937,6 +2937,7 @@ mod tests {
             confident: true,
             memory: true,
             auto_assistant: false,
+            character: String::new(),
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             close_after_reply: Arc::new(|| {}),
@@ -3027,7 +3028,7 @@ mod tests {
         store.set_dialog_voice_active(true);
         let speaker = crate::bio::SpeakerMatch {
             id: "a".into(), name: "А".into(), profile_id: "main".into(), score: 0.95,
-            confident: true, memory: true, auto_assistant: false,
+            confident: true, memory: true, auto_assistant: false, character: String::new(),
         };
         for (who, expected) in [
             (None, None),

@@ -1677,6 +1677,8 @@ struct Hot {
     dialog_profile: RwLock<Option<String>>,
     /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
     dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Характер человека, который действует в открытом разговоре (id), или пусто.
+    dialog_character: RwLock<String>,
     /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
     dialog_voice_active: AtomicBool,
 }
@@ -1705,6 +1707,7 @@ impl Hot {
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
             dialog_speaker: RwLock::new(None),
+            dialog_character: RwLock::new(String::new()),
             dialog_voice_active: AtomicBool::new(false),
         }
     }
@@ -1816,6 +1819,7 @@ impl Store {
     pub fn set_dialog_profile(&self, id: Option<String>) {
         if id.is_none() {
             *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_character.write().unwrap().clear();
             self.hot.dialog_voice_active.store(false, Ordering::Release);
         }
         *self.hot.dialog_profile.write().unwrap() = id;
@@ -1839,6 +1843,14 @@ impl Store {
 
     pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
         self.hot.dialog_speaker.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_character(&self, character: String) {
+        *self.hot.dialog_character.write().unwrap() = character;
+    }
+
+    pub fn dialog_character(&self) -> String {
+        self.hot.dialog_character.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
@@ -2420,12 +2432,15 @@ mod tests {
         assert_eq!(store.led_for().listening, "#111111");
 
         store.set_dialog_profile(Some("p2".into()));
+        store.set_dialog_character("c0000kid1".into());
         assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
+        assert_eq!(store.dialog_character(), "c0000kid1");
         assert_eq!(store.voice_volume(), 65);
         assert_eq!(store.led_for().listening, "#aaaaaa");
         assert_eq!(store.led_for().brightness, store.get().led.brightness, "яркость кольца общая, не из ассистента");
 
         store.set_dialog_profile(None);
+        assert_eq!(store.dialog_character(), "");
         assert_eq!(store.voice_volume(), 35);
         assert_eq!(store.led_for().listening, "#111111");
 
