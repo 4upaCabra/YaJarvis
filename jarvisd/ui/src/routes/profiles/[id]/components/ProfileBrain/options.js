@@ -11,10 +11,11 @@ const engines = [
 ];
 
 const sttModels = {
-  // Свой пайплайн отправляет готовую фразу целиком: realtime-модели Scribe здесь не работают (#60).
   elevenlabs: [
-    ["scribe_v2", "Scribe v2 — быстро и точно"],
-    ["scribe_v3", "Scribe v3 — точнее, чуть медленнее"],
+    ["scribe_v3_live", "Scribe v3 Live — потоковое, мультиязычное"],
+    ["scribe_v2_realtime", "Scribe v2 Realtime — потоковое распознавание"],
+    ["scribe_v2", "Scribe v2 — пакетное, быстро и точно"],
+    ["scribe_v3", "Scribe v3 — пакетное, точнее"],
     ["scribe_v1", "Scribe v1"],
   ],
   openai: [
@@ -23,8 +24,10 @@ const sttModels = {
     ["whisper-1", "Whisper v1"],
   ],
   gemini: [
-    ["gemini-3.5-transcribe", "Gemini 3.5 Transcribe — быстрая расшифровка"],
-    ["gemini-transcribe-1", "Gemini Transcribe 1"],
+    ["gemini-transcribe-live-1", "Gemini Transcribe Live 1 — потоковое распознавание"],
+    ["gemini-3.5-transcribe-live", "Gemini 3.5 Transcribe Live — потоковое"],
+    ["gemini-3.5-transcribe", "Gemini 3.5 Transcribe — пакетная расшифровка"],
+    ["gemini-transcribe-1", "Gemini Transcribe 1 — пакетная"],
   ],
 };
 

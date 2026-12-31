@@ -1144,6 +1144,13 @@ impl Runtime {
             _ => Err("Провайдер не отдаёт речь потоком".into()),
         }
     }
+    /// Потоковое WebSocket-распознавание речи (`elevenlabs`, `gemini`). Умеет только встроенный провайдер.
+    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, keyterms: &[String], timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
+        match self {
+            Self::Builtin(b) => b.stt_socket(key, model, language, keyterms, timeout).await,
+            _ => Err("Провайдер не поддерживает потоковое распознавание".into()),
+        }
+    }
     /// Потоковый запрос к встроенному LLM-провайдеру; для внешних процессов/Lua работает как обычный `request`.
     pub async fn request_stream(
         &self,

@@ -3,6 +3,7 @@ use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Jou
 use std::{future::Future,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
+mod cloud_stt;
 mod streaming;
 use streaming::{Candidate, Recognition};
 
@@ -31,7 +32,7 @@ pub struct Classic {
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
 enum Speech { Say(String), Result(crate::deferred::Delivery) }
-struct Context {
+pub(super) struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
     speaker:Option<crate::bio::Speaker>,
@@ -56,13 +57,16 @@ fn without_sound_tags(text:&str)->String{
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
+fn gemini_stt_body(audio_b64:&str,language:&str,keyterms:&[String])->Value{
     let language=language.trim();
-    let prompt=if language.is_empty(){
+    let mut prompt=if language.is_empty(){
         "Дословно расшифруй речь из этого аудио. Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.".to_string()
     }else{
         format!("Дословно расшифруй речь из этого аудио (подсказка языка: {language}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.")
     };
+    if !keyterms.is_empty() {
+        prompt.push_str(&format!("\nУчитывай словарь редких слов, имён и терминов: {}.", keyterms.join(", ")));
+    }
     json!({
         "contents":[{
             "role":"user",
@@ -83,7 +87,7 @@ fn gemini_tts_body(text:&str,voice:&str)->Value{
     })
 }
 /// Чем сходить за распознаванием или синтезом Gemini.
-struct GeminiVoice<'a> {
+pub(super) struct GeminiVoice<'a> {
     host:&'a Host,settings:&'a Settings,
     pool:Option<&'a crate::gemini_pool::GeminiPool>,
     proxy:Option<&'a crate::vpn::Proxy>,
@@ -91,7 +95,7 @@ struct GeminiVoice<'a> {
     access:Option<&'a crate::plugins::dialog_access::PromptAccess>,
 }
 impl Context {
-    fn gemini(&self)->GeminiVoice<'_>{
+    pub(super) fn gemini(&self)->GeminiVoice<'_>{
         GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref(),access:self.prompt_access.as_ref()}
     }
 }
@@ -189,7 +193,7 @@ async fn gemini_voice_request(context:&GeminiVoice<'_>,op:&str,model:&str,body:V
     }).await
 }
 /// Сходить в Gemini ключом, у которого ещё есть лимит; кончился — следующим.
-async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
+pub(super) async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
     crate::llm::check_prompt_access(context.access)?;
     let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
     if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
@@ -282,7 +286,9 @@ impl Classic {
         let context_access=prompt_access.clone();
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
+        let stt_engine = profile.effective_stt_engine();
+        let streaming_stt = crate::settings::streaming_cloud_stt_model(stt_engine, &profile.stt_model).is_some()
+            || host.supports_streaming_stt(stt_engine);
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),player_lag_ms:AtomicU64::new(0),last_failure:Mutex::new(None),prompt_access});
         let single_reply = profile.single_reply;
         let history = opening.into_iter().map(|text| crate::llm::Turn {
@@ -438,6 +444,25 @@ impl Classic {
                     }
                     if actor.streaming_stt {
                         vad.expect_stream_echo(frames.echo_span(echo), &mut stream);
+                        if actor.sounding.load(Ordering::SeqCst) {
+                            if vad.feed_during_playback(&pcm, barge, boost_db) {
+                                // Сохраняем preroll, но оставляем speaking=false, чтобы следующий кадр
+                                // открыл потоковый STT через обычный путь `started` (#384).
+                                vad.preroll = std::mem::take(&mut vad.speech);
+                                vad.speaking = false;
+                                vad.voiced_frames = 0;
+                                tasks.abort_all();
+                                actor.generation.fetch_add(1, Ordering::SeqCst);
+                                actor.sounding.store(false, Ordering::SeqCst);
+                                actor.interrupted.store(true, Ordering::SeqCst);
+                                actor.dialog.confirmed_speech(std::time::Instant::now());
+                            } else {
+                                stream.take();
+                                frames.clear();
+                            }
+                            continue;
+                        }
+                        vad.clear_playback_barge();
                     } else {
                         vad.expect_echo(actor.reply_echo.swap(0, Ordering::SeqCst));
                         if actor.sounding.load(Ordering::SeqCst) {
@@ -484,17 +509,27 @@ impl Classic {
                                     hearing.abort_all();
                                 }
                                 let engine = context.profile.effective_stt_engine();
-                                stream = match context.host.stt_stream_peer(engine) {
-                                    Some(link) => {
-                                        let mut turn = streaming::Turn::open(
-                                            link.peer, context.profile.stt_model.clone(),
-                                            context.settings.language.clone(), link.stream_lock,
-                                        );
-                                        // Capture already holds the pre-roll and current chunk.
-                                        turn.push(finished.first().unwrap_or(&vad.speech));
-                                        Candidate::Active(turn)
+                                stream = if let Some(model) = crate::settings::streaming_cloud_stt_model(engine, &context.profile.stt_model) {
+                                    let mut turn = streaming::Turn::open_cloud(
+                                        context.clone(),
+                                        engine.to_owned(),
+                                        model.to_owned(),
+                                    );
+                                    turn.push(finished.first().unwrap_or(&vad.speech));
+                                    Candidate::Active(turn)
+                                } else {
+                                    match context.host.stt_stream_peer(engine) {
+                                        Some(link) => {
+                                            let mut turn = streaming::Turn::open(
+                                                link.peer, context.profile.stt_model.clone(),
+                                                context.settings.language.clone(), link.stream_lock,
+                                            );
+                                            // Capture already holds the pre-roll and current chunk.
+                                            turn.push(finished.first().unwrap_or(&vad.speech));
+                                            Candidate::Active(turn)
+                                        }
+                                        None => Candidate::Unavailable,
                                     }
-                                    None => Candidate::Unavailable,
                                 };
                             } else if let Candidate::Active(turn) = &mut stream {
                                 turn.push(chunk);
@@ -533,7 +568,10 @@ impl Classic {
                             hearing.spawn(async move {
                                 let result = match finalizing {
                                     Some(result) => match result.await {
-                                        Ok(streaming::Outcome::Final(text)) => Recognition::Stream { text, deadline },
+                                        Ok(streaming::Outcome::Final(text)) => {
+                                            crate::lat::mark("STT готов");
+                                            Recognition::Stream { text: without_sound_tags(&text), deadline }
+                                        }
                                         Ok(streaming::Outcome::Wav) => Recognition::Other(me.recognize(&context, utt).await),
                                         Err(error) => Recognition::Other(Err(error)),
                                     },
@@ -599,26 +637,37 @@ impl Classic {
         self.check_prompt_access()?;
         let stt=context.profile.effective_stt_engine();
         let wav_b64=B64.encode(wav(&pcm));
+        let keyterms=crate::settings::parse_stt_vocabulary(&context.profile.stt_vocabulary);
         let response=match stt {
             "openai"|"elevenlabs"=>{
                 let key=if stt=="openai"{&context.settings.openai_key}else{&context.settings.elevenlabs_key};
                 let model=crate::settings::batch_stt_model(stt,&context.profile.stt_model);
-                match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
+                let mut req=json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64});
+                if !keyterms.is_empty() {
+                    req["keyterms"]=json!(keyterms);
+                }
+                match context.host.provider(stt)?.request(stt,req,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { let safe=self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({stt}): {safe}"); return Err(safe); }
                 }
             },
             "gemini"=>{
                 let model=crate::settings::batch_stt_model("gemini",&context.profile.stt_model);
-                let body=gemini_stt_body(&wav_b64,&context.settings.language);
+                let body=gemini_stt_body(&wav_b64,&context.settings.language,&keyterms);
                 match gemini_voice_request(&context.gemini(),"stt",model,body,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { let safe=self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); log::warn!("классический STT (gemini): {safe}"); return Err(safe); }
                 }
             },
-            id=>match context.host.plugin_stt(id,json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language})).await {
-                Ok(v) => v,
-                Err(e) => { let safe=self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({id}): {safe}"); return Err(safe); }
+            id=>{
+                let mut req=json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language});
+                if !keyterms.is_empty() {
+                    req["keyterms"]=json!(keyterms);
+                }
+                match context.host.plugin_stt(id,req).await {
+                    Ok(v) => v,
+                    Err(e) => { let safe=self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({id}): {safe}"); return Err(safe); }
+                }
             },
         };
         crate::lat::mark("STT готов");
@@ -3201,5 +3250,17 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini_stt_body_includes_vocabulary_only_when_non_empty() {
+        let plain = gemini_stt_body("AAAA", "ru", &[]);
+        let plain_prompt = plain["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(!plain_prompt.contains("словарь редких слов"), "{plain_prompt}");
+
+        let terms = vec!["WLED".to_string(), "Теппо".to_string()];
+        let with_vocab = gemini_stt_body("AAAA", "ru", &terms);
+        let vocab_prompt = with_vocab["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(vocab_prompt.contains("WLED, Теппо"), "{vocab_prompt}");
     }
 }
