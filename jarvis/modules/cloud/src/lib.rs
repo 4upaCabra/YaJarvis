@@ -9,6 +9,7 @@ pub struct Provider {
     id:&'static str,
     base:reqwest::Url,
     client:Mutex<Option<(Value,reqwest::Client)>>,
+    stream_client:Mutex<Option<(Value,reqwest::Client)>>,
     websocket:Mutex<Option<(Value,reqwest::Client)>>,
 }
 impl Provider {
@@ -20,7 +21,7 @@ impl Provider {
             #[cfg(feature="elevenlabs")] "elevenlabs"=>("elevenlabs","https://api.elevenlabs.io/"),
             _=>return Err("Провайдер не включён в сборку".into()),
         };
-        Ok(Self{id,base:reqwest::Url::parse(url).map_err(|e|e.to_string())?,client:Mutex::default(),websocket:Mutex::default()})
+        Ok(Self{id,base:reqwest::Url::parse(url).map_err(|e|e.to_string())?,client:Mutex::default(),stream_client:Mutex::default(),websocket:Mutex::default()})
     }
     pub fn id(&self)->&'static str{self.id}
     pub async fn socket(&self,key:&str,network:&Value)->Result<Socket,String>{
@@ -142,8 +143,26 @@ impl Provider {
         *saved = Some((network.clone(), client.clone()));
         Ok(client)
     }
+    fn client_for_stream(&self, network: &Value) -> Result<reqwest::Client, String> {
+        if let Some(error) = network["error"].as_str() {
+            return Err(error.into());
+        }
+        if !network.is_object() {
+            return Err("Хост не предоставил сетевой маршрут".into());
+        }
+        let mut saved = self.stream_client.lock().unwrap();
+        if let Some((route, client)) = saved.as_ref() {
+            if route == network {
+                return Ok(client.clone());
+            }
+        }
+        let client = build_client_with_timeout(network, false, None)?;
+        *saved = Some((network.clone(), client.clone()));
+        Ok(client)
+    }
     pub fn close(&self) {
         self.client.lock().unwrap().take();
+        self.stream_client.lock().unwrap().take();
         self.websocket.lock().unwrap().take();
     }
     fn authenticate(&self, request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
@@ -439,22 +458,29 @@ impl Provider {
             }
         };
         let via_vpn = network["socks"].as_str().is_some();
-        let active_client = self.client_for(&network, false)?;
+        let active_client = self.client_for_stream(&network)?;
         let request = build(&active_client)?;
-        let mut response = match self.authenticate(request, key).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
+        let send_limit = Duration::from_secs(30);
+        let route_label = if via_vpn { "через туннель" } else { "напрямую" };
+        let mut response = match tokio::time::timeout(send_limit, self.authenticate(request, key).send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
                 if should_retry_transport(&err) {
-                    self.client.lock().unwrap().take();
-                    let retry_client = build_client(&network, true)?;
+                    self.stream_client.lock().unwrap().take();
+                    let retry_client = build_client_with_timeout(&network, true, None)?;
                     let retry_req = build(&retry_client)?;
-                    self.authenticate(retry_req, key)
-                        .send()
+                    tokio::time::timeout(send_limit, self.authenticate(retry_req, key).send())
                         .await
+                        .map_err(|_| format!("Нет соединения с провайдером: провайдер не ответил вовремя (маршрут: {route_label})"))?
                         .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?
                 } else {
                     return Err(classify_net_error_with_route("Нет соединения с провайдером", &err, via_vpn));
                 }
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Нет соединения с провайдером: провайдер не ответил вовремя (маршрут: {route_label})"
+                ));
             }
         };
         let status = response.status();
@@ -495,7 +521,6 @@ impl Provider {
                     body["stream"] = json!(true);
                     Ok(client
                         .post(self.base.join("v1/responses").unwrap())
-                        .timeout(text_timeout(&params))
                         .header("Accept", "text/event-stream")
                         .json(&body))
                 }
@@ -505,7 +530,6 @@ impl Provider {
                     body["stream"] = json!(true);
                     Ok(client
                         .post(self.base.join("v1/chat/completions").unwrap())
-                        .timeout(text_timeout(&params))
                         .header("Accept", "text/event-stream")
                         .json(&body))
                 }
@@ -524,22 +548,29 @@ impl Provider {
             }
         };
         let via_vpn = network["socks"].as_str().is_some();
-        let mut active_client = self.client_for(&network, false)?;
+        let route_label = if via_vpn { "через туннель" } else { "напрямую" };
+        let send_timeout = text_timeout(&params);
+        let mut active_client = self.client_for_stream(&network)?;
         let req = build(&active_client)?;
-        let mut response = match self.authenticate(req, key).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
+        let mut response = match tokio::time::timeout(send_timeout, self.authenticate(req, key).send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
                 if should_retry_transport(&err) {
-                    self.client.lock().unwrap().take();
-                    active_client = build_client(&network, true)?;
+                    self.stream_client.lock().unwrap().take();
+                    active_client = build_client_with_timeout(&network, true, None)?;
                     let retry_req = build(&active_client)?;
-                    self.authenticate(retry_req, key)
-                        .send()
+                    tokio::time::timeout(send_timeout, self.authenticate(retry_req, key).send())
                         .await
+                        .map_err(|_| format!("Нет соединения с провайдером: провайдер не ответил вовремя (маршрут: {route_label})"))?
                         .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?
                 } else {
                     return Err(classify_net_error_with_route("Нет соединения с провайдером", &err, via_vpn));
                 }
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Нет соединения с провайдером: провайдер не ответил вовремя (маршрут: {route_label})"
+                ));
             }
         };
         let mut status = response.status();
@@ -548,10 +579,9 @@ impl Provider {
             let mut bytes = read_body(&mut response, 512 * 1024).await?;
             if self.id == "gemini" && gemini_rejected_key(status, &bytes) {
                 let retry_req = build(&active_client)?;
-                response = retry_req
-                    .query(&[("key", key)])
-                    .send()
+                response = tokio::time::timeout(send_timeout, retry_req.query(&[("key", key)]).send())
                     .await
+                    .map_err(|_| format!("Нет соединения с провайдером: провайдер не ответил вовремя (маршрут: {route_label})"))?
                     .map_err(|e| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn))?;
                 status = response.status();
                 if !status.is_success() {
@@ -567,11 +597,11 @@ impl Provider {
         }
         match self.id {
             #[cfg(feature = "openai")]
-            "openai" => read_openai_responses_sse(response, &on_delta).await,
+            "openai" => read_openai_responses_sse(response, &on_delta, send_timeout).await,
             #[cfg(feature = "grok")]
-            "grok" => read_chat_completions_sse(response, &on_delta).await,
+            "grok" => read_chat_completions_sse(response, &on_delta, send_timeout).await,
             #[cfg(feature = "gemini")]
-            "gemini" => read_gemini_sse(response, &on_delta).await,
+            "gemini" => read_gemini_sse(response, &on_delta, send_timeout).await,
             _ => Err(format!("{} не поддерживает потоковый текст", self.id)),
         }
     }
@@ -580,15 +610,27 @@ impl Provider {
 #[cfg(any(feature = "openai", feature = "grok", feature = "gemini"))]
 async fn read_sse_events(
     mut response: reqwest::Response,
+    first_timeout: Duration,
     mut on_event: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
+    const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+    const STREAM_MAX_TOTAL: Duration = Duration::from_secs(300);
     let mut pending = Vec::new();
     let mut total = 0usize;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Обрыв потокового ответа провайдера".to_string())?
-    {
+    let mut saw_event = false;
+    let started = tokio::time::Instant::now();
+    loop {
+        let remaining = STREAM_MAX_TOTAL.saturating_sub(started.elapsed());
+        let wait = if saw_event { STREAM_IDLE_TIMEOUT } else { first_timeout }.min(remaining);
+        if wait.is_zero() {
+            return Err("Провайдер не ответил вовремя".into());
+        }
+        let chunk = match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => return Err("Обрыв потокового ответа провайдера".to_string()),
+            Err(_) => return Err("Провайдер не ответил вовремя".into()),
+        };
         total += chunk.len();
         if total > 16 * 1024 * 1024 {
             return Err("Слишком большой потоковый ответ провайдера".into());
@@ -605,6 +647,7 @@ async fn read_sse_events(
             if data.is_empty() || data == "[DONE]" {
                 continue;
             }
+            saw_event = true;
             if on_event(data)? {
                 return Ok(());
             }
@@ -628,11 +671,12 @@ async fn read_sse_events(
 async fn read_openai_responses_sse(
     response: reqwest::Response,
     on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+    first_timeout: Duration,
 ) -> Result<Value, String> {
     let mut output: Vec<Value> = Vec::new();
     let mut delta_text = String::new();
     let mut completed = false;
-    read_sse_events(response, |data| {
+    read_sse_events(response, first_timeout, |data| {
         let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие OpenAI".to_string())?;
         match event["type"].as_str() {
             Some("response.output_text.delta") => {
@@ -679,10 +723,11 @@ async fn read_openai_responses_sse(
 async fn read_chat_completions_sse(
     response: reqwest::Response,
     on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+    first_timeout: Duration,
 ) -> Result<Value, String> {
     let mut content = String::new();
     let mut calls: Vec<(String, String, String)> = Vec::new();
-    read_sse_events(response, |data| {
+    read_sse_events(response, first_timeout, |data| {
         let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие Grok".to_string())?;
         if let Some(err) = event.get("error").filter(|e| !e.is_null()) {
             let msg = err["message"].as_str().unwrap_or("Grok вернул ошибку в потоке");
@@ -731,10 +776,11 @@ async fn read_chat_completions_sse(
 async fn read_gemini_sse(
     response: reqwest::Response,
     on_delta: &tokio::sync::mpsc::UnboundedSender<String>,
+    first_timeout: Duration,
 ) -> Result<Value, String> {
     let mut parts: Vec<Value> = Vec::new();
     let mut grounding: Option<Value> = None;
-    read_sse_events(response, |data| {
+    read_sse_events(response, first_timeout, |data| {
         let event: Value = serde_json::from_str(data).map_err(|_| "Неверное SSE-событие Gemini".to_string())?;
         if let Some(err) = event.get("error").filter(|e| !e.is_null()) {
             let msg = err["message"].as_str().unwrap_or("Gemini вернул ошибку в потоке");
@@ -1031,11 +1077,17 @@ fn wav_pcm(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
 }
 
 /// Конспект памяти большая модель пишет дольше минуты; обычному ответу хватает её.
-#[cfg(any(feature = "openai", feature = "grok"))]
 fn text_timeout(params: &Value) -> Duration {
     Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1, 120))
 }
 fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Client, String> {
+    build_client_with_timeout(network, force_http1_fresh, Some(Duration::from_secs(60)))
+}
+fn build_client_with_timeout(
+    network: &Value,
+    force_http1_fresh: bool,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
     if let Some(error) = network["error"].as_str() {
         return Err(error.into());
     }
@@ -1045,8 +1097,10 @@ fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Cli
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(10));
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
     // Forcing the request version does not disable HTTP/2 negotiation over TLS.
     if force_http1_fresh {
         builder = builder.http1_only().pool_max_idle_per_host(0);

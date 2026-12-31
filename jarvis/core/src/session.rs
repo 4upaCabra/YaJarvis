@@ -86,6 +86,11 @@ pub trait Session: Send + Sync {
     fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
     fn playback(&self, _event: &'static str) {}
     fn wants_playback(&self) -> bool { false }
+    /// Озвучка генерируется быстрее реального времени: движок притормаживает чтение,
+    /// когда очередь плеера близка к лимиту, вместо отбрасывания кадров.
+    fn backpressure_audio(&self) -> bool { false }
+    /// Актуальный запас аудио в очереди плеера (для троттлинга следующих сегментов TTS).
+    fn set_player_lag(&self, _lag: Duration) {}
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None

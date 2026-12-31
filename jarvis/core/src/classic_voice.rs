@@ -26,6 +26,7 @@ pub struct Classic {
     capture_peak: AtomicU64,
     onset:tokio::sync::Notify,
     reply_echo:std::sync::atomic::AtomicUsize,
+    player_lag_ms:AtomicU64,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
@@ -281,7 +282,7 @@ impl Classic {
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),player_lag_ms:AtomicU64::new(0),last_failure:Mutex::new(None),prompt_access});
         let single_reply = profile.single_reply;
         let history = opening.into_iter().map(|text| crate::llm::Turn {
             role: "assistant", content: text.to_owned(),
@@ -869,10 +870,12 @@ impl Classic {
 
                     enum StreamTurnErr { Llm(String), Tts(String) }
                     let streamed_any = AtomicBool::new(false);
+                    let audio_started = AtomicBool::new(false);
                     let announced = AtomicBool::new(false);
+                    let spoken_text = Mutex::new(String::new());
 
                     let llm_fut = async {
-                        let reply = crate::llm::ask_with_history_detail_pool_stream(
+                        let reply = match crate::llm::ask_with_history_detail_pool_stream(
                             &context.host,
                             &context.settings,
                             &context.profile,
@@ -885,7 +888,19 @@ impl Classic {
                             llm_tx,
                         )
                         .await
-                        .map_err(StreamTurnErr::Llm)?;
+                        {
+                            Ok(reply) => reply,
+                            Err(e) => {
+                                // Голос ответа уже звучит: не обрываем tts_fut и буфер плеера,
+                                // даём дозвучать уже полученным предложениям.
+                                if audio_started.load(Ordering::SeqCst)
+                                    || (streamed_any.load(Ordering::SeqCst) && self.sounding.load(Ordering::SeqCst))
+                                {
+                                    return Ok::<Result<crate::llm::AskReply, String>, StreamTurnErr>(Err(e));
+                                }
+                                return Err(StreamTurnErr::Llm(e));
+                            }
+                        };
                         if self.generation.load(Ordering::SeqCst) == generation
                             && !self.dialog.stop_requested()
                             && !self.dialog.close_requested()
@@ -894,7 +909,7 @@ impl Classic {
                             self.dialog.on_bot(&reply.text);
                             announced.store(true, Ordering::SeqCst);
                         }
-                        Ok::<crate::llm::AskReply, StreamTurnErr>(reply)
+                        Ok::<Result<crate::llm::AskReply, String>, StreamTurnErr>(Ok(reply))
                     };
 
                     let tts_fut = async {
@@ -927,10 +942,28 @@ impl Classic {
                             if self.silenced(generation) {
                                 return Ok(());
                             }
+                            if !first && !self.wait_for_player_room(generation, &mut delta_rx, &mut chunker, &mut closed, &mut saw_first_delta).await {
+                                return Ok(());
+                            }
                             if closed {
                                 for seg in chunker.finish() {
+                                    if !first && !self.wait_for_player_room_closed(generation).await {
+                                        return Ok(());
+                                    }
                                     streamed_any.store(true, Ordering::SeqCst);
-                                    if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                    let before = frames_sent;
+                                    let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
+                                    if frames_sent > 0 {
+                                        audio_started.store(true, Ordering::SeqCst);
+                                    }
+                                    if frames_sent > before {
+                                        let mut spoken = spoken_text.lock().unwrap();
+                                        if !spoken.is_empty() {
+                                            spoken.push(' ');
+                                        }
+                                        spoken.push_str(&seg);
+                                    }
+                                    if !keep_going {
                                         return Ok(());
                                     }
                                     first = false;
@@ -939,7 +972,19 @@ impl Classic {
                             }
                             if let Some(seg) = chunker.take_ready() {
                                 streamed_any.store(true, Ordering::SeqCst);
-                                if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                let before = frames_sent;
+                                let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
+                                if frames_sent > 0 {
+                                    audio_started.store(true, Ordering::SeqCst);
+                                }
+                                if frames_sent > before {
+                                    let mut spoken = spoken_text.lock().unwrap();
+                                    if !spoken.is_empty() {
+                                        spoken.push(' ');
+                                    }
+                                    spoken.push_str(&seg);
+                                }
+                                if !keep_going {
                                     return Ok(());
                                 }
                                 first = false;
@@ -955,8 +1000,23 @@ impl Classic {
                                 }
                                 None => {
                                     for seg in chunker.finish() {
+                                        if !first && !self.wait_for_player_room_closed(generation).await {
+                                            return Ok(());
+                                        }
                                         streamed_any.store(true, Ordering::SeqCst);
-                                        if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
+                                        let before = frames_sent;
+                                        let keep_going = self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)?;
+                                        if frames_sent > 0 {
+                                            audio_started.store(true, Ordering::SeqCst);
+                                        }
+                                        if frames_sent > before {
+                                            let mut spoken = spoken_text.lock().unwrap();
+                                            if !spoken.is_empty() {
+                                                spoken.push(' ');
+                                            }
+                                            spoken.push_str(&seg);
+                                        }
+                                        if !keep_going {
                                             return Ok(());
                                         }
                                         first = false;
@@ -968,7 +1028,29 @@ impl Classic {
                     };
 
                     let reply = match tokio::try_join!(llm_fut, tts_fut) {
-                        Ok((r, ())) => r,
+                        Ok((Ok(r), ())) => r,
+                        Ok((Err(e), ())) => {
+                            log::warn!("LLM ({llm_provider}): поток оборвался после начала ответа ({e}) — доигрываю полученную часть");
+                            let partial = spoken_text.lock().unwrap().clone();
+                            if self.generation.load(Ordering::SeqCst) == generation
+                                && !self.dialog.stop_requested()
+                                && !self.dialog.close_requested()
+                                && !partial.is_empty()
+                            {
+                                if !announced.load(Ordering::SeqCst) {
+                                    self.dialog.on_bot(&partial);
+                                }
+                                let mut h = context.history.lock().unwrap();
+                                h.push(crate::llm::Turn { role: "user", content: text.to_owned() });
+                                h.push(crate::llm::Turn { role: "assistant", content: partial });
+                                if h.len() > 12 {
+                                    let drop_n = h.len() - 12;
+                                    h.drain(..drop_n);
+                                }
+                            }
+                            self.dialog.finish_turn("");
+                            return Ok(());
+                        }
                         Err(StreamTurnErr::Llm(e)) => {
                             return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e));
                         }
@@ -1104,6 +1186,79 @@ impl Classic {
     /// Говорить больше не надо: перебили, закрыли разговор или плагин лишился разрешения.
     fn silenced(&self, generation: u64) -> bool {
         self.closed.load(Ordering::SeqCst) || self.prompt_revoked() || self.generation.load(Ordering::SeqCst) != generation
+    }
+
+    /// Пока в очереди плеера уже достаточно готового звука, не открываем следующий HTTP-запрос TTS,
+    /// продолжая принимать дельты от LLM в `chunker` (защита от переполнения 60-секундной очереди плеера
+    /// и от лишнего расхода TTS при перебивании).
+    async fn wait_for_player_room(
+        &self,
+        generation: u64,
+        delta_rx: &mut mpsc::UnboundedReceiver<String>,
+        chunker: &mut crate::tts_stream::SentenceChunker,
+        closed: &mut bool,
+        saw_first_delta: &mut bool,
+    ) -> bool {
+        if self.player_lag_ms.load(Ordering::Relaxed) < TTS_LAG_HIGH_MS {
+            return !self.silenced(generation);
+        }
+        let mut last_lag = self.player_lag_ms.load(Ordering::Relaxed);
+        let mut stalled_since = tokio::time::Instant::now();
+        while self.player_lag_ms.load(Ordering::Relaxed) > TTS_LAG_LOW_MS {
+            if self.silenced(generation) {
+                return false;
+            }
+            let lag = self.player_lag_ms.load(Ordering::Relaxed);
+            if lag < last_lag {
+                last_lag = lag;
+                stalled_since = tokio::time::Instant::now();
+            } else if stalled_since.elapsed() >= TTS_LAG_STAGNATION_TIMEOUT {
+                log::warn!("TTS backpressure: очередь плеера ({lag} мс) не убывает >10 с — прерываю ожидание");
+                return false;
+            }
+            if !*closed {
+                tokio::select! {
+                    biased;
+                    delta = delta_rx.recv() => match delta {
+                        Some(d) => {
+                            if !*saw_first_delta {
+                                *saw_first_delta = true;
+                                crate::lat::mark("LLM: первый токен");
+                            }
+                            chunker.push(&d);
+                        }
+                        None => *closed = true,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        !self.silenced(generation)
+    }
+
+    async fn wait_for_player_room_closed(&self, generation: u64) -> bool {
+        if self.player_lag_ms.load(Ordering::Relaxed) < TTS_LAG_HIGH_MS {
+            return !self.silenced(generation);
+        }
+        let mut last_lag = self.player_lag_ms.load(Ordering::Relaxed);
+        let mut stalled_since = tokio::time::Instant::now();
+        while self.player_lag_ms.load(Ordering::Relaxed) > TTS_LAG_LOW_MS {
+            if self.silenced(generation) {
+                return false;
+            }
+            let lag = self.player_lag_ms.load(Ordering::Relaxed);
+            if lag < last_lag {
+                last_lag = lag;
+                stalled_since = tokio::time::Instant::now();
+            } else if stalled_since.elapsed() >= TTS_LAG_STAGNATION_TIMEOUT {
+                log::warn!("TTS backpressure: очередь плеера ({lag} мс) не убывает >10 с — прерываю ожидание");
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        !self.silenced(generation)
     }
 
     async fn send_pcm_frame<'a>(
@@ -1662,8 +1817,14 @@ impl Session for Classic {
     fn dialog(&self)->&Dialog{&self.dialog}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
+    fn backpressure_audio(&self)->bool{true}
+    fn set_player_lag(&self,lag:Duration){self.player_lag_ms.store(lag.as_millis().min(u64::MAX as u128) as u64,Ordering::Relaxed);}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }
+/// Пороги запаса в очереди плеера для троттлинга следующих сегментов потокового TTS.
+const TTS_LAG_HIGH_MS: u64 = 15_000;
+const TTS_LAG_LOW_MS: u64 = 10_000;
+const TTS_LAG_STAGNATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Сколько звука до начала речи уходит в распознавание: 0,3 с.
 const PREROLL: usize = 4800;
 /// Пауза, после которой звук поверх отклика можно выбросить: 0,2 с.
@@ -2873,5 +3034,76 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(!super::allows_llm_to_tts_stream("gemini", false, true));
         assert!(!super::allows_llm_to_tts_stream("gemini", true, false));
         assert!(super::allows_llm_to_tts_stream("gemini", true, true));
+    }
+
+    #[tokio::test]
+    async fn wait_for_player_room_throttles_until_lag_drops_and_collects_deltas() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lag-bp-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools,
+            Arc::new(Journal::default()),
+            Settings::default(),
+            Profile { mode: "classic".into(), engine: "classic".into(), ..Default::default() },
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        assert!(sess.backpressure_audio());
+        sess.set_player_lag(Duration::from_millis(TTS_LAG_HIGH_MS + 2000));
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut chunker = crate::tts_stream::SentenceChunker::default();
+        let mut closed = false;
+        let mut saw_first = true;
+        let waiter_sess = sess.clone();
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send("Первый кусок во время паузы. ".into());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send("Второй кусок.".into());
+            waiter_sess.set_player_lag(Duration::from_millis(TTS_LAG_LOW_MS - 1000));
+        });
+        let ok = sess
+            .wait_for_player_room(0, &mut rx, &mut chunker, &mut closed, &mut saw_first)
+            .await;
+        driver.await.unwrap();
+        assert!(ok);
+        let tail = chunker.finish();
+        assert_eq!(tail, vec!["Первый кусок во время паузы. Второй кусок."]);
+
+        sess.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_player_room_aborts_on_stagnant_player_lag() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lag-stagnant-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let sess = Classic::open(
+            &tokio::runtime::Handle::current(),
+            host.clone(),
+            tools,
+            Arc::new(Journal::default()),
+            Settings::default(),
+            Profile { mode: "classic".into(), engine: "classic".into(), ..Default::default() },
+            "inst".into(),
+            "Джарвис".into(),
+        );
+        sess.set_player_lag(Duration::from_millis(TTS_LAG_HIGH_MS + 1000));
+        let (_tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut chunker = crate::tts_stream::SentenceChunker::default();
+        let mut closed = false;
+        let mut saw_first = true;
+        assert!(!sess.wait_for_player_room(0, &mut rx, &mut chunker, &mut closed, &mut saw_first).await);
+        assert!(!sess.wait_for_player_room_closed(0).await);
+        sess.close();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

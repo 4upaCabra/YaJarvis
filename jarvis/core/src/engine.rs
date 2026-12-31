@@ -1082,6 +1082,9 @@ pub fn loud(pcm: &[i16]) -> bool {
 }
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
+/// Для потокового классического TTS притормаживаем чтение канала до достижения лимита Player (60 с),
+/// чтобы быстрый TTS не терял кадры из-за «плеер не успевает».
+const PLAY_BACKPRESSURE_LIMIT: Duration = Duration::from_secs(45);
 
 /// Открыть плеер под новую реплику. Если посреди разговора сменили колонку, реплика идёт уже на неё:
 /// в отключённую ушло бы начало ответа.
@@ -5906,11 +5909,18 @@ impl Engine {
                     None => {}
                 }
             }
+            let player_lag = self.player.lag();
+            x.set_player_lag(player_lag);
+            let backpressure = x.backpressure_audio() && player_lag >= PLAY_BACKPRESSURE_LIMIT;
             let mut received = match name.ready() {
                 Some(pcm) => Ok(pcm),
                 None if closed => {
                     std::thread::sleep(Duration::from_millis(20));
                     Err(RecvTimeoutError::Disconnected)
+                }
+                None if backpressure => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    Err(RecvTimeoutError::Timeout)
                 }
                 None => out.recv_timeout(Duration::from_millis(20)),
             };
@@ -5947,6 +5957,7 @@ impl Engine {
                 }
                 x.playback("cut");
                 self.player.interrupt_now();
+                x.set_player_lag(Duration::ZERO);
                 let mut st = self.st.lock().unwrap();
                 st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
                 st.playback_started_at = None;
@@ -6076,6 +6087,7 @@ impl Engine {
                         let is_loud = is_loud && wrote;
                         if wrote {
                             x.playback("pending");
+                            x.set_player_lag(self.player.lag());
                             output_error = false;
                             let now = Instant::now();
                             let delay = self.player.delay();
@@ -6116,7 +6128,11 @@ impl Engine {
                             x.playback("active_est");
                             events.speaking_start();
                         } else if !is_loud && speaking {
-                            let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
+                            let now = Instant::now();
+                            let ends_at = self.st.lock().unwrap().playback_ends_at;
+                            let lag_done = self.player.lag() <= Duration::from_millis(200)
+                                || ends_at.is_some_and(|end| now >= end + Duration::from_secs(5));
+                            let drained = playback_drained(ends_at, now) && lag_done;
                             if drained {
                                 {
                                     let mut st = self.st.lock().unwrap();
@@ -6234,7 +6250,11 @@ impl Engine {
                 self.cancel_plugin_dialog_if(&o.plugin, |prompt| prompt == Some(o.options));
             }
             if speaking
-                && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + PLAYBACK_TAIL_GRACE)
+                && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| {
+                    let now = Instant::now();
+                    now >= end + PLAYBACK_TAIL_GRACE
+                        && (self.player.lag() <= Duration::from_millis(200) || now >= end + Duration::from_secs(5))
+                })
             {
                 let mut st = self.st.lock().unwrap();
                 st.playback_started_at = None;
