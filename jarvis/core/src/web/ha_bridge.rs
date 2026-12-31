@@ -404,7 +404,8 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
                     && let Some(new_file) = engine.ha_phrase_cache_filename(&p, &spoken)
                     && engine.ha_phrase_file_info(&new_file).is_some()
                 {
-                    persist_phrase_cache_file(&app_run, id, &spoken, &new_file);
+                    let expected_profile_id = profile_for_say.as_deref().unwrap_or("");
+                    persist_phrase_cache_file(&app_run, id, &spoken, expected_profile_id, &new_file);
                 }
             }
             was_cached
@@ -761,13 +762,23 @@ fn cache_file_in_use(app: &App, s: &Settings, remaining: &[HaPhrase], filename: 
     })
 }
 
-fn persist_phrase_cache_file(app: &App, phrase_id: &str, expected_text: &str, filename: &str) {
+fn persist_phrase_cache_file(
+    app: &App,
+    phrase_id: &str,
+    expected_text: &str,
+    expected_profile_id: &str,
+    filename: &str,
+) {
     if filename.is_empty() {
         return;
     }
+    let expected_profile_id = expected_profile_id.trim();
     let _ = app.store.update(|st| -> Result<(), std::io::Error> {
-        if let Some(ph) = st.ha_phrases.iter_mut().find(|p| p.id == phrase_id && p.text.trim() == expected_text)
-            && ph.cache_file != filename
+        if let Some(ph) = st.ha_phrases.iter_mut().find(|p| {
+            p.id == phrase_id
+                && p.text.trim() == expected_text.trim()
+                && p.profile_id.trim() == expected_profile_id
+        }) && ph.cache_file != filename
         {
             ph.cache_file = filename.to_string();
         }
@@ -852,6 +863,7 @@ pub struct UpsertPhraseReq {
     pub respect_night: Option<bool>,
     pub generate: bool,
     pub force: bool,
+    pub create_only: bool,
 }
 
 async fn synthesize_and_persist_phrase(
@@ -871,7 +883,7 @@ async fn synthesize_and_persist_phrase(
     if let Some(new_file) = app.engine.ha_phrase_cache_filename(target_prof, &phrase.text)
         && app.engine.ha_phrase_file_info(&new_file).is_some()
     {
-        persist_phrase_cache_file(app, &phrase.id, &phrase.text, &new_file);
+        persist_phrase_cache_file(app, &phrase.id, &phrase.text, &phrase.profile_id, &new_file);
     }
     Ok(was_cached)
 }
@@ -937,8 +949,13 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
 
     let mut old_phrase: Option<HaPhrase> = None;
     let mut remaining: Vec<HaPhrase> = Vec::new();
+    let mut id_conflict = false;
     if let Err(e) = app.store.update(|st| -> Result<(), std::io::Error> {
         if let Some(existing) = st.ha_phrases.iter_mut().find(|p| p.id == id) {
+            if req.create_only {
+                id_conflict = true;
+                return Err(std::io::Error::other(format!("Фраза с ID «{id}» уже существует")));
+            }
             old_phrase = Some(existing.clone());
             *existing = phrase.clone();
         } else {
@@ -947,6 +964,9 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
         remaining = st.ha_phrases.clone();
         Ok(())
     }) {
+        if id_conflict {
+            return reply(StatusCode::CONFLICT, json!({"ok": false, "error": e.to_string()}));
+        }
         return bad(e.to_string());
     }
 
@@ -957,12 +977,13 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
     }
 
     let mut cached = None;
+    let mut tts_error: Option<String> = None;
     if req.generate {
         let s_now = app.store.get();
         let (target_prof, _, _) = resolve_phrase_profile(&s_now, &phrase.profile_id);
         match synthesize_and_persist_phrase(&app, &target_prof, &phrase, req.force).await {
             Ok(was_cached) => cached = Some(was_cached),
-            Err(e) => return bad(e),
+            Err(e) => tts_error = Some(e),
         }
     }
 
@@ -974,10 +995,14 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
         .unwrap_or(&phrase);
     let mut out = json!({
         "ok": true,
+        "saved": true,
         "phrase": phrase_view(&app, &s_after, saved),
     });
     if let Some(was_cached) = cached {
         out["cached"] = json!(was_cached);
+    }
+    if let Some(err) = tts_error {
+        out["tts_error"] = json!(err);
     }
     reply(StatusCode::OK, out)
 }
@@ -1529,6 +1554,38 @@ mod tests {
         assert_eq!(up_json["phrase"]["profile_id"], "p_eleven");
         assert_eq!(up_json["phrase"]["ready"], false);
 
+        // create_only rejects duplicate ID (including case-insensitive match) with 409 Conflict
+        // without overwriting existing phrase text or profile.
+        let dup = client
+            .post(format!("{base}/api/ha/phrases"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({
+                "id": "DOOR_WHO_IS_THERE",
+                "name": "Перезапись",
+                "text": "Другой текст",
+                "profile_id": "",
+                "create_only": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), reqwest::StatusCode::CONFLICT);
+        let unchanged = app.store.get().ha_phrases.into_iter().find(|p| p.id == "door_who_is_there").unwrap();
+        assert_eq!(unchanged.text, "Кто тут?");
+        assert_eq!(unchanged.profile_id, "p_eleven");
+
+        // Stale async synthesis from another profile must not overwrite cache_file
+        persist_phrase_cache_file(&app, "door_who_is_there", "Кто тут?", "p_other", "stale_other.pcm");
+        assert_ne!(
+            app.store.get().ha_phrases.into_iter().find(|p| p.id == "door_who_is_there").unwrap().cache_file,
+            "stale_other.pcm"
+        );
+        persist_phrase_cache_file(&app, "door_who_is_there", "Кто тут?", "p_eleven", "valid_eleven.pcm");
+        assert_eq!(
+            app.store.get().ha_phrases.into_iter().find(|p| p.id == "door_who_is_there").unwrap().cache_file,
+            "valid_eleven.pcm"
+        );
+
         // Pre-populate cached PCM for this profile + phrase and verify list shows ready=true
         let prof_el = app.store.get().find_profile("p_eleven").unwrap();
         let path = app.engine.ha_phrase_cache_path(&prof_el, "Кто тут?").unwrap();
@@ -1592,6 +1649,30 @@ mod tests {
         assert_eq!(fb.status(), reqwest::StatusCode::OK);
         let fb_json: Value = fb.json().await.unwrap();
         assert_eq!(fb_json["skipped"], "night_mode");
+
+        // Upsert with generate=true when TTS fails still reports saved=true + tts_error
+        // so the UI knows the phrase is persisted and can retry generation without duplicating.
+        let partial = client
+            .post(format!("{base}/api/ha/phrases"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({
+                "id": "partial_tts_phrase",
+                "name": "Без ключа TTS",
+                "text": "Проверка частичного сохранения",
+                "profile_id": "p_eleven",
+                "generate": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), reqwest::StatusCode::OK);
+        let partial_json: Value = partial.json().await.unwrap();
+        assert_eq!(partial_json["ok"], true);
+        assert_eq!(partial_json["saved"], true);
+        assert_eq!(partial_json["phrase"]["id"], "partial_tts_phrase");
+        assert_eq!(partial_json["phrase"]["ready"], false);
+        assert!(partial_json["tts_error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(app.store.get().ha_phrases.iter().any(|p| p.id == "partial_tts_phrase"));
 
         // DELETE removes phrase and unreferenced PCM file
         let del = client
