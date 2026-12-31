@@ -18,6 +18,7 @@
 
   let { catalog } = $props();
   let query = $state("");
+  let queryInput = $state(null);
   let source = $state("all");
   let category = $state("");
   let type = $state("");
@@ -95,7 +96,7 @@
 
 <div class="cat-bar">
   <div class="cat-tools">
-    <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={query}></label>
+    <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={query} bind:this={queryInput}/>{#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{query="";queryInput?.focus()}}>{@html icon("x")}</button>{/if}</label>
     <select class="cat-cat" aria-label="Категория" bind:value={category} onchange={() => { type = keepType(catalog?.plugins, { source, category, type }); }}>
       {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
